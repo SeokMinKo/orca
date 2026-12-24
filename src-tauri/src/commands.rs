@@ -166,7 +166,7 @@ fn settings_save(app: Ctx<'_>, settings: Value) -> Res<()> {
 #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
 fn ui_ready(app: Ctx<'_>, window: tauri::WebviewWindow, painted: bool) -> Res<()> {
     // Only one scene is about the sidecar window; its start is not the start of the app.
-    if window.label() == sidecar_window::LABEL && app.qa_scene != Some(crate::qa::SIDECAR_WINDOW) {
+    if window.label() == sidecar_window::LABEL && !matches!(app.qa_scene, Some(crate::qa::SIDECAR_WINDOW | crate::qa::LIVE)) {
         return Ok(());
     }
     #[cfg(target_os = "macos")]

@@ -171,7 +171,7 @@ pub fn run() {
                 diagnostics::log("error", "sidecar_watch_failed", json!({ "error": e }));
             }
             sidecar_window::start_shortcut(app.handle());
-            if scene == Some(0) {
+            if matches!(scene, Some(0 | qa::LIVE)) {
                 qa::watch_probe(app.handle().clone());
             }
             Ok(())

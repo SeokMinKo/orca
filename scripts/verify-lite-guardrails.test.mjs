@@ -122,6 +122,23 @@ it('has one workflow and one Windows helper', () => {
   }
 })
 
+it('ships the Windows helper of the original unchanged', () => {
+  expect(after('native/computer-use-windows/runtime.ps1', '# rewritten')).toContain('differs from the original')
+})
+
+it('puts the same files in the Windows installer and the portable archive', () => {
+  const config = 'src-tauri/tauri.windows.conf.json'
+  const script = 'scripts/build-release-windows.ps1'
+  const message = 'do not bundle the same files'
+  expect(edited(config, '"../resources/builtin-skills/": "builtin-skills/"', '"../resources/": "builtin-skills/"')).toContain(message)
+  expect(edited(script, "'orca-lite.exe', 'orca-lite-daemon.exe'", "'orca-lite.exe'")).toContain(message)
+  expect(edited(script, "'resources/builtin-skills'", "'resources/skills'")).toContain(message)
+})
+
+it('names only tests that exist in the README', () => {
+  expect(edited('README.md', '`four_layers_and_scoped_assets`', '`four_layers_of_assets`')).toContain('names the test "four_layers_of_assets"')
+})
+
 describe('the Windows settings', () => {
   const path = 'src-tauri/tauri.windows.conf.json'
   const having = (extra) => after(path, JSON.stringify({ ...JSON.parse(repo.get(path)), ...extra }))

@@ -3,6 +3,7 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { lstatSync, readFileSync } from 'node:fs'
+import { posix } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 
@@ -21,6 +22,8 @@ const GENERATED_PATHS = /(^|\/)(node_modules|target|dist|gen|__pycache__)\//
 /** Agent instructions: a tracked copy would steer whoever works in this repository. */
 const AGENT_FILES = /(^|\/)(SOUL\.md|MEMORY\.md|CLAUDE\.md|bot\.json)$|.\/AGENTS\.md$/i
 const AGENTS_MD_SHA256 = 'ad5c49578409c4b70aa9763247368280c063350ac124968ff5ea4744bfae8160'
+/** native/computer-use-windows/runtime.ps1 as it is in the original at 7c405dda43. */
+const RUNTIME_PS1_SHA256 = '0d409ac29aa24cd7903521f3d25292bc41a89589d41ca30608a7bbaabbb14b3e'
 
 /** Matched as whole words of a package, crate, import or file name. */
 const FORBIDDEN_MODULES = [
@@ -199,8 +202,26 @@ export function check(files) {
     fail('src-tauri/tauri.windows.conf.json', 'must inherit the window and security settings unchanged')
   }
 
+  const helper = 'native/computer-use-windows/runtime.ps1'
+  if (createHash('sha256').update(text(helper)).digest('hex') !== RUNTIME_PS1_SHA256) fail(helper, 'differs from the original')
+
+  // The script copies the portable archive together by hand, so it can fall behind the installer.
+  const script = text('scripts/build-release-windows.ps1')
+  const programs = [...(/^\$programs = (.*)$/m.exec(script)?.[1] ?? '').matchAll(/'([^']+)'/g)].map((m) => `src-tauri/windows-stage/${m[1]}`)
+  const copied = [...script.matchAll(/^Copy-Item (?:-Recurse )?-LiteralPath '([^']+)'/gm)].map((m) => m[1])
+  const installed = Object.keys(windows.bundle?.resources ?? {}).map((path) => posix.join('src-tauri', path).replace(/\/$/, ''))
+  if (!isDeepStrictEqual([...programs, ...copied].sort(), installed.sort())) {
+    fail('scripts/build-release-windows.ps1', 'the installer and the portable archive do not bundle the same files')
+  }
+
   for (const [path, manifest] of files) {
     if (/.\/Cargo\.toml$/.test(path) && /^\[profile\./m.test(manifest)) fail(path, 'profiles only work in the root Cargo.toml')
+  }
+
+  // `cargo test` with a name that matches nothing succeeds, so a wrong one in the README looks like proof.
+  const rust = [...files].filter(([path]) => /\.rs$/.test(path)).map(([, source]) => source).join('\n')
+  for (const [, name] of text('README.md').matchAll(/`([a-z0-9]+(?:_[a-z0-9]+){2,})`/g)) {
+    if (!rust.includes(`fn ${name}(`)) fail('README.md', `names the test "${name}", which does not exist`)
   }
 
   // A button that calls a missing command is dead, and a command nobody calls is leftover.

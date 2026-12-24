@@ -2,11 +2,13 @@
 
 # OrcaLite
 
-OrcaLite는 한 대의 Mac에서 여러 Git 워크트리와 로컬 에이전트를 함께 쓰는 Tauri v2 앱입니다. 터미널을 남겨 둔 채 앱을 닫거나, 봇에 예약 작업을 맡기거나, 변경 줄의 리뷰 의견을 에이전트 대화로 보낼 수 있습니다.
+OrcaLite는 Mac이나 Windows PC 한 대에서 여러 Git 워크트리와 로컬 에이전트를 함께 쓰는 Tauri v2 앱입니다. 터미널을 남겨 둔 채 앱을 닫거나, 봇에 예약 작업을 맡기거나, 변경 줄의 리뷰 의견을 에이전트 대화로 보낼 수 있습니다. 내 스크립트가 모은 브리핑은 사이드카로 띄우고, 에이전트가 사용량 한도에 걸리면 봇이 다음 에이전트로 이어 갑니다.
 
 기준은 [Orca v1.4.214](https://github.com/stablyai/orca/tree/7c405dda43a08cfccd61cbcf28b15bbaaa65846f)입니다. MIT 라이선스를 따릅니다.
 
 ## 빌드와 실행
+
+### macOS
 
 macOS 13.4 이상, Xcode와 Swift 6 도구, Rust stable, Node.js 22.12 이상, npm, Git을 사용합니다. 스크립트는 로컬용 임시 서명과 검증을 수행합니다. 배포용 공증은 포함하지 않습니다.
 
@@ -21,15 +23,42 @@ du -sm "$APP"
 open "$APP"
 ```
 
+### Windows
+
+Windows 10 1809 이상 x64를 대상으로 합니다. Rust stable(MSVC), Visual Studio의 C++ 빌드 도구, Node.js 22.12 이상, Git과 WebView2 런타임이 필요합니다.
+
+```powershell
+npm ci
+scripts/build-release-windows.ps1
+```
+
+`target\release\bundle\nsis`에 사용자별 설치 파일, `target\release\bundle\portable`에 설치 없이 쓰는 ZIP이 생깁니다. `.github/workflows/build-windows.yml`은 `windows-latest`에서 clippy와 전체 테스트를 거쳐 두 파일을 `OrcaLite-windows-x64` 아티팩트로 올립니다. `rust-lite`에 푸시하거나 **Run workflow**를 누르면 실행됩니다.
+
+Windows에서는 터미널이 ConPTY, 데몬이 named pipe, Computer Use가 원본의 PowerShell 런타임을 씁니다. 데이터는 `%LOCALAPPDATA%\OrcaLite`에 저장하고 단축키의 `⌘`는 `Ctrl`입니다.
+
+### 처음 설정
+
 에이전트는 **Settings → Agents**에서 설정하고 각 CLI에서 직접 로그인합니다. `⌘K` 또는 `⌘P`로 명령과 파일을 찾고, `⌘1`부터 `⌘4`까지 Chat, Terminal, Files, Changes를 전환합니다. `⌘,`는 설정, `⌘S`는 저장, `⌘↩`는 커밋입니다.
 
-## Phase 2 실행 구조
+## Phase 3 핵심 기능
+
+- **브리핑 사이드카**: 내 스크립트나 봇이 쓴 카드(JSON)·Markdown·HTML 파일을 앱 오른쪽 열과 화면 가장자리의 별도 창에 보여 줍니다. `orca-lite sidecar push`는 형식을 검사한 뒤 두 곳을 바로 갱신합니다. 새로 고침 명령은 내용을 검토하고 신뢰해야 실행되며, 명령이 바뀌면 다시 묻습니다. 카드의 버튼으로 봇이나 워크트리 대화에 바로 물을 수 있습니다. HTML은 스크립트와 외부 자원을 지우고 권한 없는 프레임에 넣습니다. 만드는 방법은 [사이드카 5분 가이드](docs/SIDECAR_GUIDE.md)에 있습니다.
+- **봇 Fallback 모델 체인**: 봇마다 다음에 물을 에이전트·모델·추론 강도를 순서대로 정합니다. 사용량 한도, 서버 장애, 로그인 만료, CLI 누락으로 답하지 못할 때만 넘어갑니다. 사용자가 취소했거나, 권한이 거부됐거나, 이미 작업 공간을 바꿨다면 넘어가지 않습니다. 이어받은 에이전트도 같은 `SOUL.md`·메모리·아이템·스킬·MCP와 권한 모드를 받습니다. 봇 대화, 오케스트레이션 워커, 예약 작업에 모두 적용되고, 바뀐 경로는 답변의 배지와 로그에 남습니다.
+- **Windows**: 위의 빌드 스크립트와 워크플로로 같은 앱과 CLI를 만듭니다. 실기 확인 범위는 [지원 범위와 한계](#지원-범위와-한계)에 적었습니다.
+
+```bash
+orca-lite bot update helper --fallback 'codex,,high' --fallback 'claude,sonnet'
+orca-lite sidecar add --id briefing --title "아침 브리핑" --mode cards --data-file data.json
+orca-lite sidecar toggle-window --edge left
+```
+
+## 실행 구조
 
 | Contents/MacOS | 담당 작업 |
 | --- | --- |
 | `OrcaLite` | Tauri와 시스템 WebKit으로 UI를 표시합니다. Rust 명령이 Git, 편집, 검색과 파일 감시를 처리합니다. |
 | `orca-lite` | 워크트리, 봇, 자동화, 오케스트레이션, MCP, Computer Use를 다루는 로컬 CLI입니다. |
-| `orca-lite-daemon` | Unix 소켓에서 여러 클라이언트에 PTY와 스크롤백을 제공하고 앱이 닫혀도 예약된 봇을 실행합니다. |
+| `orca-lite-daemon` | Unix 소켓(Windows는 named pipe)에서 여러 클라이언트에 PTY와 스크롤백을 제공하고 앱이 닫혀도 예약된 봇을 실행합니다. |
 | `orca-computer-use-macos` | 권한 조회 또는 명시한 작업에만 실행되는 Swift 도우미입니다. 시스템 권한이 필요합니다. |
 
 세 Rust 프로그램은 `crates/orca-lite-core`의 설정과 SQLite 스키마를 공유합니다. `Contents/Resources/builtin-skills`에 오케스트레이션과 Computer Use 사용법이 들어 있습니다.
@@ -57,8 +86,13 @@ open "$APP"
 | v2.1 · 로컬 협업 | 읽기 전용 가져오기, handoff와 reply, Needs you 응답, 일회성·cron 예약 | `imported_memory_is_private_and_cannot_escape`, 로컬 실험, 화면 05·11 |
 | v2.1 · 4계층 스킬 | 앱·내장, 사용자 공용, 프로젝트, 봇 스킬의 탐색·자산 보기·토글·주입 | `four_layers_and_scoped_assets`, 화면 06·10 |
 | v2.1 · MCP | stdio, Streamable HTTP, SSE 등록과 도구 조회, 프로젝트 신뢰 검토 | `mcp_http::tests`, `mcp_requires_current_hash_and_clears_session_files`, 로컬 실험, 화면 07 |
-| v2.2 · Computer Use | macOS 권한 상태와 온디맨드 도우미, 16개 CLI 명령 | `swift test`와 `"$BIN/orca-lite" computer capabilities`, 화면 08 |
+| v2.2 · Computer Use | 권한 상태와 온디맨드 도우미, 16개 CLI 명령 | `swift test`와 `"$BIN/orca-lite" computer capabilities`, 화면 08 |
 | v2.2 · orchestration / orchestrate | Run, 의존 작업, 격리 워커, 메시지, 브리핑, 승인 게이트 | 로컬 실험에서 실행·읽기·중지·회수와 게이트 응답 확인, 화면 09 |
+| Phase 3 · 브리핑 사이드카 | 오른쪽 열과 별도 창, 실시간 `push`, 가장자리·항상 위 설정 유지, 원클릭 질문, HTML 격리 | `test-phase3.py`, 화면 15·16·19 |
+| Phase 3 · 사이드카 새로 고침 신뢰 | 승인 전 실행 거부, 승인 뒤 실행, 명령 변경 시 다시 거부 | `test-phase3.py` |
+| Phase 3 · 봇 Fallback 체인 | 한도·CLI 누락 시 전환, 취소·권한 거부·읽기 전용·편집 부작용은 전환하지 않음, 모두 실패하면 시도별 요약 | `test-phase3.py`, `fallback_flags_are_saved_with_the_bot_and_checked`, 화면 17·18 |
+| Phase 3 · Fallback 적용 경로 | 봇 대화, 오케스트레이션 워커와 후속 메시지, 일회성 예약 | `test-phase3.py` |
+| Phase 3 · Windows | ConPTY, named pipe, `PATHEXT`, 설치 파일과 포터블 ZIP | `scripts/check-windows-types.sh`, `computer_use::runtime::tests`, `platform::tests`, `child_env::tests`, `build-windows.yml` |
 
 ### 재현 명령
 
@@ -70,6 +104,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 npm run typecheck && npm run test && npm run build && npm run check:guardrails
 node --test scripts/verify-lite-guardrails.test.mjs
+rustup target add x86_64-pc-windows-gnu && scripts/check-windows-types.sh
 python3 -B scripts/test-qa-launch.py
 python3 -B scripts/test-phase2.py
 OUT="$(mktemp -d)"
@@ -77,10 +112,14 @@ export ORCA_BACKGROUND_LAUNCH=1
 python3 -B scripts/qa-launch.py --out "$OUT/bench.json"
 python3 -B scripts/stress-phase2.py --out "$OUT/stress.json"
 python3 -B scripts/qa-local.py "$BIN/orca-lite"
+python3 -B scripts/test-phase3.py --out "$OUT/phase3.json"
+python3 -B scripts/qa-sidecar.py
 python3 -B scripts/qa-screens.py --out "$OUT/screenshots"
 ```
 
 `qa-launch.py`는 최초 1회와 이후 프로세스 재시작 5회를 분리합니다. 가려진 창은 WebKit 스냅샷 완료 시각까지 측정하고, 재시작 4초 뒤 GUI·WebKit·데몬의 물리 메모리를 합산합니다. `stress-phase2.py`는 최소 6 GiB 여유 공간을 확인하고 전용 경로에 새 Git 저장소를 만듭니다. 같은 이름의 기존 디렉터리가 있으면 중단하며 직접 만든 저장소는 종료 시 삭제합니다.
+
+`test-phase3.py`는 약 12초 동안 가려진 앱과 번들 CLI로 사이드카와 Fallback을 끝까지 실행합니다. 에이전트는 `claude`와 `codex`의 출력 형식을 흉내 내는 로컬 대역이므로 외부 모델을 부르지 않습니다. `qa-sidecar.py`는 사이드카 창을 닫은 상태, 연 상태, 다시 닫은 상태의 물리 메모리가 135 MiB를 넘거나 네트워크 소켓이 있으면 실패합니다. 닫은 상태와 연 지 15초가 지난 유휴 상태는 십진 135 MB도 넘지 않아야 합니다. `check-windows-types.sh`는 다른 시스템에서 Windows용 Rust 코드의 타입만 검사하며 링크와 실행은 하지 않습니다.
 
 `qa-screens.py`는 격리된 앱에서 실제 컨트롤을 누르고 WKWebView의 PNG를 받습니다. 숨김 창에서 일시 정지되는 터미널 그리기는 타이머로 진행하고 유한 애니메이션은 마지막 프레임까지 진행합니다. `manifest.json`에 화면별 해상도, 바이트, SHA-256과 픽셀 검사를 기록합니다. 채팅과 결정 카드는 저장된 예제 상태를 보여 줍니다. 에이전트와 봇 실행은 별도 로컬 테스트 CLI로 검증합니다.
 
@@ -90,13 +129,14 @@ python3 -B scripts/qa-screens.py --out "$OUT/screenshots"
 
 | 항목 | 측정값 | 판정 기준 |
 | --- | --- | --- |
-| 번들 | 21.16 MB (21,157,290 B) | 30 MB 이하 |
-| 프로필 최초 실행 | 389 ms | 재시작 통계와 별도 |
-| 재시작 5회 | 중앙값 320 ms (299–325 ms) | 중앙값 500 ms 이하 |
-| 유휴 물리 메모리 | 중앙값 99.6 (99.2–100.5) | 중앙값 130 이하 |
-| 유휴 네트워크 소켓·Computer Use 도우미·종료 후 잔여 PID | 각 6회 모두 0건 | 모두 0건 |
+| 번들 | 17.53 MB (17,533,914 B) | 30 MB 이하 |
+| 프로필 최초 실행 | 330 ms | 재시작 통계와 별도 |
+| 재시작 5회 | 중앙값 330 ms (317–340 ms) | 중앙값 500 ms 이하 |
+| 유휴 물리 메모리, 사이드카 창 닫힘 | 중앙값 97.8 (97.7–98.3) | 중앙값 130 이하 |
+| 유휴 물리 메모리, 사이드카 창 열림 | 8초 뒤 130.9, 15초 뒤 127.1 | 135 이하 |
+| 유휴 네트워크 소켓·Computer Use 도우미·종료 후 잔여 PID | 매번 0건 | 모두 0건 |
 
-중첩 디렉터리에 파일 10,500개를 커밋한 뒤 6개 PTY가 동시에 출력하는 동안 앱을 6회 기동·분리했습니다. 같은 6개 PID에서 매번 스크롤백 복원과 새 출력 수신을 확인했습니다. 연속 구독자와 재접속 구독자가 받은 바이트를 대조하고 완전한 출력 2,031줄의 순서를 검사했습니다.
+아래 부하 측정은 Phase 2 빌드의 값입니다. 중첩 디렉터리에 파일 10,500개를 커밋한 뒤 6개 PTY가 동시에 출력하는 동안 앱을 6회 기동·분리했습니다. 같은 6개 PID에서 매번 스크롤백 복원과 새 출력 수신을 확인했습니다. 연속 구독자와 재접속 구독자가 받은 바이트를 대조하고 완전한 출력 2,031줄의 순서를 검사했습니다.
 
 | 부하 | 표본 수 | p50 / p95 / 최대 (ms) |
 | --- | ---: | ---: |
@@ -110,6 +150,8 @@ python3 -B scripts/qa-screens.py --out "$OUT/screenshots"
 
 - Claude Code, Codex, agy는 CLI가 세션 ID를 반환할 때 Chat과 Terminal에서 같은 대화를 재개합니다. Ask의 쓰기 단계에는 명시적 승인이 필요합니다. 커스텀 CLI는 네이티브 읽기 전용 권한이나 세션 재개를 보장할 수 없습니다.
 - Claude는 세션 설정 파일, Codex는 호출별 설정으로 지원되는 MCP 전송을 주입합니다. agy·Gemini·커스텀 CLI의 세션 한정 MCP 주입은 지원하지 않습니다. 로컬 실험은 stdio와 루프백 HTTP·SSE를 사용하므로 실제 사내 서버 연결과 외부 모델 응답은 별도 확인이 필요합니다.
+- Windows 코드는 타입 검사와 운영체제에 의존하지 않는 단위 테스트까지 확인했습니다. 설치 파일 생성, 화면, ConPTY와 Computer Use 동작은 Windows 실기나 워크플로 실행으로 확인해야 합니다. 설치 파일에는 코드 서명이 없습니다.
+- Fallback은 `claude`와 `codex` 출력 형식의 대역으로 검증했습니다. 공급자가 오류 문구를 바꾸면 전환 조건을 다시 맞춰야 합니다. 알아보지 못한 오류에서는 넘어가지 않습니다.
 - 벤치마크의 네트워크 수치는 유휴 프로세스 표본입니다. 장시간 실행의 누수나 모든 환경에서의 무통신을 보증하지 않습니다. Computer Use 권한은 운영체제와 앱 서명 상태에 따라 달라집니다.
 - 루트 `AGENTS.md`는 원본의 파일과 명령을 설명합니다. 이 브랜치의 빌드와 검증에는 위 명령을 사용합니다.
 

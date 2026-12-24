@@ -8,6 +8,8 @@ from pathlib import Path
 from qa_profile import BIN, Profile, probe
 
 MB = 1024 * 1024
+# The system counts memory in MiB. An app at rest has to stay below this in MB of a million bytes as well.
+LIMIT_MB = 135
 wait_for = probe["wait_for"]
 
 
@@ -40,7 +42,8 @@ def main():
                 tracked.update(found)
                 parts = {pid: probe["memory"](pid) for pid in found}
                 rows = sorted((round(row[1] / MB, 1), Path(found[pid]).name) for pid, row in parts.items() if row)
-                return dict(footprintMB=round(sum(size for size, _ in rows), 1), processes=rows)
+                total = sum(row[1] for row in parts.values() if row)
+                return dict(footprintMB=round(total / MB, 1), decimalMB=round(total / 1e6, 1), sockets=probe["network_sockets"](found), processes=rows)
 
             time.sleep(8)
             result["closed"] = weigh()
@@ -49,7 +52,8 @@ def main():
             wait_for(lambda: events("sidecar_window_opened"), 10, "the window")
             time.sleep(8)
             result["open"] = weigh()
-            result["sockets"] = probe["network_sockets"](tracked)
+            time.sleep(7)
+            result["openAtRest"] = weigh()
             profile.cli("sidecar", "toggle-window")
             wait_for(lambda: events("sidecar_window_closed"), 10, "the window to close")
             time.sleep(4)
@@ -74,8 +78,13 @@ def main():
             if (profile.run / "daemon.sock").exists():
                 profile.stop(tracked)
         print(json.dumps(dict(app=str(BIN), **result), indent=2, ensure_ascii=False))
-        if result["exit"] or result["appPidLeft"] or result["sockets"] or result["problems"]:
-            raise SystemExit(1)
+        states = {name: result[name] for name in ("closed", "open", "openAtRest", "closedAgain")}
+        failures = [f"{name}: {state['footprintMB']} MB is over {LIMIT_MB}" for name, state in states.items() if state["footprintMB"] > LIMIT_MB]
+        failures += [f"{name}: {states[name]['decimalMB']} million bytes are over {LIMIT_MB}" for name in ("closed", "openAtRest") if states[name]["decimalMB"] > LIMIT_MB]
+        failures += [f"{name}: {state['sockets']} network sockets" for name, state in states.items() if state["sockets"]]
+        failures += [name for name in ("exit", "appPidLeft", "problems") if result[name]]
+        if failures:
+            raise SystemExit("FAILED: " + "; ".join(failures))
 
 
 if __name__ == "__main__":

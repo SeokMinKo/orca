@@ -15,6 +15,41 @@ async (scene) => {
       .find(el => (el.getAttribute('aria-label') || el.textContent).trim().startsWith(label)))
     node.click()
   }
+  const invoke = window.__TAURI_INTERNALS__.invoke
+  if (scene === 20) {
+    // scripts/test-phase3.py pushes the cards. One titled "Press main: Stop" presses that button in that window, once.
+    const here = location.search.includes('window=sidecar') ? 'sidecar' : 'main'
+    const pressed = new Set()
+    let last = ''
+    setInterval(() => {
+      const cards = [...document.querySelectorAll('section li')]
+      const titles = cards.map(card => card.querySelector('span')?.textContent ?? '')
+      const frame = document.querySelector('iframe[srcdoc]')
+      const seen = JSON.stringify({
+        window: here,
+        titles,
+        sample: document.body.innerText.includes('Sample Data'),
+        fallback: [...document.querySelectorAll('article summary')].map(el => el.textContent).filter(text => text.startsWith('Fallback')),
+        frame: frame && { sandbox: frame.getAttribute('sandbox'), height: frame.offsetHeight,
+          sealed: frame.getAttribute('srcdoc').includes("connect-src 'none'"), hostile: /<script|https:|onclick/i.test(frame.getAttribute('srcdoc')) }
+      })
+      if (seen !== last) {
+        last = seen
+        invoke('log_event', { level: 'info', event: 'qa_live', data: JSON.parse(seen) })
+      }
+      for (const title of titles) {
+        const [, target, label] = /^Press (\w+): (.+?)(?: #\d+)?$/.exec(title) ?? []
+        const button = target === here && !pressed.has(title) && [...document.querySelectorAll('button')]
+          .find(el => (el.getAttribute('aria-label') || el.textContent).trim() === label && !el.disabled)
+        if (button) {
+          pressed.add(title)
+          button.click()
+          invoke('log_event', { level: 'info', event: 'qa_pressed', data: { window: here, title } })
+        }
+      }
+    }, 100)
+    return
+  }
   try {
     // WebKit freezes ::details-content transitions in a hidden window.
     // Use the same disclosure rule as the app's reduced-motion stylesheet.

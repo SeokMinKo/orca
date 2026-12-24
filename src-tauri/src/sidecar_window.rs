@@ -7,6 +7,7 @@ use crate::App;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, Monitor, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
@@ -133,7 +134,17 @@ pub fn change(handle: &AppHandle, change: Change) -> Res<Value> {
         p.tab = change.tab.or(p.tab.take());
     })?;
     match (change.visible, open) {
-        (Some(false), Some(window)) => window.destroy().map_err(|e| e.to_string())?,
+        (Some(false), Some(window)) => {
+            window.destroy().map_err(|e| e.to_string())?;
+            // The main thread takes it away a moment later: until then it would count as open.
+            let until = Instant::now() + Duration::from_secs(2);
+            while handle.get_webview_window(LABEL).is_some() {
+                if Instant::now() > until {
+                    return Err("The sidecar window did not close".into());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
         (Some(true), None) => build(handle, &prefs)?,
         (visible, Some(window)) => {
             window.set_always_on_top(prefs.always_on_top).map_err(|e| e.to_string())?;

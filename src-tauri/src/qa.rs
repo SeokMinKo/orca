@@ -4,6 +4,8 @@ use std::path::Path;
 
 /// The scene that shows the sidecar window instead of the main one.
 pub const SIDECAR_WINDOW: u8 = 16;
+/// Runs until the test ends it: both windows log what they show and press the buttons its cards name.
+pub const LIVE: u8 = 20;
 
 pub fn scene(hidden: bool, data: &Path, value: &str) -> Option<u8> {
     let folder = data.parent()?;
