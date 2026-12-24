@@ -24,7 +24,7 @@ const AGENTS_MD_SHA256 = 'ad5c49578409c4b70aa9763247368280c063350ac124968ff5ea47
 const FORBIDDEN_MODULES = [
   'electron', 'electron-vite', 'electron-updater', 'playwright', 'slack', 'telegram', 'lark', 'imessage', 'composio',
   'webhook', 'webhooks', 'speech', 'dictation', 'transcribe-cpp', 'managed-server', 'managed-runtime',
-  'managed-data-accounts', 'ephemeral-vm', 'remote-policies', 'remote-layout-snapshot', 'host-oauth', 'telemetry',
+  'managed-data-accounts', 'ephemeral-vm', 'remote-policies', 'remote-layout-snapshot', 'host-oauth', 'machine-identity', 'telemetry',
   'posthog', 'sentry', 'crash-reporting', 'star-nag', 'updater', 'linear', 'jira', 'bitbucket', 'gitlab', 'gitea',
   'azure-devops', 'google', 'googleapis', 'ssh', 'ssh2', 'russh', 'node-pty', 'mobile', 'emulator', 'onboarding'
 ]

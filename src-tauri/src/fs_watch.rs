@@ -116,7 +116,8 @@ pub fn read_file(root: &Path, relative: &str) -> Res<FileContent> {
 }
 
 /// `expected` is the version the editor loaded, or `None` to create a file that must not exist yet.
-pub fn write_file(root: &Path, relative: &str, content: &str, expected: Option<&str>) -> Res<String> {
+/// `overwrite` is the user's explicit choice to replace whatever is there now, so no version is compared.
+pub fn write_file(root: &Path, relative: &str, content: &str, expected: Option<&str>, overwrite: bool) -> Res<String> {
     let path = resolve(root, relative)?;
     if path == root || is_git_internal(root, &path) {
         return Err(format!("{relative} cannot be edited here"));
@@ -124,8 +125,11 @@ pub fn write_file(root: &Path, relative: &str, content: &str, expected: Option<&
     if content.len() as u64 > MAX_EDIT_BYTES {
         return Err("This file is larger than 2 MB".into());
     }
-    match (fs::metadata(&path), expected) {
+    let current = fs::metadata(&path);
+    let is_new = current.is_err();
+    match (current, expected) {
         (Ok(meta), _) if !meta.is_file() => return Err(format!("{relative} is not a file")),
+        _ if overwrite => {}
         (Ok(_), None) => return Err(format!("{relative} already exists")),
         (Ok(meta), Some(expected)) if version(&meta) != expected => {
             return Err(format!("{relative} changed on disk since it was opened"));
@@ -136,7 +140,6 @@ pub fn write_file(root: &Path, relative: &str, content: &str, expected: Option<&
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("{relative}: {e}"))?;
     }
-    let is_new = expected.is_none();
     write_atomic(&path, content.as_bytes()).map_err(|e| format!("{relative}: {e}"))?;
     if is_new {
         use std::os::unix::fs::PermissionsExt;
@@ -419,7 +422,7 @@ mod tests {
         let absolute = outside.join("secret.txt");
         for path in ["../secret.txt", "src/../../secret.txt", absolute.to_str().unwrap(), "up/secret.txt", "link.txt", "up/new.txt", "dangling"] {
             assert!(read_file(&root, path).is_err(), "read {path}");
-            assert!(write_file(&root, path, "x", None).is_err(), "write {path}");
+            assert!(write_file(&root, path, "x", None, false).is_err(), "write {path}");
         }
         assert!(list_dir(&root, "up").is_err());
         assert_eq!(fs::read_to_string(absolute).unwrap(), "alpha secret");
@@ -431,7 +434,7 @@ mod tests {
         let (_tmp, root) = workspace();
         fs::create_dir_all(root.join(".git/hooks")).unwrap();
         for path in [".git/hooks/pre-commit", ".GIT/config", "sub/.git/config", ""] {
-            assert!(write_file(&root, path, "x", None).is_err(), "{path}");
+            assert!(write_file(&root, path, "x", None, false).is_err(), "{path}");
         }
     }
 
@@ -439,13 +442,13 @@ mod tests {
     fn saving_detects_a_change_made_elsewhere() {
         let (_tmp, root) = workspace();
         let opened = read_file(&root, "src/a.txt").unwrap();
-        let saved = write_file(&root, "src/a.txt", "mine", Some(&opened.version)).unwrap();
+        let saved = write_file(&root, "src/a.txt", "mine", Some(&opened.version), false).unwrap();
         fs::write(root.join("src/a.txt"), "theirs!").unwrap();
-        let err = write_file(&root, "src/a.txt", "again", Some(&saved)).unwrap_err();
+        let err = write_file(&root, "src/a.txt", "again", Some(&saved), false).unwrap_err();
         assert!(err.contains("changed on disk"), "{err}");
         assert_eq!(fs::read_to_string(root.join("src/a.txt")).unwrap(), "theirs!");
-        assert!(write_file(&root, "src/a.txt", "x", None).is_err(), "creating never overwrites");
-        write_file(&root, "deep/new/file.md", "hi", None).unwrap();
+        assert!(write_file(&root, "src/a.txt", "x", None, false).is_err(), "creating never overwrites");
+        write_file(&root, "deep/new/file.md", "hi", None, false).unwrap();
         assert_eq!(read_file(&root, "deep/new/file.md").unwrap().content.as_deref(), Some("hi"));
     }
 
@@ -524,5 +527,29 @@ mod tests {
         }
         assert!(git && paths.contains(&"src/a.txt".to_string()), "{paths:?} git={git}");
         assert!(!paths.iter().any(|p| p.contains("node_modules/x") || p.contains("target/o")), "{paths:?}");
+    }
+
+    #[test]
+    fn overwriting_wins_over_a_change_made_elsewhere_and_nothing_else() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_tmp, root) = workspace();
+        let file = root.join("src/a.txt");
+        let opened = read_file(&root, "src/a.txt").unwrap();
+        fs::write(&file, "theirs!").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(write_file(&root, "src/a.txt", "mine", Some(&opened.version), false).unwrap_err().contains("changed on disk"));
+        assert!(write_file(&root, "src/a.txt", "mine", None, false).unwrap_err().contains("already exists"));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "theirs!");
+
+        let saved = write_file(&root, "src/a.txt", "mine", None, true).unwrap();
+        let now = read_file(&root, "src/a.txt").unwrap();
+        assert_eq!((now.content.as_deref(), now.version.as_str()), (Some("mine"), saved.as_str()));
+        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o755, "a script stays runnable");
+
+        let large = "x".repeat(MAX_EDIT_BYTES as usize + 1);
+        for (path, content) in [("", "x"), ("src", "x"), ("../secret.txt", "x"), (".git/config", "x"), ("src/a.txt", large.as_str())] {
+            assert!(write_file(&root, path, content, None, true).is_err(), "{path}");
+        }
+        assert_eq!(fs::read_to_string(&file).unwrap(), "mine");
     }
 }

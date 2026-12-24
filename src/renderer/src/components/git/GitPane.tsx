@@ -228,7 +228,7 @@ export function GitPane({ workspace }: { workspace: string }) {
                   }
                 }}
               />
-              <Button type="submit" size="sm" disabled={busy || !message.trim() || staged.length === 0}>
+              <Button type="submit" size="sm" variant="composer-primary" disabled={busy || !message.trim() || staged.length === 0}>
                 Commit {staged.length > 0 ? `${staged.length} staged` : ''}
               </Button>
             </form>

@@ -179,7 +179,7 @@ function SearchPanel({ workspace, onOpen }: { workspace: string; onOpen: (path: 
         {state.error ? (
           <span className="text-destructive">{state.error}</span>
         ) : result ? (
-          `${result.matches.length}${result.truncated ? '+' : ''} matches, ${result.filesSearched} files in ${result.elapsedMs} ms`
+          `${result.matches.length}${result.truncated ? '+' : ''} ${result.matches.length === 1 ? 'match' : 'matches'}, ${result.filesSearched} ${result.filesSearched === 1 ? 'file' : 'files'} in ${result.elapsedMs} ms`
         ) : state.busy ? (
           'Searching'
         ) : (
@@ -275,7 +275,8 @@ function FileView({ workspace, target }: { workspace: string; target: Target }) 
         workspace,
         path,
         content: draft.text,
-        version: overwrite ? null : draft.base
+        version: overwrite ? null : draft.base,
+        overwrite
       })
       setSaved({ content: draft.text, version })
       // Typing may have continued while the file was written.

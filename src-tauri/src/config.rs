@@ -3,6 +3,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const DATA_DIR_ENV: &str = "ORCA_LITE_DATA_DIR";
 const DEFAULT_DIR_NAME: &str = ".orca-lite";
@@ -100,10 +101,13 @@ pub fn create_private_dir(dir: &Path) -> io::Result<()> {
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    // Two writes of one file at the same time must not share a temporary one.
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
     let mode = fs::metadata(path).map_or(0o600, |m| m.permissions().mode() & 0o777);
-    let tmp = dir.join(format!(".{}.{}.tmp", name.to_string_lossy(), std::process::id()));
+    let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{}.{}.{seq}.tmp", name.to_string_lossy(), std::process::id()));
     let result = (|| {
         let mut file = fs::OpenOptions::new()
             .write(true)
@@ -163,5 +167,24 @@ mod tests {
         assert_eq!(fs::read_to_string(&file).unwrap(), "new");
         assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o755);
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn simultaneous_writes_never_mix_or_fail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("shared.json");
+        std::thread::scope(|scope| {
+            for writer in 0..8u8 {
+                let file = &file;
+                scope.spawn(move || {
+                    for round in 0..20 {
+                        write_atomic(file, &vec![b'a' + writer; 1000 * (round % 5 + 1)]).unwrap();
+                    }
+                });
+            }
+        });
+        let bytes = fs::read(&file).unwrap();
+        assert!(bytes.len() >= 1000 && bytes.iter().all(|b| *b == bytes[0]), "one writer's bytes only");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1, "no temporary file stays");
     }
 }

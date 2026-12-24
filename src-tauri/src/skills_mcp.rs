@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 type Res<T> = Result<T, String>;
 
@@ -43,7 +44,8 @@ fn description_of(content: &str) -> String {
         .unwrap_or_default()
 }
 
-fn read_skills(dir: &Path, source: &'static str, disabled: &[String]) -> Vec<Skill> {
+/// With `inside` set, a skill whose file really lives somewhere else, through a symlink, is left out.
+fn read_skills(dir: &Path, inside: Option<&Path>, source: &'static str, disabled: &[String]) -> Vec<Skill> {
     let mut skills: Vec<Skill> = fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -55,7 +57,11 @@ fn read_skills(dir: &Path, source: &'static str, disabled: &[String]) -> Vec<Ski
             if !valid_name(&name) || !small {
                 return None;
             }
-            let content = fs::read_to_string(&path).ok()?;
+            let real = fs::canonicalize(&path).ok()?;
+            if inside.is_some_and(|root| !real.starts_with(root)) {
+                return None;
+            }
+            let content = fs::read_to_string(real).ok()?;
             Some(Skill {
                 description: description_of(&content),
                 enabled: source == "project" || !disabled.contains(&name),
@@ -71,9 +77,9 @@ fn read_skills(dir: &Path, source: &'static str, disabled: &[String]) -> Vec<Ski
 }
 
 pub fn list_skills(config: &Config, workspace: Option<&Path>, disabled: &[String]) -> Vec<Skill> {
-    let mut skills = read_skills(&config.skills_dir(), "local", disabled);
-    if let Some(root) = workspace {
-        skills.extend(read_skills(&root.join(".agents").join("skills"), "project", disabled));
+    let mut skills = read_skills(&config.skills_dir(), None, "local", disabled);
+    if let Some(root) = workspace.and_then(|root| fs::canonicalize(root).ok()) {
+        skills.extend(read_skills(&root.join(".agents").join("skills"), Some(&root), "project", disabled));
     }
     skills
 }
@@ -189,6 +195,12 @@ fn to_json(servers: &[McpServer], with_state: bool) -> Value {
     json!({ "mcpServers": map })
 }
 
+/// Held from reading `mcp.json` to writing it, so two changes at once cannot lose one.
+fn lock_registry() -> MutexGuard<'static, ()> {
+    static REGISTRY: Mutex<()> = Mutex::new(());
+    REGISTRY.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn save_mcp(config: &Config, servers: &[McpServer]) -> Res<()> {
     let text = serde_json::to_string_pretty(&to_json(servers, true)).map_err(|e| e.to_string())?;
     write_atomic(&config.mcp_file(), format!("{text}\n").as_bytes()).map_err(|e| format!("mcp.json: {e}"))
@@ -217,6 +229,7 @@ pub fn put_mcp(config: &Config, server: McpServer) -> Res<()> {
     if let Some(key) = server.env.keys().find(|k| !valid_key(k)) {
         return Err(format!("\"{key}\" is not a variable name"));
     }
+    let _registry = lock_registry();
     let mut servers = mcp_servers(config)?;
     match servers.iter_mut().find(|s| s.name == server.name) {
         Some(existing) => *existing = server,
@@ -226,6 +239,7 @@ pub fn put_mcp(config: &Config, server: McpServer) -> Res<()> {
 }
 
 pub fn delete_mcp(config: &Config, name: &str) -> Res<()> {
+    let _registry = lock_registry();
     let mut servers = mcp_servers(config)?;
     let before = servers.len();
     servers.retain(|s| s.name != name);
@@ -236,12 +250,17 @@ pub fn delete_mcp(config: &Config, name: &str) -> Res<()> {
 }
 
 /// Writes only the enabled servers to the file agents load, and returns them with its path.
+/// With none enabled the file goes away, because the old one can hold secrets of a removed server.
 pub fn enabled_mcp(config: &Config) -> Res<(Vec<McpServer>, PathBuf)> {
+    let _registry = lock_registry();
     let servers: Vec<McpServer> = mcp_servers(config)?.into_iter().filter(|s| s.enabled).collect();
     let path = config.data_dir.join("logs").join("mcp-enabled.json");
-    if !servers.is_empty() {
-        write_atomic(&path, to_json(&servers, false).to_string().as_bytes()).map_err(|e| format!("mcp: {e}"))?;
-    }
+    let result = if servers.is_empty() {
+        fs::remove_file(&path).or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(()) } else { Err(e) })
+    } else {
+        write_atomic(&path, to_json(&servers, false).to_string().as_bytes())
+    };
+    result.map_err(|e| format!("mcp: {e}"))?;
     Ok((servers, path))
 }
 
@@ -321,5 +340,60 @@ mod tests {
         let server = McpServer { name: "x".into(), command: "sh".into(), args: vec![], env: BTreeMap::new(), enabled: true };
         assert!(put_mcp(&config, server).unwrap_err().contains("mcp.json"));
         assert_eq!(fs::read_to_string(config.mcp_file()).unwrap(), "{ nope");
+    }
+
+    fn server(name: &str, enabled: bool) -> McpServer {
+        McpServer { name: name.into(), command: "sh".into(), args: vec![], env: BTreeMap::new(), enabled }
+    }
+
+    #[test]
+    fn simultaneous_registry_changes_all_survive() {
+        let (_tmp, config) = config();
+        std::thread::scope(|scope| {
+            for n in 0..16 {
+                let config = &config;
+                scope.spawn(move || put_mcp(config, server(&format!("s{n}"), true)).unwrap());
+            }
+        });
+        assert_eq!(mcp_servers(&config).unwrap().len(), 16);
+    }
+
+    #[test]
+    fn no_enabled_server_leaves_no_exported_file() {
+        let (_tmp, config) = config();
+        assert!(enabled_mcp(&config).unwrap().0.is_empty(), "nothing to remove is fine");
+        put_mcp(&config, server("a", true)).unwrap();
+        let (_, path) = enabled_mcp(&config).unwrap();
+        assert!(path.exists());
+        put_mcp(&config, server("a", false)).unwrap();
+        assert!(enabled_mcp(&config).unwrap().0.is_empty());
+        assert!(!path.exists(), "the old file can hold a disabled server's secrets");
+    }
+
+    #[test]
+    fn project_skills_cannot_point_outside_the_workspace() {
+        use std::os::unix::fs::symlink;
+        let (tmp, config) = config();
+        let (project, outside) = (tmp.path().join("repo"), tmp.path().join("outside"));
+        let skills = project.join(".agents/skills");
+        for dir in [&skills.join("own"), &skills.join("file-link"), &project.join("shared/inside"), &outside.join("leak")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let text = "---\nname: x\ndescription: d\n---\n";
+        for dir in [skills.join("own"), project.join("shared/inside"), outside.join("leak")] {
+            fs::write(dir.join("SKILL.md"), text).unwrap();
+        }
+        symlink(outside.join("leak"), skills.join("leak")).unwrap();
+        symlink(outside.join("leak/SKILL.md"), skills.join("file-link/SKILL.md")).unwrap();
+        symlink(project.join("shared/inside"), skills.join("inside")).unwrap();
+        let names = |root: &Path| list_skills(&config, Some(root), &[]).into_iter().map(|s| s.name).collect::<Vec<_>>();
+        assert_eq!(names(&project), ["inside", "own"]);
+
+        let other = tmp.path().join("other");
+        fs::create_dir_all(&other).unwrap();
+        fs::create_dir_all(outside.join("skills")).unwrap();
+        fs::rename(outside.join("leak"), outside.join("skills/leak")).unwrap();
+        symlink(&outside, other.join(".agents")).unwrap();
+        assert!(names(&other).is_empty(), "a linked .agents folder");
     }
 }

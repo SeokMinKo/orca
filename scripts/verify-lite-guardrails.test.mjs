@@ -34,7 +34,9 @@ it('rejects removed modules as dependencies, crates, imports and file names', ()
 })
 
 it('matches whole words only', () => {
-  expect(['electron-to-chromium', 'TelegramBot', '@linear/sdk'].map(forbiddenModule)).toEqual(['electron', 'telegram', 'linear'])
+  expect(['electron-to-chromium', 'TelegramBot', '@linear/sdk', 'machineIdentity'].map(forbiddenModule)).toEqual([
+    'electron', 'telegram', 'linear', 'machine-identity'
+  ])
   expect(['electronics', 'linear-gradients'.replace('linear-', 'bilinear'), 'sshd'].map(forbiddenModule)).toEqual([undefined, undefined, undefined])
 })
 

@@ -161,8 +161,26 @@ fn json_list(text: String) -> Vec<String> {
     serde_json::from_str(&text).unwrap_or_default()
 }
 
+/// Chats are private even in a data folder others can enter. SQLite gives new `-wal` and `-shm` files
+/// the mode of the database, so the database gets its mode before SQLite opens it.
+fn keep_private(path: &Path) -> std::io::Result<()> {
+    use std::fs;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    fs::OpenOptions::new().append(true).create(true).mode(0o600).open(path)?;
+    for suffix in ["", "-wal", "-shm"] {
+        let mut file = path.as_os_str().to_owned();
+        file.push(suffix);
+        match fs::set_permissions(&file, fs::Permissions::from_mode(0o600)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 impl Db {
     pub fn open(path: &Path) -> Res<Self> {
+        keep_private(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut conn = Connection::open(path).map_err(db_err)?;
         conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(db_err)?;
         conn.pragma_update(None, "journal_mode", "WAL").map_err(db_err)?;
@@ -706,5 +724,29 @@ mod tests {
         assert!(db.threads("worktree", "/w").unwrap().is_empty());
         assert_eq!(db.threads("worktree", "/r").unwrap().len(), 1);
         assert_eq!(db.worktree_base("/w").unwrap(), None);
+    }
+
+    #[test]
+    fn only_the_owner_can_read_the_database() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let path = crate::config::Config::at(tmp.path()).unwrap().database();
+        let check = |when: &str| {
+            for suffix in ["", "-wal", "-shm"] {
+                let file = format!("{}{suffix}", path.display());
+                let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "{when}: {file}");
+            }
+        };
+        let db = Db::open(&path).unwrap();
+        check("a new database");
+        for suffix in ["", "-wal", "-shm"] {
+            fs::set_permissions(format!("{}{suffix}", path.display()), fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let _second = Db::open(&path).unwrap();
+        check("a database from an earlier version");
+        drop(db);
     }
 }

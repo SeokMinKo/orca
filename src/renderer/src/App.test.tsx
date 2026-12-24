@@ -36,6 +36,8 @@ const ANSWERS: Record<string, unknown> = {
   diagnostics_read: { coldStartMs: 1, processes: [], log: [], logPath: '/data/runtime.jsonl' }
 }
 
+const before = { ...ANSWERS, worktree_remove: null }
+
 let root: Root
 let calls: [string, unknown][]
 const settle = () => act(() => new Promise((resolve) => setTimeout(resolve, 20)))
@@ -45,7 +47,11 @@ beforeEach(async () => {
   calls = []
   mockIPC((command, args) => {
     calls.push([command, args])
-    return command.startsWith('plugin:') ? 1 : (ANSWERS[command] ?? null)
+    const answer = ANSWERS[command]
+    if (typeof answer === 'function') {
+      return answer(args)
+    }
+    return command.startsWith('plugin:') ? 1 : (answer ?? null)
   }, { shouldMockEvents: true })
   root = createRoot(document.body.appendChild(document.createElement('div')))
   await act(() => bootstrap())
@@ -55,7 +61,8 @@ beforeEach(async () => {
 afterEach(async () => {
   act(() => root.unmount())
   document.body.replaceChildren()
-  useApp.setState({ dialog: null, repos: null, agents: null })
+  useApp.setState({ dialog: null, repos: null, agents: null, paletteOpen: false })
+  Object.assign(ANSWERS, before)
 })
 
 const nameOf = (element: Element): string =>
@@ -76,6 +83,26 @@ async function press(name: string, selector = 'button, [role=menuitem], [role=ch
   })
   await settle()
 }
+
+async function type(label: string, text: string): Promise<void> {
+  const input = document.querySelector<HTMLInputElement>(`input[aria-label="${label}"], input[placeholder="${label}"]`)!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, text)
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+}
+/** Waits for text that a delay or a debounce brings. */
+async function shows(text: string): Promise<void> {
+  // One long act() would hold back every render until it ended.
+  for (let i = 0; i < 100 && !document.body.textContent!.includes(text); i++) {
+    await settle()
+  }
+  expect(document.body.textContent).toContain(text)
+}
+const dialogText = (): string => document.querySelector('[role=dialog]')?.textContent ?? ''
+const openPalette = (): Promise<void> =>
+  act(async () => void window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', metaKey: true })))
+const paletteItems = (): string[] => [...document.querySelectorAll('[cmdk-item]')].map(nameOf)
 
 /** What React attached to an element. */
 const handlers = (element: Element): Record<string, unknown> => {
@@ -142,4 +169,78 @@ it('names a field by its label alone', async () => {
   await press('Add repository')
   const input = document.querySelector<HTMLInputElement>('[role=dialog] input')!
   expect(input.labels![0].textContent).toBe('Folder')
+})
+
+it('overwrites a file that changed on disk once the user chooses to', async () => {
+  ANSWERS.fs_read = { path: 'a.ts', content: 'theirs', reason: null, version: 'v2' }
+  ANSWERS.drafts_list = [{ path: 'a.ts', content: 'mine', version: 'v1' }]
+  ANSWERS.fs_write = ({ overwrite }: { overwrite: boolean }) => {
+    if (!overwrite) {
+      throw 'a.ts changed on disk since it was opened'
+    }
+    return 'v3'
+  }
+  await act(async () => updateSettings({ tab: 'files' }))
+  await settle()
+  await press('a.ts')
+  await press('Save')
+  expect(calls).toContainEqual(['fs_write', { workspace: '/w/feature', path: 'a.ts', content: 'mine', version: 'v1', overwrite: false }])
+  expect(dialogText()).toContain('a.ts changed on disk')
+  await press('Overwrite')
+  expect(calls).toContainEqual(['fs_write', { workspace: '/w/feature', path: 'a.ts', content: 'mine', version: null, overwrite: true }])
+  expect(document.querySelector('[role=dialog]')).toBeNull()
+  expect([...document.querySelectorAll('button')].map(nameOf)).not.toContain('Save')
+  expect(document.body.textContent).not.toContain('Unsaved')
+  expect(calls.filter(([command]) => command.startsWith('draft_')).at(-1)?.[0]).toBe('draft_delete')
+})
+
+it('removes the current worktree from the command palette and keeps an unmerged branch', async () => {
+  const kept = 'The worktree was removed, but its branch was kept: not fully merged'
+  ANSWERS.worktree_remove = () => {
+    throw kept
+  }
+  await openPalette()
+  await type('Search worktrees, files and actions', 'remove work')
+  expect(paletteItems()).toEqual(['Remove worktreefeature'])
+  await press('Remove worktreefeature', '[cmdk-item]')
+  expect(dialogText()).toContain('Remove feature?')
+  const submit = document.querySelector<HTMLButtonElement>('[role=dialog] button[type=submit]')!
+  const [discard, deleteBranch] = document.querySelectorAll<HTMLElement>('[role=dialog] [role=checkbox]')
+  await act(async () => deleteBranch.click())
+  expect(submit.disabled).toBe(true)
+  await act(async () => discard.click())
+  expect(submit.disabled).toBe(false)
+  await act(async () => submit.click())
+  await settle()
+  expect(calls).toContainEqual(['worktree_remove', { repoId: 1, path: '/w/feature', force: true, deleteBranch: true }])
+  expect(dialogText()).toContain(kept)
+})
+
+it('does not offer to remove the main checkout', async () => {
+  await act(async () => updateSettings({ workspace: '/w/main' }))
+  await settle()
+  await openPalette()
+  expect(paletteItems()).toContain('Add repository')
+  expect(paletteItems().join()).not.toContain('Remove worktree')
+})
+
+it('counts one match as one match', async () => {
+  const match = { path: 'a.ts', line: 1, before: '', hit: 'a', after: '' }
+  ANSWERS.fs_search = { matches: [match], truncated: false, filesSearched: 1, elapsedMs: 2 }
+  await act(async () => updateSettings({ tab: 'files' }))
+  await settle()
+  await press('Search')
+  await type('Search in files', 'a')
+  await shows('1 match, 1 file in 2 ms')
+  ANSWERS.fs_search = { matches: [match, { ...match, line: 2 }], truncated: false, filesSearched: 3, elapsedMs: 2 }
+  await type('Search in files', 'ab')
+  await shows('2 matches, 3 files in 2 ms')
+})
+
+it('greys out Commit until something is staged and described', async () => {
+  await act(async () => updateSettings({ tab: 'changes' }))
+  await settle()
+  const commit = [...document.querySelectorAll('button')].find((button) => nameOf(button) === 'Commit')!
+  expect(commit.disabled).toBe(true)
+  expect(commit.className).toContain('disabled:bg-foreground/12')
 })

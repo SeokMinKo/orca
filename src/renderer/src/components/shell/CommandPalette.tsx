@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { File, GitBranch, MessageSquarePlus, Monitor, Moon, Plus, Sun } from 'lucide-react'
+import { File, GitBranch, MessageSquarePlus, Monitor, Moon, Plus, Sun, Trash2 } from 'lucide-react'
 import {
   CommandDialog,
   CommandEmpty,
@@ -11,7 +11,7 @@ import {
 import { baseName } from '@/lib/format'
 import { call, type Theme } from '@/lib/ipc'
 import { useLoad } from '@/lib/use-load'
-import { allWorktrees, goTo, openInEditor, PAGES, updateSettings, useApp } from '@/store/app-store'
+import { allWorktrees, findWorktree, goTo, openInEditor, PAGES, updateSettings, useApp } from '@/store/app-store'
 import { PAGE_LABELS } from './AppRail'
 import { TAB_LABELS } from '../workspace/tab-labels'
 
@@ -45,6 +45,9 @@ function Results({ query, run }: { query: string; run: (action: () => void) => v
   const wanted = query.trim().toLowerCase()
   const shows = (...texts: string[]): boolean =>
     wanted.split(/\s+/).every((word) => texts.join(' ').toLowerCase().includes(word))
+  const current = findWorktree(repos, workspace)
+  const removable =
+    current && !current.tree.isMain && shows('remove worktree', current.tree.branch ?? baseName(current.tree.path)) ? current : null
   const trees = allWorktrees(repos).filter(
     ({ repo, tree }) => !tree.prunable && shows(repo.name, tree.branch ?? tree.head, baseName(tree.path))
   )
@@ -99,7 +102,7 @@ function Results({ query, run }: { query: string; run: (action: () => void) => v
           })}
         </CommandGroup>
       ) : null}
-      {shows('add repository') || shows('new worktree') || themes.length > 0 ? (
+      {shows('add repository') || shows('new worktree') || removable || themes.length > 0 ? (
         <CommandGroup heading="Actions">
           {shows('add repository') ? (
             <CommandItem value="add-repo" onSelect={() => run(() => useApp.setState({ dialog: { kind: 'add-repo' } }))}>
@@ -119,6 +122,18 @@ function Results({ query, run }: { query: string; run: (action: () => void) => v
                 New worktree in {repo.name}
               </CommandItem>
             ))}
+          {removable ? (
+            <CommandItem
+              value="remove-worktree"
+              onSelect={() => run(() => useApp.setState({ dialog: { kind: 'remove-worktree', ...removable } }))}
+            >
+              <Trash2 />
+              Remove worktree
+              <span className="ml-auto truncate text-xs text-muted-foreground">
+                {removable.tree.branch ?? baseName(removable.tree.path)}
+              </span>
+            </CommandItem>
+          ) : null}
           {themes.map(({ theme, label, icon: Icon }) => (
             <CommandItem key={theme} value={`theme:${theme}`} onSelect={() => run(() => updateSettings({ theme }))}>
               <Icon />

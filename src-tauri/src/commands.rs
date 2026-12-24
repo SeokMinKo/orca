@@ -254,8 +254,16 @@ async fn fs_read(app: Ctx<'_>, workspace: String, path: String) -> Res<fs_watch:
 }
 
 #[tauri::command]
-async fn fs_write(app: Ctx<'_>, workspace: String, path: String, content: String, version: Option<String>) -> Res<String> {
-    fs_watch::write_file(&app.workspace(&workspace).await?, &path, &content, version.as_deref())
+async fn fs_write(
+    app: Ctx<'_>,
+    workspace: String,
+    path: String,
+    content: String,
+    version: Option<String>,
+    overwrite: Option<bool>,
+) -> Res<String> {
+    let root = app.workspace(&workspace).await?;
+    fs_watch::write_file(&root, &path, &content, version.as_deref(), overwrite.unwrap_or(false))
 }
 
 #[tauri::command]
