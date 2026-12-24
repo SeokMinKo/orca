@@ -1,0 +1,662 @@
+//! Everything the page can ask for. Paths and ids are checked here or in the module that owns them.
+
+use crate::storage::{BotItem, Draft, Handoff, Message, Thread};
+use crate::{agents, bots, child_env, diagnostics, fs_watch, git, pty, skills_mcp, App};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use tauri::State;
+
+type Res<T> = Result<T, String>;
+type Ctx<'a> = State<'a, App>;
+
+const LOG_LINES: usize = 200;
+
+pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
+    tauri::generate_handler![
+        bootstrap, settings_save, ui_ready, log_event, diagnostics_read, open_external, reveal,
+        repos_list, repo_pick, repo_add, repo_remove, worktree_add, worktree_remove, worktree_prune,
+        git_status, git_diff, git_stage, git_unstage, git_commit, git_branches, git_log,
+        fs_list, fs_read, fs_write, fs_files, fs_search, watch_start, drafts_list, draft_put, draft_delete,
+        pty_create, pty_attach, pty_ack, pty_write, pty_resize, pty_kill, pty_list,
+        agents_list, custom_agent_add, custom_agent_delete,
+        threads_list, thread_create, thread_update, thread_delete, thread_messages, chat_send, chat_cancel,
+        bots_list, bot_create, bot_update, bot_save_doc, bot_delete,
+        items_list, item_create, item_update, item_delete, item_comment, item_run,
+        handoffs_list, handoff_create,
+        skills_list, skill_create, skill_save, skill_delete, skill_toggle,
+        mcp_list, mcp_put, mcp_delete,
+    ]
+}
+
+impl App {
+    async fn workspace(&self, path: &str) -> Res<PathBuf> {
+        self.workspaces.authorize(&self.db, path).await
+    }
+
+    fn disabled_skills(&self) -> Res<Vec<String>> {
+        Ok(self.db.setting("disabledSkills")?.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default())
+    }
+
+    fn known_agent(&self, id: &str) -> Res<()> {
+        let built_in = matches!(id, "claude" | "codex" | "antigravity" | "gemini");
+        if built_in || self.db.custom_agents()?.iter().any(|a| a.id == id) {
+            Ok(())
+        } else {
+            Err("Unknown agent".into())
+        }
+    }
+}
+
+// --- app
+
+#[tauri::command(async)]
+fn bootstrap(app: Ctx<'_>) -> Res<Value> {
+    Ok(json!({
+        "settings": app.db.setting("ui")?.unwrap_or_else(|| json!({})),
+        "dataDir": app.config.data_dir,
+        "version": env!("CARGO_PKG_VERSION"),
+        "shell": child_env::shell(),
+    }))
+}
+
+#[tauri::command(async)]
+fn settings_save(app: Ctx<'_>, settings: Value) -> Res<()> {
+    if !settings.is_object() || settings.to_string().len() > 64 * 1024 {
+        return Err("Invalid settings".into());
+    }
+    app.db.set_setting("ui", &settings)
+}
+
+/// The page calls this once its first frame is on screen.
+#[tauri::command(async)]
+fn ui_ready(app: Ctx<'_>, painted: bool) {
+    let Some(elapsed) = diagnostics::process_age_ms() else { return };
+    if app.cold_start_ms.compare_exchange(-1, elapsed, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+        diagnostics::log("info", "ui_ready", json!({ "coldStartMs": elapsed, "painted": painted }));
+    }
+}
+
+#[tauri::command(async)]
+fn log_event(level: &str, event: &str, data: Value) {
+    let level = if matches!(level, "info" | "warn" | "error") { level } else { "info" };
+    diagnostics::log(level, &event.chars().take(80).collect::<String>(), data);
+}
+
+#[tauri::command(async)]
+fn diagnostics_read(app: Ctx<'_>) -> Value {
+    json!({
+        "coldStartMs": app.cold_start_ms.load(Ordering::SeqCst),
+        "processes": diagnostics::own_processes(),
+        "log": diagnostics::read_tail(&app.config.runtime_log(), LOG_LINES),
+        "logPath": app.config.runtime_log(),
+    })
+}
+
+fn open_with(args: &[&str]) -> Res<()> {
+    let status = std::process::Command::new("/usr/bin/open").args(args).status().map_err(|e| e.to_string())?;
+    status.success().then_some(()).ok_or_else(|| "macOS could not open it".into())
+}
+
+/// Opens a link the user clicked in their own browser.
+#[tauri::command(async)]
+fn open_external(url: &str) -> Res<()> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) || url.contains(char::is_whitespace) {
+        return Err("Only web links can be opened".into());
+    }
+    open_with(&["-u", url])
+}
+
+#[tauri::command]
+async fn reveal(app: Ctx<'_>, workspace: String, path: String) -> Res<()> {
+    let root = app.workspace(&workspace).await?;
+    let target = fs_watch::resolve(&root, &path)?;
+    open_with(&["-R", target.to_str().ok_or("The path is not UTF-8")?])
+}
+
+// --- repositories and Git
+
+#[tauri::command]
+async fn repos_list(app: Ctx<'_>) -> Res<Vec<git::RepoWorktrees>> {
+    git::all_repos(&app.db).await
+}
+
+#[tauri::command]
+async fn repo_pick(handle: tauri::AppHandle) -> Res<Option<String>> {
+    use tauri_plugin_dialog::DialogExt;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    handle.dialog().file().set_title("Add a Git repository").pick_folder(move |folder| {
+        let _ = tx.send(folder);
+    });
+    let folder = rx.await.map_err(|_| "The folder dialog closed unexpectedly")?;
+    folder.map(|f| f.into_path().map(|p| p.to_string_lossy().into_owned()).map_err(|e| e.to_string())).transpose()
+}
+
+#[tauri::command]
+async fn repo_add(app: Ctx<'_>, path: String) -> Res<i64> {
+    let expanded = match path.trim().strip_prefix("~/") {
+        Some(rest) => format!("{}/{rest}", std::env::var("HOME").map_err(|e| e.to_string())?),
+        None => path.trim().to_string(),
+    };
+    if !Path::new(&expanded).is_absolute() {
+        return Err("Enter an absolute path".into());
+    }
+    let id = git::register(&app.db, &expanded).await?;
+    app.workspaces.refresh(&app.db).await?;
+    Ok(id)
+}
+
+#[tauri::command]
+async fn repo_remove(app: Ctx<'_>, id: i64) -> Res<()> {
+    let repo = app.db.repo(id)?;
+    for tree in git::worktrees(&app.db, Path::new(&repo.path)).await.unwrap_or_default() {
+        app.ptys.kill_under(&tree.path);
+        app.watch.stop_if(Path::new(&tree.path));
+    }
+    app.db.remove_repo(id)?;
+    app.workspaces.refresh(&app.db).await
+}
+
+#[tauri::command]
+async fn worktree_add(app: Ctx<'_>, repo_id: i64, branch: String, base: String, path: Option<String>) -> Res<String> {
+    let repo = app.db.repo(repo_id)?;
+    let branch = branch.trim();
+    let target = match path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        Some(path) if Path::new(path).is_absolute() => PathBuf::from(path),
+        Some(_) => return Err("Enter an absolute folder path".into()),
+        None => {
+            let parent = app.config.worktrees_dir().join(format!("{}-{}", git::folder_name(&repo.name), repo.id));
+            crate::config::create_private_dir(&parent).map_err(|e| e.to_string())?;
+            parent.join(git::folder_name(branch))
+        }
+    };
+    let created = git::add_worktree(Path::new(&repo.path), &target, branch, base.trim()).await?;
+    let created = created.to_string_lossy().into_owned();
+    app.db.record_worktree(repo_id, &created, base.trim())?;
+    app.workspaces.refresh(&app.db).await?;
+    Ok(created)
+}
+
+#[tauri::command]
+async fn worktree_remove(app: Ctx<'_>, repo_id: i64, path: String, force: bool, delete_branch: bool) -> Res<()> {
+    let repo = app.db.repo(repo_id)?;
+    let running = app.db.threads("worktree", &path)?.iter().any(|t| app.agents.is_running(t.id));
+    if running {
+        return Err("Stop the agent running in this worktree first".into());
+    }
+    app.watch.stop_if(Path::new(&path));
+    let result = git::remove_worktree(Path::new(&repo.path), &path, force, delete_branch).await;
+    // Keeping the branch can fail after the folder is gone, so look at the folder, not the result.
+    if !Path::new(&path).exists() {
+        app.ptys.kill_under(&path);
+        app.db.forget_worktree(&path)?;
+        app.workspaces.refresh(&app.db).await?;
+    }
+    result
+}
+
+#[tauri::command]
+async fn worktree_prune(app: Ctx<'_>, repo_id: i64) -> Res<String> {
+    let repo = app.db.repo(repo_id)?;
+    let result = git::prune(Path::new(&repo.path)).await?;
+    app.workspaces.refresh(&app.db).await?;
+    Ok(result)
+}
+
+#[tauri::command]
+async fn git_status(app: Ctx<'_>, workspace: String) -> Res<git::Status> {
+    git::status(&app.workspace(&workspace).await?).await
+}
+
+#[tauri::command]
+async fn git_diff(app: Ctx<'_>, workspace: String, scope: String, file: Option<String>) -> Res<git::Diff> {
+    git::diff(&app.workspace(&workspace).await?, &scope, file.as_deref()).await
+}
+
+#[tauri::command]
+async fn git_stage(app: Ctx<'_>, workspace: String, files: Vec<String>) -> Res<()> {
+    git::stage(&app.workspace(&workspace).await?, &files).await
+}
+
+#[tauri::command]
+async fn git_unstage(app: Ctx<'_>, workspace: String, files: Vec<String>) -> Res<()> {
+    git::unstage(&app.workspace(&workspace).await?, &files).await
+}
+
+#[tauri::command]
+async fn git_commit(app: Ctx<'_>, workspace: String, message: String) -> Res<String> {
+    git::commit(&app.workspace(&workspace).await?, &message).await
+}
+
+#[tauri::command]
+async fn git_branches(app: Ctx<'_>, workspace: String) -> Res<Vec<String>> {
+    git::branches(&app.workspace(&workspace).await?).await
+}
+
+#[tauri::command]
+async fn git_log(app: Ctx<'_>, workspace: String, limit: u32) -> Res<Vec<git::Commit>> {
+    git::log(&app.workspace(&workspace).await?, limit).await
+}
+
+// --- files
+
+#[tauri::command]
+async fn fs_list(app: Ctx<'_>, workspace: String, path: String) -> Res<Vec<fs_watch::Entry>> {
+    fs_watch::list_dir(&app.workspace(&workspace).await?, &path)
+}
+
+#[tauri::command]
+async fn fs_read(app: Ctx<'_>, workspace: String, path: String) -> Res<fs_watch::FileContent> {
+    fs_watch::read_file(&app.workspace(&workspace).await?, &path)
+}
+
+#[tauri::command]
+async fn fs_write(app: Ctx<'_>, workspace: String, path: String, content: String, version: Option<String>) -> Res<String> {
+    fs_watch::write_file(&app.workspace(&workspace).await?, &path, &content, version.as_deref())
+}
+
+#[tauri::command]
+async fn fs_files(app: Ctx<'_>, workspace: String) -> Res<Vec<String>> {
+    Ok(fs_watch::files(&app.workspace(&workspace).await?).await)
+}
+
+#[tauri::command]
+async fn fs_search(app: Ctx<'_>, workspace: String, query: String, is_regex: bool, match_case: bool) -> Res<fs_watch::SearchResult> {
+    let root = app.workspace(&workspace).await?;
+    let regex = fs_watch::compile(&query, is_regex, match_case)?;
+    let files = fs_watch::files(&root).await;
+    tokio::task::spawn_blocking(move || fs_watch::search(&root, &files, &regex)).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn watch_start(app: Ctx<'_>, workspace: String) -> Res<()> {
+    let root = app.workspace(&workspace).await?;
+    let git_dir = git::git_dir(&root).await;
+    app.watch.start(&root, git_dir, Arc::clone(&app.emit))
+}
+
+#[tauri::command]
+async fn drafts_list(app: Ctx<'_>, workspace: String) -> Res<Vec<Draft>> {
+    app.db.drafts(&app.workspace(&workspace).await?.to_string_lossy())
+}
+
+#[tauri::command]
+async fn draft_put(app: Ctx<'_>, workspace: String, draft: Draft) -> Res<()> {
+    let root = app.workspace(&workspace).await?;
+    fs_watch::resolve(&root, &draft.path)?;
+    app.db.put_draft(&root.to_string_lossy(), &draft)
+}
+
+#[tauri::command]
+async fn draft_delete(app: Ctx<'_>, workspace: String, path: String) -> Res<()> {
+    app.db.delete_draft(&app.workspace(&workspace).await?.to_string_lossy(), &path)
+}
+
+// --- terminals
+
+#[tauri::command]
+async fn pty_create(
+    app: Ctx<'_>, workspace: String, cols: u16, rows: u16, agent_id: Option<String>, thread_id: Option<i64>,
+) -> Res<pty::TerminalInfo> {
+    let cwd = app.workspace(&workspace).await?.to_string_lossy().into_owned();
+    let (program, args, title) = match agent_id {
+        Some(id) => {
+            let session = match thread_id {
+                Some(thread) => app.db.thread(thread)?.session_ref,
+                None => None,
+            };
+            let (program, args) = agents::terminal_command(&app.db, &app.env, &id, session.as_deref())?;
+            let title = program.rsplit('/').next().unwrap_or(&program).to_string();
+            (program, args, title)
+        }
+        None => {
+            let shell = child_env::shell();
+            let title = shell.rsplit('/').next().unwrap_or("shell").to_string();
+            (shell, vec!["-l".to_string()], title)
+        }
+    };
+    let mut env = app.env.vars();
+    env.push(("COLORTERM".into(), "truecolor".into()));
+    env.push(("TERM_PROGRAM".into(), "OrcaLite".into()));
+    app.ptys.create(pty::Launch { program, args, cwd, title, env, cols, rows }, &app.emit)
+}
+
+#[tauri::command(async)]
+fn pty_attach(app: Ctx<'_>, id: u32) -> Res<pty::Attached> {
+    app.ptys.attach(id)
+}
+
+#[tauri::command(async)]
+fn pty_ack(app: Ctx<'_>, id: u32, bytes: usize) -> Res<()> {
+    app.ptys.ack(id, bytes)
+}
+
+/// Runs on the main thread on purpose: worker threads could reorder fast keystrokes.
+#[tauri::command]
+fn pty_write(app: Ctx<'_>, id: u32, data: &str) -> Res<()> {
+    app.ptys.write(id, &BASE64.decode(data).map_err(|e| e.to_string())?)
+}
+
+#[tauri::command(async)]
+fn pty_resize(app: Ctx<'_>, id: u32, cols: u16, rows: u16) -> Res<()> {
+    app.ptys.resize(id, cols, rows)
+}
+
+#[tauri::command(async)]
+fn pty_kill(app: Ctx<'_>, id: u32) -> Res<()> {
+    app.ptys.kill(id)
+}
+
+#[tauri::command(async)]
+fn pty_list(app: Ctx<'_>) -> Vec<pty::TerminalInfo> {
+    app.ptys.list()
+}
+
+// --- agents and chats
+
+#[tauri::command]
+async fn agents_list(app: Ctx<'_>) -> Res<Vec<agents::AgentInfo>> {
+    agents::detect(&app.db, Arc::clone(&app.env)).await
+}
+
+#[tauri::command(async)]
+fn custom_agent_add(app: Ctx<'_>, name: &str, command: &str, args: Vec<String>) -> Res<String> {
+    let agent = agents::validate_custom(name, command, args)?;
+    app.db.save_custom_agent(&agent)?;
+    Ok(agent.id)
+}
+
+#[tauri::command(async)]
+fn custom_agent_delete(app: Ctx<'_>, id: &str) -> Res<()> {
+    app.db.delete_custom_agent(id)
+}
+
+impl App {
+    /// The directory a chat works in, which also proves its scope is one the user registered.
+    async fn thread_cwd(&self, kind: &str, scope: &str) -> Res<PathBuf> {
+        match kind {
+            "worktree" => self.workspace(scope).await,
+            "bot" => bots::dir(&self.config, scope),
+            _ => Err("Unknown chat kind".into()),
+        }
+    }
+
+    async fn send(
+        &self, thread: &Thread, message: &str, finished: impl FnOnce(&agents::Outcome) + Send + 'static,
+    ) -> Res<i64> {
+        let message = message.trim();
+        if message.is_empty() {
+            return Err("Enter a message".into());
+        }
+        let cwd = self.thread_cwd(&thread.kind, &thread.scope).await?;
+        let skills = skills_mcp::list_skills(&self.config, None, &self.disabled_skills()?);
+        let skills = skills_mcp::skills_prompt(&skills);
+        let history = self.db.messages(thread.id)?;
+        let prompt = if thread.kind == "bot" {
+            let bot = bots::get(&self.config, &thread.scope)?;
+            bots::prompt(&bot, &self.db.items(Some(&thread.scope))?, &skills, &history, message)
+        } else if thread.session_ref.is_some() {
+            message.to_string()
+        } else {
+            workspace_prompt(&skills, &history, message)
+        };
+        let (servers, mcp_file) = skills_mcp::enabled_mcp(&self.config)?;
+        let turn = agents::Turn { thread_id: thread.id, message, prompt: &prompt, cwd: &cwd, mcp: (&servers, &mcp_file) };
+        self.agents.start(&self.db, &self.env, &self.emit, &turn, finished)
+    }
+}
+
+/// Without a provider session to resume, the recent conversation goes along with the message.
+fn workspace_prompt(skills: &str, history: &[Message], message: &str) -> String {
+    let recent: Vec<String> = history
+        .iter()
+        .filter(|m| !m.content.is_empty())
+        .map(|m| format!("{}: {}", m.role, m.content.chars().take(4_000).collect::<String>()))
+        .collect();
+    let recent = &recent[recent.len().saturating_sub(20)..];
+    if skills.is_empty() && recent.is_empty() {
+        return message.to_string();
+    }
+    let history = if recent.is_empty() {
+        String::new()
+    } else {
+        format!("\n<conversation_so_far>\n{}\n</conversation_so_far>\n", recent.join("\n\n"))
+    };
+    format!("{skills}{history}\n{message}")
+}
+
+#[tauri::command(async)]
+fn threads_list(app: Ctx<'_>, kind: &str, scope: &str) -> Res<Vec<Thread>> {
+    app.db.threads(kind, scope)
+}
+
+#[tauri::command]
+async fn thread_create(app: Ctx<'_>, kind: String, scope: String, agent_id: String, mode: String) -> Res<Thread> {
+    app.thread_cwd(&kind, &scope).await?;
+    app.known_agent(&agent_id)?;
+    app.db.create_thread(&kind, &scope, &agent_id, &mode)
+}
+
+#[tauri::command(async)]
+fn thread_update(app: Ctx<'_>, id: i64, agent_id: &str, mode: &str) -> Res<Thread> {
+    app.known_agent(agent_id)?;
+    if app.agents.is_running(id) {
+        return Err("Wait for the reply to finish".into());
+    }
+    app.db.update_thread(id, agent_id, mode)
+}
+
+#[tauri::command(async)]
+fn thread_delete(app: Ctx<'_>, id: i64) -> Res<()> {
+    if app.agents.is_running(id) {
+        return Err("Stop the reply first".into());
+    }
+    app.db.delete_thread(id)
+}
+
+#[tauri::command(async)]
+fn thread_messages(app: Ctx<'_>, id: i64) -> Res<Vec<Message>> {
+    let mut messages = app.db.messages(id)?;
+    app.agents.overlay(&mut messages);
+    Ok(messages)
+}
+
+#[tauri::command]
+async fn chat_send(app: Ctx<'_>, thread_id: i64, message: String) -> Res<i64> {
+    let thread = app.db.thread(thread_id)?;
+    app.send(&thread, &message, |_| {}).await
+}
+
+#[tauri::command(async)]
+fn chat_cancel(app: Ctx<'_>, thread_id: i64) -> Res<()> {
+    app.agents.cancel(thread_id)
+}
+
+// --- bots
+
+#[tauri::command(async)]
+fn bots_list(app: Ctx<'_>) -> Res<Vec<bots::Bot>> {
+    bots::list(&app.config)
+}
+
+#[tauri::command(async)]
+fn bot_create(app: Ctx<'_>, meta: bots::BotMeta, soul: Option<String>) -> Res<bots::Bot> {
+    app.known_agent(&meta.agent_id)?;
+    bots::create(&app.config, &meta, soul.as_deref())
+}
+
+#[tauri::command(async)]
+fn bot_update(app: Ctx<'_>, slug: &str, meta: bots::BotMeta) -> Res<bots::Bot> {
+    app.known_agent(&meta.agent_id)?;
+    bots::update_meta(&app.config, slug, &meta)
+}
+
+#[tauri::command(async)]
+fn bot_save_doc(app: Ctx<'_>, slug: &str, doc: &str, text: &str) -> Res<bots::Bot> {
+    bots::save_doc(&app.config, slug, doc, text)
+}
+
+#[tauri::command(async)]
+fn bot_delete(app: Ctx<'_>, slug: &str) -> Res<()> {
+    if app.db.threads("bot", slug)?.iter().any(|t| app.agents.is_running(t.id)) {
+        return Err("Stop this bot's reply first".into());
+    }
+    bots::delete(&app.config, slug)?;
+    app.db.forget_bot(slug)
+}
+
+fn check_title(title: &str) -> Res<&str> {
+    let title = title.trim();
+    if title.is_empty() || title.chars().count() > 200 {
+        return Err("Enter a title of up to 200 characters".into());
+    }
+    Ok(title)
+}
+
+#[tauri::command(async)]
+fn items_list(app: Ctx<'_>, bot: Option<&str>) -> Res<Vec<BotItem>> {
+    app.db.items(bot)
+}
+
+#[tauri::command(async)]
+fn item_create(app: Ctx<'_>, bot: &str, title: &str, detail: &str) -> Res<i64> {
+    bots::dir(&app.config, bot)?;
+    app.db.create_item(bot, check_title(title)?, detail.trim())
+}
+
+#[tauri::command(async)]
+fn item_update(app: Ctx<'_>, id: i64, title: &str, detail: &str, status: &str) -> Res<()> {
+    if !bots::ITEM_STATUSES.contains(&status) {
+        return Err("Unknown status".into());
+    }
+    app.db.update_item(id, check_title(title)?, detail.trim(), status)
+}
+
+#[tauri::command(async)]
+fn item_delete(app: Ctx<'_>, id: i64) -> Res<()> {
+    app.db.delete_item(id)
+}
+
+#[tauri::command(async)]
+fn item_comment(app: Ctx<'_>, id: i64, body: &str) -> Res<()> {
+    if body.trim().is_empty() {
+        return Err("Enter a comment".into());
+    }
+    app.db.comment_item(id, "You", body.trim())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ItemRun {
+    thread_id: i64,
+}
+
+/// Gives an item to its bot in a new chat. The result lands as a comment and waits for review.
+#[tauri::command]
+async fn item_run(app: Ctx<'_>, id: i64) -> Res<ItemRun> {
+    let item = app.db.item(id)?;
+    let bot = bots::get(&app.config, &item.bot)?;
+    let thread = app.db.create_thread("bot", &bot.slug, &bot.meta.agent_id, &bot.meta.mode)?;
+    let comments: String = item.comments.iter().map(|c| format!("\n- {}: {}", c.author, c.body)).collect();
+    let mut message = format!("Work on this item: {}", item.title);
+    if !item.detail.is_empty() {
+        message.push_str(&format!("\n\n{}", item.detail));
+    }
+    if !comments.is_empty() {
+        message.push_str(&format!("\n\nComments so far:{comments}"));
+    }
+    app.db.set_item_status(id, "in_progress")?;
+    let (db, emit, name) = (Arc::clone(&app.db), Arc::clone(&app.emit), bot.meta.name.clone());
+    let started = app
+        .send(&thread, &message, move |outcome| {
+            let (status, note) = match outcome.status {
+                "done" if outcome.content.is_empty() => ("waiting", "Finished without a written reply.".to_string()),
+                "done" => ("waiting", outcome.content.clone()),
+                "cancelled" => ("planned", "Stopped before it finished.".to_string()),
+                _ => ("waiting", format!("Failed: {}", outcome.error.as_deref().unwrap_or("unknown error"))),
+            };
+            // The item may have been deleted while the bot worked.
+            if let Err(e) = db.set_item_status(id, status).and_then(|()| db.comment_item(id, &name, &note)) {
+                diagnostics::log("warn", "item_result_not_saved", json!({ "item": id, "error": e }));
+            }
+            emit("bots://changed", json!({ "item": id }));
+        })
+        .await;
+    if let Err(e) = started {
+        app.db.set_item_status(id, &item.status)?;
+        if app.db.messages(thread.id)?.is_empty() {
+            app.db.delete_thread(thread.id)?;
+        }
+        return Err(e);
+    }
+    Ok(ItemRun { thread_id: thread.id })
+}
+
+#[tauri::command(async)]
+fn handoffs_list(app: Ctx<'_>) -> Res<Vec<Handoff>> {
+    app.db.handoffs()
+}
+
+#[tauri::command(async)]
+fn handoff_create(app: Ctx<'_>, from: &str, to: &str, title: &str, body: &str) -> Res<i64> {
+    if from == to {
+        return Err("Choose another bot to hand off to".into());
+    }
+    bots::dir(&app.config, from)?;
+    bots::dir(&app.config, to)?;
+    app.db.create_handoff(from, to, check_title(title)?, body.trim())
+}
+
+// --- skills and MCP
+
+#[tauri::command]
+async fn skills_list(app: Ctx<'_>, workspace: Option<String>) -> Res<Vec<skills_mcp::Skill>> {
+    let root = match workspace {
+        Some(path) => Some(app.workspace(&path).await?),
+        None => None,
+    };
+    Ok(skills_mcp::list_skills(&app.config, root.as_deref(), &app.disabled_skills()?))
+}
+
+#[tauri::command(async)]
+fn skill_create(app: Ctx<'_>, name: &str, description: &str) -> Res<()> {
+    skills_mcp::create_skill(&app.config, name.trim(), description)
+}
+
+#[tauri::command(async)]
+fn skill_save(app: Ctx<'_>, name: &str, content: &str) -> Res<()> {
+    skills_mcp::save_skill(&app.config, name, content)
+}
+
+#[tauri::command(async)]
+fn skill_delete(app: Ctx<'_>, name: &str) -> Res<()> {
+    skills_mcp::delete_skill(&app.config, name)
+}
+
+#[tauri::command(async)]
+fn skill_toggle(app: Ctx<'_>, name: &str, enabled: bool) -> Res<()> {
+    let mut disabled = app.disabled_skills()?;
+    disabled.retain(|n| n != name);
+    if !enabled {
+        disabled.push(name.to_string());
+    }
+    app.db.set_setting("disabledSkills", &json!(disabled))
+}
+
+#[tauri::command(async)]
+fn mcp_list(app: Ctx<'_>) -> Res<Vec<skills_mcp::McpStatus>> {
+    skills_mcp::mcp_status(&app.config, &app.env)
+}
+
+#[tauri::command(async)]
+fn mcp_put(app: Ctx<'_>, server: skills_mcp::McpServer) -> Res<()> {
+    skills_mcp::put_mcp(&app.config, server)
+}
+
+#[tauri::command(async)]
+fn mcp_delete(app: Ctx<'_>, name: &str) -> Res<()> {
+    skills_mcp::delete_mcp(&app.config, name)
+}

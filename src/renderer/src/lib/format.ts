@@ -1,0 +1,61 @@
+export const baseName = (path: string): string => path.split('/').filter(Boolean).pop() ?? path
+
+export const dirName = (path: string): string => path.slice(0, Math.max(0, path.lastIndexOf('/')))
+
+export function timeAgo(ms: number, now = Date.now()): string {
+  const minutes = Math.floor((now - ms) / 60_000)
+  if (minutes < 1) {
+    return 'now'
+  }
+  if (minutes < 60) {
+    return `${minutes}m`
+  }
+  if (minutes < 60 * 24) {
+    return `${Math.floor(minutes / 60)}h`
+  }
+  return minutes < 60 * 24 * 30
+    ? `${Math.floor(minutes / 1440)}d`
+    : new Date(ms).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' })
+}
+
+export function duration(ms: number): string {
+  if (ms < 1000) {
+    return `${ms} ms`
+  }
+  const seconds = ms / 1000
+  return seconds < 60
+    ? `${seconds.toFixed(1)}s`
+    : `${Math.floor(seconds / 60)}m ${Math.round(seconds % 60)}s`
+}
+
+export const megabytes = (bytes: number): string => `${(bytes / 1024 / 1024).toFixed(1)} MB`
+
+/** Splits a command line the way a shell would, without expanding anything. */
+export function splitArgs(text: string): string[] {
+  const args: string[] = []
+  let current: string | null = null
+  let quote = ''
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i]
+    if (quote ? char === quote : char === '"' || char === "'") {
+      quote = quote ? '' : char
+      current ??= ''
+    } else if (char === '\\' && quote !== "'" && i + 1 < text.length) {
+      current = (current ?? '') + text[++i]
+    } else if (!quote && /\s/.test(char)) {
+      if (current !== null) {
+        args.push(current)
+      }
+      current = null
+    } else {
+      current = (current ?? '') + char
+    }
+  }
+  if (quote) {
+    throw new Error('A quote is not closed')
+  }
+  return current === null ? args : [...args, current]
+}
+
+export const joinArgs = (args: string[]): string =>
+  args.map((arg) => (/^[\w@%+=:,./{}-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", `'\\''`)}'`)).join(' ')

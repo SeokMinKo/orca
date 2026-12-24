@@ -1,0 +1,110 @@
+import { describe, expect, it } from 'vitest'
+import { check, forbiddenModule, trackedFiles } from './verify-lite-guardrails.mjs'
+
+const repo = trackedFiles()
+/** What the checker says once `path` holds `text`. */
+const after = (path, text) => check(new Map(repo).set(path, text)).join('\n')
+const edited = (path, from, to) => {
+  expect(repo.get(path)).toContain(from)
+  return after(path, repo.get(path).replace(from, to))
+}
+
+it('passes on this repository', () => {
+  expect(check(repo)).toEqual([])
+  expect(repo.size).toBeGreaterThan(100)
+})
+
+it.each([
+  'mobile/app.ts', 'cloud/index.ts', 'src/main/index.ts', 'src/preload/index.ts', 'src/cli/run.ts', 'src/packages/a/b.ts',
+  'src/wsl-guest/a.ts', 'src/renderer/src/components/emulator-pane/a.tsx', 'skills/orca-emulator/x.md', 'config/patches/a.patch',
+  'src/renderer/src/components/browser-pane/a.tsx', 'docs/connectors/a.md', 'docs/mobile-terminal-shortcut-bar.md', 'Casks/orca.rb',
+  'resources/serve-sim/a', 'docs/jira-tickets.md', 'docs/linear-tickets.md', 'src/a/phone-account-access.ts', 'src/a/connector-cloud.ts',
+  'src/a/connector-avatars/b.webp', 'src/a/local-connectors.ts', 'src/a/pet-window.ts', 'docs/orca-jira.md', 'docs/orca-linear.md'
+])('rejects the removed path %s', (path) => expect(after(path, '')).toContain(`${path}: belongs to a removed feature`))
+
+it('rejects removed modules as dependencies, crates, imports and file names', () => {
+  expect(edited('package.json', '"cmdk"', '"electron-updater": "6",\n    "cmdk"')).toContain('brings back "electron"')
+  expect(edited('package-lock.json', '"node_modules/cmdk"', '"node_modules/@slack/web-api"')).toContain('brings back "slack"')
+  expect(edited('src-tauri/Cargo.toml', 'regex = "1"', 'tauri-plugin-updater = "2"')).toContain('brings back "updater"')
+  expect(edited('Cargo.lock', 'name = "regex"', 'name = "russh"')).toContain('brings back "russh"')
+  expect(after('src/renderer/src/a.ts', "import x from '@/lib/speech/recorder'")).toContain('brings back "speech"')
+  expect(after('src/renderer/src/a.ts', "await import('posthog-js')")).toContain('brings back "posthog"')
+  expect(after('src-tauri/src/a.rs', 'use crate::telemetry::send;')).toContain('brings back "telemetry"')
+  expect(after('src/renderer/src/lib/crashReporting.ts', '')).toContain('removed "crash-reporting"')
+})
+
+it('matches whole words only', () => {
+  expect(['electron-to-chromium', 'TelegramBot', '@linear/sdk'].map(forbiddenModule)).toEqual(['electron', 'telegram', 'linear'])
+  expect(['electronics', 'linear-gradients'.replace('linear-', 'bilinear'), 'sshd'].map(forbiddenModule)).toEqual([undefined, undefined, undefined])
+})
+
+describe('private data', () => {
+  it.each([
+    ['private key', '-----BEGIN OPENSSH PRIVATE KEY-----'],
+    ['cloud key', `AKIA${'A'.repeat(16)}`],
+    ['service token', `ghp_${'a'.repeat(36)}`],
+    ['service token', `xoxb-${'1'.repeat(12)}`],
+    ['home folder', 'const home = "/Users/someone/projects"'],
+    ["the original app's data", 'let dir = home.join(".orca");'],
+    ["the original app's data", '~/.orca/bots'],
+    ["the original app's data", 'Library/Application Support/orca/x'],
+    ['external host', 'https://us.i.posthog.com/e'],
+    ['external host', 'wss://relay.example.net']
+  ])('finds a %s', (what, text) => expect(after('src/renderer/src/a.txt', text)).toContain(what))
+
+  it('accepts the data folder of this app and local addresses', () => {
+    expect(after('src/a.txt', '~/.orca-lite http://localhost:5183 https://example.com')).toBe('')
+  })
+  it('finds packages from another registry', () => {
+    expect(edited('package-lock.json', 'https://registry.npmjs.org/', 'https://evil.test/')).toContain('installs from')
+  })
+})
+
+it('keeps agent and generated files out', () => {
+  for (const path of ['SOUL.md', 'src-tauri/fixtures/MEMORY.md', 'CLAUDE.md', 'a/bot.json', 'docs/AGENTS.md']) {
+    expect(after(path, '')).toContain(`${path}: agent files are not tracked`)
+  }
+  expect(after('target/debug/x', '')).toContain('generated files')
+  expect(after('AGENTS.md', 'changed')).toContain('AGENTS.md: was changed')
+  expect(check(new Map([...repo].filter(([path]) => path !== 'package-lock.json'))).join()).toContain('package-lock.json: is missing')
+})
+
+it('keeps the window as locked down as it is', () => {
+  const capability = 'src-tauri/capabilities/default.json'
+  expect(edited(capability, '"core:event:allow-listen"', '"core:event:allow-listen", "shell:allow-execute"')).toContain('grants "shell:allow-execute"')
+  expect(edited('src-tauri/tauri.conf.json', "connect-src ipc:", 'connect-src https: ipc:')).toContain('content security policy')
+  expect(edited('src-tauri/tauri.conf.json', 'com.seokminko.orca-lite', 'com.other')).toContain('its own identifier')
+})
+
+describe('defects fixed once', () => {
+  const pane = 'src/renderer/src/components/git/GitPane.tsx'
+  it('a button whose command is gone, and a command without a button', () => {
+    expect(edited(pane, "'git_commit'", "'git_push'")).toMatch(/calls "git_push"[\s\S]*offers "git_commit"/)
+  })
+  it('a declared font nobody names', () => {
+    const terminal = 'src/renderer/src/components/terminal/TerminalPane.tsx'
+    expect(edited(terminal, 'Orca Nerd Font Symbols', 'Symbols Nerd Font Mono')).toContain('never uses its font')
+  })
+  it.each([
+    ['src/renderer/src/assets/a.css', 'x { --app-layout-modal-blur: 2px }', 'blurred'],
+    ['src-tauri/src/a.rs', 'run(repo, &["branch", "-D", name])', 'unmerged'],
+    ['src-tauri/src/a.rs', '"--dangerously-skip-permissions"', 'permission checks'],
+    ['src-tauri/src/a.rs', 'RegexBuilder::new(query).build()', 'multi_line'],
+    ['src/renderer/src/a.ts', 'Map.groupBy(files, key)', 'Safari'],
+    ['src/renderer/src/a.ts', "fetch('/x')", 'never talks to a network'],
+    ['src-tauri/src/a.rs', 'std::net::TcpStream::connect(x)', 'never talks to a network'],
+    ['native/orca-sidecar/Cargo.toml', '[profile.release]\nlto = true', 'root Cargo.toml']
+  ])('in %s: %s', (path, text, why) => expect(after(path, text)).toContain(why))
+})
+
+it('colors Markdown code, quotes, links and tables in both themes', () => {
+  const markdownCss = repo.get('src/renderer/src/assets/markdown-preview.css')
+  const tokens = (selector) =>
+    markdownCss.match(new RegExp(`(?:^|\\n)${selector} \\{([^}]*)`))?.[1]?.match(/--markdown-[a-z-]+(?=:)/g)
+  const light = tokens('\\.markdown-body')
+  expect(light).toHaveLength(8)
+  expect(tokens('\\.dark \\.markdown-body')).toEqual(light)
+  for (const token of light) {
+    expect(markdownCss).toContain(`var(${token})`)
+  }
+})

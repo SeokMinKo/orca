@@ -1,15 +1,9 @@
 import React from 'react'
 import { Hourglass, Loader2 } from 'lucide-react'
 import { cn } from '@/lib/class-names'
-import { observeOffscreenAnimation } from '@/lib/window-activity/offscreen-animation-pause'
-import { handleSpinnerAnimationStart } from '@/components/ui/shared-animation-clock'
 
-function observeSpinner(el: HTMLSpanElement): () => void {
-  return observeOffscreenAnimation(el)
-}
-
-// Rotate this span, not the svg inside: Chromium can't composite an SVG transform animation, so a spinning svg forces a renderer frame every refresh.
-export function SpinnerFrame({
+// Rotate this span, not the svg inside: an SVG transform animation is repainted instead of composited.
+function SpinnerFrame({
   className,
   children
 }: {
@@ -18,8 +12,6 @@ export function SpinnerFrame({
 }): React.JSX.Element {
   return (
     <span
-      ref={observeSpinner}
-      onAnimationStart={handleSpinnerAnimationStart}
       aria-hidden="true"
       className={cn('loading-spinner inline-flex shrink-0', className)}
     >

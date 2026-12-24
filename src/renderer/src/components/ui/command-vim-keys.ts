@@ -1,4 +1,4 @@
-import { layoutLetterFromKeyEvent } from '../../../../shared/keybindings/layout-letter'
+import { layoutLetterFromKeyEvent } from '@/lib/keyboard/layout-letter'
 
 const CMDK_VIM_LETTERS = new Set(['n', 'j', 'p', 'k'])
 

@@ -1,103 +1,72 @@
-// Install the import-free hook before react-dom reads it during evaluation; the observer below wraps a per-commit property and can load later.
-import './diagnostics/react-commits/react-devtools-commit-hook-shim'
-import './diagnostics/react-commits/react-commit-cascade-observer'
-import './assets/renderer.css'
-
-import { StrictMode } from 'react'
-import App from './App'
-import { RecoverableRenderErrorBoundary } from './components/error-boundaries/RecoverableRenderErrorBoundary'
-import { installRendererCrashDiagnostics } from './diagnostics/crash-reporting/crash-diagnostics'
-import { recordRendererCrashBreadcrumb } from './diagnostics/crash-reporting/crash-breadcrumb-recorder'
-import { installAutomationHostDiagnostic } from './components/automations/hosts/automation-host-diagnostics'
-import {
-  applyCachedPluginAppTheme,
-  applyDocumentTheme,
-  readCachedPluginAppTheme
-} from './app-shell/appearance/document-theme'
-import { installFocusedHostGestureWake } from './runtime/rpc/calls/focused-host-gesture-wake'
-import { installRelayedWslHostStatuses } from './runtime/hosts/relayed-wsl-hosts/relayed-wsl-host-status-install'
-import { installAppKeyboardRouter } from './lib/keyboard/app-keyboard-router'
-import { installOwnerNoticeSound } from './attention/owner-notice-sound'
-import { I18nProvider } from './i18n/I18nProvider'
-import { useTranslate } from './i18n/use-translate'
-import { getOrCreateRendererRoot } from './app-shell/startup/react-renderer-root'
-import { isBotWindow } from './lib/workspace/ownership/window-ownership-client'
-import { SkillWarningPreviewLauncher } from './components/skills/installation/preview/SkillWarningPreviewLauncher'
-import { installBrowserClientPageRenderer } from './components/browser-pane/host-guest/client-pages/browser-client-page-renderer-installation'
-import { registerBrowserClientPageGuestMessageHandler } from './components/browser-pane/host-guest/client-pages/browser-client-page-retained-elements'
-import { handleGuestWindowCloseMessage } from './components/browser-pane/host-guest/lifecycle/browser-page-window-close'
-import { installOsFileDropCancellationGuard } from './lib/files/drop/os-file-drop-cancellation-guard'
+import './assets/main.css'
+import './assets/markdown-preview.css'
+import { createRoot } from 'react-dom/client'
+import { App } from './App'
+import { bootstrap, useApp } from './store/app-store'
+import { call, errorText, log } from './lib/ipc'
 import { installBodyOverlayAttributes } from './lib/overlay-interaction/body-overlay-attributes'
-import { applyWindowMaterialToDocument } from './app-shell/appearance/window-material-runtime'
-import {
-  trackPageFocusLossForTerminalIme,
-  trackWindowMoveTerminalFocusRelease
-} from './components/terminal-pane/input/focus/regular-terminal-focus-ownership'
+import { listenToTerminals } from './lib/terminal-feed'
+import { applyTheme } from './lib/theme'
 
-const disposeOsFileDropGuard = installOsFileDropCancellationGuard()
-import.meta.hot?.dispose(disposeOsFileDropGuard)
-const disposeBodyOverlayAttributes = installBodyOverlayAttributes()
-import.meta.hot?.dispose(disposeBodyOverlayAttributes)
-recordRendererCrashBreadcrumb('renderer_bootstrap_started', { dev: import.meta.env.DEV })
-installRendererCrashDiagnostics()
-installFocusedHostGestureWake()
-const disposeRelayedWslHostStatuses = installRelayedWslHostStatuses()
-import.meta.hot?.dispose(disposeRelayedWslHostStatuses)
-installAppKeyboardRouter()
-installOwnerNoticeSound()
-installAutomationHostDiagnostic()
-// Track from startup: a browser page can take focus before the lazy terminal chunk mounts.
-trackPageFocusLossForTerminalIme()
-trackWindowMoveTerminalFocusRelease()
-
-applyWindowMaterialToDocument()
-const cachedPluginTheme = readCachedPluginAppTheme()
-applyDocumentTheme(cachedPluginTheme?.base ?? 'system', { disableTransitions: false })
-if (cachedPluginTheme) {
-  applyCachedPluginAppTheme(cachedPluginTheme)
-}
-registerBrowserClientPageGuestMessageHandler(handleGuestWindowCloseMessage)
-const browserClientPageRenderer = installBrowserClientPageRenderer()
-import.meta.hot?.dispose(() => browserClientPageRenderer?.dispose())
-
-const rootElement = document.getElementById('root')
-if (!rootElement) {
-  recordRendererCrashBreadcrumb('renderer_root_missing')
-  throw new Error('Renderer root element not found.')
+function installErrorLog(): void {
+  window.addEventListener('error', (event) => {
+    log('error', 'page_error', {
+      message: event.message,
+      source: event.filename,
+      line: event.lineno,
+      stack: (event.error as Error | undefined)?.stack ?? null
+    })
+  })
+  window.addEventListener('unhandledrejection', (event) => {
+    log('error', 'page_rejection', { reason: errorText(event.reason) })
+  })
+  document.addEventListener('securitypolicyviolation', (event) => {
+    log('error', 'csp_violation', { directive: event.effectiveDirective, blocked: event.blockedURI })
+  })
+  for (const level of ['error', 'warn'] as const) {
+    const print = console[level].bind(console)
+    console[level] = (...args: unknown[]) => {
+      print(...args)
+      log(level, `console_${level}`, { message: args.map(errorText).join(' ').slice(0, 4000) })
+    }
+  }
 }
 
-function RendererRoot(): React.JSX.Element {
-  const t = useTranslate()
-  return (
-    <RecoverableRenderErrorBoundary
-      boundaryId="app.root"
-      surface="app-root"
-      title={t('app.recoverableError.rootTitle', 'Orca hit a renderer error.')}
-      description={t(
-        'app.recoverableError.rootDescription',
-        'The app shell could not finish rendering. Retry to remount it, or relaunch Orca if the error persists.'
-      )}
-    >
-      <App />
-      <SkillWarningPreviewLauncher />
-    </RecoverableRenderErrorBoundary>
-  )
+/** Two frames after React commits, the first one is on screen; a covered window may never get them. */
+function reportReady(): void {
+  const send = (painted: boolean): void => {
+    clearTimeout(fallback)
+    call('ui_ready', { painted }).catch((error) => log('warn', 'ui_ready_failed', { reason: errorText(error) }))
+  }
+  const fallback = setTimeout(() => send(false), 1500)
+  requestAnimationFrame(() => requestAnimationFrame(() => send(true)))
 }
 
-getOrCreateRendererRoot(rootElement, import.meta.hot?.data).render(
-  <StrictMode>
-    <I18nProvider>
-      <RendererRoot />
-    </I18nProvider>
-  </StrictMode>
-)
-recordRendererCrashBreadcrumb('renderer_bootstrap_rendered')
-// Only lag-capture scripts drive this probe, long after boot.
-void import('./diagnostics/typing-latency/diagnostic')
-  .then(({ installTypingLatencyDiagnostic }) => installTypingLatencyDiagnostic())
-  .catch(() => {})
+installErrorLog()
+installBodyOverlayAttributes()
+listenToTerminals()
 
-if (isBotWindow()) {
-  // Bot windows open straight to Home Chat; warm the lazy chat chunk in parallel with IPC hydration.
-  void import('./components/native-chat/NativeChatView').catch(() => {})
-}
+const root = createRoot(document.getElementById('root')!, {
+  onUncaughtError: (error) => log('error', 'render_error', { reason: errorText(error) }),
+  onCaughtError: (error) => log('error', 'render_error', { reason: errorText(error) })
+})
+
+bootstrap()
+  .then(() => {
+    let stopTheme = applyTheme(useApp.getState().settings.theme)
+    useApp.subscribe((state, previous) => {
+      if (state.settings.theme !== previous.settings.theme) {
+        stopTheme()
+        stopTheme = applyTheme(state.settings.theme)
+      }
+    })
+    root.render(<App onReady={reportReady} />)
+  })
+  .catch((error) => {
+    applyTheme('system')
+    root.render(
+      <p role="alert" className="p-10 text-sm text-destructive">
+        OrcaLite could not start: {errorText(error)}
+      </p>
+    )
+  })

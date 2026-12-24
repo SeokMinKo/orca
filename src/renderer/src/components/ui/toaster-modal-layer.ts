@@ -4,18 +4,15 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
-  type RefObject,
-  type SyntheticEvent
+  type RefObject
 } from 'react'
 import { useSonner } from 'sonner'
-import { track } from '@/diagnostics/telemetry/telemetry'
 import { MODAL_OVERLAY_SELECTOR } from '@/lib/overlay-interaction/body-overlay-attributes'
 
 // Mirrored by installBodyOverlayAttributes; only Dialog/Sheet overlays set it, not menus.
 const MODAL_OPEN_ATTRIBUTE = 'data-modal-overlay-open'
 // Raised toasts sit at this tier (main.css); overlays at or above it would still cover them.
 const RAISED_TOASTER_Z_INDEX = 60
-const STATIC_TOAST_ID = /^[a-z][a-z-]{0,63}$/
 
 type RaisedBy = 'click' | 'new_toast'
 
@@ -50,10 +47,7 @@ function liveToastAt(wrapper: HTMLElement, x: number, y: number): boolean {
  * that isn't. A press on a dimmed toast, or a toast raised while the modal is open, brings the
  * stack forward; from then on its actions run above the modal as an explicit escape hatch.
  */
-export function useToasterModalLayer(wrapperRef: RefObject<HTMLDivElement | null>): {
-  raised: boolean
-  trackActionOverModal: (event: SyntheticEvent) => void
-} {
+export function useToasterModalLayer(wrapperRef: RefObject<HTMLDivElement | null>): boolean {
   const modalOpen = useSyncExternalStore(subscribeModalOpen, isModalOpen, isServerModalOpen)
   const [raisedBy, setRaisedBy] = useState<RaisedBy | null>(null)
   const [layerModalOpen, setLayerModalOpen] = useState(modalOpen)
@@ -109,30 +103,5 @@ export function useToasterModalLayer(wrapperRef: RefObject<HTMLDivElement | null
     return () => window.removeEventListener('pointerdown', onPointerDown, { capture: true })
   }, [modalOpen, raisedBy, wrapperRef])
 
-  const trackActionOverModal = (event: SyntheticEvent): void => {
-    const target = event.target
-    const wrapper = wrapperRef.current
-    if (!(target instanceof Element) || !wrapper || raisedBy === null) {
-      return
-    }
-    const toastElement = target.closest('[data-sonner-toast]')
-    const control = target.closest('button, a[href], [role="button"]')
-    if (!toastElement || !control || control.matches('[data-close-button]')) {
-      return
-    }
-    // DOM and useSonner both list live toasts newest first.
-    const liveToasts = Array.from(
-      wrapper.querySelectorAll('[data-sonner-toast]:not([data-removed="true"])')
-    )
-    const id = toasts[liveToasts.indexOf(toastElement)]?.id
-    track('toast_action_over_modal', {
-      toast_id: typeof id === 'string' && STATIC_TOAST_ID.test(id) ? id : 'unnamed',
-      modal_kind: document.body.querySelector(":scope > [data-slot='sheet-overlay']")
-        ? 'sheet'
-        : 'dialog',
-      raised_by: raisedBy
-    })
-  }
-
-  return { raised: modalOpen && raisedBy !== null, trackActionOverModal }
+  return modalOpen && raisedBy !== null
 }

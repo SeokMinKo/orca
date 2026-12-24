@@ -1,8 +1,6 @@
 'use client'
 
-import { SECURITY_SURFACE_CLASS } from './security-surface'
 import * as React from 'react'
-import { cva, type VariantProps } from 'class-variance-authority'
 import { Minus, XIcon } from 'lucide-react'
 import * as DialogPrimitive from 'radix-ui/dialog'
 import { useComposedRefs } from 'radix-ui/internal'
@@ -48,12 +46,8 @@ function DialogClose({ ...props }: React.ComponentProps<typeof DialogPrimitive.C
 
 function DialogOverlay({
   className,
-  scrim = 'default',
   ...props
-}: React.ComponentProps<typeof DialogPrimitive.Overlay> & {
-  /** `dark` dims the app behind media; `media-frosted` blurs the app behind the floating-dock viewer. */
-  scrim?: 'default' | 'dark' | 'media-frosted'
-}) {
+}: React.ComponentProps<typeof DialogPrimitive.Overlay>) {
   const insidePopover = useInsidePopover()
   return (
     <DialogPrimitive.Overlay
@@ -62,47 +56,13 @@ function DialogOverlay({
         'fixed inset-0 z-50 data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:animate-in data-[state=open]:fade-in-0',
         // Opened from popover content (z-[60]): stack above the popover, below menus (z-[70]).
         insidePopover && 'z-[65]',
-        scrim === 'media-frosted'
-          ? 'bg-media-scrim backdrop-blur-md'
-          : scrim === 'dark'
-            ? 'bg-black/80'
-            : 'bg-black/55',
+        'bg-black/55',
         className
       )}
       {...props}
     />
   )
 }
-
-/** Media sits straight on the scrim; scaling in would make its edge controls slide. */
-const MEDIA_SURFACE_CLASS =
-  'inset-0 h-dvh w-screen max-w-none translate-x-0 translate-y-0 gap-0 overflow-hidden rounded-none border-0 bg-transparent p-0 shadow-none data-[state=closed]:[--tw-exit-scale:1]! data-[state=open]:[--tw-enter-scale:1]! sm:max-w-none dark:shadow-none'
-
-const dialogContentVariants = cva('', {
-  variants: {
-    density: {
-      default: '',
-      compact: 'gap-3.5 p-4',
-      responsive: '[@media(max-height:460px)]:gap-2 [@media(max-height:460px)]:p-3'
-    },
-    surface: {
-      default: '',
-      /** The tinted, edge-to-edge panel of the two-column feature tip dialogs. */
-      'feature-tip':
-        'gap-0 bg-[color-mix(in_srgb,var(--foreground)_8%,var(--background))] p-0 dark:bg-[color-mix(in_srgb,var(--foreground)_16%,var(--background))]',
-      /** Edge to edge, for an embedded panel that brings its own header and padding. */
-      panel: 'gap-0 p-0',
-      /** `panel`, opaque: content scrolling under sticky headings (`bg-popover`) must not show through. */
-      'opaque-panel': 'gap-0 bg-popover p-0',
-      /** Full window over the frosted scrim, keeping controls stationary with no scale bounce. */
-      'media-canvas': `${MEDIA_SURFACE_CLASS} text-media-canvas-foreground`,
-      /** Trust, consent and provenance decisions: host-owned tokens a plugin theme cannot restyle. */
-      security: SECURITY_SURFACE_CLASS,
-      media: MEDIA_SURFACE_CLASS
-    }
-  },
-  defaultVariants: { density: 'default', surface: 'default' }
-})
 
 function DialogContentCloseButton({ variant }: { variant: 'close' | 'minimize' }) {
   const t = useTranslate()
@@ -146,16 +106,13 @@ function DialogContent({
   overlayClassName,
   showCloseButton,
   closeButtonVariant = 'close',
-  surface,
-  density,
   size,
   scrollable = false,
   phoneSheet = false,
   busy = false,
   initialFocus,
   ...props
-}: React.ComponentProps<typeof DialogPrimitive.Content> &
-  VariantProps<typeof dialogContentVariants> & {
+}: React.ComponentProps<typeof DialogPrimitive.Content> & {
     overlayClassName?: string
     /** Defaults on, except for the unified sizes, whose footer Cancel closes instead. */
     showCloseButton?: boolean
@@ -188,12 +145,7 @@ function DialogContent({
   const { onOpenAutoFocus, onPointerDownOutside, onInteractOutside } = props
   return (
     <DialogPortal data-slot="dialog-portal">
-      <DialogOverlay
-        className={overlayClassName}
-        scrim={
-          surface === 'media-canvas' ? 'media-frosted' : surface === 'media' ? 'dark' : 'default'
-        }
-      />
+      <DialogOverlay className={overlayClassName} />
       <DialogPrimitive.Content
         data-slot="dialog-content"
         data-size={size}
@@ -206,7 +158,6 @@ function DialogContent({
               'gap-3 rounded-[10px] p-5 [&_[data-slot=checkbox][data-state=unchecked]]:border-muted-foreground',
               unifiedDialogSizeClass[size]
             ),
-          dialogContentVariants({ density, surface }),
           scrollable && 'max-h-[calc(100vh-3rem)] overflow-y-auto scrollbar-sleek',
           phoneSheet &&
             'max-sm:top-auto max-sm:bottom-0 max-sm:left-0 max-sm:max-w-full max-sm:translate-x-0 max-sm:translate-y-0 max-sm:rounded-b-none',

@@ -7,7 +7,7 @@ import {
 } from 'lucide-react'
 import { useRef, type SyntheticEvent } from 'react'
 import { Toaster as Sonner, type ToasterProps } from 'sonner'
-import { useAppStoreKey } from '@/store/use-app-store-keys'
+import { useApp } from '@/store/app-store'
 import { MODAL_OVERLAY_CHILD_SELECTOR } from '@/lib/overlay-interaction/body-overlay-attributes'
 import {
   NOTIFICATION_CARD_STACK_BOTTOM,
@@ -64,19 +64,10 @@ const TOASTER_STYLE: React.CSSProperties & Record<`--${string}`, string> = {
 
 const Toaster = ({ toastOptions, ...props }: ToasterProps) => {
   const t = useTranslate()
-  const theme = useAppStoreKey('settings', (settings) => settings?.theme) || 'system'
+  const theme = useApp((state) => state.settings.theme)
   const wrapperRef = useRef<HTMLDivElement>(null)
   useNotificationCardLayoutVarReader(wrapperRef)
-  const { raised, trackActionOverModal } = useToasterModalLayer(wrapperRef)
-  // Lowered behind a modal, toasts keep #32065's close-only gate; raised, their actions run.
-  const gateModalToastInteraction = (event: SyntheticEvent): void => {
-    if (raised) {
-      trackActionOverModal(event)
-    } else {
-      blockModalToastInteraction(event)
-    }
-  }
-
+  const raised = useToasterModalLayer(wrapperRef)
   return (
     <div
       ref={wrapperRef}
@@ -94,12 +85,12 @@ const Toaster = ({ toastOptions, ...props }: ToasterProps) => {
           blockModalToastInteraction(event)
         }
       }}
-      onClickCapture={gateModalToastInteraction}
+      onClickCapture={raised ? undefined : blockModalToastInteraction}
       onAuxClickCapture={raised ? undefined : blockModalToastInteraction}
       onContextMenuCapture={raised ? undefined : blockModalToastInteraction}
     >
       <Sonner
-        theme={theme as ToasterProps['theme']}
+        theme={theme}
         position="bottom-right"
         // Clear the status bar, then any notification cards in this corner, at both breakpoints.
         offset={TOASTER_OFFSET}

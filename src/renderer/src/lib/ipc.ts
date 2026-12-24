@@ -1,0 +1,193 @@
+import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
+import { toast } from 'sonner'
+
+export type Theme = 'system' | 'light' | 'dark'
+export type AccessMode = 'read' | 'edit'
+
+export type Worktree = {
+  path: string
+  head: string
+  branch: string | null
+  isMain: boolean
+  locked: boolean
+  prunable: boolean
+  changes: number
+  ahead: number
+  behind: number
+  baseRef: string | null
+  error: string | null
+}
+export type Repo = {
+  id: number
+  path: string
+  name: string
+  worktrees: Worktree[]
+  error: string | null
+}
+export type FileChange = {
+  path: string
+  originalPath: string | null
+  index: string
+  worktree: string
+}
+export type GitStatus = {
+  branch: string | null
+  upstream: string | null
+  ahead: number
+  behind: number
+  files: FileChange[]
+}
+export type Commit = {
+  hash: string
+  short: string
+  author: string
+  timestamp: number
+  subject: string
+}
+export type Entry = { name: string; path: string; isDir: boolean }
+export type FileContent = {
+  path: string
+  content: string | null
+  reason: string | null
+  version: string
+}
+export type Draft = { path: string; content: string; version: string }
+export type SearchMatch = { path: string; line: number; before: string; hit: string; after: string }
+export type SearchResult = {
+  matches: SearchMatch[]
+  truncated: boolean
+  filesSearched: number
+  elapsedMs: number
+}
+export type Exit = { code: number; signal: number | null }
+export type TerminalInfo = {
+  id: number
+  pid: number
+  cwd: string
+  title: string
+  cols: number
+  rows: number
+  exit: Exit | null
+}
+export type Agent = {
+  id: string
+  name: string
+  command: string
+  args: string[]
+  path: string | null
+  version: string | null
+  custom: boolean
+}
+export type ThreadKind = 'worktree' | 'bot'
+export type Thread = {
+  id: number
+  kind: ThreadKind
+  scope: string
+  title: string
+  agentId: string
+  mode: AccessMode
+  sessionRef: string | null
+  updatedAt: number
+}
+export type Message = {
+  id: number
+  threadId: number
+  role: 'user' | 'assistant'
+  content: string
+  tools: string[]
+  status: 'running' | 'done' | 'failed' | 'cancelled' | 'interrupted'
+  error: string | null
+  durationMs: number | null
+  createdAt: number
+}
+export type BotMeta = { name: string; description: string; agentId: string; mode: AccessMode }
+export type Bot = BotMeta & { slug: string; soul: string; memory: string }
+export type ItemStatus = 'planned' | 'in_progress' | 'waiting' | 'done'
+export type BotItem = {
+  id: number
+  bot: string
+  title: string
+  detail: string
+  status: ItemStatus
+  updatedAt: number
+  comments: { id: number; author: string; body: string; createdAt: number }[]
+}
+export type Handoff = {
+  id: number
+  fromBot: string
+  toBot: string
+  title: string
+  body: string
+  itemId: number | null
+  itemStatus: ItemStatus | null
+  createdAt: number
+}
+export type Skill = {
+  name: string
+  description: string
+  path: string
+  content: string
+  source: 'local' | 'project'
+  enabled: boolean
+}
+export type McpServer = {
+  name: string
+  command: string
+  args: string[]
+  env: Record<string, string>
+  enabled: boolean
+}
+export type McpStatus = McpServer & { path: string | null }
+export type ProcessMemory = { pid: number; name: string; rssBytes: number; footprintBytes: number }
+export type LogLine = { ts: number; level: string; event: string; data: unknown }
+export type Diagnostics = {
+  coldStartMs: number
+  processes: ProcessMemory[]
+  log: LogLine[]
+  logPath: string
+}
+
+type Events = {
+  'pty://data': { id: number; end: number; data: string }
+  'pty://exit': { id: number; exit: Exit }
+  'fs://changed': { root: string; paths: string[]; git: boolean; overflow: boolean }
+  'agent://chunk': { threadId: number; messageId: number; text?: string; tool?: string }
+  'agent://done': { threadId: number; messageId: number; status: string; error: string | null }
+  'bots://changed': { item: number }
+}
+
+export const call = <T = void>(command: string, args?: Record<string, unknown>): Promise<T> =>
+  invoke<T>(command, args)
+
+export const errorText = (error: unknown): string =>
+  error instanceof Error ? error.message : String(error)
+
+export function log(
+  level: 'info' | 'warn' | 'error',
+  event: string,
+  data: Record<string, unknown> = {}
+): void {
+  call('log_event', { level, event, data }).catch((error) => console.warn('log_event', error))
+}
+
+/** Shows a failed action to the user and keeps it in the log. */
+export function report(action: string, error: unknown): void {
+  const reason = errorText(error)
+  toast.error(action, { description: reason })
+  log('warn', 'action_failed', { action, reason })
+}
+
+/** Subscribes until the returned function runs, even when that is before the subscription settles. */
+export function on<K extends keyof Events>(
+  event: K,
+  handler: (payload: Events[K]) => void
+): () => void {
+  let active = true
+  const pending = listen<Events[K]>(event, ({ payload }) => active && handler(payload))
+  pending.catch((error) => log('error', 'listen_failed', { event, reason: errorText(error) }))
+  return () => {
+    active = false
+    pending.then((stop) => stop()).catch(() => undefined)
+  }
+}

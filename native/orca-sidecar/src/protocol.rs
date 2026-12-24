@@ -105,7 +105,7 @@ impl DeliveryHealthState {
         }
     }
 
-    pub fn from_str(value: &str) -> Option<Self> {
+    pub(crate) fn from_str(value: &str) -> Option<Self> {
         match value {
             "healthy" => Some(Self::Healthy),
             "stalled" => Some(Self::Stalled),

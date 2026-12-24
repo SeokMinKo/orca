@@ -1,17 +1,4 @@
-mod canary;
-mod file_watch;
-mod filter;
-#[cfg(target_os = "linux")]
-mod linux_inotify;
-#[cfg(any(target_os = "macos", test))]
-mod macos_path_cache;
-#[cfg(target_os = "macos")]
-mod macos_shallow_kqueue;
-mod protocol;
-mod watcher;
-#[cfg(target_os = "windows")]
-mod windows_watcher;
-
+use orca_sidecar::watcher;
 use std::env;
 use std::process::ExitCode;
 

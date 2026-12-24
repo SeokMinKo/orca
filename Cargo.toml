@@ -1,0 +1,13 @@
+[workspace]
+members = ["native/orca-sidecar", "native/orca-terminal-host", "src-tauri"]
+resolver = "2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "unwind"
+strip = true
+
+[profile.dev]
+debug = "line-tables-only"

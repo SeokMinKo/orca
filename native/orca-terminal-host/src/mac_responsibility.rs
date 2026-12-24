@@ -49,7 +49,7 @@ fn signed_identity(pid: pid_t) -> Option<(Vec<u8>, Vec<u8>)> {
 
 /// Restarts this process in place (same PID, files and environment) as its own responsible process.
 /// Returns, leaving everything as it was, unless macOS already sees the same signer and app there.
-pub(crate) fn take_responsibility_for_terminals() {
+pub fn take_responsibility_for_terminals() {
     if std::env::args_os().any(|arg| arg == RESPONSIBLE_FLAG) {
         return;
     }

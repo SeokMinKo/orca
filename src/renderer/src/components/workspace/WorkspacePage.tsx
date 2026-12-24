@@ -1,0 +1,92 @@
+import { useEffect, useState } from 'react'
+import { FolderGit2, GitBranch } from 'lucide-react'
+import { Button } from '@/components/ui/button'
+import { call, report } from '@/lib/ipc'
+import { findWorktree, goTo, updateSettings, useApp } from '@/store/app-store'
+import { ChatPane } from '../chat/ChatPane'
+import { FilesPane } from '../files/FilesPane'
+import { GitPane } from '../git/GitPane'
+import { ContentHeader, Empty, PillTab } from '../shell/common'
+import { Frame } from '../shell/Frame'
+import { WorkspaceSidebar } from '../sidebar/WorkspaceSidebar'
+import { TerminalPane } from '../terminal/TerminalPane'
+import { TAB_LABELS } from './tab-labels'
+
+function Workspace({ path, repo, branch, changes }: { path: string; repo: string; branch: string; changes: number }) {
+  const tab = useApp((state) => state.settings.tab)
+  // Kept once opened, so a running program keeps its screen while another tab shows.
+  const [terminalUsed, setTerminalUsed] = useState(false)
+  if (tab === 'terminal' && !terminalUsed) {
+    setTerminalUsed(true)
+  }
+  useEffect(() => {
+    call('watch_start', { workspace: path }).catch((e) => report('Could not watch this worktree', e))
+  }, [path])
+  return (
+    <>
+      <ContentHeader>
+        <div role="tablist" aria-label="Worktree" className="flex items-center gap-1">
+          {TAB_LABELS.map(({ tab: id, label, icon: Icon }, index) => (
+            <PillTab key={id} active={tab === id} title={`⌘${index + 1}`} onClick={() => goTo({ tab: id })}>
+              <Icon />
+              {label}
+              {id === 'changes' && changes > 0 ? (
+                <span className="text-2xs text-muted-foreground tabular-nums">{changes}</span>
+              ) : null}
+            </PillTab>
+          ))}
+        </div>
+        <div className="min-w-0 flex-1 self-stretch" data-tauri-drag-region />
+        <span className="flex min-w-0 items-center gap-1.5 px-2 text-xs text-muted-foreground" title={path}>
+          <span className="truncate">{repo}</span>
+          <GitBranch className="size-3.5 shrink-0" />
+          <span className="truncate text-foreground">{branch}</span>
+        </span>
+      </ContentHeader>
+      {tab === 'chat' ? <ChatPane kind="worktree" scope={path} placeholder={`Ask about ${repo}`} /> : null}
+      {terminalUsed ? <TerminalPane workspace={path} visible={tab === 'terminal'} /> : null}
+      {tab === 'files' ? <FilesPane workspace={path} /> : null}
+      {tab === 'changes' ? <GitPane workspace={path} /> : null}
+    </>
+  )
+}
+
+export function WorkspacePage() {
+  const repos = useApp((state) => state.repos)
+  const wanted = useApp((state) => state.settings.workspace)
+  const found = findWorktree(repos, wanted)
+  const first = repos?.flatMap((repo) => repo.worktrees).find((tree) => !tree.prunable)?.path
+
+  // The open worktree was removed, here or elsewhere: show another one.
+  useEffect(() => {
+    if (repos && !found && (first ?? null) !== wanted) {
+      updateSettings({ workspace: first ?? null })
+    }
+  }, [repos, found, first, wanted])
+
+  return (
+    <Frame sidebar={<WorkspaceSidebar />}>
+      {found ? (
+        <Workspace
+          key={found.tree.path}
+          path={found.tree.path}
+          repo={found.repo.name}
+          branch={found.tree.branch ?? found.tree.head.slice(0, 8)}
+          changes={found.tree.changes}
+        />
+      ) : repos ? (
+        <>
+          <ContentHeader>{null}</ContentHeader>
+          <Empty icon={<FolderGit2 />} title="Open a Git repository">
+            <div className="grid justify-items-center gap-3">
+              Work on several branches at once: each worktree has its own chat, terminals, files and changes.
+              <Button size="sm" onClick={() => useApp.setState({ dialog: { kind: 'add-repo' } })}>
+                Add repository
+              </Button>
+            </div>
+          </Empty>
+        </>
+      ) : null}
+    </Frame>
+  )
+}

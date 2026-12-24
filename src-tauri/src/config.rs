@@ -1,0 +1,167 @@
+//! Where Orca Lite keeps its data. It never shares a directory with another app.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+pub const DATA_DIR_ENV: &str = "ORCA_LITE_DATA_DIR";
+const DEFAULT_DIR_NAME: &str = ".orca-lite";
+const DATABASE: &str = "orca-lite.db";
+const OWN_ENTRIES: [&str; 8] = [
+    DATABASE,
+    "orca-lite.db-wal",
+    "orca-lite.db-shm",
+    "bots",
+    "skills",
+    "logs",
+    "worktrees",
+    "mcp.json",
+];
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub data_dir: PathBuf,
+}
+
+impl Config {
+    pub fn from_env() -> Result<Self, String> {
+        let dir = match std::env::var_os(DATA_DIR_ENV).filter(|v| !v.is_empty()) {
+            Some(dir) => PathBuf::from(dir),
+            None => {
+                let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
+                PathBuf::from(home).join(DEFAULT_DIR_NAME)
+            }
+        };
+        Self::at(&dir)
+    }
+
+    pub fn at(dir: &Path) -> Result<Self, String> {
+        if !dir.is_absolute() {
+            return Err(format!("{DATA_DIR_ENV} must be an absolute path: {}", dir.display()));
+        }
+        refuse_foreign_dir(dir)?;
+        for sub in ["", "bots", "skills", "logs", "worktrees"] {
+            create_private_dir(&dir.join(sub))
+                .map_err(|e| format!("Could not create {}: {e}", dir.join(sub).display()))?;
+        }
+        let data_dir = fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        Ok(Self { data_dir })
+    }
+
+    pub fn database(&self) -> PathBuf {
+        self.data_dir.join(DATABASE)
+    }
+    pub fn bots_dir(&self) -> PathBuf {
+        self.data_dir.join("bots")
+    }
+    pub fn skills_dir(&self) -> PathBuf {
+        self.data_dir.join("skills")
+    }
+    pub fn worktrees_dir(&self) -> PathBuf {
+        self.data_dir.join("worktrees")
+    }
+    pub fn mcp_file(&self) -> PathBuf {
+        self.data_dir.join("mcp.json")
+    }
+    pub fn runtime_log(&self) -> PathBuf {
+        self.data_dir.join("logs").join("runtime.jsonl")
+    }
+}
+
+/// A directory holding files we did not write belongs to some other app: never write there.
+fn refuse_foreign_dir(dir: &Path) -> Result<(), String> {
+    if dir.join(DATABASE).exists() {
+        return Ok(());
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name != ".DS_Store" && !OWN_ENTRIES.contains(&name.as_ref()) {
+            return Err(format!(
+                "{} already holds another app's files ({name}); choose an empty directory for {DATA_DIR_ENV}",
+                dir.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn create_private_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
+}
+
+/// Writes through a temporary sibling so a crash never leaves a half-written file.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    let mode = fs::metadata(path).map_or(0o600, |m| m.permissions().mode() & 0o777);
+    let tmp = dir.join(format!(".{}.{}.tmp", name.to_string_lossy(), std::process::id()));
+    let result = (|| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(mode)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn creates_a_private_tree_and_reopens_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("data");
+        let config = Config::at(&dir).unwrap();
+        assert!(config.bots_dir().is_dir());
+        assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        Config::at(&dir).unwrap();
+    }
+
+    #[test]
+    fn refuses_a_directory_owned_by_another_app() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join("bots")).unwrap();
+        fs::write(tmp.path().join("someone-elses.sock"), "x").unwrap();
+        let err = Config::at(tmp.path()).unwrap_err();
+        assert!(err.contains("another app"), "{err}");
+        assert!(!tmp.path().join("skills").exists(), "nothing may be written there");
+    }
+
+    #[test]
+    fn refuses_a_relative_directory() {
+        assert!(Config::at(Path::new("data")).is_err());
+    }
+
+    #[test]
+    fn atomic_write_keeps_the_mode_and_leaves_no_temp_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("run.sh");
+        fs::write(&file, "old").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        write_atomic(&file, b"new").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "new");
+        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+}

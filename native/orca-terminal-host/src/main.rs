@@ -1,17 +1,9 @@
 #[cfg(target_os = "macos")]
-mod mac_responsibility;
-mod process_inspect;
-mod pty_session;
-mod server;
-mod startup_vt_filter;
-#[cfg(unix)]
-mod unix_pty;
-mod windows_conpty;
-mod wire;
-
-use pty_session::{DataCallback, EventCallback, HostEvent, PtySession, SpawnRequest};
+use orca_terminal_host::mac_responsibility;
+use orca_terminal_host::pty_session::{DataCallback, EventCallback, HostEvent, PtySession, SpawnRequest};
+use orca_terminal_host::{process_inspect, pty_session, server, wire, PROTOCOL_VERSION};
 use serde::Deserialize;
-use server::{
+use orca_terminal_host::server::{
     constant_time_eq, read_token_file, write_pid_record, ControllerRegistration, OutboundHub,
     PlatformListener,
 };
@@ -22,7 +14,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-pub(crate) const PROTOCOL_VERSION: &str = "pty-bridge-v1";
 const MAX_CONCURRENT_SPAWNS: usize = 8;
 const MAX_QUEUED_SPAWNS: usize = 64;
 const DEFAULT_IDLE_TIMEOUT_MS: u64 = 15_000;

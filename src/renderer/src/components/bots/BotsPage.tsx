@@ -1,0 +1,378 @@
+import { useCallback, useEffect, useState } from 'react'
+import { ArrowRight, ArrowRightLeft, Bot as BotIcon, Plus } from 'lucide-react'
+import { toast } from 'sonner'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import { Textarea } from '@/components/ui/textarea'
+import { timeAgo } from '@/lib/format'
+import {
+  call,
+  errorText,
+  on,
+  report,
+  type Bot,
+  type BotItem,
+  type BotMeta,
+  type Handoff
+} from '@/lib/ipc'
+import { useLoad } from '@/lib/use-load'
+import { preferredAgent, useApp } from '@/store/app-store'
+import { ChatPane } from '../chat/ChatPane'
+import { ContentHeader, Empty, ErrorNote, FormDialog, IconButton, PillTab, SideHeading, SideRow } from '../shell/common'
+import { Frame } from '../shell/Frame'
+import { BotAvatar } from './BotAvatar'
+import { useBotForm } from './BotForm'
+import { HandoffDialog, ItemBoard, STATUSES } from './ItemBoard'
+
+type View = 'chat' | 'items' | 'soul' | 'memory' | 'details'
+const VIEWS: { view: View; label: string }[] = [
+  { view: 'chat', label: 'Chat' },
+  { view: 'items', label: 'Items' },
+  { view: 'soul', label: 'Soul' },
+  { view: 'memory', label: 'Memory' },
+  { view: 'details', label: 'Details' }
+]
+const HANDOFFS = ':handoffs'
+// Outlives the page, so coming back opens the same bot.
+let lastOpen: { bot: string | null; view: View } = { bot: null, view: 'chat' }
+
+function NewBot({ onClose, onCreated }: { onClose: () => void; onCreated: (bot: Bot) => void }) {
+  const { agents, settings } = useApp.getState()
+  const { meta, fields } = useBotForm({
+    name: '',
+    description: '',
+    agentId: preferredAgent(agents, settings.agentId)?.id ?? '',
+    mode: 'read'
+  })
+  const [error, setError] = useState<string | null>(null)
+  return (
+    <FormDialog
+      title="New bot"
+      description="A bot is an agent with its own instructions, memory and board, kept in a folder on this Mac."
+      submit="Create"
+      disabled={!meta.name.trim() || !meta.agentId}
+      error={error}
+      onClose={onClose}
+      onSubmit={() => {
+        call<Bot>('bot_create', { meta }).then(onCreated, (e) => setError(errorText(e)))
+      }}
+    >
+      {fields}
+    </FormDialog>
+  )
+}
+
+function DocEditor({ bot, doc, onSaved }: { bot: Bot; doc: 'soul' | 'memory'; onSaved: () => void }) {
+  const [text, setText] = useState(bot[doc])
+  const [busy, setBusy] = useState(false)
+  const dirty = text !== bot[doc]
+  const save = async (): Promise<void> => {
+    setBusy(true)
+    try {
+      await call('bot_save_doc', { slug: bot.slug, doc, text })
+      onSaved()
+      toast.success('Saved')
+    } catch (error) {
+      report('Could not save', error)
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <div className="flex min-h-0 flex-1 flex-col gap-3 p-4">
+      <div className="flex items-center gap-3">
+        <p className="flex-1 text-xs text-muted-foreground">
+          {doc === 'soul'
+            ? `Who ${bot.name} is and how it works. Sent with every message.`
+            : `Facts ${bot.name} should keep in mind. Sent with every message.`}
+        </p>
+        <Button size="sm" variant="ghost" disabled={!dirty || busy} onClick={() => setText(bot[doc])}>
+          Revert
+        </Button>
+        <Button size="sm" disabled={!dirty || busy} onClick={() => void save()}>
+          Save
+        </Button>
+      </div>
+      <Textarea
+        aria-label={doc === 'soul' ? 'Soul' : 'Memory'}
+        value={text}
+        spellCheck={false}
+        onChange={(event) => setText(event.target.value)}
+        className="scrollbar-sleek min-h-0 flex-1 resize-none bg-editor-surface font-mono text-xs leading-relaxed"
+        onKeyDown={(event) => {
+          if (event.metaKey && event.key === 's') {
+            event.preventDefault()
+            if (dirty && !busy) {
+              void save()
+            }
+          }
+        }}
+      />
+    </div>
+  )
+}
+
+function BotDetails({ bot, onSaved, onDeleted }: { bot: Bot; onSaved: () => void; onDeleted: () => void }) {
+  const initial: BotMeta = { name: bot.name, description: bot.description, agentId: bot.agentId, mode: bot.mode }
+  const { meta, fields } = useBotForm(initial)
+  const [confirm, setConfirm] = useState(false)
+  const dirty = JSON.stringify(meta) !== JSON.stringify(initial)
+  return (
+    <form
+      className="mx-auto grid w-full max-w-xl gap-5 p-8"
+      onSubmit={(event) => {
+        event.preventDefault()
+        call('bot_update', { slug: bot.slug, meta }).then(
+          () => {
+            onSaved()
+            toast.success('Saved')
+          },
+          (e) => report('Could not save the bot', e)
+        )
+      }}
+    >
+      {fields}
+      <div className="flex justify-between gap-2">
+        <Button type="button" variant="ghost-destructive" onClick={() => setConfirm(true)}>
+          Delete bot
+        </Button>
+        <Button type="submit" disabled={!dirty || !meta.name.trim()}>
+          Save
+        </Button>
+      </div>
+      {confirm ? (
+        <FormDialog
+          title={`Delete ${bot.name}?`}
+          description="Its instructions, memory, chats and items are deleted from this Mac."
+          submit="Delete"
+          destructive
+          onClose={() => setConfirm(false)}
+          onSubmit={() => {
+            setConfirm(false)
+            call('bot_delete', { slug: bot.slug }).then(onDeleted, (e) => report('Could not delete the bot', e))
+          }}
+        />
+      ) : null}
+    </form>
+  )
+}
+
+function HandoffLog({ bots }: { bots: Bot[] }) {
+  const log = useLoad('handoffs', () => call<Handoff[]>('handoffs_list'))
+  const [from, setFrom] = useState<Bot | null>(null)
+  const name = (slug: string): string => bots.find((bot) => bot.slug === slug)?.name ?? slug
+  return (
+    <>
+      <ContentHeader className="px-3">
+        <span className="flex-1 text-xs font-medium" data-tauri-drag-region>
+          Handoffs
+        </span>
+        <Button size="xs" disabled={bots.length < 2} onClick={() => setFrom(bots[0])}>
+          <Plus />
+          New handoff
+        </Button>
+      </ContentHeader>
+      {log.error ? <ErrorNote retry={log.reload}>{log.error}</ErrorNote> : null}
+      {log.data?.length === 0 ? (
+        <Empty icon={<ArrowRightLeft />} title="No handoffs">
+          {bots.length < 2
+            ? 'Handoffs pass work from one bot to another. Create a second bot first.'
+            : 'When one bot passes work to another, it is listed here.'}
+        </Empty>
+      ) : (
+        <ul className="scrollbar-sleek mx-auto grid min-h-0 w-full max-w-3xl flex-1 auto-rows-max gap-2 overflow-y-auto p-6">
+          {log.data?.map((handoff) => (
+            <li key={handoff.id} className="rounded-lg border border-border bg-card p-3 text-sm">
+              <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                {name(handoff.fromBot)}
+                <ArrowRight className="size-3" />
+                {name(handoff.toBot)}
+                <span className="flex-1" />
+                {timeAgo(handoff.createdAt)}
+              </p>
+              <p className="mt-1 flex items-start gap-2 font-medium select-text">
+                <span className="min-w-0 flex-1 break-words">{handoff.title}</span>
+                <Badge variant="compactMuted">
+                  {STATUSES.find(({ status }) => status === handoff.itemStatus)?.label ?? 'Item deleted'}
+                </Badge>
+              </p>
+              {handoff.body ? (
+                <p className="mt-1 text-xs break-words whitespace-pre-wrap text-muted-foreground select-text">{handoff.body}</p>
+              ) : null}
+            </li>
+          ))}
+        </ul>
+      )}
+      {from ? (
+        <HandoffDialog
+          key={from.slug}
+          from={from}
+          bots={bots}
+          onClose={() => setFrom(null)}
+          onSaved={() => void log.reload()}
+        />
+      ) : null}
+    </>
+  )
+}
+
+function BotView({
+  bot,
+  bots,
+  view,
+  setView,
+  reloadBots,
+  onDeleted
+}: {
+  bot: Bot
+  bots: Bot[]
+  view: View
+  setView: (view: View) => void
+  reloadBots: () => void
+  onDeleted: () => void
+}) {
+  const [thread, setThread] = useState<number | null>(null)
+  const items = useLoad(`items:${bot.slug}`, () => call<BotItem[]>('items_list', { bot: bot.slug }))
+  const { reload } = items
+  useEffect(() => on('bots://changed', () => void reload()), [reload])
+  const open = (items.data ?? []).filter((item) => item.status !== 'done').length
+  return (
+    <>
+      <ContentHeader>
+        <div role="tablist" aria-label={bot.name} className="flex items-center gap-1">
+          {VIEWS.map(({ view: id, label }) => (
+            <PillTab key={id} active={view === id} onClick={() => setView(id)}>
+              {label}
+              {id === 'items' && open > 0 ? (
+                <span className="text-2xs text-muted-foreground tabular-nums">{open}</span>
+              ) : null}
+            </PillTab>
+          ))}
+        </div>
+        <div className="flex-1 self-stretch" data-tauri-drag-region />
+        <span className="truncate px-2 text-xs text-muted-foreground">{bot.name}</span>
+      </ContentHeader>
+      {view === 'chat' ? (
+        <ChatPane
+          key={thread}
+          kind="bot"
+          scope={bot.slug}
+          defaults={{ agentId: bot.agentId, mode: bot.mode }}
+          openThread={thread}
+          placeholder={`Message ${bot.name}`}
+        />
+      ) : null}
+      {view === 'items' ? (
+        <ItemBoard
+          bot={bot}
+          bots={bots}
+          items={items.data ?? []}
+          error={items.error}
+          reload={reload}
+          onRan={(threadId) => {
+            setThread(threadId)
+            toast.success(`${bot.name} started`, { action: { label: 'Open chat', onClick: () => setView('chat') } })
+          }}
+        />
+      ) : null}
+      {view === 'soul' || view === 'memory' ? <DocEditor key={view} bot={bot} doc={view} onSaved={reloadBots} /> : null}
+      {view === 'details' ? (
+        <div className="scrollbar-sleek min-h-0 flex-1 overflow-y-auto">
+          <BotDetails key={JSON.stringify(bot)} bot={bot} onSaved={reloadBots} onDeleted={onDeleted} />
+        </div>
+      ) : null}
+    </>
+  )
+}
+
+export function BotsPage() {
+  const bots = useLoad('bots', () => call<Bot[]>('bots_list'))
+  const [selected, setSelected] = useState(lastOpen.bot)
+  const [view, setView] = useState<View>(lastOpen.view)
+  const [creating, setCreating] = useState(false)
+  lastOpen = { bot: selected, view }
+  const list = bots.data ?? []
+  const bot = selected === HANDOFFS ? undefined : (list.find((b) => b.slug === selected) ?? list[0])
+  const { reload } = bots
+  const reloadBots = useCallback(() => void reload(), [reload])
+
+  return (
+    <Frame
+      sidebar={
+        <>
+          <SideHeading
+            actions={
+              <IconButton label="New bot" onClick={() => setCreating(true)}>
+                <Plus />
+              </IconButton>
+            }
+          >
+            Bots
+          </SideHeading>
+          <div className="worktree-sidebar-scrollbar flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto">
+            {list.map((b) => (
+              <SideRow
+                key={b.slug}
+                active={b.slug === bot?.slug}
+                icon={<BotAvatar slug={b.slug} />}
+                detail={b.description || b.slug}
+                onClick={() => setSelected(b.slug)}
+              >
+                {b.name}
+              </SideRow>
+            ))}
+          </div>
+          <div className="flex flex-col py-2">
+            <SideRow
+              active={selected === HANDOFFS}
+              icon={<ArrowRightLeft className="size-3.5 text-muted-foreground" />}
+              onClick={() => setSelected(HANDOFFS)}
+            >
+              Handoffs
+            </SideRow>
+          </div>
+        </>
+      }
+    >
+      {bots.error ? <ErrorNote retry={reloadBots}>{bots.error}</ErrorNote> : null}
+      {selected === HANDOFFS ? (
+        <HandoffLog bots={list} />
+      ) : bot ? (
+        <BotView
+          key={bot.slug}
+          bot={bot}
+          bots={list}
+          view={view}
+          setView={setView}
+          reloadBots={reloadBots}
+          onDeleted={() => {
+            setSelected(null)
+            reloadBots()
+          }}
+        />
+      ) : bots.data ? (
+        <>
+          <ContentHeader>{null}</ContentHeader>
+          <Empty icon={<BotIcon />} title="No bots">
+            <div className="grid justify-items-center gap-3">
+              Give an agent a role, a memory and a board of its own. Everything stays in a folder on this Mac.
+              <Button size="sm" onClick={() => setCreating(true)}>
+                New bot
+              </Button>
+            </div>
+          </Empty>
+        </>
+      ) : null}
+      {creating ? (
+        <NewBot
+          onClose={() => setCreating(false)}
+          onCreated={(created) => {
+            setCreating(false)
+            setSelected(created.slug)
+            reloadBots()
+          }}
+        />
+      ) : null}
+    </Frame>
+  )
+}

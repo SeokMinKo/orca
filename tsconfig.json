@@ -1,13 +1,19 @@
 {
-  "files": [],
-  "references": [
-    { "path": "./config/tsconfig.node.json" },
-    { "path": "./config/tsconfig.web.json" }
-  ],
   "compilerOptions": {
-    "paths": {
-      "@/*": ["./src/renderer/src/*"],
-      "@renderer/*": ["./src/renderer/src/*"]
-    }
-  }
+    "target": "ES2022",
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "jsx": "react-jsx",
+    "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noFallthroughCasesInSwitch": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "types": ["node", "vite/client"],
+    "paths": { "@/*": ["./src/renderer/src/*"] }
+  },
+  "include": ["src", "vite.config.ts", "vitest.config.ts"]
 }

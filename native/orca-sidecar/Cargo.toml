@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[lib]
+name = "orca_sidecar"
+path = "src/lib.rs"
+
 [[bin]]
 name = "orca-sidecar"
 path = "src/main.rs"
@@ -21,13 +25,6 @@ libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 inotify = { version = "0.11", default-features = false }
-
-[profile.release]
-opt-level = "z"
-lto = true
-codegen-units = 1
-panic = "abort"
-strip = true
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }
