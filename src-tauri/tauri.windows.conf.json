@@ -1,0 +1,13 @@
+{
+  "bundle": {
+    "targets": ["nsis"],
+    "icon": ["icons/icon.ico", "icons/icon.png"],
+    "resources": {
+      "windows-stage/orca-lite.exe": "orca-lite.exe",
+      "windows-stage/orca-lite-daemon.exe": "orca-lite-daemon.exe",
+      "../native/computer-use-windows/runtime.ps1": "computer-use-windows/runtime.ps1",
+      "../resources/builtin-skills/": "builtin-skills/"
+    },
+    "windows": { "nsis": { "installMode": "currentUser" } }
+  }
+}

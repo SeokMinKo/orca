@@ -1,14 +1,18 @@
 //! A trust decision covers both the repository and the exact inputs to its hooks.
-use crate::{log::now_ms, storage::Db};
+use crate::{
+    log::now_ms,
+    platform::{self, is_link, ProcessTree},
+    storage::Db,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{ErrorKind, Read},
-    os::unix::process::CommandExt,
     path::{Component, Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Command, ExitStatus, Stdio},
+    sync::mpsc::{sync_channel, RecvTimeoutError},
     time::{Duration, Instant},
 };
 type Res<T> = Result<T, String>;
@@ -88,7 +92,7 @@ pub struct Plan {
 }
 fn tree(src: &Path, dst: Option<&Path>, depth: usize) -> Res<()> {
     let meta = src.symlink_metadata().map_err(err)?;
-    if depth > 64 || src.file_name().is_some_and(|n| n.eq_ignore_ascii_case(".git")) || meta.is_symlink() {
+    if depth > 64 || src.file_name().is_some_and(|n| n.eq_ignore_ascii_case(".git")) || is_link(src) {
         return Err("Unsafe nested path in worktree configuration".into());
     }
     if meta.is_dir() {
@@ -105,13 +109,8 @@ fn tree(src: &Path, dst: Option<&Path>, depth: usize) -> Res<()> {
         }
     } else if meta.is_file() {
         if let Some(out) = dst {
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut target = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(out)
-                .map_err(err)?;
+            let mut target =
+                platform::open_private(fs::OpenOptions::new().write(true).create_new(true), out).map_err(err)?;
             std::io::copy(&mut fs::File::open(src).map_err(err)?, &mut target).map_err(err)?;
             fs::set_permissions(out, meta.permissions()).map_err(err)?;
         }
@@ -125,11 +124,11 @@ pub fn confined(root: &Path, name: &str) -> Res<PathBuf> {
     let mut p = root.to_path_buf();
     for part in name.split('/') {
         p.push(part);
-        if p.is_symlink() {
+        if is_link(&p) {
             return Err(format!("Link in {name}"));
         }
     }
-    if !p.canonicalize().map_err(err)?.starts_with(root) {
+    if !platform::canonicalize(&p).map_err(err)?.starts_with(root) {
         return Err("Outside repository".into());
     }
     Ok(p)
@@ -144,7 +143,9 @@ fn literal(value: &str) -> Res<String> {
 // Use Git's own ignore syntax. Neither the pattern nor a matched filename is a shell command.
 fn git_paths(root: &Path, args: &[String], input: &[String]) -> Res<Vec<String>> {
     use std::io::{Read, Write};
-    let mut child = Command::new("git")
+    let mut git = Command::new("git");
+    platform::hide_window(&mut git);
+    let mut child = git
         .current_dir(root)
         .args(["-c", "core.fsmonitor=false"])
         .args(args)
@@ -253,7 +254,7 @@ fn canonical_paths(root: &Path, spec: &mut Spec, include: Option<&str>) -> Res<(
         let mut current = root.to_owned();
         for part in p.split('/') {
             current.push(part);
-            if current.is_symlink() {
+            if is_link(&current) {
                 return Err(format!("Link in {p}"));
             }
         }
@@ -288,7 +289,7 @@ fn inputs_hash(yaml: &Option<String>, include: &Option<String>) -> Res<String> {
 }
 impl Plan {
     pub fn read(root: &Path) -> Res<Self> {
-        let root = root.canonicalize().map_err(err)?;
+        let root = platform::canonicalize(root).map_err(err)?;
         let yaml = input(&root, "orca.yaml")?;
         let include = input(&root, ".worktreeinclude")?;
         let hash = inputs_hash(&yaml, &include)?;
@@ -343,7 +344,7 @@ impl Plan {
             let mut dir = cwd.to_path_buf();
             for part in Path::new(p).parent().unwrap().components() {
                 dir.push(part);
-                if dir.is_symlink() {
+                if is_link(&dir) {
                     return Err("Link at worktree destination".into());
                 }
                 if !dir.exists() {
@@ -351,7 +352,7 @@ impl Plan {
                 }
             }
             match dst.symlink_metadata() {
-                Ok(meta) if meta.is_file() || meta.is_dir() => {
+                Ok(meta) if (meta.is_file() || meta.is_dir()) && !is_link(&dst) => {
                     let warning = json!({"phase":"setup","workspace":cwd,"status":"skipped",
                         "output":format!("Preserved existing checkout path: {p}")});
                     crate::log::log("warn", "worktree_destination_exists", warning.clone());
@@ -363,7 +364,7 @@ impl Plan {
                 Err(e) => return Err(err(e)),
             }
             if self.spec.shared_paths.contains(p) {
-                std::os::unix::fs::symlink(src, dst).map_err(err)?;
+                platform::link(&src, &dst).map_err(err)?;
             } else {
                 tree(&src, Some(&dst), 0)?;
             }
@@ -394,95 +395,122 @@ fn hook_with_timeout(
     emit: impl Fn(&Value),
     timeout: Duration,
 ) -> Res<()> {
-    use std::os::{fd::OwnedFd, unix::net::UnixStream};
-    // A descendant can keep stdout open after the shell exits. Keep the group
-    // leader unreaped until EOF so its PID cannot be reused during cleanup.
-    let (mut reader, writer) = UnixStream::pair().map_err(err)?;
-    reader.set_read_timeout(Some(Duration::from_millis(50))).map_err(err)?;
     let key = format!("hook:{}", cwd.display());
     let event = |status: &str, s: &str| json!({"phase":phase,"workspace":cwd,"status":status,"output":s});
     db.set_setting(&key, &event("running", ""))?;
-    let mut child = Command::new("/bin/sh")
-        .args(["-c", &format!("exec 2>&1\n{script}")])
+    let run = run_script(script, cwd, crate::child_env::ChildEnv::start().vars(), timeout, |bytes| {
+        emit(&event("running", &String::from_utf8_lossy(bytes)));
+    })?;
+    let output = String::from_utf8_lossy(&run.output);
+    let (status, text, result) = match run.end {
+        Ok(status) if status.success() => (status.to_string(), output.to_string(), Ok(())),
+        Ok(status) => (status.to_string(), output.to_string(), Err(format!("{phase} failed ({status}): {output}"))),
+        Err(ScriptError::Timeout) => {
+            let message = format!("{phase} timed out after {} ms", timeout.as_millis());
+            ("timeout".into(), format!("{output}\n{message}"), Err(message))
+        }
+        Err(ScriptError::Failed(e)) => ("failed".into(), format!("{output}\n{e}"), Err(e)),
+    };
+    let record = event(&status, &text);
+    emit(&record);
+    db.set_setting(&key, &record)?;
+    result
+}
+
+pub(crate) enum ScriptError {
+    Timeout,
+    Failed(String),
+}
+
+pub(crate) struct ScriptRun {
+    /// The first 64 KiB of what it printed, errors included.
+    pub output: Vec<u8>,
+    pub end: Result<ExitStatus, ScriptError>,
+}
+
+/// Runs a script the user approved with the system's shell. It ends when the shell and everything
+/// that shares its output have ended; at the deadline all of them are ended.
+pub(crate) fn run_script(
+    script: &str, cwd: &Path, env: Vec<(String, String)>, timeout: Duration, mut on_output: impl FnMut(&[u8]),
+) -> Res<ScriptRun> {
+    let shell = platform::Script::new(script).map_err(err)?;
+    let mut command = Command::new(shell.program());
+    shell.arguments(&mut command);
+    command
         .env_clear()
-        .envs(crate::child_env::ChildEnv::start().vars())
+        .envs(env)
         .current_dir(cwd)
         .stdin(Stdio::null())
-        .stdout(Stdio::from(OwnedFd::from(writer)))
-        .process_group(0)
-        .spawn()
-        .map_err(err)?;
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // The child stays uncollected until its output ends, so its PID cannot be reused during cleanup.
+    let (mut child, tree) = ProcessTree::spawn(&mut command).map_err(err)?;
+    // The commands hold the ends the child writes to, and only the child may.
+    drop(command);
+    let (sender, chunks) = sync_channel::<Vec<u8>>(16);
+    let pipes: [Option<Box<dyn Read + Send>>; 2] = [
+        child.stdout.take().map(|p| Box::new(p) as _),
+        child.stderr.take().map(|p| Box::new(p) as _),
+    ];
+    for mut pipe in pipes.into_iter().flatten() {
+        let sender = sender.clone();
+        std::thread::spawn(move || {
+            let mut buffer = [0; 8192];
+            while let Ok(n @ 1..) = pipe.read(&mut buffer) {
+                if sender.send(buffer[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    drop(sender);
     let started = Instant::now();
     let mut output = Vec::new();
-    let mut buf = [0; 8192];
-    let mut eof = false;
-    let status = loop {
-        let failure = if started.elapsed() >= timeout {
-            ("timeout", format!("{phase} timed out after {} ms", timeout.as_millis()))
-        } else if !eof {
-            match reader.read(&mut buf) {
-                Ok(0) => {
-                    eof = true;
-                    continue;
-                }
-                Ok(n) => {
-                    output.extend_from_slice(&buf[..n.min(65536 - output.len())]);
-                    emit(&event("running", &String::from_utf8_lossy(&buf[..n])));
-                    continue;
-                }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                    ) =>
-                {
-                    continue
-                }
-                Err(e) => ("failed", err(e)),
-            }
-        } else {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) => {
-                    std::thread::sleep(Duration::from_millis(10));
-                    continue;
-                }
-                Err(e) => ("failed", err(e)),
-            }
-        };
-        // SAFETY: the unreaped child leads a new process group created above.
-        if unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) } != 0 {
-            crate::log::log(
-                "warn",
-                "hook_group_kill_failed",
-                json!({"error":std::io::Error::last_os_error().to_string()}),
-            );
-            let _ = child.kill();
+    let mut open = true;
+    let failure = loop {
+        if started.elapsed() >= timeout {
+            break ScriptError::Timeout;
         }
-        child.wait().map_err(err)?;
-        let record = event(
-            failure.0,
-            &format!("{}\n{}", String::from_utf8_lossy(&output), failure.1),
-        );
-        emit(&record);
-        db.set_setting(&key, &record)?;
-        return Err(failure.1);
+        if open {
+            match chunks.recv_timeout(Duration::from_millis(50)) {
+                Ok(bytes) => {
+                    output.extend_from_slice(&bytes[..bytes.len().min(65536 - output.len())]);
+                    on_output(&bytes);
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => open = false,
+            }
+            continue;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(ScriptRun { output, end: Ok(status) }),
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => break ScriptError::Failed(err(e)),
+        }
     };
-    let output = String::from_utf8_lossy(&output);
-    let v = event(&status.to_string(), &output);
-    emit(&v);
-    db.set_setting(&key, &v)?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("{phase} failed ({status}): {output}"))
+    if !tree.kill() {
+        crate::log::log("warn", "hook_group_kill_failed", json!({"error":std::io::Error::last_os_error().to_string()}));
+        let _ = child.kill();
     }
+    child.wait().map_err(err)?;
+    Ok(ScriptRun { output, end: Err(failure) })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_script_of_several_lines_reports_all_output_and_its_code() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = crate::child_env::ChildEnv::with_path(&std::env::var("PATH").unwrap()).vars();
+        let run = run_script("echo one\necho two 1>&2\nexit 3", tmp.path(), env, Duration::from_secs(20), |_| {}).unwrap();
+        let text = String::from_utf8_lossy(&run.output);
+        assert!(text.contains("one") && text.contains("two"), "{text}");
+        assert_eq!(run.end.ok().and_then(|s| s.code()), Some(3));
+    }
+
+    #[cfg(unix)]
     #[test]
     fn hook_deadline_reaps_the_group_even_with_silent_inherited_stdout() {
         let tmp = tempfile::tempdir().unwrap();
@@ -507,17 +535,15 @@ mod tests {
             let pid = fs::read_to_string(tmp.path().join("pid"))
                 .unwrap()
                 .trim()
-                .parse::<i32>()
+                .parse::<u32>()
                 .unwrap();
             for _ in 0..100 {
-                // SAFETY: signal zero checks existence without sending a signal.
-                if unsafe { libc::kill(pid, 0) } != 0 {
+                if !platform::is_process_alive(pid) {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            // SAFETY: signal zero checks only the test child's PID.
-            assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+            assert!(!platform::is_process_alive(pid));
             let event = db.setting(&format!("hook:{}", tmp.path().display())).unwrap().unwrap();
             assert_eq!(event["status"], "timeout");
         }

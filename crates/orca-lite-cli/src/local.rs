@@ -34,6 +34,10 @@ fn parse(args: &[String]) -> Res<Value> {
                 | "command"
                 | "arg"
                 | "mode"
+                | "model"
+                | "effort"
+                | "fallback"
+                | "fallback-json"
                 | "description"
                 | "soul"
                 | "workspace"
@@ -80,7 +84,7 @@ fn parse(args: &[String]) -> Res<Value> {
             return Err(format!("Unknown flag {key}"));
         }
         let val = args.next().ok_or_else(|| format!("{key} requires a value"))?;
-        if matches!(name, "option" | "arg" | "deps" | "depends-on") {
+        if matches!(name, "option" | "fallback" | "arg" | "deps" | "depends-on") {
             if params[name].is_null() {
                 params[name] = json!([])
             }

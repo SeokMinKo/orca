@@ -1,8 +1,10 @@
 //! Local bots: a folder each with SOUL.md, MEMORY.md and bot.json, plus their boards and handoffs.
 
 use crate::config::{create_private_dir, write_atomic, Config};
+use crate::fallback::{self, ModelTarget};
 use crate::storage::{BotItem, Message};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::PathBuf;
@@ -26,6 +28,23 @@ pub struct BotMeta {
     pub agent_id: String,
     #[serde(default = "read_mode")]
     pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Who answers, in this order, when the agent above cannot.
+    #[serde(default)]
+    pub fallback_models: Vec<ModelTarget>,
+}
+
+impl BotMeta {
+    fn primary(&self) -> ModelTarget {
+        ModelTarget { agent_id: self.agent_id.clone(), model: self.model.clone(), effort: self.effort.clone() }
+    }
+
+    pub fn chain(&self) -> Vec<ModelTarget> {
+        fallback::chain(self.primary(), &self.fallback_models)
+    }
 }
 
 fn read_mode() -> String {
@@ -76,7 +95,8 @@ fn check_meta(meta: &BotMeta) -> Res<()> {
     if !matches!(meta.mode.as_str(), "read" | "ask" | "edit") {
         return Err("Unknown permission mode".into());
     }
-    Ok(())
+    meta.primary().check()?;
+    fallback::check_all(&meta.fallback_models)
 }
 
 fn save_meta(dir: &std::path::Path, meta: &BotMeta) -> Res<()> {
@@ -138,6 +158,20 @@ pub fn update_meta(config: &Config, slug: &str, meta: &BotMeta) -> Res<Bot> {
     get(config, slug)
 }
 
+/// Changes only the fields it is given, so a form that does not know a field cannot erase it.
+pub fn patch_meta(config: &Config, slug: &str, fields: &Value) -> Res<Bot> {
+    let fields = fields.as_object().ok_or("Expected the fields of a bot")?;
+    let mut meta = get(config, slug)?.meta;
+    if fields.get("agentId").is_some_and(|id| *id != meta.agent_id.as_str()) {
+        (meta.model, meta.effort) = (None, None);
+    }
+    let mut merged = serde_json::to_value(&meta).map_err(|e| e.to_string())?;
+    for (key, value) in fields {
+        merged[key] = value.clone();
+    }
+    update_meta(config, slug, &serde_json::from_value(merged).map_err(|e| e.to_string())?)
+}
+
 pub fn save_doc(config: &Config, slug: &str, doc: &str, text: &str) -> Res<Bot> {
     let file = match doc {
         "soul" => SOUL,
@@ -196,18 +230,17 @@ pub fn prompt(bot: &Bot, items: &[BotItem], skills: &str, history: &[Message], m
 
 pub fn import(config: &Config, src: &std::path::Path, meta: &BotMeta) -> Res<Bot> {
     use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-    if src.is_symlink() {
+    if crate::platform::is_link(src) {
         return Err("Refusing linked source".into());
     }
-    let root = src.canonicalize().map_err(|e| e.to_string())?;
+    let root = crate::platform::canonicalize(src).map_err(|e| e.to_string())?;
     if config.data_dir.starts_with(&root) || root.starts_with(&config.data_dir) {
         return Err("Overlapping bot trees".into());
     }
     let mut stack = vec![];
     for name in [SOUL, MEMORY, "memory", "skills"] {
         let p = root.join(name);
-        if p.is_symlink() || p.exists() {
+        if crate::platform::is_link(&p) || p.exists() {
             stack.push(p)
         }
     }
@@ -216,7 +249,7 @@ pub fn import(config: &Config, src: &std::path::Path, meta: &BotMeta) -> Res<Bot
     let mut total = 0;
     while let Some(p) = stack.pop() {
         count += 1;
-        if count > 512 || p.is_symlink() || !p.canonicalize().map_err(|e| e.to_string())?.starts_with(&root) {
+        if count > 512 || crate::platform::is_link(&p) || !crate::platform::canonicalize(&p).map_err(|e| e.to_string())?.starts_with(&root) {
             return Err("Unsafe import or too many entries".into());
         }
         let rel = p.strip_prefix(&root).map_err(|e| e.to_string())?.to_path_buf();
@@ -229,10 +262,7 @@ pub fn import(config: &Config, src: &std::path::Path, meta: &BotMeta) -> Res<Bot
             }
         } else if p.is_file() {
             let mut data = vec![];
-            fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&p)
+            crate::platform::open_no_follow(&p)
                 .map_err(|e| e.to_string())?
                 .take(2097153)
                 .read_to_end(&mut data)
@@ -267,7 +297,7 @@ pub fn import(config: &Config, src: &std::path::Path, meta: &BotMeta) -> Res<Bot
 pub fn context(config: &Config, slug: &str) -> Res<Bot> {
     let mut bot = get(config, slug)?;
     let topics = dir(config, slug)?.join("memory");
-    if topics.is_dir() && !topics.is_symlink() {
+    if topics.is_dir() && !crate::platform::is_link(&topics) {
         let mut entries = fs::read_dir(topics)
             .map_err(|e| e.to_string())?
             .collect::<Result<Vec<_>, _>>()
@@ -275,7 +305,7 @@ pub fn context(config: &Config, slug: &str) -> Res<Bot> {
         entries.sort_by_key(|e| e.file_name());
         for e in entries {
             let path = e.path();
-            if !path.is_symlink() && path.is_file() && path.extension().is_some_and(|s| s == "md") {
+            if !crate::platform::is_link(&path) && path.is_file() && path.extension().is_some_and(|s| s == "md") {
                 let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
                 if bot.memory.len() + text.len() > 2097152 {
                     return Err("Memory exceeds 2 MiB".into());
@@ -294,7 +324,7 @@ pub fn workspace(config: &Config, db: &crate::storage::Db, slug: &str) -> Result
         return Ok(home);
     };
     let path = std::path::PathBuf::from(v.as_str().ok_or("Invalid bot workspace")?);
-    if !path.is_dir() || path.canonicalize().map_err(|e| e.to_string())? != path {
+    if !path.is_dir() || crate::platform::canonicalize(&path).map_err(|e| e.to_string())? != path {
         return Err("Bot workspace missing or moved".into());
     }
     Ok(path)
@@ -311,7 +341,7 @@ mod tests {
     }
 
     fn meta(name: &str) -> BotMeta {
-        BotMeta { name: name.into(), description: "Reviews code".into(), agent_id: "claude".into(), mode: "read".into() }
+        BotMeta { name: name.into(), description: "Reviews code".into(), agent_id: "claude".into(), mode: "read".into(), model: None, effort: None, fallback_models: vec![] }
     }
 
     #[test]
@@ -341,12 +371,47 @@ mod tests {
     fn a_slug_cannot_leave_the_bots_folder() {
         let (tmp, config) = config();
         fs::write(tmp.path().join("keep"), "x").unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(tmp.path(), config.bots_dir().join("link")).unwrap();
         for slug in ["..", ".", "", "../..", "a/b", "link", "missing", "-x"] {
             assert!(delete(&config, slug).is_err(), "{slug:?}");
             assert!(save_doc(&config, slug, "soul", "x").is_err(), "{slug:?}");
         }
         assert!(tmp.path().join("keep").exists());
+    }
+
+    #[test]
+    fn a_bot_from_an_older_version_loads_and_a_chain_survives_a_save() {
+        let (_tmp, config) = config();
+        let bot = create(&config, &meta("Old"), None).unwrap();
+        let file = config.bots_dir().join(&bot.slug).join(META);
+        fs::write(&file, r#"{"name":"Old","agentId":"claude"}"#).unwrap();
+        let old = get(&config, "old").unwrap().meta;
+        assert_eq!((old.mode.as_str(), old.chain()), ("read", vec![ModelTarget::agent("claude")]));
+        let codex = ModelTarget { effort: Some("high".into()), ..ModelTarget::agent("codex") };
+        let new = BotMeta { model: Some("opus".into()), fallback_models: vec![codex.clone()], ..old };
+        let saved = update_meta(&config, "old", &new).unwrap().meta;
+        assert_eq!((saved.chain().len(), &saved.chain()[1]), (2, &codex));
+        assert!(update_meta(&config, "old", &BotMeta { model: Some("-x".into()), ..new.clone() }).is_err());
+        assert!(update_meta(&config, "old", &BotMeta { fallback_models: vec![codex; 9], ..new }).is_err());
+    }
+
+    #[test]
+    fn a_form_that_knows_no_models_leaves_them_alone() {
+        let (_tmp, config) = config();
+        let codex = ModelTarget::agent("codex");
+        create(&config, &BotMeta { model: Some("opus".into()), fallback_models: vec![codex.clone()], ..meta("Ada") }, None).unwrap();
+        let patch = |fields| patch_meta(&config, "ada", &fields).unwrap().meta;
+        let form = serde_json::json!({ "name": "Ada B", "description": "", "agentId": "claude", "mode": "edit" });
+        let saved = patch(form);
+        assert_eq!((saved.name.as_str(), saved.mode.as_str(), saved.model.as_deref()), ("Ada B", "edit", Some("opus")));
+        assert_eq!(saved.fallback_models, std::slice::from_ref(&codex));
+        // A model name means something only to the agent it was chosen for.
+        let other = patch(serde_json::json!({ "agentId": "agy" }));
+        assert_eq!((other.model, other.fallback_models), (None, vec![codex]));
+        assert!(patch(serde_json::json!({ "fallbackModels": [] })).fallback_models.is_empty());
+        assert!(patch_meta(&config, "ada", &serde_json::json!({ "agentId": 3 })).is_err());
+        assert!(patch_meta(&config, "ada", &serde_json::json!([])).is_err());
     }
 
     #[test]
@@ -388,6 +453,7 @@ mod tests {
             error: None,
             duration_ms: None,
             created_at: 0,
+            fallback: None,
         };
         let text = prompt(
             &bot,

@@ -1,3 +1,5 @@
+# Files are compared by hash and compiled in, so Windows must not rewrite their line ends.
+* -text
 *.svg text eol=lf
 *.ts text eol=lf
 *.tsx text eol=lf

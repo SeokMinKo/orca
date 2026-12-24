@@ -40,6 +40,7 @@ async fn run_raw(cwd: &Path, args: &[&str], stdin: Option<&[u8]>) -> Res<GitOutp
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    crate::platform::hide_window(command.as_std_mut());
     let mut child = command.spawn().map_err(|e| format!("Could not start git: {e}"))?;
     if let (Some(bytes), Some(mut pipe)) = (stdin, child.stdin.take()) {
         pipe.write_all(bytes).await.map_err(|e| format!("git stdin: {e}"))?;
@@ -87,7 +88,7 @@ impl Workspaces {
         for repo in db.repos()? {
             let repo_path = PathBuf::from(&repo.path);
             for entry in list_entries(&repo_path).await.unwrap_or_default() {
-                if let Ok(path) = std::fs::canonicalize(&entry.path) {
+                if let Ok(path) = crate::platform::canonicalize(Path::new(&entry.path)) {
                     roots.insert(path);
                 }
             }
@@ -98,7 +99,7 @@ impl Workspaces {
     }
 
     pub async fn authorize(&self, db: &Db, path: &str) -> Res<PathBuf> {
-        let canonical = std::fs::canonicalize(path).map_err(|e| format!("{path}: {e}"))?;
+        let canonical = crate::platform::canonicalize(Path::new(path)).map_err(|e| format!("{path}: {e}"))?;
         if !self.knows(&canonical) {
             self.refresh(db).await?;
         }
@@ -138,7 +139,7 @@ pub struct RepoWorktrees {
 }
 
 pub async fn register(db: &Db, path: &str) -> Res<i64> {
-    let dir = std::fs::canonicalize(path).map_err(|e| format!("{path}: {e}"))?;
+    let dir = crate::platform::canonicalize(Path::new(path)).map_err(|e| format!("{path}: {e}"))?;
     if !dir.is_dir() {
         return Err(format!("{path} is not a folder"));
     }
@@ -146,7 +147,7 @@ pub async fn register(db: &Db, path: &str) -> Res<i64> {
         .await
         .map_err(|_| format!("{path} is not a Git repository"))?;
     let main = list_entries(&dir).await?.into_iter().next().ok_or("Git listed no worktree")?;
-    let main = std::fs::canonicalize(&main.path).map_err(|e| format!("{}: {e}", main.path))?;
+    let main = crate::platform::canonicalize(Path::new(&main.path)).map_err(|e| format!("{}: {e}", main.path))?;
     let name = main.file_name().map_or_else(|| main.to_string_lossy(), |n| n.to_string_lossy());
     db.add_repo(&main.to_string_lossy(), &name)
 }
@@ -196,7 +197,7 @@ pub async fn worktrees(db: &Db, repo: &Path) -> Res<Vec<Worktree>> {
     }
     for tree in &mut list {
         tree.base_ref = db.worktree_base(&tree.path)?;
-        if let Ok(path) = std::fs::canonicalize(&tree.path) {
+        if let Ok(path) = crate::platform::canonicalize(Path::new(&tree.path)) {
             tree.path = path.to_string_lossy().into_owned();
         }
     }
@@ -247,15 +248,15 @@ pub async fn add_worktree(repo: &Path, target: &Path, branch: &str, base: &str) 
             .map_err(|_| format!("Base \"{base}\" was not found"))?;
         run(repo, &["worktree", "add", "--no-track", "-b", branch, "--", target_text, commit.trim()]).await?;
     }
-    std::fs::canonicalize(target).map_err(|e| format!("{}: {e}", target.display()))
+    crate::platform::canonicalize(target).map_err(|e| format!("{}: {e}", target.display()))
 }
 
 pub async fn remove_worktree(repo: &Path, path: &str, force: bool, delete_branch: bool) -> Res<()> {
-    let wanted = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+    let wanted = crate::platform::canonicalize(Path::new(path)).unwrap_or_else(|_| PathBuf::from(path));
     let entry = list_entries(repo)
         .await?
         .into_iter()
-        .find(|t| std::fs::canonicalize(&t.path).unwrap_or_else(|_| PathBuf::from(&t.path)) == wanted)
+        .find(|t| crate::platform::canonicalize(Path::new(&t.path)).unwrap_or_else(|_| PathBuf::from(&t.path)) == wanted)
         .ok_or_else(|| format!("{path} is not a worktree of this repository"))?;
     if entry.is_main {
         return Err("The main worktree cannot be removed".into());
@@ -376,7 +377,7 @@ pub async fn diff(path: &Path, scope: &str, file: Option<&str>) -> Res<Diff> {
         "unstaged" => {}
         "all" if run(path, &["rev-parse", "--verify", "--quiet", "HEAD"]).await.is_ok() => args.push("HEAD"),
         "all" => {
-            empty_tree = run(path, &["hash-object", "-t", "tree", "/dev/null"]).await?;
+            empty_tree = run_with(path, &["hash-object", "-t", "tree", "--stdin"], Some(b"")).await?;
             args.push(empty_tree.trim());
         }
         _ => return Err(format!("Unknown diff scope: {scope}")),

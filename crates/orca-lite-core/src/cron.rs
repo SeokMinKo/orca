@@ -1,4 +1,6 @@
-//! Five-field cron schedules in the Mac's local time.
+//! Five-field cron schedules in the computer's local time.
+
+use crate::platform::{local_time, mktime, tm};
 
 const MINUTE_MS: i64 = 60_000;
 /// Long enough for February 29 across a century that skips one.
@@ -44,18 +46,12 @@ fn field(text: &str, min: u32, max: u32, names: &[&str]) -> Option<u64> {
     Some(bits)
 }
 
-fn local(ms: i64) -> libc::tm {
-    let seconds = ms.div_euclid(1000);
-    // SAFETY: tm is a plain C struct valid when zero-initialized; both pointers are valid.
-    unsafe {
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&seconds, &mut tm);
-        tm
-    }
+fn local(ms: i64) -> tm {
+    local_time(ms.div_euclid(1000))
 }
 
 /// The first moment of the next hour or day, whatever daylight saving does in between.
-fn start_of_next(mut tm: libc::tm, day: bool) -> i64 {
+fn start_of_next(mut tm: tm, day: bool) -> i64 {
     if day {
         tm.tm_mday += 1;
         tm.tm_hour = 0;
@@ -65,8 +61,7 @@ fn start_of_next(mut tm: libc::tm, day: bool) -> i64 {
     tm.tm_min = 0;
     tm.tm_sec = 0;
     tm.tm_isdst = -1;
-    // SAFETY: tm is valid; mktime normalizes values that are out of range.
-    unsafe { libc::mktime(&mut tm) * 1000 }
+    mktime(&mut tm) * 1000
 }
 
 impl Cron {
@@ -95,7 +90,7 @@ impl Cron {
         })
     }
 
-    fn day_matches(&self, tm: &libc::tm) -> bool {
+    fn day_matches(&self, tm: &tm) -> bool {
         let has = |bits: u64, value: i32| bits >> value & 1 == 1;
         let (day, weekday) = (has(self.days, tm.tm_mday), has(self.weekdays, tm.tm_wday));
         has(self.months, tm.tm_mon + 1) && if self.either_day { day || weekday } else { day && weekday }
@@ -128,12 +123,10 @@ mod tests {
     use super::*;
 
     fn stamp(year: i32, month: i32, day: i32, hour: i32, minute: i32) -> i64 {
-        // SAFETY: tm is a plain C struct valid when zero-initialized.
-        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        let mut tm = crate::platform::empty_time();
         (tm.tm_year, tm.tm_mon, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_isdst) =
             (year - 1900, month - 1, day, hour, minute, -1);
-        // SAFETY: tm is valid.
-        unsafe { libc::mktime(&mut tm) * 1000 }
+        mktime(&mut tm) * 1000
     }
 
     #[test]

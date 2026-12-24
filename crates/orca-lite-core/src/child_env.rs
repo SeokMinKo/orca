@@ -2,16 +2,17 @@
 //! that would tie a child to another Orca or to a parent agent session.
 
 use std::collections::BTreeMap;
-use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::{Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const PATH_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(unix)]
 const MARK: &str = "__ORCA_LITE_PATH__";
+const SEPARATOR: &str = if cfg!(windows) { ";" } else { ":" };
+/// What Windows runs without being told how; the order decides between `tool.exe` and `tool.cmd`.
+#[cfg(any(windows, test))]
+const EXTENSIONS: [&str; 4] = ["exe", "cmd", "bat", "com"];
 
 pub struct ChildEnv {
     login_path: Mutex<Option<String>>,
@@ -27,10 +28,15 @@ impl ChildEnv {
         });
         let worker = std::sync::Arc::clone(&env);
         std::thread::spawn(move || {
+            #[cfg(unix)]
             let probed = probe_login_path(&shell());
+            #[cfg(unix)]
             if probed.is_none() {
                 crate::log::log("warn", "login_path_probe_failed", serde_json::json!({ "shell": shell() }));
             }
+            // Windows gives every program the user's PATH.
+            #[cfg(windows)]
+            let probed: Option<String> = None;
             worker.set_path(&merge_paths(probed.as_deref()));
         });
         env
@@ -62,10 +68,12 @@ impl ChildEnv {
         let mut path = self.path();
         // Bundled workers need the sibling CLI even when the GUI was launched outside a shell.
         if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent().filter(|p| is_executable(&p.join("orca-lite"))) {
-                path = format!("{}:{path}", dir.display());
+            if let Some(dir) = exe.parent().filter(|p| is_executable(&p.join(format!("orca-lite{}", std::env::consts::EXE_SUFFIX)))) {
+                path = format!("{}{SEPARATOR}{path}", dir.display());
             }
         }
+        // Windows spells it `Path`, and only one of the two may reach the child.
+        vars.retain(|key, _| !(cfg!(windows) && key.eq_ignore_ascii_case("PATH")));
         vars.insert("PATH".into(), path);
         vars.entry("LANG".into()).or_insert_with(|| "en_US.UTF-8".into());
         vars.into_iter().collect()
@@ -76,6 +84,18 @@ impl ChildEnv {
     }
 }
 
+#[cfg(windows)]
+pub fn shell() -> String {
+    let path = std::env::var("PATH").unwrap_or_default();
+    ["pwsh.exe", "powershell.exe"]
+        .iter()
+        .find_map(|name| find_in_path(name, &path))
+        .map(|found| found.to_string_lossy().into_owned())
+        .or_else(|| std::env::var("COMSPEC").ok())
+        .unwrap_or_else(|| "cmd.exe".into())
+}
+
+#[cfg(unix)]
 pub fn shell() -> String {
     std::env::var("SHELL")
         .ok()
@@ -100,40 +120,90 @@ fn clean_vars(vars: impl Iterator<Item = (String, String)>) -> BTreeMap<String, 
     vars
 }
 
+#[cfg(unix)]
 pub fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
+#[cfg(windows)]
+pub fn is_executable(path: &Path) -> bool {
+    has_program_extension(path) && path.is_file()
+}
+
+#[cfg(any(windows, test))]
+fn has_program_extension(path: &Path) -> bool {
+    path.extension().is_some_and(|e| EXTENSIONS.iter().any(|known| e.eq_ignore_ascii_case(known)))
+}
+
+/// The files a program name can mean in one folder.
+#[cfg(any(windows, test))]
+fn windows_names(program: &str) -> Vec<String> {
+    if has_program_extension(Path::new(program)) {
+        return vec![program.to_string()];
+    }
+    EXTENSIONS.iter().map(|e| format!("{program}.{e}")).collect()
+}
+
+fn names(program: &str) -> Vec<String> {
+    #[cfg(windows)]
+    return windows_names(program);
+    #[cfg(unix)]
+    vec![program.to_string()]
+}
+
 pub fn find_in_path(program: &str, path: &str) -> Option<PathBuf> {
-    if program.contains('/') {
+    if program.contains(std::path::is_separator) {
         let direct = PathBuf::from(program);
         return (direct.is_absolute() && is_executable(&direct)).then_some(direct);
     }
     if program.is_empty() {
         return None;
     }
-    path.split(':')
-        .filter(|dir| dir.starts_with('/'))
-        .map(|dir| Path::new(dir).join(program))
+    let names = names(program);
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .flat_map(|dir| names.iter().map(move |name| dir.join(name)).collect::<Vec<_>>())
         .find(|candidate| is_executable(candidate))
+}
+
+#[cfg(unix)]
+fn known_paths() -> Vec<PathBuf> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut known = vec![format!("{home}/.local/bin").into(), format!("{home}/.cargo/bin").into()];
+    known.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"].map(PathBuf::from));
+    known
+}
+
+#[cfg(windows)]
+fn known_paths() -> Vec<PathBuf> {
+    [
+        ("LOCALAPPDATA", r"Programs"),
+        ("USERPROFILE", r".local\bin"),
+        ("USERPROFILE", r".cargo\bin"),
+        ("APPDATA", r"npm"),
+    ]
+    .into_iter()
+    .filter_map(|(base, dir)| Some(PathBuf::from(std::env::var_os(base)?).join(dir)))
+    .collect()
 }
 
 fn merge_paths(probed: Option<&str>) -> String {
     let inherited = std::env::var("PATH").unwrap_or_default();
-    let home = std::env::var("HOME").unwrap_or_default();
-    let known = format!(
-        "{home}/.local/bin:{home}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-    );
     let mut seen = std::collections::HashSet::new();
-    [probed.unwrap_or_default(), &inherited, &known]
-        .join(":")
-        .split(':')
-        .filter(|dir| dir.starts_with('/') && seen.insert(dir.to_string()))
-        .collect::<Vec<_>>()
-        .join(":")
+    let mut dirs: Vec<PathBuf> = [probed.unwrap_or_default(), &inherited]
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .chain(known_paths())
+        .collect();
+    dirs.retain(|dir| dir.is_absolute() && seen.insert(dir.clone()));
+    dirs.iter().map(|dir| dir.to_string_lossy()).collect::<Vec<_>>().join(SEPARATOR)
 }
 
+#[cfg(unix)]
 fn probe_login_path(shell: &str) -> Option<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
     let mut command = Command::new(shell);
     command
         .args(["-ilc", &format!("printf '{MARK}%s{MARK}' \"$PATH\"")])
@@ -142,13 +212,8 @@ fn probe_login_path(shell: &str) -> Option<String> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    // SAFETY: setsid is async-signal-safe; a new session keeps an interactive shell off our terminal.
-    unsafe {
-        command.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
+    // A new session keeps an interactive shell off our terminal.
+    crate::platform::detach(&mut command);
     let mut child = command.spawn().ok()?;
     let mut stdout = child.stdout.take()?;
     let reader = std::thread::spawn(move || {
@@ -156,11 +221,11 @@ fn probe_login_path(shell: &str) -> Option<String> {
         let _ = stdout.read_to_end(&mut out);
         out
     });
-    let deadline = Instant::now() + PATH_PROBE_TIMEOUT;
+    let deadline = std::time::Instant::now() + PATH_PROBE_TIMEOUT;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(15)),
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(15)),
             _ => {
                 // SAFETY: the child leads its own session, so its PID is also its process group.
                 unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
@@ -177,6 +242,8 @@ fn probe_login_path(shell: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     fn vars(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
@@ -208,6 +275,22 @@ mod tests {
     }
 
     #[test]
+    fn a_windows_name_means_exe_before_cmd() {
+        assert_eq!(windows_names("claude"), ["claude.exe", "claude.cmd", "claude.bat", "claude.com"]);
+        assert_eq!(windows_names("Tool.CMD"), ["Tool.CMD"]);
+        assert_eq!(windows_names("python3.12")[0], "python3.12.exe");
+    }
+
+    #[test]
+    fn a_child_gets_one_path_variable() {
+        let path = std::env::temp_dir().display().to_string();
+        let vars = ChildEnv::with_path(&path).vars();
+        let found: Vec<_> = vars.iter().filter(|(k, _)| k.eq_ignore_ascii_case("PATH")).collect();
+        assert!(found.len() == 1 && found[0].1.ends_with(&path), "{found:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn finds_only_executables_on_absolute_path_entries() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().to_str().unwrap();
@@ -220,6 +303,7 @@ mod tests {
         assert!(find_in_path("./tool", dir).is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn reads_the_path_a_login_shell_prints_between_noise() {
         let tmp = tempfile::tempdir().unwrap();

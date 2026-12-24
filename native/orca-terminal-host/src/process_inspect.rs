@@ -224,6 +224,8 @@ impl OwnedWinJobHandle {
     /// Creates a non-kill-on-close Job Object, optionally applies `JOB_OBJECT_LIMIT_ACTIVE_PROCESS`
     /// and `JOB_OBJECT_LIMIT_BREAKAWAY_OK`, and assigns an already-open child process handle while
     /// CREATE_SUSPENDED so no fast descendant can escape the per-PTY job or process ceiling.
+    // A handle, not memory: only the kernel looks at it.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn create_and_assign_handle(
         proc_handle: *mut std::ffi::c_void,
         active_process_limit: Option<u32>,

@@ -1,7 +1,7 @@
 //! Orca Lite: a local-only desktop workbench for Git worktrees, terminals, agents and bots.
 
 use orca_lite_core::agents;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod bench;
 use orca_lite_core::bots;
 mod commands;
@@ -55,6 +55,16 @@ fn open_core() -> Result<(config::Config, storage::Db), String> {
     Ok((config, db))
 }
 
+/// A window only ever shows the app itself. WebView2 serves it as http://tauri.localhost, and an
+/// inline frame loads as about:srcdoc.
+fn allow_local_navigation(url: &tauri::Url) -> bool {
+    let web = matches!(url.scheme(), "http" | "https");
+    url.scheme() == "tauri"
+        || url.as_str() == "about:srcdoc"
+        || (cfg!(windows) && web && url.host_str() == Some("tauri.localhost"))
+        || (cfg!(debug_assertions) && web && url.host_str() == Some("localhost"))
+}
+
 fn open_window(app: &tauri::App, dark: Option<bool>, background: bool) -> tauri::Result<()> {
     use tauri::window::Color;
     let mut window = WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
@@ -63,9 +73,7 @@ fn open_window(app: &tauri::App, dark: Option<bool>, background: bool) -> tauri:
         .min_inner_size(900.0, 560.0)
         .visible(!background)
         .focused(!background)
-        .on_navigation(|url| {
-            url.scheme() == "tauri" || (cfg!(debug_assertions) && url.host_str() == Some("localhost"))
-        });
+        .on_navigation(allow_local_navigation);
     #[cfg(target_os = "macos")]
     {
         window = window
@@ -105,6 +113,7 @@ pub fn run() {
             std::process::exit(1);
         }
     };
+    #[cfg(unix)]
     // SAFETY: a closed terminal pipe must surface as an error, not end the app.
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
     let background = std::env::var("ORCA_BACKGROUND_LAUNCH").is_ok_and(|v| v == "1");
@@ -187,6 +196,7 @@ pub fn run() {
 }
 
 /// Without this a terminated app would leave its agents running.
+#[cfg(unix)]
 fn quit_on_signal(handle: tauri::AppHandle) {
     use tokio::signal::unix::{signal, SignalKind};
     tauri::async_runtime::spawn(async move {
@@ -199,6 +209,16 @@ fn quit_on_signal(handle: tauri::AppHandle) {
             _ = int.recv() => {}
         }
         handle.exit(0);
+    });
+}
+
+#[cfg(windows)]
+fn quit_on_signal(handle: tauri::AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        match tokio::signal::ctrl_c().await {
+            Ok(()) => handle.exit(0),
+            Err(e) => diagnostics::log("warn", "signal_handler_failed", json!({ "error": e.to_string() })),
+        }
     });
 }
 
@@ -216,5 +236,33 @@ mod isolated_qa {
         assert_eq!(scene(true, Path::new("/private/tmp/data"), "7"), None);
         assert_eq!(scene(true, path, "999"), None);
         assert_eq!(scene(true, path, "x()"), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_unix_shells_are_login_shells() {
+        let args = super::commands::shell_args;
+        assert_eq!(args("zsh", false), ["-l"]);
+        assert_eq!([args("pwsh", true), args("PowerShell", true)], [["-NoLogo"], ["-NoLogo"]]);
+        assert!(args("cmd", true).is_empty());
+    }
+
+    #[test]
+    fn a_window_never_leaves_the_app() {
+        let allowed = |url: &str| super::allow_local_navigation(&url.parse().unwrap());
+        for url in ["tauri://localhost/", "about:srcdoc", "http://localhost:5183/"] {
+            assert!(allowed(url), "{url}");
+        }
+        for url in ["http://tauri.localhost/index.html", "https://tauri.localhost/"] {
+            assert_eq!(allowed(url), cfg!(windows), "{url}");
+        }
+        for url in [
+            "https://example.com/", "http://tauri.localhost.example/", "ftp://tauri.localhost/", "about:blank",
+            "file:///etc/hosts", "data:text/html,x", "javascript:alert(1)", "http://127.0.0.1/",
+        ] {
+            assert!(!allowed(url), "{url}");
+        }
     }
 }

@@ -1,9 +1,8 @@
 //! Only an explicit inspector action may initiate a transport handshake.
-use crate::{child_env::ChildEnv, skills::McpServer};
+use crate::{child_env::ChildEnv, platform::ProcessTree, skills::McpServer};
 use serde_json::{json, Value};
 use std::{
     io::{BufRead, BufReader, Read, Write},
-    os::unix::process::CommandExt,
     process::{Command, Stdio},
     time::Duration,
 };
@@ -105,17 +104,16 @@ fn handshake(mut rpc: impl FnMut(Value) -> Res<Value>) -> Res<Value> {
 }
 fn stdio(s: &McpServer) -> Res<Value> {
     let env = ChildEnv::start();
-    let mut child = Command::new(env.find(&s.command).ok_or("MCP command missing")?)
+    let mut command = Command::new(env.find(&s.command).ok_or("MCP command missing")?);
+    command
         .args(&s.args)
         .env_clear()
         .envs(env.vars())
         .envs(&s.env)
-        .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| e.to_string())?;
+        .stderr(Stdio::null());
+    let (mut child, tree) = ProcessTree::spawn(&mut command).map_err(|e| e.to_string())?;
     let mut input = child.stdin.take().unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap().take(MAX));
     let (tx, rx) = std::sync::mpsc::channel();
@@ -141,10 +139,7 @@ fn stdio(s: &McpServer) -> Res<Value> {
         let _ = tx.send(result);
     });
     let result = rx.recv_timeout(WAIT);
-    // SAFETY: the child is unreaped and leads its own process group.
-    unsafe {
-        libc::kill(-(child.id() as i32), libc::SIGKILL);
-    }
+    tree.kill();
     child.wait().map_err(|e| e.to_string())?;
     if result.is_ok() {
         worker.join().map_err(|_| "MCP reader stopped")?;

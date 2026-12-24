@@ -1,5 +1,7 @@
 //! Points in time as people type them.
 
+use orca_lite_core::platform;
+
 const UNITS: [(char, i64); 4] = [('s', 1_000), ('m', 60_000), ('h', 3_600_000), ('d', 86_400_000)];
 
 /// `90s`, `5m`, `2h` or `1d` from now, or `2027-01-31T09:30[:00]` with `Z`, `+09:00` or in local time.
@@ -21,14 +23,12 @@ pub fn parse(text: &str, now: i64) -> Result<i64, String> {
     if rest.len() > 1 {
         return Err(bad());
     }
-    // SAFETY: a zeroed tm is valid; every field that matters is set below.
-    let mut parts: libc::tm = unsafe { std::mem::zeroed() };
+    let mut parts = platform::empty_time();
     (parts.tm_year, parts.tm_mon, parts.tm_mday) = (year - 1900, month - 1, *day);
     (parts.tm_hour, parts.tm_min, parts.tm_sec) = (*hour, *minute, *rest.first().unwrap_or(&0));
     parts.tm_isdst = -1;
     let given = (parts.tm_mon, parts.tm_mday, parts.tm_hour, parts.tm_min, parts.tm_sec);
-    // SAFETY: both only read and normalise the struct they are given.
-    let seconds = unsafe { if offset.is_some() { libc::timegm(&mut parts) } else { libc::mktime(&mut parts) } };
+    let seconds = if offset.is_some() { platform::timegm(&mut parts) } else { platform::mktime(&mut parts) };
     // February 30 and 25:00 would silently become another time.
     if given != (parts.tm_mon, parts.tm_mday, parts.tm_hour, parts.tm_min, parts.tm_sec) {
         return Err(bad());

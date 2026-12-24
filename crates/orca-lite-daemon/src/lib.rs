@@ -1,5 +1,5 @@
 //! The process that owns terminals and local schedules, so both survive the app being closed.
-//! It listens only on a Unix socket in the data directory, never on a network.
+//! It listens only on a Unix socket in the data directory or a named pipe, never on a network.
 
 mod agent_jobs;
 mod jobs;
@@ -7,16 +7,15 @@ mod scheduler;
 mod terminals;
 
 use orca_lite_core::config::Config;
-use orca_lite_core::daemon_proto::{pid_path, socket_path, token_path, Launch, Role, Status, PROTOCOL};
+use orca_lite_core::daemon_proto::{endpoint, pid_path, token_path, Launch, Role, Status, PROTOCOL};
 use orca_lite_core::storage::{Db, NewAutomation};
-use orca_lite_core::{child_env::ChildEnv, log, random_hex, write_new_secret};
+use orca_lite_core::{child_env::ChildEnv, log, platform, random_hex, write_new_secret};
 use orca_terminal_host::server::{constant_time_eq, AcceptedConnection, PlatformListener};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::fd::{AsRawFd, IntoRawFd};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -90,7 +89,7 @@ pub fn run(config: Config, options: Options) -> Res<()> {
     let _ = std::fs::remove_file(token_path(&config));
     write_new_secret(&token_path(&config), &token).map_err(|e| format!("Could not write the token: {e}"))?;
     // The folder is 0700, so nobody else can reach the socket before it gets its own mode.
-    let listener = PlatformListener::bind(&socket_path(&config).to_string_lossy()).map_err(|(_, e)| e)?;
+    let listener = PlatformListener::bind(&endpoint(&config)).map_err(|(_, e)| e)?;
     let _ = std::fs::remove_file(pid_path(&config));
     write_new_secret(&pid_path(&config), &std::process::id().to_string()).map_err(|e| format!("Could not write the PID: {e}"))?;
 
@@ -137,7 +136,7 @@ pub fn run(config: Config, options: Options) -> Res<()> {
     daemon.runner.shutdown();
     daemon.jobs.stop_all();
     daemon.terminals.stop_all();
-    for path in [socket_path(&daemon.config), token_path(&daemon.config), pid_path(&daemon.config)] {
+    for path in [endpoint(&daemon.config).into(), token_path(&daemon.config), pid_path(&daemon.config)] {
         let _ = std::fs::remove_file(path);
     }
     log::log("info", "daemon_exit", json!({ "pid": std::process::id() }));
@@ -150,19 +149,17 @@ pub fn run(config: Config, options: Options) -> Res<()> {
 
 /// Holds a lock for as long as this process lives; the kernel frees it even after a crash.
 fn claim(config: &Config) -> Res<Option<std::fs::File>> {
-    use std::os::unix::fs::OpenOptionsExt;
     let path = config.run_dir().join("daemon.lock");
-    let file = std::fs::OpenOptions::new()
-        .write(true).create(true).truncate(false).mode(0o600).open(&path)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    // SAFETY: the descriptor is open.
-    Ok((unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(file))
+    platform::try_lock(&path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-static SIGNAL_PIPE: AtomicI32 = AtomicI32::new(-1);
+#[cfg(unix)]
+static SIGNAL_PIPE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
 /// A terminated daemon still ends its terminals and removes its files.
+#[cfg(unix)]
 fn stop_on_signal(daemon: &Arc<Daemon>) -> std::io::Result<()> {
+    use std::os::fd::IntoRawFd;
     extern "C" fn on_signal(_: libc::c_int) {
         // SAFETY: write is async-signal-safe and the descriptor stays open for the whole process.
         unsafe { libc::write(SIGNAL_PIPE.load(Ordering::SeqCst), [1_u8].as_ptr().cast(), 1) };
@@ -179,6 +176,27 @@ fn stop_on_signal(daemon: &Arc<Daemon>) -> std::io::Result<()> {
             daemon.stop();
         }
     });
+    Ok(())
+}
+
+#[cfg(windows)]
+static STOP: std::sync::OnceLock<std::sync::Weak<Daemon>> = std::sync::OnceLock::new();
+
+/// Windows ends the process when the handler returns, so it waits for the daemon to end itself.
+#[cfg(windows)]
+fn stop_on_signal(daemon: &Arc<Daemon>) -> std::io::Result<()> {
+    unsafe extern "system" fn on_event(_: u32) -> windows_sys::core::BOOL {
+        if let Some(daemon) = STOP.get().and_then(std::sync::Weak::upgrade) {
+            daemon.stop();
+            std::thread::sleep(Duration::from_secs(5));
+        }
+        1
+    }
+    let _ = STOP.set(Arc::downgrade(daemon));
+    // SAFETY: the handler has the required signature and lives as long as the program.
+    if unsafe { windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(on_event), 1) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
     Ok(())
 }
 

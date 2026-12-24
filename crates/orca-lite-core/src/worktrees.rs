@@ -28,7 +28,7 @@ pub async fn remove(
     delete_branch: bool,
     emit: impl Fn(&Value),
 ) -> Res<()> {
-    let cwd = Path::new(path).canonicalize().map_err(|e| e.to_string())?;
+    let cwd = crate::platform::canonicalize(Path::new(path)).map_err(|e| e.to_string())?;
     let busy: bool = db
         .conn()
         .query_row(
@@ -45,7 +45,7 @@ pub async fn remove(
     if !git::worktrees(db, repo)
         .await?
         .iter()
-        .any(|w| !w.is_main && Path::new(&w.path).canonicalize().ok().as_ref() == Some(&cwd))
+        .any(|w| !w.is_main && crate::platform::canonicalize(Path::new(&w.path)).ok().as_ref() == Some(&cwd))
     {
         return Err("Not a child worktree".into());
     }
@@ -54,8 +54,7 @@ pub async fn remove(
     db.forget_worktree(&cwd.to_string_lossy())
 }
 pub async fn command(config: &Config, db: &Db, cmd: &str, p: &Value) -> Res<Value> {
-    let repo = Path::new(p["repo"].as_str().unwrap_or("."))
-        .canonicalize()
+    let repo = crate::platform::canonicalize(Path::new(p["repo"].as_str().unwrap_or(".")))
         .map_err(|e| e.to_string())?;
     let emit = |v: &Value| eprintln!("{v}");
     match cmd {

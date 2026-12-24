@@ -2,7 +2,10 @@
 //! streams their replies and stores the conversation. Credentials stay with each CLI.
 
 use crate::child_env::ChildEnv;
+use crate::config::Config;
+use crate::fallback::{self, ModelTarget, Reason};
 use crate::log as diagnostics;
+use crate::platform::ProcessTree;
 use crate::skills::McpServer;
 use crate::storage::{CustomAgent, Db, FinishedMessage, Message};
 use crate::Emit;
@@ -11,6 +14,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -19,6 +23,8 @@ use tokio::sync::Notify;
 
 type Res<T> = Result<T, String>;
 
+/// How long a CLI may stay silent before the next agent of a chain is asked.
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const KILL_GRACE: Duration = Duration::from_secs(2);
 const MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
@@ -59,9 +65,25 @@ pub struct AgentInfo {
     pub custom: bool,
 }
 
-fn agent_program(db: &Db, env: &ChildEnv, id: &str) -> Res<(Kind, PathBuf, Vec<String>)> {
+fn built_in(id: &str) -> Option<&'static BuiltIn> {
     let id = if id == "agy" { "antigravity" } else { id };
-    if let Some(agent) = BUILT_IN.iter().find(|a| a.id == id) {
+    BUILT_IN.iter().find(|a| a.id == id)
+}
+
+fn kind_of(id: &str) -> Kind {
+    built_in(id).map_or(Kind::Custom, |a| a.kind)
+}
+
+/// Whether an agent of this name exists here, installed or not.
+pub fn known(db: &Db, id: &str) -> Res<()> {
+    if built_in(id).is_some() || db.custom_agents()?.iter().any(|a| a.id == id) {
+        return Ok(());
+    }
+    Err(format!("Unknown agent: {id}"))
+}
+
+fn agent_program(db: &Db, env: &ChildEnv, id: &str) -> Res<(Kind, PathBuf, Vec<String>)> {
+    if let Some(agent) = built_in(id) {
         let path = agent.programs.iter().find_map(|p| env.find(p)).ok_or_else(|| {
             format!(
                 "{} is not installed (looked for {})",
@@ -119,11 +141,13 @@ pub async fn detect(db: &Db, env: Arc<ChildEnv>) -> Res<Vec<AgentInfo>> {
 }
 
 async fn version_of(program: &str, vars: Vec<(String, String)>) -> Option<String> {
-    let run = Command::new(program)
+    let mut command = Command::new(program);
+    crate::platform::hide_window(command.as_std_mut());
+    let run = command
         .arg("--version")
         .env_clear()
         .envs(vars)
-        .current_dir("/")
+        .current_dir(std::env::temp_dir())
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true)
@@ -139,7 +163,7 @@ pub fn validate_custom(name: &str, command: &str, args: Vec<String>) -> Res<Cust
     if name.is_empty() || command.is_empty() {
         return Err("Enter a name and a command".into());
     }
-    if command.contains('/') && !command.starts_with('/') {
+    if command.contains(std::path::is_separator) && !Path::new(command).is_absolute() {
         return Err("Use a command name or an absolute path".into());
     }
     let slug: String = name.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
@@ -288,6 +312,44 @@ fn invocation(
     Invocation { args, env, stdin }
 }
 
+/// A custom agent names the model where its own command line wants it.
+fn with_placeholders(base: Vec<String>, target: &ModelTarget) -> Vec<String> {
+    let value = |v: &Option<String>| v.clone().unwrap_or_default();
+    let (model, effort) = (value(&target.model), value(&target.effort));
+    base.into_iter().map(|a| a.replace("{model}", &model).replace("{effort}", &effort)).collect()
+}
+
+/// Adds the model and effort in the words of this CLI. Without them it uses its own defaults.
+fn choose_model(kind: Kind, target: &ModelTarget, call: &mut Invocation) {
+    let model = target.model.as_deref();
+    let effort = target.effort.as_deref();
+    // Only Codex knows an effort of `none`.
+    let some_effort = effort.filter(|e| *e != "none");
+    let mut args: Vec<String> = Vec::new();
+    match kind {
+        Kind::Claude => {
+            args.extend(model.into_iter().flat_map(|m| ["--model".into(), m.into()]));
+            args.extend(some_effort.into_iter().flat_map(|e| ["--effort".into(), e.into()]));
+        }
+        Kind::Codex => {
+            args.extend(model.into_iter().flat_map(|m| ["-m".into(), m.into()]));
+            args.extend(effort.into_iter().flat_map(|e| ["-c".into(), format!("model_reasoning_effort={e}")]));
+        }
+        Kind::Antigravity => {
+            args.extend(model.map(|m| format!("--model={m}")));
+            args.extend(some_effort.map(|e| format!("--effort={e}")));
+        }
+        Kind::Gemini => args.extend(model.into_iter().flat_map(|m| ["-m".into(), m.into()])),
+        Kind::Custom => {
+            call.env.extend(model.map(|m| ("ORCA_LITE_MODEL".into(), m.into())));
+            call.env.extend(effort.map(|e| ("ORCA_LITE_EFFORT".into(), e.into())));
+        }
+    }
+    // Codex takes them after its subcommand.
+    let at = usize::from(kind == Kind::Codex);
+    call.args.splice(at..at, args);
+}
+
 pub fn resume_args(agent: &str, id: &str, mode: &str) -> Res<Vec<String>> {
     if id.is_empty()
         || id.starts_with('-')
@@ -342,6 +404,8 @@ pub fn terminal_command(db: &Db, env: &ChildEnv, id: &str, session: Option<&str>
 
 #[derive(Debug, PartialEq)]
 enum Event {
+    /// The first output of any kind.
+    Started,
     Text(String),
     Tool(String),
     Session(String),
@@ -532,7 +596,8 @@ struct Partial {
 struct Running {
     message_id: i64,
     cancel: Arc<Notify>,
-    pid: u32,
+    /// The agent that is running now; None between two of them.
+    tree: Arc<Mutex<Option<ProcessTree>>>,
     partial: Arc<Mutex<Partial>>,
 }
 
@@ -564,10 +629,258 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn signal_group(pid: u32, signal: i32) {
-    if pid > 1 {
-        // SAFETY: the child was started as the leader of its own process group.
-        unsafe { libc::kill(-(pid as i32), signal) };
+/// Everything one turn needs while it moves from one agent to the next.
+struct Job {
+    db: Arc<Db>,
+    env: Arc<ChildEnv>,
+    emit: Emit,
+    config: Option<Config>,
+    thread_id: i64,
+    message_id: i64,
+    prompt: String,
+    cwd: PathBuf,
+    edit: bool,
+    extra_env: Vec<(String, String)>,
+    /// The session of the thread's own agent. No other agent ever sees it.
+    session: Option<String>,
+    mcp: (Vec<McpServer>, PathBuf),
+    cancel: Arc<Notify>,
+    tree: Arc<Mutex<Option<ProcessTree>>>,
+    partial: Arc<Mutex<Partial>>,
+}
+
+/// How one agent's try ended.
+struct Attempt {
+    status: &'static str,
+    error: Option<String>,
+    session: Option<String>,
+    calls: Vec<Value>,
+    /// The CLI is missing, did not start or stayed silent.
+    unavailable: bool,
+    /// Its process ran, so an agent without a readable stream may have done anything.
+    ran: bool,
+}
+
+impl Attempt {
+    fn unavailable(error: String) -> Self {
+        Self { status: "failed", error: Some(error), session: None, calls: Vec::new(), unavailable: true, ran: false }
+    }
+
+    /// Why another agent may take over, if it may.
+    fn reason(&self, kind: Kind, edit: bool) -> Option<Reason> {
+        let error = self.error.as_deref().filter(|_| self.status == "failed")?;
+        let blind = matches!(kind, Kind::Custom | Kind::Gemini);
+        if edit && self.ran && (blind || fallback::changed_something(&self.calls, kind == Kind::Codex)) {
+            return None;
+        }
+        if self.unavailable {
+            return Some(Reason::CliUnavailable);
+        }
+        fallback::reason(error)
+    }
+}
+
+impl Job {
+    /// Runs one agent to its end. `backup` says that another one could still take over.
+    async fn attempt(&self, target: &ModelTarget, first: bool, backup: bool) -> Attempt {
+        let (kind, program, base) = match agent_program(&self.db, &self.env, &target.agent_id) {
+            Ok(found) => found,
+            Err(e) => return Attempt::unavailable(e),
+        };
+        let own;
+        let mcp = match (&self.config, first) {
+            (Some(config), false) => {
+                own = match crate::skills::session(config, &self.db, &self.cwd, &target.agent_id) {
+                    Ok(session) => session,
+                    Err(e) => return Attempt { unavailable: false, ..Attempt::unavailable(e) },
+                };
+                (own.servers.as_slice(), own.path.as_path())
+            }
+            _ => (self.mcp.0.as_slice(), self.mcp.1.as_path()),
+        };
+        let context = if !self.edit && matches!(kind, Kind::Custom | Kind::Gemini) {
+            format!("Read only. Do not write files or run changes.\n{}", self.prompt)
+        } else {
+            self.prompt.clone()
+        };
+        let base = with_placeholders(base, target);
+        let session = self.session.as_deref().filter(|_| first);
+        let mut call = invocation(kind, &base, &context, self.edit, session, mcp);
+        choose_model(kind, target, &mut call);
+        if self.edit && kind == Kind::Claude {
+            allow_job_mail(&mut call.args, &self.extra_env);
+        }
+
+        let mut command = Command::new(&program);
+        command
+            .args(&call.args)
+            .current_dir(&self.cwd)
+            .env_clear()
+            .envs(self.env.vars())
+            .envs(call.env)
+            .envs(self.extra_env.clone())
+            .env("NO_COLOR", "1")
+            .env("TERM", "dumb")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let (mut child, tree) = match ProcessTree::spawn_async(&mut command) {
+            Ok(started) => started,
+            Err(e) => return Attempt::unavailable(format!("Could not start {}: {e}", program.display())),
+        };
+        *lock(&self.tree) = Some(tree.clone());
+        diagnostics::log("info", "agent_started", json!({
+            "thread": self.thread_id, "agent": target.agent_id, "edit": self.edit, "pid": child.id(), "resumed": session.is_some(),
+        }));
+
+        let mut stdin = child.stdin.take();
+        let prompt = call.stdin;
+        let feed = tokio::spawn(async move {
+            if let Some(pipe) = stdin.as_mut() {
+                let _ = pipe.write_all(prompt.as_bytes()).await;
+            }
+        });
+        let stderr = child.stderr.take();
+        let errors = tokio::spawn(async move { read_tail(stderr).await });
+
+        let mut session_seen = None;
+        let mut calls = crate::tool_calls::Calls::default();
+        let mut failure = None;
+        let mut cancelled = false;
+        let mut silent = false;
+        let heard = AtomicBool::new(false);
+        if let Some(stdout) = child.stdout.take() {
+            let parser = Parser::new(kind);
+            // A CLI that prints only its final answer is quiet while it works, which proves nothing.
+            let timed = backup && parser.is_json();
+            let mut on_event = |event| match event {
+                Event::Started => heard.store(true, Ordering::Relaxed),
+                Event::Text(text) => {
+                    let mut partial = lock(&self.partial);
+                    if partial.content.len() + text.len() <= MAX_REPLY_BYTES {
+                        partial.content.push_str(&text);
+                        self.chunk(json!({ "text": text }));
+                    }
+                }
+                Event::Tool(label) => {
+                    lock(&self.partial).tools.push(label.clone());
+                    self.chunk(json!({ "tool": label }));
+                }
+                Event::Session(id) => session_seen = Some(id),
+                Event::Failed(reason) => failure = Some(reason),
+            };
+            tokio::select! {
+                () = read_reply(stdout, parser, &mut calls, &mut on_event) => {}
+                () = self.cancel.notified() => cancelled = true,
+                () = async {
+                    tokio::time::sleep(STARTUP_TIMEOUT).await;
+                    if !timed || heard.load(Ordering::Relaxed) {
+                        std::future::pending::<()>().await;
+                    }
+                } => silent = true,
+            }
+        }
+        if cancelled || silent {
+            tree.terminate();
+        }
+        let status = tokio::select! {
+            status = child.wait() => status,
+            () = async {
+                if !cancelled && !silent {
+                    self.cancel.notified().await;
+                    cancelled = true;
+                    tree.terminate();
+                }
+                tokio::time::sleep(KILL_GRACE).await;
+            } => {
+                tree.kill();
+                child.wait().await
+            }
+        };
+        // Helpers the CLI left behind would keep stderr open and outlive the turn.
+        tree.kill();
+        lock(&self.tree).take();
+        feed.abort();
+        let stderr = errors.await.unwrap_or_default();
+
+        let ok = status.as_ref().is_ok_and(|s| s.success());
+        let (status, error) = if cancelled {
+            ("cancelled", None)
+        } else if silent {
+            ("failed", Some(format!("{} did not answer within {} s", target.agent_id, STARTUP_TIMEOUT.as_secs())))
+        } else if let Some(reason) = failure {
+            ("failed", Some(reason))
+        } else if ok && !lock(&self.partial).content.trim().is_empty() {
+            ("done", None)
+        } else if ok {
+            // Some CLIs exit cleanly after refusing a tool and explain it only on stderr.
+            ("failed", Some(if stderr.is_empty() { "The agent finished without a reply".into() } else { stderr }))
+        } else {
+            let code = status.map_or_else(|e| e.to_string(), |s| s.to_string());
+            ("failed", Some(if stderr.is_empty() { format!("The agent stopped: {code}") } else { stderr }))
+        };
+        Attempt { status, error, session: session_seen, calls: calls.rows, unavailable: silent, ran: true }
+    }
+
+    fn chunk(&self, mut part: Value) {
+        part["threadId"] = json!(self.thread_id);
+        part["messageId"] = json!(self.message_id);
+        (self.emit)("agent://chunk", part);
+    }
+
+    /// Whether the user cancelled while no agent was running.
+    async fn cancelled(&self) -> bool {
+        tokio::select! {
+            biased;
+            () = self.cancel.notified() => true,
+            () = std::future::ready(()) => false,
+        }
+    }
+
+    /// Asks each target once, in order, until one answers or the failure forbids another try.
+    async fn run(&self, targets: &[ModelTarget], approval_needed: bool) -> (Attempt, Option<ModelTarget>, Vec<Value>) {
+        let mut attempts = Vec::new();
+        let mut index = 0;
+        loop {
+            let target = &targets[index];
+            let kind = kind_of(&target.agent_id);
+            // An agent that cannot ask must not run a turn that has to be approved.
+            let next = (index + 1..targets.len()).find(|&i| {
+                !(approval_needed && matches!(kind_of(&targets[i].agent_id), Kind::Custom | Kind::Gemini))
+            });
+            let mut attempt = self.attempt(target, index == 0, next.is_some()).await;
+            if attempt.status != "failed" {
+                return (attempt, Some(target.clone()), attempts);
+            }
+            let reason = attempt.reason(kind, self.edit);
+            let mut record = json!(target);
+            record["category"] = json!(reason);
+            record["error"] = json!(attempt.error);
+            attempts.push(record);
+            let Some((reason, next)) = reason.zip(next) else {
+                if targets.len() > 1 && reason.is_some() {
+                    diagnostics::log("error", "bot_fallback_exhausted", json!({
+                        "thread": self.thread_id, "message": self.message_id, "attempts": attempts.len(), "category": reason,
+                    }));
+                }
+                if attempts.len() > 1 {
+                    attempt.error = Some(fallback::summary(&attempts));
+                }
+                return (attempt, None, attempts);
+            };
+            if self.cancelled().await {
+                attempt = Attempt { status: "cancelled", error: None, ..attempt };
+                return (attempt, None, attempts);
+            }
+            diagnostics::log("warn", "bot_fallback_switch", json!({
+                "thread": self.thread_id, "message": self.message_id, "from": target, "to": targets[next], "category": reason,
+            }));
+            *lock(&self.partial) = Partial::default();
+            (self.emit)("agent://fallback", json!({
+                "threadId": self.thread_id, "messageId": self.message_id, "from": target, "to": targets[next], "category": reason,
+            }));
+            index = next;
+        }
     }
 }
 
@@ -597,170 +910,102 @@ impl AgentRunner {
 
     pub fn shutdown(&self) {
         for (_, run) in lock(&self.running).drain() {
-            signal_group(run.pid, libc::SIGKILL);
+            // Also keeps the next agent of a chain from starting.
+            run.cancel.notify_one();
+            if let Some(tree) = lock(&run.tree).as_ref() {
+                tree.kill();
+            }
         }
     }
 
-    /// Starts the CLI and returns once it runs; `finished` is called with the stored result.
+    /// Runs the thread's own agent, with no other to take over.
     pub fn start(
         self: &Arc<Self>,
         db: &Arc<Db>,
-        env: &ChildEnv,
+        env: &Arc<ChildEnv>,
         emit: &Emit,
         turn: &Turn<'_>,
         finished: impl FnOnce(&Outcome) + Send + 'static,
     ) -> Res<i64> {
+        self.start_chain(db, env, emit, turn, (&[], None), finished)
+    }
+
+    /// Stores the turn and returns; the agents run behind it. `finished` gets the stored result.
+    /// `chain` is who to ask, in order, and where the later ones find their MCP servers.
+    pub fn start_chain(
+        self: &Arc<Self>,
+        db: &Arc<Db>,
+        env: &Arc<ChildEnv>,
+        emit: &Emit,
+        turn: &Turn<'_>,
+        chain: (&[ModelTarget], Option<&Config>),
+        finished: impl FnOnce(&Outcome) + Send + 'static,
+    ) -> Res<i64> {
         let thread = db.thread(turn.thread_id)?;
-        let (kind, program, base) = agent_program(db, env, &thread.agent_id)?;
-        let session = thread.session_ref.as_deref();
-        if let Some(id) = session {
+        let targets = if chain.0.is_empty() { vec![ModelTarget::agent(&thread.agent_id)] } else { chain.0.to_vec() };
+        targets.iter().try_for_each(ModelTarget::check)?;
+        let first = &targets[0];
+        if targets.len() == 1 {
+            agent_program(db, env, &first.agent_id)?;
+        }
+        let session = thread.session_ref.clone().filter(|_| first.agent_id == thread.agent_id);
+        if let Some(id) = &session {
             resume_args(&thread.agent_id, id, &thread.mode)?;
         }
-        if thread.mode == "ask" && !turn.approved && matches!(kind, Kind::Custom | Kind::Gemini) {
+        let approval_needed = thread.mode == "ask" && !turn.approved;
+        if approval_needed && matches!(kind_of(&first.agent_id), Kind::Custom | Kind::Gemini) {
             return Err("Confirm execution first: this CLI has no native approval mode".into());
         }
         let edit = thread.mode == "edit" || (turn.approved && thread.mode == "ask");
         let mode = if edit { "edit" } else { thread.mode.as_str() }.to_owned();
-        let context = if !edit && matches!(kind, Kind::Custom | Kind::Gemini) {
-            format!("Read only. Do not write files or run changes.\n{}", turn.prompt)
-        } else {
-            turn.prompt.to_owned()
-        };
-        let mut call = invocation(kind, &base, &context, edit, session, turn.mcp);
-        if edit && matches!(kind, Kind::Claude) {
-            allow_job_mail(&mut call.args, &turn.extra_env);
-        }
         let message_id = db.begin_owned_turn(turn.thread_id, turn.message, Some(std::process::id()))?;
         let started = Instant::now();
-
-        let mut command = Command::new(&program);
-        command
-            .args(&call.args)
-            .current_dir(turn.cwd)
-            .env_clear()
-            .envs(env.vars())
-            .envs(call.env)
-            .envs(turn.extra_env.clone())
-            .env("NO_COLOR", "1")
-            .env("TERM", "dumb")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0);
-        let mut child = match command.spawn() {
-            Ok(child) => child,
-            Err(e) => {
-                let error = format!("Could not start {}: {e}", program.display());
-                let done = FinishedMessage { content: "", tools: &[], status: "failed", error: Some(&error), duration_ms: 0 };
-                db.finish_message(message_id, &done)?;
-                return Err(error);
-            }
+        let job = Job {
+            db: Arc::clone(db),
+            env: Arc::clone(env),
+            emit: Arc::clone(emit),
+            config: chain.1.cloned(),
+            thread_id: turn.thread_id,
+            message_id,
+            prompt: turn.prompt.to_owned(),
+            cwd: turn.cwd.to_owned(),
+            edit,
+            extra_env: turn.extra_env.clone(),
+            session,
+            mcp: (turn.mcp.0.to_vec(), turn.mcp.1.to_owned()),
+            cancel: Arc::default(),
+            tree: Arc::default(),
+            partial: Arc::default(),
         };
-        let pid = child.id().unwrap_or(0);
-        diagnostics::log("info", "agent_started", json!({
-            "thread": turn.thread_id, "agent": thread.agent_id, "mode": thread.mode, "pid": pid, "resumed": session.is_some(),
-        }));
-
-        let cancel = Arc::new(Notify::new());
-        let partial = Arc::new(Mutex::new(Partial::default()));
         lock(&self.running).insert(
             turn.thread_id,
-            Running { message_id, cancel: Arc::clone(&cancel), pid, partial: Arc::clone(&partial) },
+            Running {
+                message_id,
+                cancel: Arc::clone(&job.cancel),
+                tree: Arc::clone(&job.tree),
+                partial: Arc::clone(&job.partial),
+            },
         );
 
-        let (runner, db, emit) = (Arc::clone(self), Arc::clone(db), Arc::clone(emit));
-        let thread_id = turn.thread_id;
-        let had_session = thread.session_ref.is_some();
+        let runner = Arc::clone(self);
         tokio::spawn(async move {
-            let mut stdin = child.stdin.take();
-            let prompt = call.stdin;
-            let feed = tokio::spawn(async move {
-                if let Some(pipe) = stdin.as_mut() {
-                    let _ = pipe.write_all(prompt.as_bytes()).await;
-                }
-            });
-            let stderr = child.stderr.take();
-            let errors = tokio::spawn(async move { read_tail(stderr).await });
-
-            let mut session_seen = None;
-            let mut calls = crate::tool_calls::Calls::default();
-            let mut failure = None;
-            let mut cancelled = false;
-            if let Some(stdout) = child.stdout.take() {
-                let mut on_event = |event| match event {
-                    Event::Text(text) => {
-                        let mut partial = lock(&partial);
-                        if partial.content.len() + text.len() <= MAX_REPLY_BYTES {
-                            partial.content.push_str(&text);
-                            emit("agent://chunk", json!({ "threadId": thread_id, "messageId": message_id, "text": text }));
-                        }
-                    }
-                    Event::Tool(label) => {
-                        lock(&partial).tools.push(label.clone());
-                        emit("agent://chunk", json!({ "threadId": thread_id, "messageId": message_id, "tool": label }));
-                    }
-                    Event::Session(id) => session_seen = Some(id),
-                    Event::Failed(reason) => failure = Some(reason),
-                };
-                tokio::select! {
-                    () = read_reply(stdout, Parser::new(kind), &mut calls, &mut on_event) => {}
-                    () = cancel.notified() => cancelled = true,
-                }
-            }
-            if cancelled {
-                signal_group(pid, libc::SIGTERM);
-            }
-            let status = tokio::select! {
-                status = child.wait() => status,
-                () = async {
-                    if !cancelled {
-                        cancel.notified().await;
-                        cancelled = true;
-                        signal_group(pid, libc::SIGTERM);
-                    }
-                    tokio::time::sleep(KILL_GRACE).await;
-                } => {
-                    signal_group(pid, libc::SIGKILL);
-                    child.wait().await
-                }
-            };
-            // Helpers the CLI left behind would keep stderr open and outlive the turn.
-            signal_group(pid, libc::SIGKILL);
-            feed.abort();
-            let stderr = errors.await.unwrap_or_default();
-
+            let (attempt, winner, attempts) = job.run(&targets, approval_needed).await;
+            let (db, thread_id) = (&job.db, job.thread_id);
+            let fallback = (!attempts.is_empty() && targets.len() > 1)
+                .then(|| fallback::record(&targets, &attempts, winner.as_ref()).to_string());
             let outcome = {
-                let partial = lock(&partial);
-                let ok = status.as_ref().is_ok_and(|s| s.success());
-                let (status, error) = if cancelled {
-                    ("cancelled", None)
-                } else if let Some(reason) = failure {
-                    ("failed", Some(reason))
-                } else if ok && !partial.content.trim().is_empty() {
-                    ("done", None)
-                } else if ok {
-                    // Some CLIs exit cleanly after refusing a tool and explain it only on stderr.
-                    ("failed", Some(if stderr.is_empty() { "The agent finished without a reply".into() } else { stderr }))
-                } else {
-                    let code = status.map_or_else(|e| e.to_string(), |s| s.to_string());
-                    ("failed", Some(if stderr.is_empty() { format!("The agent stopped: {code}") } else { stderr }))
-                };
-                let duration_ms = started.elapsed().as_millis() as i64;
+                let partial = lock(&job.partial);
                 let done = FinishedMessage {
                     content: partial.content.trim(),
                     tools: &partial.tools,
-                    status,
-                    error: error.as_deref(),
-                    duration_ms,
+                    status: attempt.status,
+                    error: attempt.error.as_deref(),
+                    duration_ms: started.elapsed().as_millis() as i64,
                 };
+                let session = attempt.session.as_ref().or(job.session.as_ref().filter(|_| attempts.is_empty()));
                 if let Err(e) = db.conn().execute(
-                    "UPDATE messages SET session_id=?2,permission_mode=?3,tool_calls_json=?4 WHERE id=?1",
-                    rusqlite::params![
-                        message_id,
-                        session_seen.as_ref().or(thread.session_ref.as_ref()),
-                        mode,
-                        json!(calls.rows).to_string()
-                    ],
+                    "UPDATE messages SET session_id=?2,permission_mode=?3,tool_calls_json=?4,fallback_json=?5 WHERE id=?1",
+                    rusqlite::params![message_id, session, mode, json!(attempt.calls).to_string(), fallback],
                 ) {
                     diagnostics::log(
                         "error",
@@ -771,14 +1016,14 @@ impl AgentRunner {
                 if let Err(e) = db.finish_message(message_id, &done) {
                     diagnostics::log("error", "agent_result_not_saved", json!({ "message": message_id, "error": e }));
                 }
-                Outcome { status, content: partial.content.trim().to_string(), error }
+                Outcome { status: attempt.status, content: done.content.to_string(), error: attempt.error.clone() }
             };
-            // A failed resume must not keep pointing every later turn at a session that is gone.
-            let session = match outcome.status {
-                "failed" if had_session => None,
-                _ => session_seen.as_deref(),
-            };
-            if session.is_some() || (outcome.status == "failed" && had_session) {
+            // A failed resume must not keep pointing every later turn at a session that is gone, and
+            // a session belongs to the agent that made it.
+            let own = winner.as_ref().is_none_or(|w| w.agent_id == thread.agent_id);
+            let had_session = thread.session_ref.is_some();
+            let session = attempt.session.as_deref().filter(|_| own && !(outcome.status == "failed" && had_session));
+            if session.is_some() || (had_session && (outcome.status == "failed" || !own)) {
                 if let Err(e) = db.set_session_ref(thread_id, session) {
                     diagnostics::log("warn", "agent_session_not_saved", json!({ "thread": thread_id, "error": e }));
                 }
@@ -792,7 +1037,7 @@ impl AgentRunner {
                 }),
             );
             finished(&outcome);
-            emit("agent://done", json!({
+            (job.emit)("agent://done", json!({
                 "threadId": thread_id, "messageId": message_id, "status": outcome.status, "error": outcome.error,
             }));
         });
@@ -810,6 +1055,9 @@ async fn read_reply(
     let mut chunk = vec![0_u8; 32 * 1024];
     loop {
         let read = stdout.read(&mut chunk).await.unwrap_or(0);
+        if read > 0 {
+            on_event(Event::Started);
+        }
         pending.extend_from_slice(&chunk[..read]);
         if parser.is_json() {
             let complete = if read == 0 { pending.len() } else { pending.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1) };
@@ -848,9 +1096,10 @@ async fn read_tail(pipe: Option<tokio::process::ChildStderr>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-    use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
+    use std::{fs, os::unix::fs::PermissionsExt};
 
+    #[cfg(unix)]
     struct Fixture {
         tmp: tempfile::TempDir,
         db: Arc<Db>,
@@ -860,6 +1109,7 @@ mod tests {
         events: Arc<Mutex<Vec<(String, Value)>>>,
     }
 
+    #[cfg(unix)]
     /// Installs `script` as `program` and makes it the only thing on PATH besides the system tools.
     fn fixture(program: &str, script: &str) -> Fixture {
         let tmp = tempfile::tempdir().unwrap();
@@ -878,6 +1128,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Fixture {
         fn start(&self, thread: i64, prompt: &str) -> (Res<i64>, tokio::sync::oneshot::Receiver<Outcome>) {
             let (tx, rx) = tokio::sync::oneshot::channel();
@@ -901,6 +1152,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn headless_claude_limits_shell_to_mail_for_the_current_job() {
         for (sender, mode, expected) in [
@@ -1119,6 +1371,7 @@ echo '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}'"
         ]);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_reply_with_nothing_in_it_says_why() {
         let f = fixture("tool", "echo 'the command permission was denied' >&2");
@@ -1131,6 +1384,7 @@ echo '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}'"
         assert_eq!(outcome.error.as_deref(), Some("the command permission was denied"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn agy_plan_session_and_tool_result_survive_a_second_turn() {
         let f = fixture(
@@ -1158,6 +1412,7 @@ echo '{"event":"result","result":{"status":"SUCCESS"}}'
         assert!(calls.lines().nth(1).unwrap().contains("--conversation=agy-123"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn runs_a_cli_stores_the_reply_and_resumes_its_session() {
         let f = fixture(
@@ -1183,6 +1438,7 @@ echo '{"type":"result","is_error":false}'"#,
         assert!(lock(&f.events).iter().any(|(n, v)| n == "agent://chunk" && v["text"] == "got ping"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_failure_keeps_the_reason_and_forgets_the_dead_session() {
         let f = fixture("claude", "echo 'no such session' >&2; exit 3");
@@ -1195,6 +1451,7 @@ echo '{"type":"result","is_error":false}'"#,
         assert_eq!(f.db.thread(thread).unwrap().session_ref, None);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn cancelling_kills_the_whole_process_group() {
         let f = fixture("tool", "trap '' TERM; sleep 600 & echo $! > \"$PWD/pid\"; echo working; wait; sleep 600");
@@ -1216,10 +1473,9 @@ echo '{"type":"result","is_error":false}'"#,
         f.runner.cancel(thread).unwrap();
         assert_eq!(done.await.unwrap().status, "cancelled");
         assert_eq!(f.db.messages(thread).unwrap()[1].status, "cancelled");
-        let helper: i32 = fs::read_to_string(f.tmp.path().join("pid")).unwrap().trim().parse().unwrap();
+        let helper: u32 = fs::read_to_string(f.tmp.path().join("pid")).unwrap().trim().parse().unwrap();
         for _ in 0..300 {
-            // SAFETY: signal 0 only checks that the process exists.
-            if unsafe { libc::kill(helper, 0) } != 0 {
+            if !crate::platform::is_process_alive(helper) {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1227,6 +1483,7 @@ echo '{"type":"result","is_error":false}'"#,
         panic!("the helper process survived");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn detects_what_is_installed() {
         let f = fixture("codex", "echo codex-cli 1.2.3");
@@ -1237,5 +1494,159 @@ echo '{"type":"result","is_error":false}'"#,
         let thread = f.thread("claude");
         assert!(f.start(thread, "x").0.unwrap_err().contains("not installed"));
         assert!(f.db.messages(thread).unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    const BUSY: &str = "cat >/dev/null; echo '{\"type\":\"result\",\"is_error\":true,\"result\":\"5-hour limit reached\"}'; exit 1";
+    #[cfg(unix)]
+    const CODEX: &str = "echo \"$*\" >> calls; cat > prompt; echo '{\"type\":\"thread.started\",\"thread_id\":\"cx\"}'; echo '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"from codex\"}}'";
+
+    #[cfg(unix)]
+    impl Fixture {
+        fn install(&self, program: &str, script: &str) {
+            let bin = self.tmp.path().join(program);
+            fs::write(&bin, format!("#!/bin/sh\n{script}\n")).unwrap();
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        async fn chain(&self, mode: &str, targets: &[ModelTarget]) -> (Outcome, Message) {
+            let thread = self.db.create_thread("worktree", "/w", &targets[0].agent_id, mode).unwrap().id;
+            self.chain_in(thread, targets).await
+        }
+
+        async fn chain_in(&self, thread: i64, targets: &[ModelTarget]) -> (Outcome, Message) {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let turn = Turn {
+                thread_id: thread, message: "hi", prompt: "context and hi", cwd: self.tmp.path(), approved: false,
+                extra_env: vec![], mcp: (&[], Path::new("")),
+            };
+            self.runner.start_chain(&self.db, &self.env, &self.emit, &turn, (targets, None), |o| {
+                let _ = tx.send(o.clone());
+            }).unwrap();
+            let outcome = rx.await.unwrap();
+            (outcome, self.db.messages(thread).unwrap().pop().unwrap())
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_busy_agent_hands_the_same_turn_to_the_next_one() {
+        let f = fixture("claude", BUSY);
+        f.install("codex", CODEX);
+        let codex = ModelTarget { agent_id: "codex".into(), model: Some("gpt-5".into()), effort: Some("high".into()) };
+        let targets = [ModelTarget::agent("claude"), codex.clone()];
+        let thread = f.db.create_thread("worktree", "/w", "claude", "edit").unwrap().id;
+        f.db.set_session_ref(thread, Some("claude-session")).unwrap();
+        let (outcome, message) = f.chain_in(thread, &targets).await;
+        assert_eq!((outcome.status, outcome.content.as_str()), ("done", "from codex"));
+        assert_eq!(fs::read_to_string(f.tmp.path().join("prompt")).unwrap(), "context and hi");
+        let args = fs::read_to_string(f.tmp.path().join("calls")).unwrap();
+        assert!(args.starts_with("exec -m gpt-5 -c model_reasoning_effort=high --json"), "{args}");
+        assert!(args.contains("workspace-write") && !args.contains("claude-session"), "{args}");
+        let fallback = message.fallback.unwrap();
+        assert_eq!((&fallback["fellBack"], &fallback["category"]), (&json!(true), &json!("rate_limit")));
+        assert_eq!((&fallback["primary"]["agentId"], &fallback["actual"]), (&json!("claude"), &json!(codex)));
+        assert_eq!(f.db.thread(thread).unwrap().session_ref, None, "a codex session is no claude session");
+        assert_eq!(lock(&f.events).iter().filter(|(name, _)| name == "agent://fallback").count(), 1);
+        assert_eq!(f.db.messages(thread).unwrap().len(), 2, "one question, one answer");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_missing_cli_is_skipped_and_a_first_answer_records_nothing() {
+        let f = fixture("codex", CODEX);
+        let (outcome, message) = f.chain("read", &[ModelTarget::agent("claude"), ModelTarget::agent("codex")]).await;
+        assert_eq!(outcome.status, "done");
+        assert_eq!(message.fallback.unwrap()["category"], "cli_unavailable");
+        let (_, message) = f.chain("read", &[ModelTarget::agent("codex"), ModelTarget::agent("claude")]).await;
+        assert!(message.fallback.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_other_agent_repeats_a_change_or_overrides_a_refusal() {
+        let tool = |name: &str| format!(
+            "cat >/dev/null; echo '{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"id\":\"1\",\"name\":\"{name}\",\"input\":{{}}}}]}}}}'; echo '429 too many requests' >&2; exit 1"
+        );
+        let refused = "cat >/dev/null; echo 'permission denied by policy, usage limit' >&2; exit 1".to_string();
+        let unknown = "cat >/dev/null; echo 'segfault' >&2; exit 1".to_string();
+        for (mode, script, switches) in [
+            ("edit", tool("Edit"), false),
+            ("edit", tool("Read"), true),
+            ("read", tool("Edit"), true),
+            ("read", refused, false),
+            ("read", unknown, false),
+        ] {
+            let f = fixture("claude", &script);
+            f.install("codex", CODEX);
+            let (outcome, _) = f.chain(mode, &[ModelTarget::agent("claude"), ModelTarget::agent("codex")]).await;
+            assert_eq!(outcome.status == "done", switches, "{mode}: {script}");
+            assert_eq!(f.tmp.path().join("calls").exists(), switches, "{mode}: {script}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn when_nobody_answers_every_reason_is_told() {
+        let f = fixture("claude", BUSY);
+        f.install("codex", "cat >/dev/null; echo '503 service unavailable' >&2; exit 1");
+        let targets = [ModelTarget::agent("claude"), ModelTarget::agent("codex"), ModelTarget::agent("gemini")];
+        let (outcome, message) = f.chain("read", &targets).await;
+        let error = outcome.error.unwrap();
+        for part in ["claude (rate_limit): 5-hour", "codex (provider_error): 503", "gemini (cli_unavailable)"] {
+            assert!(error.contains(part), "{part} in {error}");
+        }
+        let fallback = message.fallback.unwrap();
+        assert_eq!((&fallback["fellBack"], &fallback["actual"]), (&json!(false), &Value::Null));
+        assert_eq!(fallback["attempts"].as_array().unwrap().len(), 3);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_agent_that_cannot_ask_never_takes_over_an_unapproved_turn() {
+        let f = fixture("claude", BUSY);
+        f.install("gemini", "touch ran; echo hello");
+        let (outcome, _) = f.chain("ask", &[ModelTarget::agent("claude"), ModelTarget::agent("gemini")]).await;
+        assert_eq!(outcome.status, "failed");
+        assert!(!f.tmp.path().join("ran").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_ends_the_whole_chain() {
+        let f = fixture("claude", "echo '{}'; echo '429' >&2; trap 'exit 1' TERM; while :; do sleep 0.05; done");
+        f.install("codex", CODEX);
+        let thread = f.thread("claude");
+        let targets = [ModelTarget::agent("claude"), ModelTarget::agent("codex")];
+        let runner = Arc::clone(&f.runner);
+        let cancel = tokio::spawn(async move {
+            while runner.cancel(thread).is_err() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        let (outcome, _) = f.chain_in(thread, &targets).await;
+        cancel.await.unwrap();
+        assert_eq!(outcome.status, "cancelled");
+        assert!(!f.tmp.path().join("calls").exists());
+    }
+
+    #[test]
+    fn each_cli_gets_the_model_in_its_own_words() {
+        let target = ModelTarget { agent_id: String::new(), model: Some("m1".into()), effort: Some("low".into()) };
+        for (kind, expected) in [
+            (Kind::Claude, "--model m1 --effort low --strict-mcp-config"),
+            (Kind::Codex, "exec -m m1 -c model_reasoning_effort=low --json"),
+            (Kind::Antigravity, "--model=m1 --effort=low --output-format"),
+            (Kind::Gemini, "-m m1 --approval-mode"),
+        ] {
+            let mut call = invocation(kind, &[], "x", false, None, (&[], Path::new("")));
+            choose_model(kind, &target, &mut call);
+            assert!(call.args.join(" ").starts_with(expected), "{:?}", call.args);
+        }
+        let base = with_placeholders(strings(&["-m", "{model}", "{prompt}"]), &target);
+        let mut call = invocation(Kind::Custom, &base, "say {model}", false, None, (&[], Path::new("")));
+        choose_model(Kind::Custom, &target, &mut call);
+        assert_eq!(call.args, ["-m", "m1", "say {model}"], "the prompt stays as typed");
+        assert_eq!(call.env, [("ORCA_LITE_MODEL".into(), "m1".into()), ("ORCA_LITE_EFFORT".into(), "low".into())]);
     }
 }

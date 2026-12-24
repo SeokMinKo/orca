@@ -39,7 +39,7 @@ pub fn resolve(root: &Path, relative: &str) -> Res<PathBuf> {
     while fs::symlink_metadata(existing).is_err() {
         existing = existing.parent().ok_or("Invalid path")?;
     }
-    let real = fs::canonicalize(existing).map_err(|e| format!("{}: {e}", relative.display()))?;
+    let real = orca_lite_core::platform::canonicalize(existing).map_err(|e| format!("{}: {e}", relative.display()))?;
     if !real.starts_with(root) {
         return Err(format!("{} is outside the workspace", relative.display()));
     }
@@ -126,6 +126,7 @@ pub fn write_file(root: &Path, relative: &str, content: &str, expected: Option<&
         return Err("This file is larger than 2 MB".into());
     }
     let current = fs::metadata(&path);
+    #[cfg(unix)]
     let is_new = current.is_err();
     match (current, expected) {
         (Ok(meta), _) if !meta.is_file() => return Err(format!("{relative} is not a file")),
@@ -141,6 +142,7 @@ pub fn write_file(root: &Path, relative: &str, content: &str, expected: Option<&
         fs::create_dir_all(parent).map_err(|e| format!("{relative}: {e}"))?;
     }
     write_atomic(&path, content.as_bytes()).map_err(|e| format!("{relative}: {e}"))?;
+    #[cfg(unix)]
     if is_new {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).map_err(|e| e.to_string())?;
@@ -158,6 +160,12 @@ pub async fn files(root: &Path) -> Vec<String> {
     files
 }
 
+/// The page and Git name files with `/` on every system.
+fn slashed(relative: &Path) -> String {
+    let text = relative.to_string_lossy();
+    if cfg!(windows) { text.replace('\\', "/") } else { text.into_owned() }
+}
+
 fn walk(root: &Path) -> Vec<String> {
     let mut files = Vec::new();
     let mut pending = vec![root.to_path_buf()];
@@ -169,7 +177,7 @@ fn walk(root: &Path) -> Vec<String> {
                 pending.push(entry.path());
             } else if kind.is_file() {
                 if let Ok(relative) = entry.path().strip_prefix(root) {
-                    files.push(relative.to_string_lossy().into_owned());
+                    files.push(slashed(relative));
                 }
             }
         }
@@ -320,7 +328,7 @@ fn classify(root: &Path, git_dir: Option<&Path>, filter: &WatchFilter, path: &Pa
         return None;
     }
     let relative = path.strip_prefix(root).ok()?;
-    Some(Change::File(relative.to_string_lossy().into_owned()))
+    Some(Change::File(slashed(relative)))
 }
 
 pub fn watch_filter(root: &Path) -> Res<WatchFilter> {
@@ -396,7 +404,7 @@ impl WatchManager {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;

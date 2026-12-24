@@ -3,6 +3,7 @@ use crate::{
     agents, bots,
     config::Config,
     daemon_proto::{Client, Role},
+    fallback,
     log::now_ms,
     storage::Db,
 };
@@ -25,7 +26,7 @@ pub fn number(p: &Value, key: &str) -> Res<i64> {
 }
 pub fn agent(db: &Db, p: &Value) -> Res<String> {
     let name = p["agent"].as_str().unwrap_or("codex");
-    if name.starts_with('/') || p["command"].is_string() {
+    if Path::new(name).is_absolute() || p["command"].is_string() {
         let args = p["arg"]
             .as_array()
             .into_iter()
@@ -55,7 +56,7 @@ pub fn bot(config: &Config, db: &Db, cmd: &str, p: &Value) -> Res<Value> {
                 .or_else(|| src.file_name()?.to_str())
                 .ok_or("Name required")?;
             let workspace = if let Some(path) = p["workspace"].as_str().or(p["repo"].as_str()) {
-                let root = Path::new(path).canonicalize().map_err(|e| e.to_string())?;
+                let root = crate::platform::canonicalize(Path::new(path)).map_err(|e| e.to_string())?;
                 if !root.is_dir() {
                     return Err("Workspace must be a directory".into());
                 }
@@ -63,9 +64,13 @@ pub fn bot(config: &Config, db: &Db, cmd: &str, p: &Value) -> Res<Value> {
             } else {
                 None
             };
+            let chain = fallback::from_flags(db, &agent(db, p)?, p)?;
             let meta = bots::BotMeta {
                 name: name.into(),
-                agent_id: agent(db, p)?,
+                agent_id: chain[0].agent_id.clone(),
+                model: chain[0].model.clone(),
+                effort: chain[0].effort.clone(),
+                fallback_models: chain[1..].to_vec(),
                 description: p["description"].as_str().unwrap_or_default().into(),
                 mode: p["mode"].as_str().unwrap_or("read").into(),
             };
@@ -82,6 +87,32 @@ pub fn bot(config: &Config, db: &Db, cmd: &str, p: &Value) -> Res<Value> {
                 }
             }
             Ok(json!(bot))
+        }
+        "update" => {
+            let slug = p["bot"].as_str().or(p["id"].as_str()).ok_or("--bot required")?;
+            let mut meta = bots::get(config, slug)?.meta;
+            if p["agent"].is_string() || p["command"].is_string() {
+                let agent_id = agent(db, p)?;
+                agents::known(db, &agent_id)?;
+                if agent_id != meta.agent_id {
+                    // A model name means something only to the agent it was chosen for.
+                    (meta.agent_id, meta.model, meta.effort) = (agent_id, None, None);
+                }
+            }
+            let text = |key: &str| p[key].as_str().map(String::from);
+            meta.name = text("name").unwrap_or(meta.name);
+            meta.description = text("description").unwrap_or(meta.description);
+            meta.mode = text("mode").unwrap_or(meta.mode);
+            // An empty value goes back to the agent's own default.
+            meta.model = text("model").or(meta.model).filter(|v| !v.is_empty());
+            meta.effort = text("effort").or(meta.effort).filter(|v| !v.is_empty());
+            if !p["fallback"].is_null() || !p["fallback-json"].is_null() {
+                let flags = json!({ "fallback-json": p["fallback-json"], "fallback": p["fallback"] });
+                let flags: serde_json::Map<_, _> =
+                    flags.as_object().into_iter().flatten().filter(|(_, v)| !v.is_null()).map(|(k, v)| (k.clone(), v.clone())).collect();
+                meta.fallback_models = fallback::from_flags(db, &meta.agent_id, &Value::Object(flags))?[1..].to_vec();
+            }
+            Ok(json!(bots::update_meta(config, slug, &meta)?))
         }
         "memory-forget" => {
             fn normalized(line: &str) -> &str {

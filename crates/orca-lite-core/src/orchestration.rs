@@ -3,6 +3,7 @@ use crate::{
     bots,
     config::Config,
     daemon_proto::{Client, Role},
+    fallback,
     log::now_ms,
     operations::{agent, launch, number, required, Res},
     storage::Db,
@@ -366,9 +367,9 @@ async fn start(config: &Config, db: &Db, p: &Value, run: i64) -> Res<Value> {
         return Err("Task belongs to another run".into());
     }
     let spec = p["spec"].as_str().or(task["spec"].as_str()).unwrap_or_default();
-    let agent = agent(db, p)?;
-    let repo = Path::new(p["repo"].as_str().unwrap_or("."))
-        .canonicalize()
+    let chain = fallback::from_flags(db, &agent(db, p)?, p)?;
+    let agent = &chain[0].agent_id;
+    let repo = crate::platform::canonicalize(Path::new(p["repo"].as_str().unwrap_or(".")))
         .map_err(err)?;
     let branch = format!("lite-{run}-{tid}-{}", crate::random_hex(4));
     let dir = config.worktrees_dir().join(&branch);
@@ -395,9 +396,9 @@ async fn start(config: &Config, db: &Db, p: &Value, run: i64) -> Res<Value> {
             return Err("Task already dispatched or dependencies incomplete".into());
         }
         tx.execute(
-            "INSERT INTO orch_dispatches(run_id,task_id,coordinator,agent_id,worktree,branch,created_at,updated_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?7)",
-            params![run, tid, coordinator, agent, dir.to_string_lossy(), branch, now],
+            "INSERT INTO orch_dispatches(run_id,task_id,coordinator,agent_id,worktree,branch,created_at,updated_at,fallback_json)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?7,?8)",
+            params![run, tid, coordinator, agent, dir.to_string_lossy(), branch, now, json!(chain).to_string()],
         )
         .map_err(err)?;
         let id = tx.last_insert_rowid();

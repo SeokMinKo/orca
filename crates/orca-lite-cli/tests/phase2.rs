@@ -27,6 +27,7 @@ fn dag_rejects_cycles_and_cross_run_dependencies() {
     assert_eq!(run("orchestrate run-create --title b")["ok"], true);
     assert_eq!(run("orchestrate task-create --title three --deps 1")["ok"], false);
 }
+#[cfg(unix)]
 #[test]
 fn imported_memory_is_private_and_cannot_escape() {
     let root = tempfile::tempdir().unwrap();

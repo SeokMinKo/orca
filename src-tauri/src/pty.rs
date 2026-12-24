@@ -8,6 +8,11 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 type Res<T> = Result<T, String>;
+/// What a terminal reports when its daemon went away. Windows has no signals.
+#[cfg(unix)]
+const HANGUP: Option<u32> = Some(libc::SIGHUP as u32);
+#[cfg(windows)]
+const HANGUP: Option<u32> = None;
 /// Terminals the page has heard of and still thinks are running.
 type Running = Arc<Mutex<HashSet<u32>>>;
 
@@ -148,13 +153,13 @@ fn forward(emit: &Emit, running: &Running, event: Event) {
                 diagnostics::log("warn", "daemon_lost", json!({ "terminals": lost.len() }));
             }
             for id in lost {
-                emit("pty://exit", json!({ "id": id, "exit": Exit { code: 0, signal: Some(libc::SIGHUP as u32) } }));
+                emit("pty://exit", json!({ "id": id, "exit": Exit { code: 0, signal: HANGUP } }));
             }
         }
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) mod tests {
     use super::*;
     use base64::{engine::general_purpose::STANDARD as BASE64, Engine};

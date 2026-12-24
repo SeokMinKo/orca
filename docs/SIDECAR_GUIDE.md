@@ -1,0 +1,158 @@
+# 사이드카 5분 가이드
+
+사이드카는 **내 스크립트나 로컬 봇이 만든 결과를 보여 주는 작은 패널**입니다. OrcaLite는 메일이나 위키에
+직접 접속하지 않습니다. 수집은 내 도구가 하고, OrcaLite는 그 도구가 쓴 파일 하나를 읽어 보여 줍니다.
+
+사이드카 목록을 처음 열면 메일·Confluence 구독·오늘의 미팅으로 꾸민 `briefing-sample`이 생깁니다. 내용은 모두
+샘플 데이터이며, 필요 없으면 `orca-lite sidecar remove briefing-sample`로 지웁니다. 지운 샘플은 다시 생기지 않습니다.
+
+## 1. 만들고 데이터 넣기
+
+```sh
+orca-lite sidecar add --id briefing --title "아침 브리핑" --mode cards --data-file data.json
+echo '{"sections":[{"title":"메일","items":[{"title":"계약서 검토"}]}]}' | orca-lite sidecar push briefing --text-stdin
+orca-lite sidecar list
+```
+
+`push`는 형식을 먼저 검사합니다. 데이터가 잘못되면 거절하고 이전 화면을 그대로 둡니다. 한 번에 2 MiB까지
+넣을 수 있습니다. 파일을 넣을 때는 `--file <경로>`, 짧은 글은 `--text <글>`을 씁니다.
+
+파일은 데이터 폴더의 `sidecars/<id>/`에 있습니다. 데이터 폴더는 macOS에서 `~/.orca-lite`, Windows에서
+`%LOCALAPPDATA%\OrcaLite`이고, `ORCA_LITE_DATA_DIR`로 바꿀 수 있습니다.
+
+## 2. 세 가지 모드
+
+| 모드 | 데이터 | 알맞은 곳 |
+| --- | --- | --- |
+| `cards` | JSON | 메일, 일정, 할 일 같은 목록 |
+| `markdown` | Markdown | 요약, 회의록, 보고서 |
+| `html` | HTML | 표나 직접 꾸민 화면 |
+
+`html`은 스크립트, 폼, 외부 주소에서 불러오는 자원을 지우고 보여 줍니다. 그림은 `data:` 주소로 넣습니다.
+
+`cards`의 전체 모양입니다. `sections`와 각 `title`만 필수입니다.
+
+```json
+{
+  "summary": "오늘 확인할 일 1건",
+  "updatedAt": "2026-01-05T09:00:00+09:00",
+  "sections": [
+    {
+      "id": "mail",
+      "title": "메일 요약",
+      "icon": "mail",
+      "items": [
+        {
+          "title": "분기 보고서 검토 요청",
+          "subtitle": "금요일까지 의견 요청",
+          "badge": "회신 필요",
+          "time": "09:12",
+          "url": "https://example.com/mail/1",
+          "promptForBot": "이 메일에 보낼 답장 초안을 써 줘."
+        }
+      ]
+    }
+  ]
+}
+```
+
+## 3. 스크립트로 자동 새로고침
+
+`--refresh-command`는 사이드카 폴더에서 실행됩니다. macOS에서는 `sh`, Windows에서는 `cmd`로 실행합니다.
+결과를 쓸 위치는 환경 변수 `ORCA_LITE_SIDECAR_DATA_FILE`에 있습니다. 60초가 지나면 중단합니다.
+
+Python (`briefing.py`):
+
+```python
+import json, os, pathlib
+
+items = [{"title": "빌드 통과", "badge": "완료"}]  # 여기서 내 데이터를 모읍니다.
+data = {"sections": [{"title": "오늘", "items": items}]}
+target = pathlib.Path(os.environ["ORCA_LITE_SIDECAR_DATA_FILE"])
+target.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+```
+
+Node (`briefing.mjs`):
+
+```js
+import { writeFileSync } from 'node:fs'
+
+const data = { sections: [{ title: '오늘', items: [{ title: '빌드 통과' }] }] }
+writeFileSync(process.env.ORCA_LITE_SIDECAR_DATA_FILE, JSON.stringify(data))
+```
+
+PowerShell (`briefing.ps1`):
+
+```powershell
+$data = @{ sections = @(@{ title = '오늘'; items = @(@{ title = '빌드 통과' }) }) } | ConvertTo-Json -Depth 6
+[IO.File]::WriteAllText($env:ORCA_LITE_SIDECAR_DATA_FILE, $data)
+```
+
+연결과 승인:
+
+```sh
+orca-lite sidecar add --id build --title "빌드" --mode cards --data-file data.json \
+  --refresh-command 'python3 "$HOME/scripts/briefing.py"' --interval 300
+orca-lite sidecar trust build                      # 명령과 sha256을 보여 줍니다.
+orca-lite sidecar trust build --approve <sha256>   # 읽어 본 명령을 허용합니다.
+orca-lite sidecar refresh build
+```
+
+Windows에서는 명령을 이렇게 적습니다.
+
+```powershell
+orca-lite sidecar add --id build --title "빌드" --mode cards --data-file data.json --interval 300 `
+  --refresh-command 'powershell -NoProfile -ExecutionPolicy Bypass -File %USERPROFILE%\scripts\briefing.ps1'
+```
+
+승인은 **그 명령 문장 하나**에만 적용됩니다. 명령을 바꾸면 다시 승인할 때까지 실행되지 않습니다. 명령이 부르는
+스크립트 파일의 내용까지 확인하지는 않으므로, 스크립트는 나만 고칠 수 있는 곳에 두세요. `--interval`은 앱이
+켜져 있을 때의 새로고침 간격(초)이며 10초보다 짧게는 돌지 않습니다.
+
+## 4. 로컬 봇과 스케줄러
+
+앱을 켜지 않아도 정해진 시각에 돌게 하려면 자동화를 씁니다. 평일 아침 8시에 스크립트를 돌리는 예입니다.
+
+```sh
+orca-lite automations create --name briefing --cron '0 8 * * 1-5' -- orca-lite sidecar refresh briefing
+```
+
+봇이 직접 요약하게 할 수도 있습니다.
+
+```sh
+orca-lite bot create --name Briefer --agent claude
+orca-lite automations create --name brief --bot briefer --cron '0 8 * * 1-5' \
+  --prompt '오늘 할 일을 요약해 cards JSON으로 만들고 orca-lite sidecar push briefing --text-stdin 으로 넣어 줘.'
+```
+
+봇이 `orca-lite`를 실행할 수 있도록 봇의 권한을 확인하세요. `sidecar add`에 `--bot briefer`를 주면 카드의
+`promptForBot`을 그 봇에게 보냅니다.
+
+## 5. MCP 도구로 모으기
+
+메일이나 위키를 읽는 MCP 서버가 있다면 봇에 연결하고, 봇이 모은 결과를 `push`하게 합니다.
+
+```sh
+orca-lite mcp put --file my-server.json
+orca-lite mcp list
+```
+
+로그인 정보는 MCP 서버의 설정에만 두고 사이드카 데이터에는 넣지 마세요. 데이터는 암호화하지 않은 파일입니다.
+
+## 6. 창 열고 닫기
+
+```sh
+orca-lite sidecar toggle-window              # 열려 있으면 닫고, 닫혀 있으면 엽니다.
+orca-lite sidecar toggle-window --edge left  # 화면 왼쪽에 붙입니다.
+```
+
+앱이 켜져 있어야 합니다.
+
+## 문제가 생기면
+
+| 증상 | 확인할 것 |
+| --- | --- |
+| `not trusted yet` | `sidecar trust <id>`로 명령을 읽고 `--approve`로 승인합니다. |
+| `is being refreshed already` | 앞선 새로고침이 끝난 뒤 다시 실행합니다. |
+| 새로고침은 되는데 화면이 그대로 | 스크립트가 `ORCA_LITE_SIDECAR_DATA_FILE`에 쓰는지 봅니다. |
+| 데이터 오류 | `sidecar push <id> --file <파일>`이 틀린 곳을 알려 줍니다. |

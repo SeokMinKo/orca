@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { lstatSync, readFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
+import { isDeepStrictEqual } from 'node:util'
 
 /** The removal matrix and this checker have to name what they forbid. Nothing else may. */
 const EXEMPT = new Set(['README.md', 'scripts/verify-lite-guardrails.mjs', 'scripts/verify-lite-guardrails.test.mjs'])
@@ -13,6 +14,7 @@ const FORBIDDEN_PATHS = [
   /^src\/(main|preload|cli|packages|wsl-guest)\//i,
   /^config\/patches\//i,
   /emulator|serve-sim|orca-jira|orca-linear|jira-tickets|linear-tickets|browser-pane|phone-account-access/i,
+  /^\.github\/(?!workflows\/build-windows\.yml$)/i,
   /connector-cloud|connector-avatars|local-connectors|docs\/connectors|mobile-terminal-shortcut-bar|pet-window/i
 ]
 const GENERATED_PATHS = /(^|\/)(node_modules|target|dist|gen)\//
@@ -40,7 +42,7 @@ const SECRETS = [
 ]
 /** Schemas, license texts and source credits. None of them is ever requested. */
 const ALLOWED_HOSTS = new Set([
-  'ipc.localhost', '127.0.0.1', 'www.w3.org', 'schema.tauri.app', 'ui.shadcn.com', 'github.com', 'scripts.sil.org', 'ryanlmcintyre.com'
+  'ipc.localhost', '127.0.0.1', 'tauri.localhost', 'www.w3.org', 'schema.tauri.app', 'ui.shadcn.com', 'github.com', 'scripts.sil.org', 'ryanlmcintyre.com'
 ])
 const LOCK_SOURCES = {
   'package-lock.json': [/"resolved": "([^"]+)"/g, 'https://registry.npmjs.org/'],
@@ -54,7 +56,7 @@ const CAPABILITIES = [
 const BANNED_CODE = [
   [/^src\/renderer\/src\/(?!components\/skills\/)/, /\blocal\s*\.\s*inspect\s*\(/, 'never invoke the inspector outside the explicit tools view'],
   [/^(crates\/orca-lite-daemon\/|crates\/orca-lite-core\/src\/(?!skills\.rs$)|src-tauri\/src\/(?!commands\.rs$)|src\/renderer\/(?!src\/lib\/local\.ts$))/, /\bmcp_http\s*::|\binspect_mcp_server\s*\(|\b(?:invoke|call)(?:<[^>]+>)?\(\s*['"]inspect_mcp_server['"]/, 'never start the MCP inspector in a background loop'],
-  [/^native\/computer-use-(linux|windows)\//, /[\s\S]*/, 'unsupported computer helper'],
+  [/^(src-tauri|crates\/[^/]+|native\/[^/]+)\/src\//, /\bcmd(?:\.exe)?\b[\s\S]{0,60}?\/c\b[\s\S]{0,60}?\bstart\b/i, 'cmd reads an address as commands; open links with ShellExecuteW'],
   [/\.css$/, /--app-layout-modal-blur/, 'an inherited custom property left the window blurred after a dialog closed; use the plain rule'],
   [/^(src-tauri|crates\/[^/]+|native\/(?:orca-terminal-host|orca-sidecar))\/src\//, /"-D"|"--delete", "--force"/, 'force-deleting a branch drops unmerged commits; use -d'],
   [/^(src-tauri|crates\/[^/]+|native\/(?:orca-terminal-host|orca-sidecar))\/src\//, /dangerously|bypassPermissions|yolo|danger-full-access|--mode(?:=|["']\s*,\s*["'])auto\b/i, "never switch off an agent's own permission checks"],
@@ -94,6 +96,17 @@ const dependenciesOf = (path, text) => {
   return []
 }
 
+/** RFC 7396, as Tauri merges its settings: null removes a key. */
+const mergePatch = (base, patch) => {
+  if (patch === null || typeof patch !== 'object' || Array.isArray(patch)) return patch
+  const merged = base !== null && typeof base === 'object' && !Array.isArray(base) ? { ...base } : {}
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === null) delete merged[key]
+    else merged[key] = mergePatch(merged[key], value)
+  }
+  return merged
+}
+
 /** `files` maps every tracked path to its text, or to null for a binary file. */
 export function check(files) {
   const found = []
@@ -104,6 +117,8 @@ export function check(files) {
     if (AGENT_FILES.test(path)) fail(path, 'agent files are not tracked')
     if (EXEMPT.has(path)) continue
     if (FORBIDDEN_PATHS.some((pattern) => pattern.test(path))) fail(path, 'belongs to a removed feature')
+    // Checked by name, so a compiled helper is caught as well.
+    if (/^native\/computer-use-(linux\/|windows\/(?!runtime\.ps1$))/i.test(path)) fail(path, 'unsupported computer helper')
     const inPath = forbiddenModule(path)
     if (inPath) fail(path, `file named after the removed "${inPath}"`)
     if (text === null) continue
@@ -153,13 +168,28 @@ export function check(files) {
   for (const permission of permissions) {
     if (!CAPABILITIES.includes(permission)) fail('src-tauri/capabilities', `grants ${JSON.stringify(permission)}`)
   }
-  const config = json('src-tauri/tauri.conf.json')
-  if (config.identifier !== 'com.seokminko.orca-lite') fail('src-tauri/tauri.conf.json', 'must keep its own identifier')
-  const csp = config.app?.security?.csp ?? ''
-  if (!/default-src 'self'/.test(csp) || !/script-src 'self';/.test(csp) || /https:|\*|unsafe-eval/.test(csp)) {
-    fail('src-tauri/tauri.conf.json', 'the content security policy allows more than the app itself')
+  const base = json('src-tauri/tauri.conf.json')
+  const checkConfig = (path, config) => {
+    if (config.identifier !== 'com.seokminko.orca-lite') fail(path, 'must keep its own identifier')
+    const csp = config.app?.security?.csp ?? ''
+    if (!/default-src 'self'/.test(csp) || !/script-src 'self';/.test(csp) || /https:|\*|unsafe-eval/.test(csp)) {
+      fail(path, 'the content security policy allows more than the app itself')
+    }
+    if (config.plugins?.updater || config.bundle?.createUpdaterArtifacts) fail(path, 'has an updater')
   }
-  if (config.plugins?.updater || config.bundle?.createUpdaterArtifacts) fail('src-tauri/tauri.conf.json', 'has an updater')
+  checkConfig('src-tauri/tauri.conf.json', base)
+  // Tauri lays the file of a system over the main one, so what counts is the result.
+  text('src-tauri/tauri.windows.conf.json')
+  for (const path of files.keys()) {
+    if (/^src-tauri\/(tauri\.[^/]+\.conf\.json5?|tauri\.conf\.json5|tauri(\.[^/]+)?\.toml)$/i.test(path) && path !== 'src-tauri/tauri.windows.conf.json') {
+      fail(path, 'only Windows has settings of its own')
+    }
+  }
+  const windows = mergePatch(base, json('src-tauri/tauri.windows.conf.json'))
+  checkConfig('src-tauri/tauri.windows.conf.json', windows)
+  if (!isDeepStrictEqual(windows.app, base.app)) {
+    fail('src-tauri/tauri.windows.conf.json', 'must inherit the window and security settings unchanged')
+  }
 
   for (const [path, manifest] of files) {
     if (/.\/Cargo\.toml$/.test(path) && /^\[profile\./m.test(manifest)) fail(path, 'profiles only work in the root Cargo.toml')

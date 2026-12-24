@@ -1,5 +1,8 @@
 //! Where Orca Lite keeps its data. It never shares a directory with another app.
 
+use crate::platform;
+pub use crate::platform::create_private_dir;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -9,7 +12,7 @@ pub const DATA_DIR_ENV: &str = "ORCA_LITE_DATA_DIR";
 const DEFAULT_DIR_NAME: &str = ".orca-lite";
 const DATABASE: &str = "orca-lite.db";
 /// `run` holds the daemon's socket, which can exist before the database does.
-const OWN_ENTRIES: [&str; 10] = [
+const OWN_ENTRIES: [&str; 11] = [
     DATABASE,
     "orca-lite.db-wal",
     "orca-lite.db-shm",
@@ -20,6 +23,7 @@ const OWN_ENTRIES: [&str; 10] = [
     "mcp.json",
     "run",
     "mcp",
+    "sidecars",
 ];
 
 #[derive(Debug, Clone)]
@@ -31,10 +35,7 @@ impl Config {
     pub fn from_env() -> Result<Self, String> {
         let dir = match std::env::var_os(DATA_DIR_ENV).filter(|v| !v.is_empty()) {
             Some(dir) => PathBuf::from(dir),
-            None => {
-                let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
-                PathBuf::from(home).join(DEFAULT_DIR_NAME)
-            }
+            None => default_dir(std::env::var_os("LOCALAPPDATA").filter(|_| cfg!(windows)), platform::home_dir())?,
         };
         Self::at(&dir)
     }
@@ -44,8 +45,8 @@ impl Config {
             return Err(format!("{DATA_DIR_ENV} must be an absolute path: {}", dir.display()));
         }
         refuse_foreign_dir(dir)?;
-        for sub in ["", "bots", "skills", "logs", "worktrees", "run", "mcp"] {
-            if dir.join(sub).is_symlink() {
+        for sub in ["", "bots", "skills", "logs", "worktrees", "run", "mcp", "sidecars"] {
+            if platform::is_link(&dir.join(sub)) {
                 return Err(format!("Refusing linked data directory: {sub}"));
             }
             create_private_dir(&dir.join(sub))
@@ -53,7 +54,7 @@ impl Config {
         }
         make_private(&dir.join("run"))?;
         make_private(&dir.join("mcp"))?;
-        let data_dir = fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let data_dir = platform::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         Ok(Self { data_dir })
     }
 
@@ -69,6 +70,9 @@ impl Config {
     pub fn worktrees_dir(&self) -> PathBuf {
         self.data_dir.join("worktrees")
     }
+    pub fn sidecars_dir(&self) -> PathBuf {
+        self.data_dir.join("sidecars")
+    }
     pub fn mcp_file(&self) -> PathBuf {
         self.data_dir.join("mcp/mcp.json")
     }
@@ -77,6 +81,14 @@ impl Config {
     }
     pub fn runtime_log(&self) -> PathBuf {
         self.data_dir.join("logs").join("runtime.jsonl")
+    }
+}
+
+/// Windows keeps data that belongs to one computer under `%LOCALAPPDATA%`.
+fn default_dir(local_app_data: Option<OsString>, home: Option<PathBuf>) -> Result<PathBuf, String> {
+    match local_app_data.filter(|v| !v.is_empty()) {
+        Some(dir) => Ok(PathBuf::from(dir).join("OrcaLite")),
+        None => Ok(home.ok_or("HOME is not set")?.join(DEFAULT_DIR_NAME)),
     }
 }
 
@@ -103,55 +115,44 @@ fn refuse_foreign_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Sockets and tokens live here, so an existing folder must be ours and closed to everyone else.
 fn make_private(dir: &Path) -> Result<(), String> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let meta = fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    // SAFETY: getuid has no preconditions.
-    if !meta.is_dir() || meta.uid() != unsafe { libc::getuid() } {
-        return Err(format!("{} is not a folder of this user", dir.display()));
-    }
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|e| format!("{}: {e}", dir.display()))
-}
-
-pub fn create_private_dir(dir: &Path) -> io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
+    platform::make_private_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))
 }
 
 /// Writes through a temporary sibling so a crash never leaves a half-written file.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    write_mode(
-        path,
-        bytes,
-        fs::metadata(path).map_or(0o600, |m| m.permissions().mode() & 0o777),
-    )
+    write_through(path, bytes, platform::permissions(path))
 }
 
 pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    write_mode(path, bytes, 0o600)
+    write_through(path, bytes, None)
 }
 
-fn write_mode(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+/// Without permissions to keep, only the owner can read the file.
+fn write_through(path: &Path, bytes: &[u8], keep: Option<fs::Permissions>) -> io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     // Two writes of one file at the same time must not share a temporary one.
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
     let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let tmp = dir.join(format!(".{}.{}.{seq}.tmp", name.to_string_lossy(), std::process::id()));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .open(&tmp)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    // On Windows a file that is already there gets its access from its folder, as any editor leaves it.
+    let mut file = if cfg!(windows) && keep.is_some() {
+        options.open(&tmp)?
+    } else {
+        platform::open_private(&mut options, &tmp)?
+    };
     let result = (|| {
         file.write_all(bytes)?;
         file.sync_all()?;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
-        fs::rename(&tmp, path)
+        drop(file);
+        if let Some(keep) = keep {
+            fs::set_permissions(&tmp, keep)?;
+        }
+        platform::replace_file(&tmp, path)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -163,6 +164,16 @@ fn write_mode(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_default_folder_follows_the_system() {
+        let home = Some(PathBuf::from("home"));
+        assert_eq!(default_dir(Some("local".into()), home.clone()).unwrap(), Path::new("local").join("OrcaLite"));
+        assert_eq!(default_dir(Some("".into()), home.clone()).unwrap(), Path::new("home").join(".orca-lite"));
+        assert_eq!(default_dir(None, home).unwrap(), Path::new("home").join(".orca-lite"));
+        assert!(default_dir(None, None).is_err());
+    }
+
+    #[cfg(unix)]
     #[test]
     fn creates_a_private_tree_and_reopens_it() {
         use std::os::unix::fs::PermissionsExt;
@@ -187,7 +198,7 @@ mod tests {
     #[test]
     fn every_entry_we_ever_wrote_still_counts_as_our_own() {
         let phase_1 = ["orca-lite.db-wal", "orca-lite.db-shm", "bots", "skills", "logs", "worktrees", "mcp.json"];
-        for name in phase_1.into_iter().chain(["run", "mcp"]) {
+        for name in phase_1.into_iter().chain(["run", "mcp", "sidecars"]) {
             let tmp = tempfile::tempdir().unwrap();
             // Before the database exists, as when the daemon starts first.
             if name.contains('.') {
@@ -200,6 +211,7 @@ mod tests {
         assert!(OWN_ENTRIES.contains(&"orca-lite.db"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_socket_folder_is_closed_to_others_and_never_a_link() {
         use std::os::unix::fs::PermissionsExt;
@@ -219,6 +231,7 @@ mod tests {
         assert!(Config::at(Path::new("data")).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn atomic_write_keeps_the_mode_and_leaves_no_temp_file() {
         use std::os::unix::fs::PermissionsExt;

@@ -2,6 +2,7 @@
 
 mod args;
 mod local;
+mod sidecar;
 mod when;
 
 use args::{Args, Flag, Kind::*};
@@ -9,11 +10,10 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use orca_lite_core::computer_use::{self, Failure};
 use orca_lite_core::config::Config;
 use orca_lite_core::daemon_proto::{Client, Role, Status};
-use orca_lite_core::log;
+use orca_lite_core::{log, platform};
 use orca_lite_core::storage::Db;
 use serde_json::{json, Value};
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::process::ExitCode;
 
 type Res<T> = Result<T, Failure>;
@@ -21,7 +21,7 @@ type Res<T> = Result<T, Failure>;
 const USAGE: &str = "\
 orca-lite <command> [flags]        Every command prints one JSON object.
 
-  computer <command>               Use macOS apps in the background:
+  computer <command>               Use apps in the background:
     capabilities | permissions | list-apps
     launch-app <app>
     list-windows --app <app>
@@ -48,13 +48,23 @@ orca-lite <command> [flags]        Every command prints one JSON object.
   automations runs [<id>] [--limit <n>]
 
   worktree list|config|trust|create|remove [--repo path] [--branch branch] [--path dir] [--force]
-  bot list|create|import --from dir [--name slug] [--agent CLI] [--workspace path]
+  bot list|create|update|import --from dir [--name slug] [--agent CLI] [--workspace path]
+    Also for orchestration worker-start: [--model <m>] [--effort none|low|medium|high|xhigh|max]
+      [--fallback '<agent>[,<model>[,<effort>]]']...   Asked in this order when the agent cannot answer.
+      [--fallback-json '[{\"agentId\":\"codex\",\"model\":\"m\",\"effort\":\"high\"}]']
   bot item add|list|show|set|comment|link|done|cancel|answer [id] [--bot slug]
   bot memory forget --fact text | bot work list
   orchestration (alias orchestrate)
     run-create|run-use|run-current|run-list|run-show, task-create|task-list|task-update
     worker-start|worker-show|worker-read|worker-stop|worker-release|worker-list
     dispatch|dispatch-show|brief, send|reply|check|inbox|ask, gate-create|gate-resolve|gate-list
+  sidecar list | remove <id> | refresh <id>
+  sidecar add --id <id> --title <t> --mode cards|markdown|html --data-file <file>
+              [--icon <i>] [--refresh-command <c>] [--bot <slug>] [--interval <seconds>]
+  sidecar push <id> (--file <path> | --text <t> | --text-stdin)
+  sidecar trust <id> [--approve <sha256>]    Shows the refresh command; with its hash, allows it.
+  sidecar toggle-window [--show | --hide | --edge left|right]
+
   mcp list|put --file json|remove --name name|inspect --name name|project|trust --sha256 hash
 ";
 
@@ -107,7 +117,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut out = std::io::stdout().lock();
     let area_help = matches!(args.as_slice(), [area, flag]
-        if matches!(area.as_str(), "daemon" | "worktree" | "bot" | "orchestration" | "orchestrate" | "automations" | "mcp" | "computer")
+        if matches!(area.as_str(), "daemon" | "worktree" | "bot" | "orchestration" | "orchestrate" | "automations" | "mcp" | "computer" | "sidecar")
         && matches!(flag.as_str(), "--help" | "-h"));
     if area_help || matches!(args.first().map(String::as_str), None | Some("help" | "--help" | "-h")) {
         let _ = out.write_all(USAGE.as_bytes());
@@ -142,6 +152,7 @@ fn run(args: &[String]) -> Res<Value> {
         "computer" => &COMPUTER_FLAGS,
         "automations" => &AUTOMATION_FLAGS,
         "daemon" => &[],
+        "sidecar" => &sidecar::FLAGS,
         _ => return Err(invalid(format!("unknown command: {area}; see orca-lite help"))),
     };
     let (command, args) = args.split_first().ok_or_else(|| invalid(format!("{area} needs a command; see orca-lite help")))?;
@@ -154,6 +165,7 @@ fn run(args: &[String]) -> Res<Value> {
     match area.as_str() {
         "computer" => computer(&config, command, args),
         "automations" => automations(&config, command, &args),
+        "sidecar" => sidecar::run(&config, command, &args),
         _ => daemon(&config, command, &args),
     }
 }
@@ -177,8 +189,7 @@ fn computer(config: &Config, command: &str, mut args: Args) -> Res<Value> {
     let image = result["screenshot"]["data"].as_str().map(str::to_string);
     if let (Some(path), Some(image)) = (out, image) {
         let bytes = BASE64.decode(image).map_err(|e| failed(format!("the helper sent a damaged screenshot: {e}")))?;
-        std::fs::OpenOptions::new()
-            .write(true).create(true).truncate(true).mode(0o600).open(&path)
+        platform::open_private(std::fs::OpenOptions::new().write(true).create(true).truncate(true), std::path::Path::new(&path))
             .and_then(|mut file| file.write_all(&bytes))
             .map_err(|e| failed(format!("{path}: {e}")))?;
         if let Some(screenshot) = result["screenshot"].as_object_mut() {

@@ -3,8 +3,7 @@
 use crate::{lock, ClientId, Daemon, Outbox, Res};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use orca_lite_core::daemon_proto::{Attached, Exit, Launch, TerminalInfo};
-use orca_terminal_host::process_inspect::process_start_identity;
-use orca_terminal_host::pty_session::{drain_pending_dispose_escalations, HostEvent, PtySession, SpawnRequest};
+use orca_terminal_host::pty_session::{HostEvent, PtySession, SpawnRequest};
 use serde_json::json;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -16,6 +15,7 @@ pub const SCROLLBACK_BYTES: usize = 256 * 1024;
 // ponytail: a watcher that freezes pauses the terminal until its connection closes; drop it after a while if that happens.
 const PAUSE_ABOVE: usize = 1024 * 1024;
 const RESUME_BELOW: usize = 256 * 1024;
+#[cfg(unix)]
 const TERM_GRACE: Duration = Duration::from_millis(500);
 const KILL_GRACE: Duration = Duration::from_secs(3);
 
@@ -140,6 +140,7 @@ impl Terminals {
             name: Some("xterm-256color".into()),
             cols: launch.cols,
             rows: launch.rows,
+            #[cfg(unix)]
             pixels: None,
             active_process_limit: None,
             conpty_dll_path: None,
@@ -298,10 +299,13 @@ impl Terminal {
 }
 
 /// Ends every process of these terminals, background jobs included, and waits until they are gone.
+#[cfg(unix)]
 fn stop(terminals: Vec<Terminal>) {
     if terminals.is_empty() {
         return;
     }
+    use orca_terminal_host::pty_session::drain_pending_dispose_escalations;
+    use sessions::{is_running, session_members, signal};
     let leaders: Vec<i32> = terminals.iter().filter(|t| t.session.is_alive()).filter_map(|t| t.session.pid.map(|p| p as i32)).collect();
     let mut members = session_members(&leaders);
     signal(&members, libc::SIGTERM);
@@ -322,6 +326,19 @@ fn stop(terminals: Vec<Terminal>) {
     }
 }
 
+/// Ends every process of these terminals, background jobs included, and waits until they are gone.
+/// Each terminal is a job of its own on Windows, and ending the job ends everything in it.
+#[cfg(windows)]
+fn stop(terminals: Vec<Terminal>) {
+    for terminal in &terminals {
+        terminal.session.set_paused(false);
+        terminal.session.dispose();
+    }
+    if !wait_until(KILL_GRACE, || !terminals.iter().any(|t| t.session.is_alive())) {
+        orca_lite_core::log::log("error", "terminals_survived_a_stop", json!({ "terminals": terminals.len() }));
+    }
+}
+
 fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + limit;
     while !done() {
@@ -333,32 +350,38 @@ fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
     true
 }
 
-/// A PID with its start time, so a recycled PID is never signalled.
-type Member = (i32, Option<u64>);
+/// The processes of a terminal, found by the session its shell leads.
+#[cfg(unix)]
+mod sessions {
+    use orca_terminal_host::process_inspect::process_start_identity;
 
-fn is_running(&(pid, started): &Member) -> bool {
-    // SAFETY: signal 0 only checks that the process exists.
-    started.is_some() && process_start_identity(pid as u32) == started && unsafe { libc::kill(pid, 0) } == 0
-}
+    /// A PID with its start time, so a recycled PID is never signalled.
+    pub type Member = (i32, Option<u64>);
 
-fn signal(members: &[Member], signal: i32) {
-    for member in members.iter().filter(|m| is_running(m)) {
-        // SAFETY: the start time was just compared, so this is still the process that was listed.
-        unsafe { libc::kill(member.0, signal) };
+    pub fn is_running(&(pid, started): &Member) -> bool {
+        // SAFETY: signal 0 only checks that the process exists.
+        started.is_some() && process_start_identity(pid as u32) == started && unsafe { libc::kill(pid, 0) } == 0
     }
-}
 
-/// Everything in the sessions these processes lead. Job control gives background jobs their own
-/// process groups, so signalling the groups alone would miss them.
-fn session_members(leaders: &[i32]) -> Vec<Member> {
-    // SAFETY: a null buffer asks only for the current count.
-    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-    let mut pids = vec![0_i32; count.max(0) as usize + 256];
-    let bytes = std::mem::size_of_val(pids.as_slice()) as i32;
-    // SAFETY: the buffer is `bytes` long and the kernel writes at most that much.
-    let written = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
-    pids.truncate(written.max(0) as usize);
-    // SAFETY: getsid only reads.
-    pids.retain(|&pid| pid > 1 && leaders.contains(&unsafe { libc::getsid(pid) }));
-    pids.into_iter().map(|pid| (pid, process_start_identity(pid as u32))).collect()
+    pub fn signal(members: &[Member], signal: i32) {
+        for member in members.iter().filter(|m| is_running(m)) {
+            // SAFETY: the start time was just compared, so this is still the process that was listed.
+            unsafe { libc::kill(member.0, signal) };
+        }
+    }
+
+    /// Everything in the sessions these processes lead. Job control gives background jobs their own
+    /// process groups, so signalling the groups alone would miss them.
+    pub fn session_members(leaders: &[i32]) -> Vec<Member> {
+        // SAFETY: a null buffer asks only for the current count.
+        let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+        let mut pids = vec![0_i32; count.max(0) as usize + 256];
+        let bytes = std::mem::size_of_val(pids.as_slice()) as i32;
+        // SAFETY: the buffer is `bytes` long and the kernel writes at most that much.
+        let written = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+        pids.truncate(written.max(0) as usize);
+        // SAFETY: getsid only reads.
+        pids.retain(|&pid| pid > 1 && leaders.contains(&unsafe { libc::getsid(pid) }));
+        pids.into_iter().map(|pid| (pid, process_start_identity(pid as u32))).collect()
+    }
 }

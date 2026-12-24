@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
-const MIGRATIONS: [&str; 2] = ["
+const MIGRATIONS: [&str; 3] = ["
 CREATE TABLE repos (
   id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL, added_at INTEGER NOT NULL
 );
@@ -148,6 +148,10 @@ CREATE TABLE orch_gates (
 -- Approval is for exact file contents, so an edited file has to be approved again.
 CREATE TABLE repo_trust (repo TEXT PRIMARY KEY, sha256 TEXT NOT NULL, trusted_at INTEGER NOT NULL);
 CREATE TABLE mcp_trust (repo TEXT PRIMARY KEY, sha256 TEXT NOT NULL, trusted_at INTEGER NOT NULL);
+", "
+ALTER TABLE messages ADD COLUMN fallback_json TEXT;
+ALTER TABLE orch_dispatches ADD COLUMN fallback_json TEXT;
+CREATE TABLE sidecar_trust (sidecar_id TEXT PRIMARY KEY, sha256 TEXT NOT NULL, trusted_at INTEGER NOT NULL);
 "];
 
 pub struct Db {
@@ -191,6 +195,8 @@ pub struct Message {
     pub error: Option<String>,
     pub duration_ms: Option<i64>,
     pub created_at: i64,
+    /// Set when the chosen agent could not answer: who was asked and who did.
+    pub fallback: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -316,13 +322,11 @@ fn json_list(text: String) -> Vec<String> {
 /// Chats are private even in a data folder others can enter. SQLite gives new `-wal` and `-shm` files
 /// the mode of the database, so the database gets its mode before SQLite opens it.
 fn keep_private(path: &Path) -> std::io::Result<()> {
-    use std::fs;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    fs::OpenOptions::new().append(true).create(true).mode(0o600).open(path)?;
+    crate::platform::open_private(std::fs::OpenOptions::new().append(true).create(true), path)?;
     for suffix in ["", "-wal", "-shm"] {
         let mut file = path.as_os_str().to_owned();
         file.push(suffix);
-        match fs::set_permissions(&file, fs::Permissions::from_mode(0o600)) {
+        match crate::platform::make_private_file(Path::new(&file)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
             _ => {}
         }
@@ -576,7 +580,7 @@ impl Db {
     pub fn messages(&self, thread_id: i64) -> Res<Vec<Message>> {
         self.list(
             "SELECT id, thread_id, role, content, tools, status, error, duration_ms, created_at,tool_calls_json,session_id,permission_mode,
-             EXISTS(SELECT 1 FROM settings WHERE key='approval:' || messages.id)
+             EXISTS(SELECT 1 FROM settings WHERE key='approval:' || messages.id),fallback_json
              FROM messages WHERE thread_id = ?1 ORDER BY id",
             [thread_id],
             |r| {
@@ -594,6 +598,7 @@ impl Db {
                     error: r.get(6)?,
                     duration_ms: r.get(7)?,
                     created_at: r.get(8)?,
+                    fallback: r.get::<_, Option<String>>(13)?.and_then(|t| serde_json::from_str(&t).ok()),
                 })
             },
         )
@@ -671,16 +676,12 @@ impl Db {
         let rows = self.list(
             "SELECT id,pid FROM messages LEFT JOIN message_owners ON message_id=id WHERE status='running'",
             [],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i32>>(1)?)),
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<u32>>(1)?)),
         )?;
         let mut count = 0;
         for (id, pid) in rows {
             if let Some(pid) = pid {
-                if pid > 0
-                    // SAFETY: signal 0 checks liveness without delivering a signal.
-                    && (unsafe { libc::kill(pid, 0) } == 0
-                        || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH))
-                {
+                if crate::platform::is_process_alive(pid) {
                     continue;
                 }
             }
@@ -1121,13 +1122,13 @@ mod tests {
             for (table, rows) in PHASE_1_TABLES[..10].iter().zip(&before) {
                 assert_eq!(&read(&conn, table), rows, "{}", table.0);
             }
-            assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(2)"]);
+            assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(3)"]);
             assert_eq!(dump(&conn, "PRAGMA foreign_keys"), ["Integer(1)"]);
             assert!(dump(&conn, "PRAGMA foreign_key_check").is_empty());
             let names = read(&conn, &PHASE_1_TABLES[10]).join(" ");
             for table in [
                 "diff_comments", "automations", "automation_runs", "orch_runs", "orch_tasks", "orch_dispatches",
-                "orch_messages", "orch_gates", "repo_trust", "mcp_trust", "threads_scope", "messages_thread",
+                "orch_messages", "orch_gates", "repo_trust", "mcp_trust", "sidecar_trust", "threads_scope", "messages_thread",
             ] {
                 assert!(names.contains(table), "{table}");
             }
@@ -1362,6 +1363,7 @@ mod tests {
         assert_eq!(db.worktree_base("/w").unwrap(), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn only_the_owner_can_read_the_database() {
         use std::fs;

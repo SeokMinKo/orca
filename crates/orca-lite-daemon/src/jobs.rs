@@ -1,11 +1,11 @@
-//! Commands the daemon runs by itself, each in a process group of its own so nothing outlives a stop.
+//! Commands the daemon runs by itself, each in a process group or job of its own so nothing outlives a stop.
 
 use crate::{lock, Res};
+use orca_lite_core::platform::ProcessTree;
 use orca_lite_core::storage::RunOutcome;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io::Read;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -15,7 +15,7 @@ const POLL: Duration = Duration::from_millis(20);
 
 #[derive(Default)]
 struct State {
-    groups: HashSet<i32>,
+    groups: HashMap<u32, ProcessTree>,
     /// Claimed but not finished; also covers the time before the process starts and after it ends.
     running: usize,
     stopped: bool,
@@ -33,11 +33,6 @@ impl Drop for Ticket<'_> {
     }
 }
 
-fn kill_group(group: i32, signal: i32) {
-    // SAFETY: the group is one this process created and has not collected the leader of yet.
-    unsafe { libc::kill(-group, signal) };
-}
-
 impl Jobs {
     pub fn ticket(&self) -> Ticket<'_> {
         lock(&self.0).running += 1;
@@ -50,18 +45,18 @@ impl Jobs {
 
     /// Runs a command to its end, keeping the last part of what it printed.
     pub fn run(&self, command: &mut Command, limit: Duration) -> Res<RunOutcome> {
-        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
-        let mut child = {
+        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let (mut child, tree) = {
             // Held across the spawn: a stop then either sees this group or comes first.
             let mut state = lock(&self.0);
             if state.stopped {
                 return Err("The daemon is stopping".into());
             }
-            let child = command.spawn().map_err(|e| format!("{}: {e}", command.get_program().to_string_lossy()))?;
-            state.groups.insert(child.id() as i32);
-            child
+            let (child, tree) = ProcessTree::spawn(command).map_err(|e| format!("{}: {e}", command.get_program().to_string_lossy()))?;
+            state.groups.insert(child.id(), tree.clone());
+            (child, tree)
         };
-        let group = child.id() as i32;
+        let group = child.id();
         let readers = [
             child.stdout.take().map(|s| std::thread::spawn(move || tail(s))),
             child.stderr.take().map(|s| std::thread::spawn(move || tail(s))),
@@ -69,40 +64,42 @@ impl Jobs {
         let deadline = Instant::now() + limit;
         let mut timed_out = false;
         // WNOWAIT leaves the leader uncollected, so its group ID cannot be reused before the kill below.
-        while !has_exited(group) {
+        while !has_exited(&mut child) {
             if Instant::now() > deadline && !timed_out {
                 timed_out = true;
-                kill_group(group, libc::SIGKILL);
+                tree.kill();
             }
             std::thread::sleep(POLL);
         }
-        kill_group(group, libc::SIGKILL);
+        tree.kill();
         lock(&self.0).groups.remove(&group);
         let status = child.wait().map_err(|e| e.to_string())?;
         let output: Vec<u8> = readers.into_iter().flatten().filter_map(|r| r.join().ok()).flatten().collect();
         let error = if timed_out {
             Some(format!("Stopped after {} s", limit.as_secs()))
         } else {
-            status.signal().map(|s| format!("Ended by signal {s}"))
+            ended_by(status)
         };
         Ok(RunOutcome { exit_code: status.code(), output: String::from_utf8_lossy(&output).into_owned(), error })
     }
 
     /// Ends every command and refuses new ones. The threads in `run` collect the processes.
     pub fn stop_all(&self) {
-        let signal_all = |signal: i32| {
+        let signal_all = |end: &dyn Fn(&ProcessTree)| {
             let mut state = lock(&self.0);
             state.stopped = true;
-            state.groups.iter().for_each(|&g| kill_group(g, signal));
+            state.groups.values().for_each(end);
             state.groups.len()
         };
-        let mut left = signal_all(libc::SIGTERM);
+        let mut left = signal_all(&ProcessTree::terminate);
         let deadline = Instant::now() + TERM_GRACE;
         while left > 0 && Instant::now() < deadline {
             std::thread::sleep(POLL);
             left = lock(&self.0).groups.len();
         }
-        signal_all(libc::SIGKILL);
+        signal_all(&|tree| {
+            tree.kill();
+        });
         // Long enough for every run to be written down as well.
         let deadline = Instant::now() + Duration::from_secs(3);
         while self.running() > 0 && Instant::now() < deadline {
@@ -111,7 +108,25 @@ impl Jobs {
     }
 }
 
-fn has_exited(pid: i32) -> bool {
+#[cfg(windows)]
+fn ended_by(_: ExitStatus) -> Option<String> {
+    None
+}
+
+#[cfg(unix)]
+fn ended_by(status: ExitStatus) -> Option<String> {
+    std::os::unix::process::ExitStatusExt::signal(&status).map(|s| format!("Ended by signal {s}"))
+}
+
+/// The open handle keeps the process ID taken on Windows.
+#[cfg(windows)]
+fn has_exited(child: &mut Child) -> bool {
+    !matches!(child.try_wait(), Ok(None))
+}
+
+#[cfg(unix)]
+fn has_exited(child: &mut Child) -> bool {
+    let pid = child.id() as i32;
     // SAFETY: siginfo_t is a plain C struct valid when zero-initialized.
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
@@ -130,7 +145,7 @@ fn tail(mut source: impl Read) -> Vec<u8> {
     kept
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -155,11 +170,10 @@ mod tests {
         // The background process holds the pipe open, so this would also hang if it survived.
         let outcome = jobs.run(&mut sh("trap '' TERM; sleep 60 & echo $!"), Duration::from_secs(10)).unwrap();
         assert!(started.elapsed() < Duration::from_secs(5));
-        let pid: i32 = outcome.output.trim().parse().unwrap();
+        let pid: u32 = outcome.output.trim().parse().unwrap();
         assert!((0..100).any(|_| {
             std::thread::sleep(Duration::from_millis(10));
-            // SAFETY: signal 0 only checks that the process exists.
-            unsafe { libc::kill(pid, 0) != 0 }
+            !orca_lite_core::platform::is_process_alive(pid)
         }));
     }
 

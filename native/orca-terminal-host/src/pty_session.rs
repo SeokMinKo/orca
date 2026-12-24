@@ -422,7 +422,6 @@ impl PtySession {
         Ok((session, response, pending_io))
     }
 
-    #[cfg(unix)]
     pub fn is_alive(&self) -> bool {
         self.is_alive.load(Ordering::Acquire)
     }

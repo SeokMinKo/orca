@@ -1,5 +1,8 @@
 use orca_lite_core::{config::Config, orca_yaml::Plan, skills, storage::Db};
-use std::{fs, os::unix::fs::symlink};
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
+#[cfg(unix)]
 #[test]
 fn exact_trust_duplicate_and_nested_escape() {
     let tmp = tempfile::tempdir().unwrap();
@@ -36,6 +39,7 @@ fn exact_trust_duplicate_and_nested_escape() {
     symlink(tmp.path(), repo.join("dir/escape")).unwrap();
     assert!(Plan::read(&repo).is_err());
 }
+#[cfg(unix)]
 #[test]
 fn four_layers_and_scoped_assets() {
     let tmp = tempfile::tempdir().unwrap();
@@ -127,6 +131,7 @@ fn comments_are_scoped_and_only_open_feedback_is_sent() {
     db.diff("here", "delete", &arg).unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn mcp_header_storage_never_inherits_a_public_mode() {
     use std::os::unix::fs::PermissionsExt;
@@ -148,6 +153,7 @@ fn mcp_header_storage_never_inherits_a_public_mode() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn app_subdirs_cannot_link_into_other_trees() {
     for name in ["bots", "skills", "worktrees", "logs", "mcp", "run"] {
@@ -158,6 +164,7 @@ fn app_subdirs_cannot_link_into_other_trees() {
         assert!(Config::at(&root).is_err(), "{name}");
     }
 }
+#[cfg(unix)]
 #[test]
 fn canonical_worktree_config_uses_ignored_files_and_patterns() {
     let tmp = tempfile::tempdir().unwrap();
@@ -225,6 +232,7 @@ fn explicit_mcp_approval_is_required_for_inspection_too() {
     assert!(skills::active(&cfg, &db, root).unwrap().is_empty());
 }
 
+#[cfg(unix)]
 #[test]
 fn tracked_destinations_are_preserved_and_setup_still_runs() {
     let tmp = tempfile::tempdir().unwrap();

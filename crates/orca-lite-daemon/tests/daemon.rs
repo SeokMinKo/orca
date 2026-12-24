@@ -1,7 +1,8 @@
+#![cfg(unix)]
 //! Runs the real daemon program and talks to it like the app and the command line do.
 
 use orca_lite_core::config::Config;
-use orca_lite_core::daemon_proto::{pid_path, socket_path, token_path, Attached, Client, Event, Role, Status, TerminalInfo};
+use orca_lite_core::daemon_proto::{endpoint, pid_path, token_path, Attached, Client, Event, Role, Status, TerminalInfo};
 use orca_lite_core::storage::{AutomationRun, Db};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -30,6 +31,10 @@ fn setup() -> Setup {
     // A short path: a Unix socket's may have only about a hundred bytes.
     let dir = tempfile::Builder::new().prefix("old").tempdir_in("/tmp").unwrap();
     Setup { config: Config::at(&dir.path().join("d")).unwrap(), _dir: dir }
+}
+
+fn socket_path(config: &Config) -> std::path::PathBuf {
+    endpoint(config).into()
 }
 
 fn start(config: &Config, role: Role) -> (Client, Receiver<Event>) {
@@ -324,8 +329,7 @@ fn scheduled_bot_records_chat_without_app() {
             name: "Test".into(),
             agent_id: agent.id,
             description: String::new(),
-            mode: "read".into(),
-        },
+            mode: "read".into(), model: None, effort: None, fallback_models: vec![] },
         Some("soul-fixture"),
     )
     .unwrap();

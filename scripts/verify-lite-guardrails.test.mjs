@@ -95,6 +95,46 @@ it('keeps the window as locked down as it is', () => {
   expect(edited('src-tauri/tauri.conf.json', 'com.seokminko.orca-lite', 'com.other')).toContain('its own identifier')
 })
 
+it('has one workflow and one Windows helper', () => {
+  for (const path of ['.github/workflows/build-windows.yml', 'native/computer-use-windows/runtime.ps1']) {
+    expect(repo.has(path)).toBe(true)
+  }
+  for (const path of [
+    '.github/workflows/release.yml', '.github/workflows/build-windows.yaml', '.github/workflows/x/build-windows.yml',
+    '.github/workflows/build-windows.yml.bak', '.github/actions/a/action.yml'
+  ]) {
+    expect(after(path, '')).toContain(`${path}: belongs to a removed feature`)
+  }
+  for (const path of ['native/computer-use-linux/runtime.ps1', 'native/computer-use-windows/runtime.ps1.exe', 'native/computer-use-windows/x/runtime.ps1']) {
+    expect(after(path, null)).toContain(`${path}: unsupported computer helper`)
+  }
+})
+
+describe('the Windows settings', () => {
+  const path = 'src-tauri/tauri.windows.conf.json'
+  const having = (extra) => after(path, JSON.stringify({ ...JSON.parse(repo.get(path)), ...extra }))
+  it('may repeat what they inherit', () => {
+    const { identifier, app } = JSON.parse(repo.get('src-tauri/tauri.conf.json'))
+    expect(having({ identifier, app })).toBe('')
+  })
+  it.each([
+    ['another identifier', { identifier: 'com.other' }, 'its own identifier'],
+    ['a removed identifier', { identifier: null }, 'its own identifier'],
+    ['a weaker policy', { app: { security: { csp: "default-src 'self' https:; script-src 'self';" } } }, 'content security policy'],
+    ['a removed policy', { app: { security: { csp: null } } }, 'content security policy'],
+    ['no security settings', { app: { security: null } }, 'content security policy'],
+    ['a second policy', { app: { security: { devCsp: '*' } } }, 'inherit the window and security settings'],
+    ['a global API', { app: { withGlobalTauri: true } }, 'inherit the window and security settings'],
+    ['an updater plugin', { plugins: { updater: { endpoints: [] } } }, 'has an updater'],
+    ['updater files', { bundle: { createUpdaterArtifacts: true } }, 'has an updater']
+  ])('reject %s', (_what, extra, why) => expect(having(extra)).toContain(why))
+  it('exist, and no other system has its own', () => {
+    expect(check(new Map([...repo].filter(([name]) => name !== path))).join()).toContain(`${path}: is missing`)
+    expect(after('src-tauri/tauri.macos.conf.json', '{}')).toContain('only Windows has settings of its own')
+    expect(after('src-tauri/Tauri.windows.toml', '')).toContain('only Windows has settings of its own')
+  })
+})
+
 describe('defects fixed once', () => {
   const pane = 'src/renderer/src/components/git/GitPane.tsx'
   it('a button whose command is gone, and a command without a button', () => {
@@ -115,6 +155,8 @@ describe('defects fixed once', () => {
     ['native/orca-sidecar/src/main.rs', 'std::net::UdpSocket', 'network'],
     ['native/computer-use-linux/main.swift', 'import Foundation', 'unsupported computer'],
     ['native/computer-use-windows/main.rs', 'fn main() {}', 'unsupported computer'],
+    ['src-tauri/src/a.rs', 'Command::new("cmd").args(["/C", "start", "", url])', 'ShellExecuteW'],
+    ['crates/orca-lite-core/src/a.rs', 'Command::new("cmd.exe").raw_arg(format!("/c start {url}"))', 'ShellExecuteW'],
     ['native/computer-use-macos/Sources/a.swift', 'let a = "com.github.Electron"', 'only the programs'],
     ['src/renderer/src/App.tsx', 'local.inspect(server)', 'inspector'],
     ['src/renderer/src/view.ts', 'new EventSource (url)', 'never talks to a network'],

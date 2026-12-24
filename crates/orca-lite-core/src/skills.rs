@@ -73,11 +73,15 @@ pub fn discover(
             enabled: true,
         });
     }
+    #[cfg(windows)]
+    if let Ok(own) = std::env::current_exe() {
+        add_installed(&mut all, &own.with_file_name("builtin-skills"), &disabled);
+    }
     let shared = shared
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("ORCA_LITE_SHARED_SKILLS_DIR").map(PathBuf::from))
-        .or_else(|| std::env::var_os("HOME").map(|v| PathBuf::from(v).join(".agents/skills")));
-    if let Some(dir) = shared.filter(|p| p.is_absolute() && !p.is_symlink()) {
+        .or_else(|| crate::platform::home_dir().map(|home| home.join(".agents/skills")));
+    if let Some(dir) = shared.filter(|p| p.is_absolute() && !crate::platform::is_link(p)) {
         if db.setting("sharedSkills")? != Some(json!(false)) {
             all.extend(read_skills(&dir, None, "shared", &disabled));
         }
@@ -105,11 +109,17 @@ pub fn discover(
     }
     Ok(all)
 }
+/// The Windows installer puts the built-in skills beside the program. The compiled-in ones win.
+#[cfg(any(windows, test))]
+fn add_installed(all: &mut Vec<Skill>, dir: &Path, disabled: &[String]) {
+    let known: Vec<String> = all.iter().filter(|s| s.source == "builtin").map(|s| s.name.clone()).collect();
+    all.extend(read_skills(dir, None, "builtin", disabled).into_iter().filter(|s| !known.contains(&s.name)));
+}
 fn assets(root: &Path) -> Vec<String> {
     let mut out = vec![];
     let mut dirs = vec![root.join("references"), root.join("scripts")];
     while let Some(dir) = dirs.pop() {
-        if dir.is_symlink() {
+        if crate::platform::is_link(&dir) {
             continue;
         }
         for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
@@ -159,7 +169,7 @@ fn read_skills(dir: &Path, inside: Option<&Path>, source: &'static str, disabled
             let name = entry.file_name().to_string_lossy().into_owned();
             let path = entry.path().join("SKILL.md");
             let small = fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= MAX_SKILL_BYTES as u64);
-            if !valid_name(&name) || !small || (inside.is_none() && (path.is_symlink() || entry.path().is_symlink())) {
+            if !valid_name(&name) || !small || (inside.is_none() && (crate::platform::is_link(&path) || crate::platform::is_link(&entry.path()))) {
                 return None;
             }
             let real = fs::canonicalize(&path).ok()?;
@@ -451,7 +461,7 @@ pub fn delete_mcp(config: &Config, name: &str) -> Res<()> {
 }
 
 pub fn project_mcp(db: &Db, root: &Path, approve: Option<&str>) -> Res<Value> {
-    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    let root = crate::platform::canonicalize(root).map_err(|e| e.to_string())?;
     let Some(data) = crate::orca_yaml::input(&root, ".mcp.json")? else {
         return Ok(Value::Null);
     };
@@ -462,7 +472,7 @@ pub fn project_mcp(db: &Db, root: &Path, approve: Option<&str>) -> Res<Value> {
     Ok(json!({"sha256":hash,"trusted":trusted,"names":names}))
 }
 pub fn active(config: &Config, db: &Db, root: &Path) -> Res<Vec<McpServer>> {
-    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    let root = crate::platform::canonicalize(root).map_err(|e| e.to_string())?;
     let mut servers = mcp_servers(config)?;
     if let Some(data) = crate::orca_yaml::input(&root, ".mcp.json")? {
         if crate::orca_yaml::trust(db, &root, &crate::orca_yaml::digest(data.as_bytes()), true, None)? {
@@ -564,6 +574,26 @@ mod tests {
     }
 
     #[test]
+    fn skills_beside_the_program_never_replace_the_compiled_in_ones() {
+        let (tmp, config) = config();
+        let db = Db::open(&config.database()).unwrap();
+        let dir = tmp.path().join("builtin-skills");
+        for name in ["orca-lite-computer", "added"] {
+            fs::create_dir_all(dir.join(name)).unwrap();
+            fs::write(dir.join(name).join("SKILL.md"), format!("---\nname: {name}\ndescription: beside\n---\n")).unwrap();
+        }
+        let mut all = discover(&config, &db, None, None, Some(&tmp.path().join("none"))).unwrap();
+        let before = all.len();
+        add_installed(&mut all, &dir, &[]);
+        assert_eq!(all.len(), before + 1);
+        let of = |name: &str| all.iter().filter(|s| s.name == name).map(|s| s.description.as_str()).collect::<Vec<_>>();
+        assert_eq!(of("added"), ["beside"]);
+        assert_eq!(of("orca-lite-computer").len(), 1);
+        assert_ne!(of("orca-lite-computer"), ["beside"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn mcp_registry_round_trips_and_exports_only_enabled_servers() {
         use std::os::unix::fs::PermissionsExt;
         let (_tmp, config) = config();
@@ -662,6 +692,7 @@ mod tests {
         assert!(!path.exists(), "the old file can hold a disabled server's secrets");
     }
 
+    #[cfg(unix)]
     #[test]
     fn project_skills_cannot_point_outside_the_workspace() {
         use std::os::unix::fs::symlink;

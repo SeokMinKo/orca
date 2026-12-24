@@ -146,6 +146,7 @@ fn settings_save(app: Ctx<'_>, settings: Value) -> Res<()> {
 /// Background windows do not receive animation frames. Require WebKit to render
 /// the committed document into a native image, without showing or storing it.
 #[tauri::command(async)]
+#[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
 fn ui_ready(app: Ctx<'_>, window: tauri::WebviewWindow, painted: bool) -> Res<()> {
     #[cfg(target_os = "macos")]
     if std::env::var("ORCA_BACKGROUND_LAUNCH").as_deref() == Ok("1") {
@@ -225,9 +226,58 @@ fn diagnostics_read(app: Ctx<'_>) -> Value {
     })
 }
 
+/// Hands an address to Windows itself. No shell reads it, so nothing in it can become a command.
+#[cfg(windows)]
+fn open_address(address: &str) -> Res<()> {
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (verb, address) = (wide("open"), wide(address));
+    let null = std::ptr::null();
+    // SAFETY: both texts are NUL-terminated; the other pointers may be null.
+    let code = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), address.as_ptr(), null, null, SW_SHOWNORMAL) };
+    // Anything up to 32 is an error code.
+    (code as usize > 32).then_some(()).ok_or_else(|| "Windows could not open it".into())
+}
+
+#[cfg(unix)]
+fn open_address(address: &str) -> Res<()> {
+    open_with(&["-u", address])
+}
+
+#[cfg(windows)]
+fn show_in_folder(target: &Path) -> Res<()> {
+    use std::os::windows::process::CommandExt;
+    // Explorer reads its command line itself; a Windows path cannot contain a quote.
+    let shown = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", target.display())).spawn();
+    // Its exit code says nothing: it is 1 even when the window opened.
+    shown.map(drop).map_err(|e| e.to_string())
+}
+
+#[cfg(unix)]
+fn show_in_folder(target: &Path) -> Res<()> {
+    open_with(&["-R", target.to_str().ok_or("The path is not UTF-8")?])
+}
+
+#[cfg(unix)]
 fn open_with(args: &[&str]) -> Res<()> {
     let status = std::process::Command::new("/usr/bin/open").args(args).status().map_err(|e| e.to_string())?;
     status.success().then_some(()).ok_or_else(|| "macOS could not open it".into())
+}
+
+/// `claude` for `/usr/bin/claude`, and for `C:\bin\claude.exe`.
+fn program_title(program: &str) -> String {
+    let name = if cfg!(windows) { Path::new(program).file_stem() } else { Path::new(program).file_name() };
+    name.map_or_else(|| program.to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+/// A login shell on Unix. Windows has none; PowerShell only skips its banner.
+pub(super) fn shell_args(title: &str, windows: bool) -> Vec<String> {
+    let arg = match title.to_ascii_lowercase().as_str() {
+        _ if !windows => "-l",
+        "pwsh" | "powershell" => "-NoLogo",
+        _ => return Vec::new(),
+    };
+    vec![arg.into()]
 }
 
 /// Opens a link the user clicked in their own browser.
@@ -236,14 +286,14 @@ fn open_external(url: &str) -> Res<()> {
     if !(url.starts_with("https://") || url.starts_with("http://")) || url.contains(char::is_whitespace) {
         return Err("Only web links can be opened".into());
     }
-    open_with(&["-u", url])
+    open_address(url)
 }
 
 #[tauri::command]
 async fn reveal(app: Ctx<'_>, workspace: String, path: String) -> Res<()> {
     let root = app.workspace(&workspace).await?;
     let target = fs_watch::resolve(&root, &path)?;
-    open_with(&["-R", target.to_str().ok_or("The path is not UTF-8")?])
+    show_in_folder(&target)
 }
 
 // --- repositories and Git
@@ -273,7 +323,7 @@ async fn repo_pick(handle: tauri::AppHandle) -> Res<Option<String>> {
 #[tauri::command]
 async fn repo_add(app: Ctx<'_>, path: String) -> Res<i64> {
     let expanded = match path.trim().strip_prefix("~/") {
-        Some(rest) => format!("{}/{rest}", std::env::var("HOME").map_err(|e| e.to_string())?),
+        Some(rest) => orca_lite_core::platform::home_dir().ok_or("HOME is not set")?.join(rest).to_string_lossy().into_owned(),
         None => path.trim().to_string(),
     };
     if !Path::new(&expanded).is_absolute() {
@@ -476,13 +526,14 @@ async fn pty_create(
                     app.db.decide(&thread, mid, true)?;
                 }
             }
-            let title = program.rsplit('/').next().unwrap_or(&program).to_string();
+            let title = program_title(&program);
             (program, args, title)
         }
         None => {
             let shell = child_env::shell();
-            let title = shell.rsplit('/').next().unwrap_or("shell").to_string();
-            (shell, vec!["-l".to_string()], title)
+            let title = program_title(&shell);
+            let args = shell_args(&title, cfg!(windows));
+            (shell, args, title)
         }
     };
     let mut env = app.env.vars();
@@ -730,9 +781,11 @@ fn bot_create(app: Ctx<'_>, meta: bots::BotMeta, soul: Option<String>) -> Res<bo
 }
 
 #[tauri::command(async)]
-fn bot_update(app: Ctx<'_>, slug: &str, meta: bots::BotMeta) -> Res<bots::Bot> {
-    app.known_agent(&meta.agent_id)?;
-    bots::update_meta(&app.config, slug, &meta)
+fn bot_update(app: Ctx<'_>, slug: &str, meta: Value) -> Res<bots::Bot> {
+    if let Some(agent) = meta["agentId"].as_str() {
+        app.known_agent(agent)?;
+    }
+    bots::patch_meta(&app.config, slug, &meta)
 }
 
 #[tauri::command(async)]
@@ -1090,10 +1143,13 @@ fn computer_permissions(app: Ctx<'_>) -> Res<Value> {
 
 #[tauri::command(async)]
 fn open_privacy_settings(section: &str) -> Res<()> {
+    if cfg!(windows) {
+        return Err("Windows needs no permission for Computer Use".into());
+    }
     let pane = match section {
         "accessibility" => "Accessibility",
         "screenshots" => "ScreenCapture",
         _ => return Err("Unknown privacy pane".into()),
     };
-    open_with(&[&format!("x-apple.systempreferences:com.apple.preference.security?Privacy_{pane}")])
+    open_address(&format!("x-apple.systempreferences:com.apple.preference.security?Privacy_{pane}"))
 }

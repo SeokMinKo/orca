@@ -1,14 +1,13 @@
 //! How the app and the command line talk to the daemon: one JSON object per line over a Unix socket
-//! in the data directory. The first request must be `hello` with the token from the daemon's file.
+//! in the data directory, or a named pipe on Windows. The first request must be `hello` with the token from the daemon's file.
 
 use crate::config::{Config, DATA_DIR_ENV};
-use crate::{log, same_user, sibling};
+use crate::platform::{self, PlatformClient};
+use crate::{log, sibling};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::io::{self, BufRead, BufReader, Write};
-use std::net::Shutdown;
-use std::os::unix::net::UnixStream;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,8 +24,14 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Longer than the daemon takes to stop every terminal and job.
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 
-pub fn socket_path(config: &Config) -> PathBuf {
-    config.run_dir().join("daemon.sock")
+/// Where the daemon listens: a socket in the data directory, or a pipe named after that directory.
+#[cfg(unix)]
+pub fn endpoint(config: &Config) -> String {
+    config.run_dir().join("daemon.sock").to_string_lossy().into_owned()
+}
+#[cfg(windows)]
+pub fn endpoint(config: &Config) -> String {
+    platform::pipe_name(&config.data_dir.to_string_lossy())
 }
 pub fn token_path(config: &Config) -> PathBuf {
     config.run_dir().join("daemon.token")
@@ -114,7 +119,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 pub struct Client {
-    stream: Mutex<UnixStream>,
+    writer: Mutex<Box<dyn Write + Send>>,
+    cancel: Box<dyn Fn() + Send + Sync>,
     /// None once the connection is gone.
     waiting: Arc<Mutex<Option<Waiting>>>,
     next_id: AtomicU64,
@@ -123,22 +129,20 @@ pub struct Client {
 impl Client {
     /// Connects to a running daemon. `Ok(None)` means none is running.
     pub fn connect(config: &Config, role: Role, on_event: impl Fn(Event) + Send + 'static) -> Res<Option<Self>> {
-        let path = socket_path(config);
-        let stream = match UnixStream::connect(&path) {
-            Ok(stream) => stream,
-            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
-                return Ok(None)
-            }
-            Err(e) => return Err(format!("{}: {e}", path.display())),
+        let endpoint = endpoint(config);
+        let Some(connection) = PlatformClient::connect(&endpoint).map_err(|e| format!("{endpoint}: {e}"))? else {
+            return Ok(None);
         };
-        if !same_user(&stream) {
-            return Err(format!("{} belongs to another user", path.display()));
-        }
         // The daemon writes its token before it listens.
         let token = std::fs::read_to_string(token_path(config)).map_err(|e| format!("The daemon's token: {e}"))?;
-        let reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+        let reader = BufReader::new(connection.reader);
         let waiting = Arc::new(Mutex::new(Some(Waiting::new())));
-        let client = Self { stream: Mutex::new(stream), waiting: Arc::clone(&waiting), next_id: AtomicU64::new(1) };
+        let client = Self {
+            writer: Mutex::new(connection.writer),
+            cancel: connection.cancel,
+            waiting: Arc::clone(&waiting),
+            next_id: AtomicU64::new(1),
+        };
         std::thread::spawn(move || {
             read_replies(reader, &waiting, &on_event);
             // Dropping the senders fails every call that is still waiting.
@@ -186,7 +190,7 @@ impl Client {
         let (tx, rx) = sync_channel(1);
         lock(&self.waiting).as_mut().ok_or("The daemon is not running any more")?.insert(id, tx);
         let line = format!("{}\n", json!({ "id": id, "method": method, "params": params }));
-        let sent = lock(&self.stream).write_all(line.as_bytes());
+        let sent = lock(&self.writer).write_all(line.as_bytes());
         let answer = match sent {
             Ok(()) => rx.recv_timeout(CALL_TIMEOUT).unwrap_or_else(|_| Err(format!("The daemon did not answer {method}"))),
             Err(e) => Err(format!("The daemon cannot be reached: {e}")),
@@ -207,8 +211,7 @@ impl Client {
         self.call("shutdown_all", json!({}))?;
         // It answers when all its work has ended, just before its own process does.
         let deadline = Instant::now() + STOP_TIMEOUT;
-        // SAFETY: signal 0 only checks that the process exists.
-        while unsafe { libc::kill(pid as i32, 0) } == 0 {
+        while platform::is_process_alive(pid) {
             if Instant::now() > deadline {
                 return Err(format!("The daemon (PID {pid}) is still there"));
             }
@@ -224,11 +227,11 @@ impl Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
-        let _ = lock(&self.stream).shutdown(Shutdown::Both);
+        (self.cancel)();
     }
 }
 
-fn read_replies(reader: BufReader<UnixStream>, waiting: &Mutex<Option<Waiting>>, on_event: &impl Fn(Event)) {
+fn read_replies(reader: BufReader<impl Read>, waiting: &Mutex<Option<Waiting>>, on_event: &impl Fn(Event)) {
     for line in reader.lines() {
         let Ok(line) = line else { return };
         let Ok(mut message) = serde_json::from_str::<Value>(&line) else {
@@ -255,21 +258,14 @@ fn read_replies(reader: BufReader<UnixStream>, waiting: &Mutex<Option<Waiting>>,
 }
 
 fn spawn_daemon(config: &Config, program: &Path) -> Res<()> {
-    use std::os::unix::process::CommandExt;
     let mut command = Command::new(program);
     command
         .env(DATA_DIR_ENV, &config.data_dir)
-        .current_dir("/")
+        .current_dir(&config.data_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    // SAFETY: setsid is async-signal-safe; in its own session the daemon outlives the app and its terminal.
-    unsafe {
-        command.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
+    platform::detach(&mut command);
     let mut child = command.spawn().map_err(|e| format!("{}: {e}", program.display()))?;
     // It is our child until this program ends, so collect it if it stops first.
     std::thread::spawn(move || {

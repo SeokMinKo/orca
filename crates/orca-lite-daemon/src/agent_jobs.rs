@@ -4,6 +4,7 @@ use orca_lite_core::{
     agents::{Outcome, Turn},
     bots,
     config::DATA_DIR_ENV,
+    fallback::ModelTarget,
     log::log,
     skills,
     storage::RunOutcome,
@@ -11,7 +12,7 @@ use orca_lite_core::{
 };
 use serde_json::{json, Value};
 use std::{
-    path::PathBuf,
+    path::Path,
     sync::{
         mpsc::{channel, Receiver},
         Arc,
@@ -85,10 +86,10 @@ impl Daemon {
             (DATA_DIR_ENV.into(), self.config.data_dir.to_string_lossy().into_owned()),
             ("ORCA_BACKGROUND_LAUNCH".into(), "1".into()),
         ];
-        let (thread, cwd, bot) = if let Some(id) = p["dispatch"].as_i64() {
+        let (thread, cwd, bot, chain) = if let Some(id) = p["dispatch"].as_i64() {
             let worker = self.db.worker(id)?;
             let path = worker["worktree"].as_str().ok_or("Missing worktree")?;
-            let cwd = PathBuf::from(path).canonicalize().map_err(|e| e.to_string())?;
+            let cwd = orca_lite_core::platform::canonicalize(Path::new(path)).map_err(|e| e.to_string())?;
             if !cwd.starts_with(self.config.worktrees_dir()) {
                 return Err("Invalid worker directory".into());
             }
@@ -103,7 +104,12 @@ impl Daemon {
             };
             self.db.worker_running(id, thread.id)?;
             *claimed = Some(id);
-            (thread, cwd, None)
+            // Workers from before there were chains have none.
+            let chain = match worker["fallback_json"].as_str() {
+                Some(text) => serde_json::from_str(text).map_err(|e| format!("The worker's agents: {e}"))?,
+                None => vec![ModelTarget::agent(agent)],
+            };
+            (thread, cwd, None, chain)
         } else {
             let slug = p["bot"].as_str().ok_or("Missing bot")?;
             let bot = bots::context(&self.config, slug)?;
@@ -124,7 +130,8 @@ impl Daemon {
             extra_env.push(("ORCA_LITE_SENDER".into(), format!("bot:{slug}")));
             extra_env.push(("ORCA_LITE_BOT".into(), slug.into()));
             extra_env.push(("ORCA_LITE_CHAT".into(), thread.id.to_string()));
-            (thread, cwd, Some(bot))
+            let chain = bot.meta.chain();
+            (thread, cwd, Some(bot), chain)
         };
         // A bot can synchronously call the CLI to reply to a bot that is still sending.
         // Acknowledge queued mail before waiting, otherwise the two processes deadlock.
@@ -195,7 +202,7 @@ impl Daemon {
                 return Err("Daemon is stopping".into());
             }
             let (tx, rx) = tokio::sync::oneshot::channel();
-            let msg = self.runner.start(&self.db, &self.env, &emit, &turn, move |v| {
+            let msg = self.runner.start_chain(&self.db, &self.env, &emit, &turn, (&chain, Some(&self.config)), move |v| {
                 let _ = tx.send(v.clone());
             })?;
             if self.is_stopping() {

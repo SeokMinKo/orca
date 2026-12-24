@@ -29,7 +29,7 @@ fn every_answer_is_one_json_object_and_failures_set_the_exit_code() {
         ("computer nonsense", "invalid_argument"),
         ("computer click --elementindex 3", "invalid_argument"),
         ("computer click TextEdit", "invalid_argument"),
-        ("computer press-key --app x --key Cmd+Q", "system_shortcut_blocked"),
+        (if cfg!(windows) { "computer press-key --app x --key Alt+F4" } else { "computer press-key --app x --key Cmd+Q" }, "system_shortcut_blocked"),
         ("computer click --app x --element-index 3", "element_not_found"),
         ("automations create --name x --once -- true", "invalid_argument"),
         ("automations create --name x --once --by 5s --cron * -- true", "invalid_argument"),
