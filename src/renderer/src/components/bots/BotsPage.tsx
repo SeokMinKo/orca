@@ -6,6 +6,7 @@ import { toast } from 'sonner'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
+import { isPrimaryMod, thisComputer } from '@/lib/keyboard/shortcut-platform'
 import { timeAgo } from '@/lib/format'
 import {
   call,
@@ -44,13 +45,16 @@ function NewBot({ onClose, onCreated }: { onClose: () => void; onCreated: (bot: 
     name: '',
     description: '',
     agentId: preferredAgent(agents, settings.agentId)?.id ?? '',
+    model: null,
+    effort: null,
+    fallbackModels: [],
     mode: 'read'
   })
   const [error, setError] = useState<string | null>(null)
   return (
     <FormDialog
       title="New bot"
-      description="A bot is an agent with its own instructions, memory and board, kept in a folder on this Mac."
+      description={`A bot is an agent with its own instructions, memory and board, kept in a folder on ${thisComputer()}.`}
       submit="Create"
       disabled={!meta.name.trim() || !meta.agentId}
       error={error}
@@ -102,7 +106,7 @@ function DocEditor({ bot, doc, onSaved }: { bot: Bot; doc: 'soul' | 'memory'; on
         onChange={(event) => setText(event.target.value)}
         className="scrollbar-sleek min-h-0 flex-1 resize-none bg-editor-surface font-mono text-xs leading-relaxed"
         onKeyDown={(event) => {
-          if (event.metaKey && event.key === 's') {
+          if (isPrimaryMod(event) && event.key === 's') {
             event.preventDefault()
             if (dirty && !busy) {
               void save()
@@ -115,7 +119,15 @@ function DocEditor({ bot, doc, onSaved }: { bot: Bot; doc: 'soul' | 'memory'; on
 }
 
 function BotDetails({ bot, onSaved, onDeleted }: { bot: Bot; onSaved: () => void; onDeleted: () => void }) {
-  const initial: BotMeta = { name: bot.name, description: bot.description, agentId: bot.agentId, mode: bot.mode }
+  const initial: BotMeta = {
+    name: bot.name,
+    description: bot.description,
+    agentId: bot.agentId,
+    model: bot.model ?? null,
+    effort: bot.effort ?? null,
+    fallbackModels: bot.fallbackModels ?? [],
+    mode: bot.mode
+  }
   const { meta, fields } = useBotForm(initial)
   const [confirm, setConfirm] = useState(false)
   const dirty = JSON.stringify(meta) !== JSON.stringify(initial)
@@ -145,7 +157,7 @@ function BotDetails({ bot, onSaved, onDeleted }: { bot: Bot; onSaved: () => void
       {confirm ? (
         <FormDialog
           title={`Delete ${bot.name}?`}
-          description="Its instructions, memory, chats and items are deleted from this Mac."
+          description={`Its instructions, memory, chats and items are deleted from ${thisComputer()}.`}
           submit="Delete"
           destructive
           onClose={() => setConfirm(false)}
@@ -299,6 +311,14 @@ export function BotsPage() {
   const [view, setView] = useState<View>(lastOpen.view)
   const [creating, setCreating] = useState(false)
   lastOpen = { bot: selected, view }
+  const wanted = useApp((state) => state.showBot)
+  useEffect(() => {
+    if (wanted) {
+      setSelected(wanted.slug)
+      setView(wanted.view)
+      useApp.setState({ showBot: null })
+    }
+  }, [wanted])
   const list = bots.data ?? []
   const bot = selected?.startsWith(':') ? undefined : (list.find((b) => b.slug === selected) ?? list[0])
   const { reload } = bots
@@ -373,7 +393,7 @@ export function BotsPage() {
           <ContentHeader>{null}</ContentHeader>
           <Empty icon={<BotIcon />} title="No bots">
             <div className="grid justify-items-center gap-3">
-              Give an agent a role, a memory and a board of its own. Everything stays in a folder on this Mac.
+              Give an agent a role, a memory and a board of its own. Everything stays in a folder on {thisComputer()}.
               <Button size="sm" onClick={() => setCreating(true)}>
                 New bot
               </Button>

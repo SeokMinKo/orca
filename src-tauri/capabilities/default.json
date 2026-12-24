@@ -1,9 +1,9 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "The one local window: event subscription and titlebar dragging only",
+  "description": "The local windows: event subscription and titlebar dragging only",
   "local": true,
-  "windows": ["main"],
+  "windows": ["main", "sidecar"],
   "permissions": [
     "core:event:allow-listen",
     "core:event:allow-unlisten",

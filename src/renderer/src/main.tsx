@@ -1,7 +1,6 @@
 import './assets/main.css'
 import './assets/markdown-preview.css'
 import { createRoot } from 'react-dom/client'
-import { App } from './App'
 import { bootstrap, useApp } from './store/app-store'
 import { call, errorText, log } from './lib/ipc'
 import { installBodyOverlayAttributes } from './lib/overlay-interaction/body-overlay-attributes'
@@ -32,6 +31,8 @@ function installErrorLog(): void {
   }
 }
 
+const isSidecar = new URLSearchParams(location.search).get('window') === 'sidecar'
+
 /** Two frames after React commits, the first one is on screen; a covered window may never get them. */
 function reportReady(): void {
   if ('__ORCA_LITE_HIDDEN' in window) {
@@ -48,15 +49,22 @@ function reportReady(): void {
 
 installErrorLog()
 installBodyOverlayAttributes()
-listenToTerminals()
+if (!isSidecar) {
+  listenToTerminals()
+}
 
 const root = createRoot(document.getElementById('root')!, {
   onUncaughtError: (error) => log('error', 'render_error', { reason: errorText(error) }),
   onCaughtError: (error) => log('error', 'render_error', { reason: errorText(error) })
 })
 
-bootstrap()
-  .then(() => {
+// Each window loads only its own page.
+const page = isSidecar
+  ? import('./components/sidecar/SidecarWindowApp').then((module) => module.SidecarWindowApp)
+  : import('./App').then((module) => module.App)
+
+Promise.all([page, bootstrap(!isSidecar)])
+  .then(([Page]) => {
     let stopTheme = applyTheme(useApp.getState().settings.theme)
     useApp.subscribe((state, previous) => {
       if (state.settings.theme !== previous.settings.theme) {
@@ -64,7 +72,7 @@ bootstrap()
         stopTheme = applyTheme(state.settings.theme)
       }
     })
-    root.render(<App onReady={reportReady} />)
+    root.render(<Page onReady={reportReady} />)
   })
   .catch((error) => {
     applyTheme('system')

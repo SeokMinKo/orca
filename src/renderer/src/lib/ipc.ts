@@ -104,8 +104,24 @@ export type Message = {
   error: string | null
   durationMs: number | null
   createdAt: number
+  fallback?: FallbackTrace | null
 }
-export type BotMeta = { name: string; description: string; agentId: string; mode: AccessMode }
+/** An agent with the model and effort it should use; null leaves the CLI's own default. */
+export type ModelTarget = { agentId: string; model?: string | null; effort?: string | null }
+export type FallbackTrace = {
+  fellBack: boolean
+  primary: ModelTarget
+  /** Null when no agent answered. */
+  actual: ModelTarget | null
+  category: string
+  attempts: (ModelTarget & { category: string; error: string })[]
+}
+export type BotMeta = ModelTarget & {
+  name: string
+  description: string
+  mode: AccessMode
+  fallbackModels?: ModelTarget[]
+}
 export type Bot = BotMeta & { slug: string; soul: string; memory: string }
 export type ItemStatus = 'planned' | 'in_progress' | 'waiting' | 'needs_you' | 'done' | 'cancelled'
 export type BotItem = {
@@ -168,7 +184,12 @@ type Events = {
   'fs://changed': { root: string; paths: string[]; git: boolean; overflow: boolean }
   'agent://chunk': { threadId: number; messageId: number; text?: string; tool?: string }
   'agent://done': { threadId: number; messageId: number; status: string; error: string | null }
+  'agent://fallback': { threadId: number; messageId: number; from: ModelTarget; to: ModelTarget; category: string }
   'bots://changed': { item: number }
+  'sidecar://changed': { ids: string[]; all: boolean; error?: string }
+  'sidecar://window': unknown
+  'sidecar://ask-bot': { bot: string | null; prompt: string }
+  'ui://changed': Record<string, unknown>
 }
 
 export const call = <T = void>(command: string, args?: Record<string, unknown>): Promise<T> =>

@@ -1,7 +1,9 @@
 //! Everything the page can ask for. Paths and ids are checked here or in the module that owns them.
 
 use crate::storage::{BotItem, Draft, Handoff, Message, Thread};
-use crate::{agents, bots, child_env, diagnostics, fs_watch, git, skills_mcp, App};
+use crate::{agents, bots, child_env, diagnostics, fs_watch, git, sidecar_window, skills_mcp, App};
+use orca_lite_core::fallback::ModelTarget;
+use orca_lite_core::sidecars;
 use orca_lite_core::daemon_proto::{Attached, Launch, TerminalInfo};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -105,6 +107,14 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         orchestration_action,
         item_answer,
         bot_import,
+        sidecars_list,
+        sidecar_read,
+        sidecar_trust_approve,
+        sidecar_refresh,
+        sidecar_window_state,
+        sidecar_window_set,
+        sidecar_shortcut_set,
+        sidecar_ask_bot,
     ]
 }
 
@@ -120,6 +130,10 @@ impl App {
         } else {
             Err("Unknown agent".into())
         }
+    }
+
+    fn known_targets(&self, targets: &[ModelTarget]) -> Res<()> {
+        targets.iter().try_for_each(|t| self.known_agent(&t.agent_id))
     }
 }
 
@@ -140,7 +154,10 @@ fn settings_save(app: Ctx<'_>, settings: Value) -> Res<()> {
     if !settings.is_object() || settings.to_string().len() > 64 * 1024 {
         return Err("Invalid settings".into());
     }
-    app.db.set_setting("ui", &settings)
+    app.db.set_setting("ui", &settings)?;
+    // The sidecar window follows the theme.
+    (app.emit)("ui://changed", settings);
+    Ok(())
 }
 
 /// Background windows do not receive animation frames. Require WebKit to render
@@ -148,6 +165,10 @@ fn settings_save(app: Ctx<'_>, settings: Value) -> Res<()> {
 #[tauri::command(async)]
 #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
 fn ui_ready(app: Ctx<'_>, window: tauri::WebviewWindow, painted: bool) -> Res<()> {
+    // Only one scene is about the sidecar window; its start is not the start of the app.
+    if window.label() == sidecar_window::LABEL && app.qa_scene != Some(crate::qa::SIDECAR_WINDOW) {
+        return Ok(());
+    }
     #[cfg(target_os = "macos")]
     if std::env::var("ORCA_BACKGROUND_LAUNCH").as_deref() == Ok("1") {
         use tauri::Manager;
@@ -659,13 +680,20 @@ impl App {
             return Err("Enter a message".into());
         }
         let cwd = self.thread_cwd(&thread.kind, &thread.scope).await?;
-        let bot = (thread.kind == "bot").then_some(thread.scope.as_str());
-        let skills = skills_mcp::discover(&self.config, &self.db, Some(&cwd), bot, None)?;
+        // A bot answers with the agents and the access it has now, whatever the chat began with.
+        let bot = (thread.kind == "bot").then(|| bots::context(&self.config, &thread.scope)).transpose()?;
+        let thread = &match &bot {
+            Some(_) if self.agents.is_running(thread.id) => return Err("Wait for the reply to finish".into()),
+            Some(bot) => self.db.update_thread(thread.id, &bot.meta.agent_id, &bot.meta.mode)?,
+            None => thread.clone(),
+        };
+        let chain = bot.as_ref().map(|b| b.meta.chain()).unwrap_or_default();
+        let slug = bot.as_ref().map(|b| b.slug.as_str());
+        let skills = skills_mcp::discover(&self.config, &self.db, Some(&cwd), slug, None)?;
         let skills = skills_mcp::skills_prompt(&skills);
         let history = self.db.messages(thread.id)?;
-        let prompt = if thread.kind == "bot" {
-            let bot = bots::context(&self.config, &thread.scope)?;
-            bots::prompt(&bot, &self.db.items(Some(&thread.scope))?, &skills, &history, message)
+        let prompt = if let Some(bot) = &bot {
+            bots::prompt(bot, &self.db.items(Some(&thread.scope))?, &skills, &history, message)
         } else if thread.session_ref.is_some() {
             format!("{skills}\n{message}")
         } else {
@@ -677,7 +705,7 @@ impl App {
             crate::config::DATA_DIR_ENV.into(),
             self.config.data_dir.to_string_lossy().into_owned(),
         )];
-        if let Some(slug) = bot {
+        if let Some(slug) = slug {
             extra_env.push(("ORCA_LITE_SENDER".into(), format!("bot:{slug}")));
             extra_env.push(("ORCA_LITE_BOT".into(), slug.into()));
             extra_env.push(("ORCA_LITE_CHAT".into(), thread.id.to_string()));
@@ -694,7 +722,7 @@ impl App {
             approved,
             extra_env,
         };
-        self.agents.start(&self.db, &self.env, &self.emit, &turn, move |v| {
+        self.agents.start_chain(&self.db, &self.env, &self.emit, &turn, (&chain, Some(&self.config)), move |v| {
             drop(cleanup);
             finished(v)
         })
@@ -777,6 +805,7 @@ fn bots_list(app: Ctx<'_>) -> Res<Vec<bots::Bot>> {
 #[tauri::command(async)]
 fn bot_create(app: Ctx<'_>, meta: bots::BotMeta, soul: Option<String>) -> Res<bots::Bot> {
     app.known_agent(&meta.agent_id)?;
+    app.known_targets(&meta.fallback_models)?;
     bots::create(&app.config, &meta, soul.as_deref())
 }
 
@@ -784,6 +813,9 @@ fn bot_create(app: Ctx<'_>, meta: bots::BotMeta, soul: Option<String>) -> Res<bo
 fn bot_update(app: Ctx<'_>, slug: &str, meta: Value) -> Res<bots::Bot> {
     if let Some(agent) = meta["agentId"].as_str() {
         app.known_agent(agent)?;
+    }
+    if let Some(fallbacks) = meta.get("fallbackModels") {
+        app.known_targets(&serde_json::from_value::<Vec<_>>(fallbacks.clone()).map_err(|e| e.to_string())?)?;
     }
     bots::patch_meta(&app.config, slug, &meta)
 }
@@ -1152,4 +1184,64 @@ fn open_privacy_settings(section: &str) -> Res<()> {
         _ => return Err("Unknown privacy pane".into()),
     };
     open_address(&format!("x-apple.systempreferences:com.apple.preference.security?Privacy_{pane}"))
+}
+
+// --- sidecars
+
+#[tauri::command(async)]
+fn sidecars_list(app: Ctx<'_>) -> Res<Vec<Value>> {
+    sidecars::list(&app.config, &app.db)
+}
+
+#[tauri::command(async)]
+fn sidecar_read(app: Ctx<'_>, id: &str) -> Res<Value> {
+    sidecars::content(&app.config, id)
+}
+
+/// `sha256` is of the command the user was shown, so one that changed meanwhile is refused.
+#[tauri::command(async)]
+fn sidecar_trust_approve(app: Ctx<'_>, id: &str, sha256: &str) -> Res<Value> {
+    sidecars::trust(&app.config, &app.db, id, Some(sha256))
+}
+
+#[tauri::command]
+async fn sidecar_refresh(app: Ctx<'_>, id: String) -> Res<Value> {
+    let (config, db, env) = (app.config.clone(), Arc::clone(&app.db), Arc::clone(&app.env));
+    // The command may take a minute.
+    let run = tauri::async_runtime::spawn_blocking(move || sidecars::refresh(&config, &db, &env, &id));
+    run.await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command(async)]
+fn sidecar_window_state(handle: tauri::AppHandle) -> Value {
+    sidecar_window::state(&handle)
+}
+
+#[tauri::command(async)]
+fn sidecar_window_set(handle: tauri::AppHandle, change: sidecar_window::Change) -> Res<Value> {
+    sidecar_window::change(&handle, change)
+}
+
+#[tauri::command(async)]
+fn sidecar_shortcut_set(handle: tauri::AppHandle, shortcut: &str) -> Res<Value> {
+    sidecar_window::set_shortcut(&handle, shortcut)
+}
+
+/// Brings the main window to the front and hands it the question; its chat sends it like any other.
+#[tauri::command(async)]
+fn sidecar_ask_bot(app: Ctx<'_>, handle: tauri::AppHandle, bot: Option<String>, prompt: &str) -> Res<()> {
+    use tauri::Manager;
+    let prompt = prompt.trim();
+    if prompt.is_empty() || prompt.len() > 64 * 1024 {
+        return Err("Enter a question of up to 64 KB".into());
+    }
+    if let Some(slug) = &bot {
+        bots::get(&app.config, slug)?;
+    }
+    let main = handle.get_webview_window("main").ok_or("The main window is gone")?;
+    if std::env::var("ORCA_BACKGROUND_LAUNCH").as_deref() != Ok("1") {
+        main.unminimize().and_then(|()| main.show()).and_then(|()| main.set_focus()).map_err(|e| e.to_string())?;
+    }
+    (app.emit)("sidecar://ask-bot", json!({ "bot": bot, "prompt": prompt }));
+    Ok(())
 }

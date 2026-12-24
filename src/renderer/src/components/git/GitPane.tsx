@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { GitCommitHorizontal, History, Minus, Plus } from 'lucide-react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
+import { isPrimaryMod } from '@/lib/keyboard/shortcut-platform'
 import { cn } from '@/lib/class-names'
 import { parsePatch } from '@/lib/diff'
 import { baseName, dirName, timeAgo } from '@/lib/format'
@@ -224,7 +225,7 @@ export function GitPane({ workspace }: { workspace: string }) {
                 rows={2}
                 className="scrollbar-sleek field-sizing-content max-h-40 min-h-14 resize-none rounded-md border border-input bg-background px-2 py-1.5 text-xs outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50"
                 onKeyDown={(event) => {
-                  if (event.key === 'Enter' && event.metaKey && message.trim() && staged.length > 0 && !busy) {
+                  if (event.key === 'Enter' && isPrimaryMod(event) && message.trim() && staged.length > 0 && !busy) {
                     event.preventDefault()
                     void commit()
                   }

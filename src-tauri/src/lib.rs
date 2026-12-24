@@ -10,6 +10,8 @@ mod fs_watch;
 use orca_lite_core::git;
 mod pty;
 mod qa;
+mod sidecar_watch;
+mod sidecar_window;
 use orca_lite_core::skills as skills_mcp;
 
 use orca_lite_core::{child_env, config, storage};
@@ -29,6 +31,7 @@ pub(crate) struct App {
     pub ptys: pty::PtyManager,
     pub agents: Arc<agents::AgentRunner>,
     pub watch: fs_watch::WatchManager,
+    pub sidecar: sidecar_window::SidecarWindow,
     pub emit: Emit,
     pub cold_start_ms: AtomicI64,
     qa_scene: Option<u8>,
@@ -127,6 +130,7 @@ pub fn run() {
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .invoke_handler(commands::handler())
         .setup(move |app| {
             #[cfg(target_os = "macos")]
@@ -150,6 +154,7 @@ pub fn run() {
                 workspaces: git::Workspaces::default(),
                 agents: Arc::default(),
                 watch: fs_watch::WatchManager::default(),
+                sidecar: sidecar_window::SidecarWindow::default(),
                 emit,
                 cold_start_ms: AtomicI64::new(-1),
                 qa_scene: scene,
@@ -161,6 +166,11 @@ pub fn run() {
             }
             quit_on_signal(app.handle().clone());
             open_window(app, dark, background)?;
+            // The app is useful without its sidecars.
+            if let Err(e) = sidecar_watch::start(app.handle()) {
+                diagnostics::log("error", "sidecar_watch_failed", json!({ "error": e }));
+            }
+            sidecar_window::start_shortcut(app.handle());
             if scene == Some(0) {
                 qa::watch_probe(app.handle().clone());
             }
@@ -182,11 +192,21 @@ pub fn run() {
                 api.prevent_exit();
                 confirm();
             }
+            RunEvent::WindowEvent { label, event: tauri::WindowEvent::CloseRequested { .. }, .. } if label == sidecar_window::LABEL => {
+                if let Some(window) = handle.get_webview_window(&label) {
+                    sidecar_window::remember_width(&window);
+                }
+            }
+            RunEvent::WindowEvent { label, event: tauri::WindowEvent::Destroyed, .. } if label == sidecar_window::LABEL => {
+                sidecar_window::closed(handle);
+            }
             RunEvent::WindowEvent { event: tauri::WindowEvent::CloseRequested { api, .. }, .. } => {
                 api.prevent_close();
                 confirm();
             }
             RunEvent::Exit => {
+                sidecar_window::stop(handle);
+                orca_lite_core::sidecars::retire_app(&handle.state::<App>().config);
                 handle.state::<App>().shutdown();
                 diagnostics::log("info", "app_exit", json!({}));
             }
@@ -230,8 +250,8 @@ mod isolated_qa {
         use std::path::Path;
         let path = Path::new("/private/tmp/orca-lite-qa-abcdefgh/data");
         assert_eq!(scene(true, path, "7"), Some(7));
-        assert_eq!(scene(true, path, "14"), Some(14));
-        assert_eq!(scene(true, path, "15"), None);
+        assert_eq!(scene(true, path, "20"), Some(20));
+        assert_eq!(scene(true, path, "21"), None);
         assert_eq!(scene(false, path, "7"), None);
         assert_eq!(scene(true, Path::new("/private/tmp/data"), "7"), None);
         assert_eq!(scene(true, path, "999"), None);

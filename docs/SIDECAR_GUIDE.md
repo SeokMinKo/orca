@@ -109,6 +109,18 @@ orca-lite sidecar add --id build --title "빌드" --mode cards --data-file data.
 스크립트 파일의 내용까지 확인하지는 않으므로, 스크립트는 나만 고칠 수 있는 곳에 두세요. `--interval`은 앱이
 켜져 있을 때의 새로고침 간격(초)이며 10초보다 짧게는 돌지 않습니다.
 
+앱에서도 할 수 있습니다. 아직 승인하지 않은 명령이 있으면 사이드카 위쪽에 명령 문장과 **Trust Sidecar Command**
+버튼이 보입니다. 승인하면 새로고침 버튼으로 바뀝니다.
+
+### 보는 곳
+
+- **앱 오른쪽 열**: `⌘\`(Windows는 `Ctrl+\`)로 열고 닫습니다. Files, Diff, Bot Items도 여기서 봅니다.
+- **화면 가장자리의 별도 창**: 어느 앱에서든 `⌘⇧Space`(Windows는 `Ctrl+Shift+Space`)로 열고 닫습니다. 다른 앱이 이미 쓰는
+  단축키라면 Settings → Appearance에서 바꾸거나 끕니다. 터미널에서는 `orca-lite sidecar toggle-window`를 씁니다.
+
+카드의 **Send to Chat**·**Ask Bot**은 `promptForBot`을 바로 보냅니다. 버튼에 마우스를 올리면 보낼 문장이 보입니다.
+답변 중인 채팅이라면 보내지 않고 입력란에 넣어 둡니다.
+
 ## 4. 로컬 봇과 스케줄러
 
 앱을 켜지 않아도 정해진 시각에 돌게 하려면 자동화를 씁니다. 평일 아침 8시에 스크립트를 돌리는 예입니다.

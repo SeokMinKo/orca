@@ -8,6 +8,7 @@ import {
   type Agent,
   type Repo,
   type Theme,
+  type ThreadKind,
   type Worktree
 } from '@/lib/ipc'
 
@@ -25,6 +26,10 @@ export type Settings = {
   mode: AccessMode
   terminalFontSize: number
   sidebarWidth: number
+  sidecarOpen: boolean
+  sidecarWidth: number
+  /** A sidecar's id, or a built-in panel such as `:files`. */
+  sidecarTab: string | null
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -35,7 +40,10 @@ export const DEFAULT_SETTINGS: Settings = {
   agentId: null,
   mode: 'read',
   terminalFontSize: 13,
-  sidebarWidth: 260
+  sidebarWidth: 260,
+  sidecarOpen: false,
+  sidecarWidth: 340,
+  sidecarTab: null
 }
 
 export type Dialog =
@@ -58,6 +66,9 @@ type State = {
   /** A terminal another panel started and wants shown. */
   openTerminal: number | null
   openChat: { workspace: string; id: number } | null
+  showBot: { slug: string; view: 'chat' | 'items' } | null
+  /** A question from a sidecar, until the chat it is for sends it. */
+  ask: { kind: ThreadKind; scope: string; prompt: string } | null
   reconnected: { id: number; cwd: string; pid: number }[]
   quitting: boolean
 }
@@ -73,6 +84,8 @@ export const useApp = create<State>(() => ({
   openFile: null,
   openTerminal: null,
   openChat: null,
+  showBot: null,
+  ask: null,
   reconnected: [],
   quitting: false
 }))
@@ -96,7 +109,10 @@ export function readSettings(raw: Record<string, unknown>): Settings {
     agentId: typeof raw.agentId === 'string' ? raw.agentId : null,
     mode: pick(raw.mode, ['read', 'ask', 'edit'] as const, d.mode),
     terminalFontSize: clamp(raw.terminalFontSize, 9, 24, d.terminalFontSize),
-    sidebarWidth: clamp(raw.sidebarWidth, 200, 420, d.sidebarWidth)
+    sidebarWidth: clamp(raw.sidebarWidth, 200, 420, d.sidebarWidth),
+    sidecarOpen: raw.sidecarOpen === true,
+    sidecarWidth: clamp(raw.sidecarWidth, 260, 560, d.sidecarWidth),
+    sidecarTab: typeof raw.sidecarTab === 'string' ? raw.sidecarTab : null
   }
 }
 
@@ -118,6 +134,27 @@ export const goTo = (patch: Partial<Pick<Settings, 'page' | 'tab' | 'workspace'>
 export const openInEditor = (path: string, line?: number): void => {
   useApp.setState({ openFile: { path, line } })
   goTo({ page: 'workspaces', tab: 'files' })
+}
+
+export const openBot = (slug: string, view: 'chat' | 'items'): void => {
+  useApp.setState({ showBot: { slug, view } })
+  goTo({ page: 'bots' })
+}
+
+/** Brings the bot's chat, or the open worktree's, to the front; that chat then sends the question. */
+export function askInChat(bot: string | null, prompt: string): void {
+  const { repos, settings } = useApp.getState()
+  const scope = bot ?? findWorktree(repos, settings.workspace)?.tree.path
+  if (!scope) {
+    report('Could not send this to a chat', 'Open a worktree or choose a bot first')
+    return
+  }
+  useApp.setState({ ask: { kind: bot ? 'bot' : 'worktree', scope, prompt } })
+  if (bot) {
+    openBot(bot, 'chat')
+  } else {
+    goTo({ page: 'workspaces', tab: 'chat' })
+  }
 }
 
 export const allWorktrees = (repos: Repo[] | null): { repo: Repo; tree: Worktree }[] =>
@@ -170,7 +207,8 @@ export function preferredAgent(agents: Agent[] | null, wanted: string | null): A
   return installed.find((agent) => agent.id === wanted) ?? installed[0]
 }
 
-export async function bootstrap(): Promise<void> {
+/** `lists` is false for a window that shows neither repositories nor agents. */
+export async function bootstrap(lists = true): Promise<void> {
   try {
     const boot = await call<{ settings: Record<string, unknown>; dataDir: string; version: string }>(
       'bootstrap'
@@ -184,6 +222,8 @@ export async function bootstrap(): Promise<void> {
     log('error', 'bootstrap_failed', { reason: errorText(error) })
     throw error
   }
-  void refreshRepos()
-  void refreshAgents()
+  if (lists) {
+    void refreshRepos()
+    void refreshAgents()
+  }
 }

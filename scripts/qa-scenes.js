@@ -18,7 +18,7 @@ async (scene) => {
   try {
     // WebKit freezes ::details-content transitions in a hidden window.
     // Use the same disclosure rule as the app's reduced-motion stylesheet.
-    if (scene === 2 || scene === 13) {
+    if ([2, 13, 18].includes(scene)) {
       const sheet = new CSSStyleSheet()
       sheet.replaceSync('details::details-content { transition: none !important }')
       document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet]
@@ -93,6 +93,31 @@ async (scene) => {
         await press('open ·')
         await wait('Resolve')
         break
+      case 15:
+        await wait('Sample Data')
+        await wait('Confluence')
+        break
+      case 16:
+        // The snapshot is of the sidecar window, where this script runs a second time.
+        if (!location.search.includes('window=sidecar')) {
+          return await window.__TAURI_INTERNALS__.invoke('sidecar_window_set', { change: { visible: true, tab: 'briefing-sample' } })
+        }
+        await wait('Sample Data')
+        await wait('bots to ask', () => document.querySelector('select[aria-label="Send to"] option[value=atlas]'))
+        break
+      case 17:
+        await press('Details')
+        await wait('fallback editor', () => document.querySelector('input[aria-label="Fallback 2 model"]')?.value)
+        break
+      case 18:
+        await press('Fallback: claude')
+        await wait('usage limit')
+        break
+      case 19:
+        // Its sandbox hides the frame's content from this page; the pixels tell whether it was drawn.
+        await wait('frame', () => document.querySelector('iframe[srcdoc]')?.offsetHeight > 200)
+        await delay(500)
+        break
     }
     // Hidden WebKit can suspend CSS at the first transparent frame.
     // Complete only finite entrance animations and check the mounted dialog.
@@ -111,7 +136,7 @@ async (scene) => {
       })
     }
     await delay(150)
-    if (scene === 2 || scene === 13) {
+    if ([2, 13].includes(scene)) {
       await wait('visible details', () => {
         const content = document.querySelector('details[open] pre')
         const parent = content?.closest('details')

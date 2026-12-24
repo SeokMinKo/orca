@@ -4,6 +4,7 @@ import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { LoadingSpinner } from '@/components/ui/LoadingSpinner'
+import { fileManager, formatShortcut } from '@/lib/keyboard/shortcut-platform'
 import { cn } from '@/lib/class-names'
 import { baseName, dirName } from '@/lib/format'
 import {
@@ -29,7 +30,7 @@ const lastFile = new Map<string, string>()
 
 type Target = { path: string; line?: number; id: number }
 
-function Directory({
+export function Directory({
   workspace,
   path,
   depth,
@@ -367,9 +368,9 @@ function FileView({ workspace, target }: { workspace: string; target: Target }) 
           </>
         ) : null}
         <IconButton
-          label="Reveal in Finder"
+          label={`Reveal in ${fileManager()}`}
           side="bottom"
-          onClick={() => call('reveal', { workspace, path }).catch((e) => report('Could not open Finder', e))}
+          onClick={() => call('reveal', { workspace, path }).catch((e) => report(`Could not open ${fileManager()}`, e))}
         >
           <FolderSearch />
         </IconButton>
@@ -489,7 +490,7 @@ export function FilesPane({ workspace }: { workspace: string }) {
           <FileView key={`${target.path}:${target.line ? target.id : ''}`} workspace={workspace} target={target} />
         ) : (
           <Empty icon={<File />} title="No file open">
-            Choose a file, or press ⌘P to find one by name.
+            Choose a file, or press {formatShortcut('CmdOrCtrl+P')} to find one by name.
           </Empty>
         )}
       </div>

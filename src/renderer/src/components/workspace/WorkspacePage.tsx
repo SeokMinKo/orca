@@ -2,6 +2,7 @@ import { HookHistory } from '../sidebar/HookReview'
 import { useEffect, useState } from 'react'
 import { FolderGit2, GitBranch } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { formatShortcut } from '@/lib/keyboard/shortcut-platform'
 import { call, report } from '@/lib/ipc'
 import { findWorktree, goTo, updateSettings, useApp } from '@/store/app-store'
 import { ChatPane } from '../chat/ChatPane'
@@ -29,7 +30,7 @@ function Workspace({ path, repo, branch, changes }: { path: string; repo: string
       <ContentHeader>
         <div role="tablist" aria-label="Worktree" className="flex items-center gap-1">
           {TAB_LABELS.map(({ tab: id, label, icon: Icon }, index) => (
-            <PillTab key={id} active={tab === id} title={`⌘${index + 1}`} onClick={() => goTo({ tab: id })}>
+            <PillTab key={id} active={tab === id} title={formatShortcut(`CmdOrCtrl+${index + 1}`)} onClick={() => goTo({ tab: id })}>
               <Icon />
               {label}
               {id === 'changes' && changes > 0 ? (

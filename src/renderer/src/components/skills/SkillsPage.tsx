@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
+import { thisComputer } from '@/lib/keyboard/shortcut-platform'
 import { joinArgs, splitArgs } from '@/lib/format'
 import { call, errorText, report, type McpServer, type McpStatus, type Skill } from '@/lib/ipc'
 import { local, type Context } from '@/lib/local'
@@ -121,7 +122,7 @@ function Skills() {
   const [deleting, setDeleting] = useState<Skill | null>(null)
   const { reload } = skills
   const groups = [
-    { title: 'App local', hint: 'Built-in guides and skills saved on this Mac.', list: skills.data?.filter((s) => ['local', 'builtin'].includes(s.source)) },
+    { title: 'App local', hint: `Built-in guides and skills saved on ${thisComputer()}.`, list: skills.data?.filter((s) => ['local', 'builtin'].includes(s.source)) },
     { title: 'User shared', hint: 'Read-only references from your shared skills directory.', list: skills.data?.filter((s) => s.source === 'shared') },
     { title: 'Project', hint: workspace, list: skills.data?.filter((s) => s.source === 'project') },
     { title: 'Bot', hint: context.bot, list: skills.data?.filter((s) => s.source === 'bot') }
@@ -195,7 +196,7 @@ function Skills() {
       {deleting ? (
         <FormDialog
           title={`Delete ${deleting.name}?`}
-          description="Its folder is deleted from this Mac."
+          description={`Its folder is deleted from ${thisComputer()}.`}
           submit="Delete"
           destructive
           onClose={() => setDeleting(null)}

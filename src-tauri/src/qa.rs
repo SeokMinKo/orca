@@ -2,6 +2,9 @@
 //! output path is accepted from the caller. The parent receives the PNG on stdout.
 use std::path::Path;
 
+/// The scene that shows the sidecar window instead of the main one.
+pub const SIDECAR_WINDOW: u8 = 16;
+
 pub fn scene(hidden: bool, data: &Path, value: &str) -> Option<u8> {
     let folder = data.parent()?;
     let suffix = folder.file_name()?.to_str()?.strip_prefix("orca-lite-qa-")?;
@@ -10,7 +13,7 @@ pub fn scene(hidden: bool, data: &Path, value: &str) -> Option<u8> {
     {
         return None;
     }
-    value.parse().ok().filter(|n| *n <= 14)
+    value.parse().ok().filter(|n| *n <= 20)
 }
 
 #[cfg(target_os = "macos")]

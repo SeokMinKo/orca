@@ -8,6 +8,8 @@ import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { joinArgs, megabytes, splitArgs } from '@/lib/format'
 import { call, errorText, report, type Diagnostics, type Theme } from '@/lib/ipc'
+import { formatShortcut, isMac, shortcutOf } from '@/lib/keyboard/shortcut-platform'
+import { changeWindow, useSidecarWindow } from '@/lib/sidecar'
 import { useLoad } from '@/lib/use-load'
 import { preferredAgent, refreshAgents, updateSettings, useApp } from '@/store/app-store'
 import { AgentPicker, ModePicker } from '../chat/AgentPicker'
@@ -56,14 +58,14 @@ function ComputerSettings() {
     call<{ accessibility: string; screenshots: string; sessionLocked: boolean }>('computer_permissions'))
   return <>
     <Group title="Computer Use" hint="A local helper runs only for the requested command. Turning this off blocks control commands and leaves permission checks available.">
-      <Row label="Allow Computer Use" hint="This does not change macOS permissions.">
+      <Row label="Allow Computer Use" hint={`This does not change ${isMac() ? 'macOS' : 'system'} permissions.`}>
         <Switch aria-label="Allow Computer Use" checked={enabled.data === true} disabled={enabled.data == null}
           onCheckedChange={(value) => call('computer_preferences', { enabled: value }).then(enabled.reload)
             .catch((e) => report('Could not change Computer Use', e))} />
       </Row>
       {enabled.error && <ErrorNote retry={enabled.reload}>{enabled.error}</ErrorNote>}
     </Group>
-    <Group title="macOS permissions" hint="Check access for this app in Privacy & Security."
+    <Group title={isMac() ? 'macOS permissions' : 'System permissions'} hint="Check access for this app in Privacy & Security."
       action={<Button size="sm" variant="outline" onClick={() => void permissions.reload()}><RefreshCw /> Refresh</Button>}>
       {permissions.error && <ErrorNote retry={permissions.reload}>{permissions.error}</ErrorNote>}
       {(['accessibility', 'screenshots'] as const).map((section) => (
@@ -76,6 +78,56 @@ function ComputerSettings() {
       ))}
     </Group>
   </>
+}
+
+const DEFAULT_SHORTCUT = 'CmdOrCtrl+Shift+Space'
+
+function SidecarSettings() {
+  const state = useSidecarWindow()
+  const [recording, setRecording] = useState(false)
+  const save = (shortcut: string): void => {
+    setRecording(false)
+    call('sidecar_shortcut_set', { shortcut }).catch((e) => report('Could not change the shortcut', e))
+  }
+  return (
+    <Group title="Sidecar window" hint="A narrow window at the edge of the screen, for your sidecars.">
+      <Row label="Window">
+        <Button size="sm" variant="outline" onClick={() => void changeWindow({ visible: !state?.visible })}>
+          {state?.visible ? 'Close' : 'Open'}
+        </Button>
+      </Row>
+      <Row label="Shortcut in any app" hint={state?.shortcutError ? `Not active: ${state.shortcutError}` : 'Shows and hides the window'}>
+        <Button
+          size="sm"
+          variant="outline"
+          aria-label="Change shortcut"
+          aria-pressed={recording}
+          onClick={() => setRecording(!recording)}
+          onBlur={() => setRecording(false)}
+          onKeyDown={(event) => {
+            if (!recording || event.key === 'Tab') {
+              return
+            }
+            event.preventDefault()
+            const shortcut = shortcutOf(event)
+            if (shortcut) {
+              save(shortcut)
+            } else if (event.key === 'Escape') {
+              setRecording(false)
+            }
+          }}
+        >
+          {recording ? 'Press the new keys' : state?.shortcut ? formatShortcut(state.shortcut) : 'Off'}
+        </Button>
+        <Button size="sm" variant="ghost" disabled={!state || state.shortcut === DEFAULT_SHORTCUT} onClick={() => save(DEFAULT_SHORTCUT)}>
+          Use default
+        </Button>
+        <Button size="sm" variant="ghost" disabled={!state?.shortcut} onClick={() => save('')}>
+          Turn off
+        </Button>
+      </Row>
+    </Group>
+  )
 }
 
 function Appearance() {
@@ -120,6 +172,7 @@ function Appearance() {
           />
         </Row>
       </Group>
+      <SidecarSettings />
     </>
   )
 }
@@ -242,7 +295,7 @@ function DiagnosticsSection() {
           </span>
         </Row>
       </Group>
-      <Group title="Memory" hint="OrcaLite and the web view processes macOS runs for it">
+      <Group title="Memory" hint={`OrcaLite and the web view processes ${isMac() ? 'macOS' : 'the system'} runs for it`}>
         <table className="w-full text-sm">
           <thead className="text-xs text-muted-foreground">
             <tr>

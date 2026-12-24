@@ -31,18 +31,33 @@ SCENES = {
     12: ("resolve-comment", "workspaces", "changes"),
     13: ("setup-hook-output", "workspaces", "files"),
     14: ("reconnected-terminal", "workspaces", "terminal"),
+    15: ("sidecar-dock-briefing", "workspaces", "chat"),
+    16: ("sidecar-window", "workspaces", "chat"),
+    17: ("bot-fallback-editor", "bots", "chat"),
+    18: ("chat-fallback-badge", "bots", "chat"),
+    19: ("sidecar-html", "workspaces", "chat"),
 }
+SIDECARS = {15: "briefing-sample", 19: "status"}
+HTML_BLOCK = (0, 136, 102)
 
 
-def check_pixels(image):
+def check_pixels(image, small=False):
     gray = image.convert("L")
     counts = gray.histogram()
     size = image.width * image.height
     diversity = sum(x > 0 for x in counts)
-    if (image.width < 900 or image.height < 560 or diversity < 32 or max(counts) > size * .995
+    if (image.width < (300 if small else 900) or image.height < 560 or diversity < 32 or max(counts) > size * .995
             or image.convert("RGBA").getchannel("A").getextrema()[1] < 240):
         raise ValueError("Empty, transparent, tiny or near-uniform WebKit snapshot")
     return dict(width=image.width, height=image.height, grayLevels=diversity, nonBlank=True)
+
+
+def check_html(image):
+    # Drawn by the sandboxed page itself, so a blocked frame has none of it.
+    near = sum(count for count, color in image.convert("RGB").getcolors(1 << 24)
+               if all(abs(a - b) < 40 for a, b in zip(color, HTML_BLOCK)))
+    if near < 20000:
+        raise ValueError(f"The sidecar's HTML was not drawn: {near} pixels")
 
 
 def check_dialog(image):
@@ -68,6 +83,13 @@ def fixtures(profile):
                        cwd=repo, env=profile.env, check=True)
     source.write_text("export function total(prices: number[]) {\n  return prices.reduce((sum, price) => sum + price, 0)\n}\n")
     profile.cli("bot", "create", "--name", "Atlas", "--workspace", repo, "--agent", "codex")
+    profile.cli("bot", "update", "atlas", "--agent", "claude", "--model", "opus", "--effort", "high",
+                "--fallback", "codex,gpt-5-codex,high", "--fallback", "gemini,gemini-2.5-pro")
+    profile.cli("sidecar", "list")  # The first look adds the sample.
+    profile.cli("sidecar", "add", "--id", "status", "--title", "Build status", "--mode", "html", "--data-file", "page.html")
+    page = profile.root / "page.html"
+    page.write_text('<h1>Build status</h1><div style="height:240px;background:rgb%s"></div>' % (HTML_BLOCK,))
+    profile.cli("sidecar", "push", "status", "--file", page)
     profile.cli("bot", "create", "--name", "Scout", "--workspace", repo, "--agent", "codex")
     for folder, name, description in (
         (profile.data / "skills", "notes", "Summarize the latest workspace changes."),
@@ -97,6 +119,14 @@ def fixtures(profile):
         db.execute("""INSERT INTO messages(thread_id,role,content,status,created_at,session_id,permission_mode,tool_calls_json)
                    VALUES(1,'assistant',?,'done',?,'sample','ask',?)""",
                    ("The reducer needs a starting value. I can set it to zero and add a regression test for an empty cart.", now, json.dumps(tools)))
+        trace = dict(fellBack=True, primary=dict(agentId="claude", model="opus", effort="high"),
+                     actual=dict(agentId="codex", model="gpt-5-codex", effort="high"), category="rate_limit",
+                     attempts=[dict(agentId="claude", model="opus", effort="high", category="rate_limit", error="usage limit reached")])
+        db.execute("INSERT INTO threads VALUES(2,'bot','atlas','Release notes','claude','read',NULL,?,?)", (now, now))
+        db.execute("INSERT INTO messages(thread_id,role,content,status,created_at) VALUES(2,'user','Summarize the release notes.','done',?)", (now,))
+        db.execute("""INSERT INTO messages(thread_id,role,content,status,created_at,fallback_json)
+                   VALUES(2,'assistant','The release adds a starting value to the cart total, so an empty cart no longer fails.','done',?,?)""",
+                   (now, json.dumps(trace)))
         for status, side, note in [("open", "new", "Add a test for the empty cart."), ("resolved", "old", "Use descriptive parameter names.")]:
             db.execute("""INSERT INTO diff_comments(worktree,path,side,line_start,line_end,snippet,body,status,created_at,updated_at)
                          VALUES(?,'total.ts',?,2,2,?,?,?, ?,?)""",
@@ -122,7 +152,7 @@ def capture(profile, scene, out):
             raise ValueError("Fixture hooks changed")
         profile.cli("worktree", "trust", "--sha256", plan["sha256"])
         workspace = profile.cli("worktree", "create", "--branch", "review")["path"]
-    profile.settings(page, tab, workspace)
+    profile.settings(page, tab, workspace, sidecarOpen=scene in SIDECARS, sidecarWidth=360, sidecarTab=SIDECARS.get(scene))
     seen = len(probe["read_log"](profile.data))
     app = profile.app(scene, subprocess.PIPE)
     output = []
@@ -149,7 +179,9 @@ def capture(profile, scene, out):
         image.load()
         if image.format != "PNG":
             raise ValueError("Expected PNG")
-        info = check_pixels(image)
+        info = check_pixels(image, scene == 16)
+        if scene == 19:
+            check_html(image)
         if scene in (1, 3, 10, 12):
             check_dialog(image)
     target = out / f"{scene:02}-{name}.png"

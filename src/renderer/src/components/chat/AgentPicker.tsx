@@ -14,11 +14,13 @@ export function AgentPicker({
   value,
   onChange,
   size = 'xs',
+  label = 'Agent',
   disabled
 }: {
   value: string
   onChange: (id: string) => void
   size?: Size
+  label?: string
   disabled?: boolean
 }) {
   const agents = useApp((state) => state.agents)
@@ -26,7 +28,7 @@ export function AgentPicker({
   const known = installed.some((agent) => agent.id === value)
   return (
     <Select value={value} onValueChange={onChange} disabled={disabled}>
-      <SelectTrigger size={size} aria-label="Agent">
+      <SelectTrigger size={size} aria-label={label}>
         <SelectValue placeholder="Choose an agent" />
       </SelectTrigger>
       <SelectContent>

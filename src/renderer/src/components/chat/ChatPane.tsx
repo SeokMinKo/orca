@@ -10,6 +10,7 @@ import {
   SelectTrigger,
   SelectValue
 } from '@/components/ui/select'
+import { thisComputer } from '@/lib/keyboard/shortcut-platform'
 import { ImeTextarea } from '@/lib/text-input/ime/ime-text-field'
 import { duration, timeAgo } from '@/lib/format'
 import {
@@ -17,7 +18,9 @@ import {
   on,
   report,
   type AccessMode,
+  type FallbackTrace,
   type Message,
+  type ModelTarget,
   type Thread,
   type ThreadKind
 } from '@/lib/ipc'
@@ -49,6 +52,30 @@ function Tools({ tools }: { tools: string[] }) {
             {tool}
           </li>
         ))}
+      </ol>
+    </details>
+  )
+}
+
+const targetName = ({ agentId, model }: ModelTarget): string =>
+  model ? `${agentId} (${model})` : agentId
+
+/** Says that another agent answered than the one the bot names first, and why. */
+function FallbackBadge({ trace, actual, answered }: { trace: FallbackTrace; actual: ModelTarget; answered: boolean }) {
+  return (
+    <details className="mt-1.5 text-xs">
+      <summary className="inline-flex cursor-pointer list-none items-center gap-1 rounded-md bg-muted px-1.5 py-0.5 text-2xs text-chat-warning outline-none select-none focus-visible:ring-2 focus-visible:ring-ring">
+        Fallback: {trace.primary.agentId} → {actual.agentId} ({trace.category})
+      </summary>
+      <ol className="mt-1 grid gap-1 border-l border-border pl-3 text-2xs text-muted-foreground select-text">
+        {trace.attempts.map((attempt, index) => (
+          <li key={index} className="break-words">
+            <span className="font-medium">{targetName(attempt)}</span> · {attempt.category} · {attempt.error}
+          </li>
+        ))}
+        <li>
+          <span className="font-medium">{targetName(actual)}</span> · {answered ? 'answered' : 'tried last'}
+        </li>
       </ol>
     </details>
   )
@@ -87,6 +114,9 @@ function MessageRow({ message, agent, root }: { message: Message; agent: string;
       )) : <Tools tools={message.tools.map((tool) => tool.replaceAll(`${root}/`, ''))} />}
       {message.content ? <Markdown text={message.content} /> : null}
       {message.error ? <ErrorNote>{message.error}</ErrorNote> : null}
+      {message.fallback?.fellBack && message.fallback.actual ? (
+        <FallbackBadge trace={message.fallback} actual={message.fallback.actual} answered={message.status === 'done'} />
+      ) : null}
       <footer className="mt-1.5 flex h-6 items-center gap-2 text-xs text-chat-foreground-faint">
         {running ? (
           <>
@@ -119,7 +149,7 @@ function MessageRow({ message, agent, root }: { message: Message; agent: string;
   )
 }
 
-function Transcript({ messages, agent, root }: { messages: Message[]; agent: string; root: string }) {
+function Transcript({ messages, agent, root }: { messages: Message[]; agent: (message: Message) => string; root: string }) {
   const box = useRef<HTMLDivElement>(null)
   const follow = useRef(true)
   useLayoutEffect(() => {
@@ -140,7 +170,7 @@ function Transcript({ messages, agent, root }: { messages: Message[]; agent: str
     >
       <div className="mx-auto grid max-w-(--chat-content-max-width) gap-5 px-6 py-6">
         {messages.map((message) => (
-          <MessageRow key={message.id} message={message} agent={agent} root={root} />
+          <MessageRow key={message.id} message={message} agent={agent(message)} root={root} />
         ))}
       </div>
     </div>
@@ -157,7 +187,7 @@ export function ChatPane({
 }: {
   kind: ThreadKind
   scope: string
-  /** Agent and access for new chats; the last used ones otherwise. */
+  /** A bot's agent and access, which its chats always follow. */
   defaults?: { agentId: string; mode: AccessMode }
   placeholder: string
   openThread?: number | null
@@ -178,10 +208,13 @@ export function ChatPane({
     thread ? call<Message[]>('thread_messages', { id: thread.id }) : Promise.resolve([])
   )
   const [fresh, setFresh] = useState<{ agentId: string; mode: AccessMode } | null>(null)
-  const base = defaults ?? { agentId: settings.agentId ?? '', mode: settings.mode }
-  const agentId = thread?.agentId ?? preferredAgent(agents, fresh?.agentId ?? base.agentId)?.id ?? ''
-  const mode = thread?.mode ?? fresh?.mode ?? base.mode
-  const agentName = agents?.find((a) => a.id === agentId)?.name ?? agentId
+  const agentId = defaults?.agentId ?? thread?.agentId ?? preferredAgent(agents, fresh?.agentId ?? settings.agentId)?.id ?? ''
+  const mode = defaults?.mode ?? thread?.mode ?? fresh?.mode ?? settings.mode
+  const nameOf = (id: string): string => agents?.find((a) => a.id === id)?.name ?? id
+  const agentName = nameOf(agentId)
+  const [switched, setSwitched] = useState<{ messageId: number; agentId: string } | null>(null)
+  const answering = (message: Message): string =>
+    nameOf(message.fallback?.actual?.agentId ?? (switched?.messageId === message.id ? switched.agentId : agentId))
   const draftKey = `${kind}:${scope}`
   const [draft, setDraft] = useState(unsent.get(draftKey) ?? '')
   const [sending, setSending] = useState(false)
@@ -202,6 +235,13 @@ export function ChatPane({
         }, CHUNK_REFRESH_MS)
       }
     })
+    // The next agent starts over, so what the failed one wrote goes away at once.
+    const stopFallback = on('agent://fallback', (next) => {
+      if (next.threadId === threadId) {
+        setSwitched({ messageId: next.messageId, agentId: next.to.agentId })
+        void reloadMessages()
+      }
+    })
     const stopDone = on('agent://done', (done) => {
       if (done.threadId === threadId) {
         void reloadMessages()
@@ -212,6 +252,7 @@ export function ChatPane({
     return () => {
       clearTimeout(timer)
       stopChunks()
+      stopFallback()
       stopDone()
     }
   }, [threadId, reloadMessages, reloadThreads, onChanged])
@@ -222,9 +263,7 @@ export function ChatPane({
   }
 
   const configure = async (next: { agentId: string; mode: AccessMode }): Promise<void> => {
-    if (!defaults) {
-      updateSettings(next)
-    }
+    updateSettings(next)
     if (!thread) {
       setFresh(next)
       return
@@ -237,8 +276,8 @@ export function ChatPane({
     }
   }
 
-  const send = async (): Promise<void> => {
-    const message = draft.trim()
+  const send = async (text = draft): Promise<void> => {
+    const message = text.trim()
     if (!message || running || sending || !agentId) {
       return
     }
@@ -255,10 +294,11 @@ export function ChatPane({
         return
       }
       await call('chat_send', { threadId: target.id, message })
-      type('')
+      if (text === draft) type('')
       await Promise.all([messages.reload(), threads.reload()])
     } catch (error) {
       report('Could not send the message', error)
+      if (text !== draft) type(draft ? `${draft}\n\n${text}` : text)
       await messages.reload()
     } finally {
       setSending(false)
@@ -287,7 +327,7 @@ export function ChatPane({
     setSending(true)
     try {
       await local.approve(thread.id, confirm ? 0 : last!.id, accept, confirm || undefined)
-      if (confirm && accept) type('')
+      if (accept && confirm === draft.trim()) type('')
       setConfirm('')
     } catch (e) {
       report('Could not apply decision', e)
@@ -296,6 +336,19 @@ export function ChatPane({
       setSending(false)
     }
   }
+  const ask = useApp((state) => state.ask)
+  const asked = ask?.kind === kind && ask.scope === scope ? ask.prompt : null
+  const ready = agents !== null && threads.data !== null && messages.data !== null
+  useEffect(() => {
+    if (asked === null || !ready) return
+    useApp.setState({ ask: null })
+    if (running || sending || !agentId) {
+      type(draft ? `${draft}\n\n${asked}` : asked)
+      toast.info('Added to your message', { description: agentId ? 'Send it when this reply is done.' : 'Choose an agent first.' })
+    } else {
+      void send(asked)
+    }
+  })
   const context = kind === 'bot' ? { bot: scope } : { workspace: scope }
   const skills = useLoad('quick:' + draftKey, () => local.skills(context))
   const noAgents = agents !== null && installedAgents(agents).length === 0
@@ -345,9 +398,9 @@ export function ChatPane({
       {limits.map((reason) => <p key={reason} className="px-5 text-xs text-muted-foreground">{reason}</p>)}
       {messages.error ? <ErrorNote retry={messages.reload}>{messages.error}</ErrorNote> : null}
       {messages.data && messages.data.length > 0 ? (
-        <Transcript key={threadId} messages={messages.data} agent={agentName} root={scope} />
+        <Transcript key={threadId} messages={messages.data} agent={answering} root={scope} />
       ) : (
-        <Empty title={noAgents ? 'No agent CLI found' : 'Ask an agent on this Mac'}>
+        <Empty title={noAgents ? 'No agent CLI found' : `Ask an agent on ${thisComputer()}`}>
           {noAgents ? (
             <div className="grid justify-items-center gap-3">
               Install Claude Code, Codex, Antigravity or Gemini CLI and sign in, or add your own command.
@@ -356,7 +409,7 @@ export function ChatPane({
               </Button>
             </div>
           ) : (
-            'OrcaLite runs the CLI you already use, with your own login. Chats are stored only on this Mac.'
+            `OrcaLite runs the CLI you already use, with your own login. Chats are stored only on ${thisComputer()}.`
           )}
         </Empty>
       )}
@@ -398,8 +451,8 @@ export function ChatPane({
             className="scrollbar-sleek field-sizing-content block max-h-60 min-h-16 w-full resize-none bg-transparent px-3.5 pt-3 text-sm outline-none placeholder:text-chat-hint"
           />
           <div className="flex items-center gap-1.5 p-2">
-            <AgentPicker value={agentId} disabled={running} onChange={(id) => void configure({ agentId: id, mode })} />
-            <ModePicker value={mode} disabled={running} onChange={(next) => void configure({ agentId, mode: next })} />
+            <AgentPicker value={agentId} disabled={running || kind === 'bot'} onChange={(id) => void configure({ agentId: id, mode })} />
+            <ModePicker value={mode} disabled={running || kind === 'bot'} onChange={(next) => void configure({ agentId, mode: next })} />
             {skills.data?.some((s) => s.enabled) && (
               <Select value="" onValueChange={(path) => {
                 const skill = skills.data?.find((s) => s.path === path)

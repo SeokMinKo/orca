@@ -17,7 +17,7 @@ const FORBIDDEN_PATHS = [
   /^\.github\/(?!workflows\/build-windows\.yml$)/i,
   /connector-cloud|connector-avatars|local-connectors|docs\/connectors|mobile-terminal-shortcut-bar|pet-window/i
 ]
-const GENERATED_PATHS = /(^|\/)(node_modules|target|dist|gen)\//
+const GENERATED_PATHS = /(^|\/)(node_modules|target|dist|gen|__pycache__)\//
 /** Agent instructions: a tracked copy would steer whoever works in this repository. */
 const AGENT_FILES = /(^|\/)(SOUL\.md|MEMORY\.md|CLAUDE\.md|bot\.json)$|.\/AGENTS\.md$/i
 const AGENTS_MD_SHA256 = 'ad5c49578409c4b70aa9763247368280c063350ac124968ff5ea4744bfae8160'
@@ -52,6 +52,7 @@ const LOCK_SOURCES = {
 const CAPABILITIES = [
   'core:event:allow-listen', 'core:event:allow-unlisten', 'core:window:allow-start-dragging', 'core:window:allow-internal-toggle-maximize'
 ]
+const WINDOWS = ['main', 'sidecar']
 /** Each one was a real defect or a promise the app makes; see the message. */
 const BANNED_CODE = [
   [/^src\/renderer\/src\/(?!components\/skills\/)/, /\blocal\s*\.\s*inspect\s*\(/, 'never invoke the inspector outside the explicit tools view'],
@@ -61,6 +62,8 @@ const BANNED_CODE = [
   [/^(src-tauri|crates\/[^/]+|native\/(?:orca-terminal-host|orca-sidecar))\/src\//, /"-D"|"--delete", "--force"/, 'force-deleting a branch drops unmerged commits; use -d'],
   [/^(src-tauri|crates\/[^/]+|native\/(?:orca-terminal-host|orca-sidecar))\/src\//, /dangerously|bypassPermissions|yolo|danger-full-access|--mode(?:=|["']\s*,\s*["'])auto\b/i, "never switch off an agent's own permission checks"],
   [/^(src-tauri|crates\/[^/]+|native\/(?:orca-terminal-host|orca-sidecar))\/src\//, /RegexBuilder::new\((?![\s\S]{0,200}multi_line\(true\))/, 'without multi_line, ^ and $ miss every line but the first'],
+  [/^src\/renderer\/src\/(?:App\.tsx|components\/(?!ui\/))/, /\bmetaKey\b|⌘|this Mac\b|\bFinder\b/, 'other systems have other keys and names; ask lib/keyboard/shortcut-platform'],
+  [/^src\/renderer\//, /<iframe(?![^>]*\bsandbox="")/, 'a sidecar page runs nothing; keep its sandbox empty'],
   [/^src\/renderer\//, /\bMap\.groupBy|Object\.groupBy/, 'missing before Safari 17.4; macOS 13 has 16'],
   [/^src\/renderer\//, /\bfetch\s*\(|XMLHttpRequest|WebSocket\s*\(|sendBeacon|EventSource\s*\(/, 'the page never talks to a network'],
   [/^(?!crates\/orca-lite-core\/src\/mcp_http\.rs$)(src-tauri|crates\/[^/]+|native\/(?:orca-terminal-host|orca-sidecar))\/src\//, /\breqwest|\bhyper::|\bureq\b|TcpStream|TcpListener|UdpSocket/, 'the core never talks to a network'],
@@ -168,11 +171,16 @@ export function check(files) {
   for (const permission of permissions) {
     if (!CAPABILITIES.includes(permission)) fail('src-tauri/capabilities', `grants ${JSON.stringify(permission)}`)
   }
+  for (const [path] of files) {
+    if (/^src-tauri\/capabilities\//.test(path) && !isDeepStrictEqual(json(path).windows, WINDOWS)) {
+      fail(path, `must cover exactly the windows ${WINDOWS.join(' and ')}`)
+    }
+  }
   const base = json('src-tauri/tauri.conf.json')
   const checkConfig = (path, config) => {
     if (config.identifier !== 'com.seokminko.orca-lite') fail(path, 'must keep its own identifier')
     const csp = config.app?.security?.csp ?? ''
-    if (!/default-src 'self'/.test(csp) || !/script-src 'self';/.test(csp) || /https:|\*|unsafe-eval/.test(csp)) {
+    if (!/default-src 'self'/.test(csp) || !/script-src 'self';/.test(csp) || !/frame-src 'none'/.test(csp) || /https:|\*|unsafe-eval/.test(csp)) {
       fail(path, 'the content security policy allows more than the app itself')
     }
     if (config.plugins?.updater || config.bundle?.createUpdaterArtifacts) fail(path, 'has an updater')

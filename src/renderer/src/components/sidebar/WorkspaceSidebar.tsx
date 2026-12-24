@@ -11,6 +11,7 @@ import {
   DropdownMenuTrigger
 } from '@/components/ui/dropdown-menu'
 import { LoadingSpinner } from '@/components/ui/LoadingSpinner'
+import { fileManager } from '@/lib/keyboard/shortcut-platform'
 import { cn } from '@/lib/class-names'
 import { baseName } from '@/lib/format'
 import { call, report, type Repo, type Worktree } from '@/lib/ipc'
@@ -91,10 +92,10 @@ function WorktreeCard({ repo, tree }: { repo: Repo; tree: Worktree }) {
           <DropdownMenuItem
             disabled={tree.prunable}
             onSelect={() =>
-              call('reveal', { workspace: tree.path, path: '' }).catch((e) => report('Could not open Finder', e))
+              call('reveal', { workspace: tree.path, path: '' }).catch((e) => report(`Could not open ${fileManager()}`, e))
             }
           >
-            Reveal in Finder
+            Reveal in {fileManager()}
           </DropdownMenuItem>
           <DropdownMenuItem
             onSelect={() =>

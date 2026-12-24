@@ -1,0 +1,45 @@
+import { ExternalLink, PanelRightClose } from 'lucide-react'
+import { formatShortcut } from '@/lib/keyboard/shortcut-platform'
+import { changeWindow, pickSidecar, useSidecars, useSidecarWindow } from '@/lib/sidecar'
+import { updateSettings, useApp } from '@/store/app-store'
+import { ErrorNote, IconButton, PillTab } from '../shell/common'
+import { ResizeHandle } from '../shell/ResizeHandle'
+import { SidecarContent, SidecarTabs } from './SidecarContent'
+import { PANELS, QuickPanel } from './SidecarPanels'
+
+export const SIDECAR_KEYS = 'CmdOrCtrl+\\'
+
+/** The column right of the page. It sits beside the page, so opening it disturbs no chat or terminal. */
+export function SidecarDock() {
+  const width = useApp((state) => state.settings.sidecarWidth)
+  const wanted = useApp((state) => state.settings.sidecarTab)
+  const sidecars = useSidecars()
+  const floating = useSidecarWindow()
+  const all = sidecars.data ?? []
+  const panel = PANELS.find(({ tab }) => tab === wanted) ?? (sidecars.data && all.length === 0 ? PANELS[0] : undefined)
+  const sidecar = panel ? undefined : pickSidecar(all, wanted)
+  const select = (sidecarTab: string): void => updateSettings({ sidecarTab })
+  return (
+    <aside aria-label="Sidecar" className="relative mb-(--shell-card-inset) ml-(--shell-card-inset) flex shrink-0 flex-col rounded-md border border-t-0 border-sidebar-border bg-background" style={{ width }}>
+      <ResizeHandle label="Resize sidecar" side="left" width={width} min={260} max={560} onResize={(sidecarWidth) => updateSettings({ sidecarWidth })} />
+      <div className="flex min-h-9 shrink-0 items-start gap-1 py-1 border-b border-sidebar-border px-1.5 select-none">
+        <div role="tablist" aria-label="Sidecars" className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
+          <SidecarTabs all={all} active={sidecar?.id} onSelect={select} />
+          {PANELS.map(({ tab, label }) => (
+            <PillTab key={tab} active={tab === panel?.tab} onClick={() => select(tab)}>{label}</PillTab>
+          ))}
+        </div>
+        <IconButton label={floating?.visible ? 'Close sidecar window' : 'Open sidecar window'} side="bottom"
+          onClick={() => void changeWindow({ visible: !floating?.visible, tab: sidecar?.id })}>
+          <ExternalLink />
+        </IconButton>
+        <IconButton label={`Hide sidecar  ${formatShortcut(SIDECAR_KEYS)}`} side="bottom" onClick={() => updateSettings({ sidecarOpen: false })}>
+          <PanelRightClose />
+        </IconButton>
+      </div>
+      {sidecars.error ? <ErrorNote retry={sidecars.reload}>{sidecars.error}</ErrorNote> : null}
+      {panel ? <QuickPanel tab={panel.tab} /> : null}
+      {sidecar ? <SidecarContent key={sidecar.id} sidecar={sidecar} onChanged={() => void sidecars.reload()} /> : null}
+    </aside>
+  )
+}

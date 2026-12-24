@@ -1,49 +1,18 @@
-import { useRef, type PointerEvent, type ReactNode } from 'react'
-import { Search } from 'lucide-react'
+import type { ReactNode } from 'react'
+import { PanelRight, Search } from 'lucide-react'
+import { formatShortcut } from '@/lib/keyboard/shortcut-platform'
 import { goTo, updateSettings, useApp } from '@/store/app-store'
 import { AppRail, PAGE_LABELS } from './AppRail'
+import { SIDECAR_KEYS, SidecarDock } from '../sidecar/SidecarDock'
 import { IconButton } from './common'
+import { ResizeHandle } from './ResizeHandle'
 
-function ResizeHandle() {
-  const width = useApp((state) => state.settings.sidebarWidth)
-  const drag = useRef<{ x: number; width: number } | null>(null)
-  const move = (event: PointerEvent): void => {
-    if (drag.current) {
-      updateSettings({ sidebarWidth: drag.current.width + event.clientX - drag.current.x })
-    }
-  }
-  return (
-    <div
-      role="separator"
-      aria-orientation="vertical"
-      aria-label="Resize sidebar"
-      aria-valuenow={width}
-      aria-valuemin={200}
-      aria-valuemax={420}
-      tabIndex={0}
-      className="absolute inset-y-0 -right-1 z-20 w-2 cursor-col-resize outline-none focus-visible:bg-ring/50"
-      onPointerDown={(event) => {
-        event.currentTarget.setPointerCapture(event.pointerId)
-        drag.current = { x: event.clientX, width }
-      }}
-      onPointerMove={move}
-      onPointerUp={() => (drag.current = null)}
-      onPointerCancel={() => (drag.current = null)}
-      onKeyDown={(event) => {
-        const step = { ArrowLeft: -16, ArrowRight: 16 }[event.key]
-        if (step) {
-          updateSettings({ sidebarWidth: width + step })
-        }
-      }}
-    />
-  )
-}
-
-/** Every page is the same three columns: rail, its own sidebar, and one content card. */
+/** Every page is the same three columns: rail, its own sidebar, and one content card. The sidecar is a fourth. */
 export function Frame({ sidebar, children }: { sidebar: ReactNode; children: ReactNode }) {
   const width = useApp((state) => state.settings.sidebarWidth)
   const restored = useApp((state) => state.reconnected)
   const page = useApp((state) => state.settings.page)
+  const sidecarOpen = useApp((state) => state.settings.sidecarOpen)
   return (
     <div className="app-layout flex h-screen flex-col overflow-hidden bg-background text-foreground">
       <div className="app-shell-frame flex min-h-0 flex-1" data-shell-card data-shell-card-no-status-bar>
@@ -64,12 +33,20 @@ export function Frame({ sidebar, children }: { sidebar: ReactNode; children: Rea
               </button>
             )}
             <IconButton
-              label="Search and commands  ⌘K"
+              label={`Search and commands  ${formatShortcut('CmdOrCtrl+K')}`}
               side="bottom"
-              className="mr-2"
               onClick={() => useApp.setState({ paletteOpen: true })}
             >
               <Search />
+            </IconButton>
+            <IconButton
+              label={`Toggle sidecar  ${formatShortcut(SIDECAR_KEYS)}`}
+              side="bottom"
+              className="mr-2"
+              aria-pressed={sidecarOpen}
+              onClick={() => updateSettings({ sidecarOpen: !sidecarOpen })}
+            >
+              <PanelRight />
             </IconButton>
           </div>
           <div className="flex min-h-0 flex-1">
@@ -78,11 +55,12 @@ export function Frame({ sidebar, children }: { sidebar: ReactNode; children: Rea
               {sidebar}
             </aside>
           </div>
-          <ResizeHandle />
+          <ResizeHandle label="Resize sidebar" side="right" width={width} min={200} max={420} onResize={(sidebarWidth) => updateSettings({ sidebarWidth })} />
         </div>
         <main data-workspace-shell-content className="flex min-w-0 flex-1 flex-col overflow-hidden">
           {children}
         </main>
+        {sidecarOpen ? <SidecarDock /> : null}
       </div>
     </div>
   )

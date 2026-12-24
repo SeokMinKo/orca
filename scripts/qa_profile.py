@@ -30,11 +30,11 @@ class Profile:
             raise RuntimeError(f"{args[0]} {args[1]} failed: {result.stdout[:300]} {result.stderr[:300]}")
         return json.loads(result.stdout)["result"]
 
-    def settings(self, page="workspaces", tab="terminal", workspace=None):
+    def settings(self, page="workspaces", tab="terminal", workspace=None, **more):
         with sqlite3.connect(self.db) as db:
             db.execute("INSERT OR IGNORE INTO repos(path,name,added_at) VALUES(?, 'Atlas', 0)", (str(self.repo),))
             db.execute("INSERT OR REPLACE INTO settings VALUES('ui', ?)", (json.dumps({
-                "page": page, "workspace": str(workspace or self.repo), "tab": tab, "theme": "light", "agentId": "codex"
+                "page": page, "workspace": str(workspace or self.repo), "tab": tab, "theme": "light", "agentId": "codex", **more
             }),))
         db.close()
 

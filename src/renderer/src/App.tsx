@@ -4,7 +4,8 @@ import { TooltipProvider } from '@/components/ui/tooltip'
 import { FormDialog } from './components/shell/common'
 import { Button } from './components/ui/button'
 import { call, on, report, type TerminalInfo } from '@/lib/ipc'
-import { goTo, refreshRepos, useApp } from '@/store/app-store'
+import { isPrimaryMod } from '@/lib/keyboard/shortcut-platform'
+import { askInChat, goTo, refreshRepos, updateSettings, useApp } from '@/store/app-store'
 import { BotsPage } from './components/bots/BotsPage'
 import { CommandPalette } from './components/shell/CommandPalette'
 import { RepoDialogs } from './components/sidebar/RepoDialogs'
@@ -14,7 +15,7 @@ import { TAB_LABELS } from './components/workspace/tab-labels'
 import { WorkspacePage } from './components/workspace/WorkspacePage'
 
 function onShortcut(event: KeyboardEvent): void {
-  if (!event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) {
+  if (!isPrimaryMod(event) || event.altKey || event.shiftKey) {
     return
   }
   const key = event.key.toLowerCase()
@@ -23,6 +24,8 @@ function onShortcut(event: KeyboardEvent): void {
     useApp.setState({ quitting: true })
   } else if (key === 'k' || key === 'p') {
     useApp.setState(({ paletteOpen }) => ({ paletteOpen: !paletteOpen }))
+  } else if (key === '\\' || event.code === 'Backslash') {
+    updateSettings({ sidecarOpen: !useApp.getState().settings.sidecarOpen })
   } else if (key === ',') {
     goTo({ page: 'settings' })
   } else if (tab) {
@@ -71,7 +74,8 @@ export function App({ onReady }: { onReady?: () => void }) {
     const exited = on('pty://exit', ({ id }) => useApp.setState((state) => ({
       reconnected: state.reconnected.filter((item) => item.id !== id)
     })))
-    return () => { stop(); exited() }
+    const asked = on('sidecar://ask-bot', ({ bot, prompt }) => askInChat(bot, prompt))
+    return () => { stop(); exited(); asked() }
   }, [])
   useEffect(() => onReady?.(), [onReady])
   useEffect(() => {

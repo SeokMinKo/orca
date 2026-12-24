@@ -1,8 +1,10 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it } from 'vitest'
+import { emit } from '@tauri-apps/api/event'
 import { mockIPC } from '@tauri-apps/api/mocks'
 import { App } from './App'
+import { SidecarWindowApp } from './components/sidecar/SidecarWindowApp'
 import { bootstrap, PAGES, TABS, updateSettings, useApp } from './store/app-store'
 
 const tree = (name: string, isMain: boolean, changes: number) => ({
@@ -14,6 +16,14 @@ const thread = {
   id: 7, kind: 'worktree', scope: '/w/feature', title: 'Hello', agentId: 'claude', mode: 'read', sessionRef: null, updatedAt: 0
 }
 const message = { id: 1, threadId: 7, role: 'user', content: 'Hi', tools: [], status: 'done', error: null, durationMs: null, createdAt: 0 }
+
+const sidecar = {
+  id: 'news', title: 'News', mode: 'cards', dataFile: 'data.json', botSlug: 'rev', refreshCommand: './collect', sample: true,
+  sha256: 'command-hash', trusted: false
+}
+const cards = { mode: 'cards', cards: { summary: 'Two things', sections: [
+  { title: 'Mail', items: [{ title: 'Review the draft', badge: 'Today', url: 'https://example.com/1', promptForBot: 'Draft a reply' }] }
+] } }
 
 const ANSWERS: Record<string, unknown> = {
   bootstrap: { settings: { workspace: '/w/feature' }, dataDir: '/data', version: '0.1.0' },
@@ -34,6 +44,9 @@ const ANSWERS: Record<string, unknown> = {
   skill_catalog: [{ name: 's', description: 'd', path: '/s', content: '', source: 'local', enabled: true }],
   skills_list: [{ name: 's', description: 'd', path: '/s', content: '', source: 'local', enabled: true }],
   mcp_list: [{ name: 'files', command: 'npx', args: [], env: {}, enabled: true, path: null }],
+  sidecars_list: [sidecar],
+  sidecar_read: cards,
+  sidecar_window_state: { visible: false, edge: 'right', alwaysOnTop: false, width: 380, tab: null, shortcut: 'CmdOrCtrl+Shift+Space', shortcutError: null },
   diagnostics_read: { coldStartMs: 1, processes: [], log: [], logPath: '/data/runtime.jsonl' }
 }
 
@@ -62,7 +75,7 @@ beforeEach(async () => {
 afterEach(async () => {
   act(() => root.unmount())
   document.body.replaceChildren()
-  useApp.setState({ dialog: null, repos: null, agents: null, paletteOpen: false })
+  useApp.setState({ dialog: null, repos: null, agents: null, paletteOpen: false, ask: null, showBot: null })
   for (const key of Object.keys(ANSWERS)) if (!(key in before)) delete ANSWERS[key]
   Object.assign(ANSWERS, before)
 })
@@ -103,7 +116,7 @@ async function shows(text: string): Promise<void> {
 }
 const dialogText = (): string => document.querySelector('[role=dialog]')?.textContent ?? ''
 const openPalette = (): Promise<void> =>
-  act(async () => void window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', metaKey: true })))
+  act(async () => void window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true })))
 const paletteItems = (): string[] => [...document.querySelectorAll('[cmdk-item]')].map(nameOf)
 
 /** What React attached to an element. */
@@ -116,7 +129,7 @@ it('gives every button on every page something to do', async () => {
   const seen = new Set<string>()
   for (const page of PAGES) {
     for (const tab of page === 'workspaces' ? TABS : ['chat' as const]) {
-      await act(async () => updateSettings({ page, tab }))
+      await act(async () => updateSettings({ page, tab, sidecarOpen: true }))
       await settle()
       const buttons = [...document.querySelectorAll('button, [role=button]')]
       expect(buttons.length, `${page}/${tab}`).toBeGreaterThan(5)
@@ -129,7 +142,9 @@ it('gives every button on every page something to do', async () => {
       }
     }
   }
-  expect(seen).toContain('New worktree')
+  for (const name of ['New worktree', 'Trust Sidecar Command', 'Ask Bot', 'Open sidecar window', 'Change shortcut']) {
+    expect(seen).toContain(name)
+  }
 })
 
 it('removes a worktree with changes only after the user agrees to discard them', async () => {
@@ -392,4 +407,160 @@ it('creates a one-shot automation for the selected bot in Unix milliseconds', as
   expect(create.input).toMatchObject({ bot: 'rev', prompt: 'Check changes' })
   expect(create.input.at).toBeGreaterThanOrEqual(start + 60000)
   expect(create.input.at).toBeLessThanOrEqual(Date.now() + 60000)
+})
+
+it('opens the sidecar beside the chat without disturbing it, and remembers it', async () => {
+  const chat = document.querySelector('[role=log]')
+  await act(async () => void window.dispatchEvent(new KeyboardEvent('keydown', { key: '\\', code: 'Backslash', ctrlKey: true })))
+  await settle()
+  const dock = document.querySelector('aside[aria-label=Sidecar]')!
+  expect(dock.textContent).toContain('Sample Data')
+  expect(dock.textContent).toContain('Review the draft')
+  expect(document.querySelector('[role=log]')).toBe(chat)
+  await press('Files', '[role=tab]')
+  expect(dock.textContent).toContain('a.ts')
+  await press('Diff', '[role=tab]')
+  expect(dock.textContent).toContain('No uncommitted changes')
+  await press('Bot Items', '[role=tab]')
+  expect(dock.textContent).toContain('Look')
+  expect(document.querySelector('[role=log]')).toBe(chat)
+  await new Promise((resolve) => setTimeout(resolve, 200))
+  expect(calls.findLast(([name]) => name === 'settings_save')?.[1]).toMatchObject({ settings: { sidecarOpen: true, sidecarTab: ':items' } })
+})
+
+it('runs a refresh command only after the shown one is trusted', async () => {
+  await act(async () => updateSettings({ sidecarOpen: true }))
+  await settle()
+  const dock = () => document.querySelector('aside[aria-label=Sidecar]')!
+  expect(dock().textContent).toContain('./collect')
+  expect(document.querySelector('[aria-label="Refresh sidecar"]')).toBeNull()
+  ANSWERS.sidecars_list = [{ ...sidecar, trusted: true }]
+  await press('Trust Sidecar Command')
+  expect(calls).toContainEqual(['sidecar_trust_approve', { id: 'news', sha256: 'command-hash' }])
+  await press('Refresh sidecar')
+  expect(calls).toContainEqual(['sidecar_refresh', { id: 'news' }])
+  await press('Open')
+  expect(calls).toContainEqual(['open_external', { url: 'https://example.com/1' }])
+})
+
+it('shows new data when the core says it changed, and why a refresh failed', async () => {
+  await act(async () => updateSettings({ sidecarOpen: true }))
+  await settle()
+  ANSWERS.sidecar_read = { mode: 'html', html: '<p>Table</p>' }
+  await act(() => emit('sidecar://changed', { ids: ['news'], all: false, error: 'exit 3' }))
+  await settle()
+  const frame = document.querySelector('iframe')!
+  expect([frame.getAttribute('sandbox'), frame.getAttribute('srcdoc'), frame.getAttribute('referrerpolicy')]).toEqual(['', '<p>Table</p>', 'no-referrer'])
+  expect(document.body.textContent).toContain('exit 3')
+})
+
+it('sends a question from a sidecar through the chat of the bot it is for', async () => {
+  ANSWERS.threads_list = ({ kind }: { kind: string }) => [{ ...thread, id: kind === 'bot' ? 8 : 7, kind, scope: kind === 'bot' ? 'rev' : '/w/feature' }]
+  await act(() => emit('sidecar://ask-bot', { bot: 'rev', prompt: 'Draft a reply' }))
+  await settle()
+  await settle()
+  expect(useApp.getState().settings.page).toBe('bots')
+  expect(calls.filter(([name]) => name === 'chat_send')).toEqual([['chat_send', { threadId: 8, message: 'Draft a reply' }]])
+  await act(() => emit('sidecar://ask-bot', { bot: null, prompt: 'Explain this' }))
+  await settle()
+  await settle()
+  expect(calls.filter(([name]) => name === 'chat_send').at(-1)).toEqual(['chat_send', { threadId: 7, message: 'Explain this' }])
+})
+
+it('keeps a question as the draft while the chat is busy', async () => {
+  ANSWERS.thread_messages = [{ ...message, role: 'assistant', status: 'running' }]
+  await act(async () => updateSettings({ page: 'settings' }))
+  await act(async () => updateSettings({ page: 'workspaces' }))
+  await settle()
+  await act(() => emit('sidecar://ask-bot', { bot: null, prompt: 'Later' }))
+  await settle()
+  expect(calls.some(([name]) => name === 'chat_send')).toBe(false)
+  expect(document.querySelector<HTMLTextAreaElement>('textarea[aria-label=Message]')!.value).toBe('Later')
+  await act(async () => {
+    const box = document.querySelector('textarea[aria-label=Message]')!
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(box, '')
+    box.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+})
+
+it('gives the sidecar window its own controls and never saves settings from it', async () => {
+  act(() => root.unmount())
+  root = createRoot(document.body.appendChild(document.createElement('div')))
+  act(() => root.render(<SidecarWindowApp />))
+  await new Promise((resolve) => setTimeout(resolve, 200))
+  await settle()
+  calls.length = 0
+  expect(document.body.textContent).toContain('Ctrl+Shift+Space')
+  expect(document.body.textContent).toContain('Review the draft')
+  await press('Move to the left edge')
+  await press('Always on top')
+  await press('Close sidecar window')
+  expect(calls.filter(([name]) => name === 'sidecar_window_set').map(([, args]) => args)).toEqual([
+    { change: { edge: 'left' } }, { change: { alwaysOnTop: true } }, { change: { visible: false } }
+  ])
+  const box = document.querySelector('textarea[aria-label=Question]')!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(box, 'What is next?')
+    box.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await press('Ask Bot')
+  expect(calls).toContainEqual(['sidecar_ask_bot', { bot: 'rev', prompt: 'What is next?' }])
+  await act(() => emit('ui://changed', { theme: 'dark' }))
+  expect(useApp.getState().settings.theme).toBe('dark')
+  await new Promise((resolve) => setTimeout(resolve, 200))
+  expect(calls.some(([name]) => name === 'settings_save')).toBe(false)
+})
+
+it('records a new shortcut for the sidecar window and can turn it off', async () => {
+  await act(async () => updateSettings({ page: 'settings' }))
+  await settle()
+  await press('Appearance')
+  await press('Change shortcut')
+  const keys = document.querySelector('[aria-label="Change shortcut"]')!
+  await act(async () => void keys.dispatchEvent(new KeyboardEvent('keydown', { key: 'Shift', code: 'ShiftLeft', shiftKey: true, bubbles: true })))
+  expect(calls.some(([name]) => name === 'sidecar_shortcut_set')).toBe(false)
+  await act(async () => void keys.dispatchEvent(new KeyboardEvent('keydown', { key: 'B', code: 'KeyB', altKey: true, shiftKey: true, bubbles: true })))
+  await press('Turn off')
+  expect(calls.filter(([name]) => name === 'sidecar_shortcut_set').map(([, args]) => args)).toEqual([{ shortcut: 'Alt+Shift+KeyB' }, { shortcut: '' }])
+})
+
+it('edits the order of a bot\'s fallback models', async () => {
+  const bot = (ANSWERS.bots_list as object[])[0]
+  ANSWERS.bots_list = [{ ...bot, model: 'opus', fallbackModels: [{ agentId: 'codex', model: 'gpt', effort: 'high' }, { agentId: 'gemini' }] }]
+  await act(async () => updateSettings({ page: 'bots' }))
+  await settle()
+  await press('Details', '[role=tab]')
+  await press('Move fallback 2 up')
+  await press('Add fallback')
+  await press('Remove fallback 2')
+  await type('Primary model', '')
+  await type('Fallback 2 model', 'sonnet')
+  await press('Save')
+  expect(calls.find(([name]) => name === 'bot_update')?.[1]).toMatchObject({
+    slug: 'rev',
+    meta: { agentId: 'claude', model: null, fallbackModels: [{ agentId: 'gemini' }, { agentId: 'claude', model: 'sonnet', effort: null }] }
+  })
+  await press('Chat', '[role=tab]')
+})
+
+it('says which agent really answered, and starts over when the next one takes over', async () => {
+  const reply = { ...message, id: 40, role: 'assistant', content: 'Half', status: 'running' }
+  ANSWERS.thread_messages = [reply]
+  await act(async () => updateSettings({ page: 'settings' }))
+  await act(async () => updateSettings({ page: 'workspaces' }))
+  await settle()
+  expect(document.querySelector('[role=log]')!.textContent).toContain('Half')
+  ANSWERS.thread_messages = [{ ...reply, content: '' }]
+  await act(() => emit('agent://fallback', { threadId: 7, messageId: 40, from: { agentId: 'claude' }, to: { agentId: 'codex' }, category: 'rate_limit' }))
+  await settle()
+  expect(document.querySelector('[role=log]')!.textContent).not.toContain('Half')
+  expect(document.querySelector('[role=log]')!.textContent).toContain('codex is working')
+  ANSWERS.thread_messages = [{ ...reply, status: 'done', content: 'Whole', fallback: {
+    fellBack: true, primary: { agentId: 'claude' }, actual: { agentId: 'codex', model: 'gpt' }, category: 'rate_limit',
+    attempts: [{ agentId: 'claude', category: 'rate_limit', error: 'usage limit reached' }]
+  } }]
+  await act(() => emit('agent://done', { threadId: 7, messageId: 40, status: 'done', error: null }))
+  await settle()
+  expect(document.querySelector('article summary')!.textContent).toBe('Fallback: claude → codex (rate_limit)')
+  expect(document.querySelector('article details')!.textContent).toContain('usage limit reached')
 })

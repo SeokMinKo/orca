@@ -4,6 +4,7 @@ import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
+import { thisComputer } from '@/lib/keyboard/shortcut-platform'
 import { baseName } from '@/lib/format'
 import { call, errorText, type Repo, type Worktree } from '@/lib/ipc'
 import { useLoad } from '@/lib/use-load'
@@ -39,7 +40,7 @@ function AddRepo() {
   return (
     <FormDialog
       title="Add repository"
-      description="Choose a Git repository on this Mac. Its files stay where they are."
+      description={`Choose a Git repository on ${thisComputer()}. Its files stay where they are.`}
       submit={busy ? 'Adding' : 'Add'}
       busy={busy}
       disabled={!path.trim()}

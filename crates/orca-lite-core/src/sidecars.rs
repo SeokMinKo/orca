@@ -398,6 +398,38 @@ pub struct WindowRequest {
     pub requested_at: i64,
 }
 
+/// What `toggle_window` asks for. The app reads it once: a request that is answered is gone.
+pub fn take_window_request(config: &Config) -> Option<WindowRequest> {
+    let file = window_request_file(config);
+    let bytes = read_confined(&config.run_dir(), file.file_name()?.to_str()?, MAX_META_BYTES).ok()?;
+    if let Err(e) = fs::remove_file(&file) {
+        log("warn", "sidecar_window_file_left", json!({ "file": file, "error": e.to_string() }));
+    }
+    let request = serde_json::from_slice(&bytes);
+    if let Err(e) = &request {
+        log("warn", "sidecar_window_request_invalid", json!({ "error": e.to_string() }));
+    }
+    // Whoever asked has stopped waiting.
+    request.ok().filter(|r: &WindowRequest| now_ms() - r.requested_at <= WINDOW_TIMEOUT.as_millis() as i64)
+}
+
+pub fn answer_window_request(config: &Config, id: &str, result: Res<Value>) -> Res<()> {
+    let mut answer = result.map_or_else(|error| json!({ "ok": false, "error": error }), |mut state| {
+        state["ok"] = json!(true);
+        state
+    });
+    answer["id"] = json!(id);
+    write_private(&window_answer_file(config), answer.to_string().as_bytes()).map_err(|e| format!("The window answer: {e}"))
+}
+
+/// The app calls this when it ends.
+pub fn retire_app(config: &Config) {
+    clear_window_files(config);
+    if let Err(e) = fs::remove_file(app_pid_file(config)) {
+        log("warn", "app_pid_left", json!({ "error": e.to_string() }));
+    }
+}
+
 /// Asks the running app for its sidecar window and waits until it says what it did.
 pub fn toggle_window(config: &Config, action: &str, edge: Option<&str>) -> Res<Value> {
     toggle_window_within(config, action, edge, WINDOW_TIMEOUT)
@@ -477,6 +509,38 @@ fn seed_sample(config: &Config, db: &Db) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_app_reads_a_window_request_once_and_answers_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = Config::at(&tmp.path().join("data")).unwrap();
+        assert!(toggle_window(&config, "show", None).unwrap_err().contains("not running"));
+        write_private(&app_pid_file(&config), b"4000000000").unwrap();
+        assert!(toggle_window(&config, "show", None).unwrap_err().contains("not running"), "left behind by a crash");
+        announce_app(&config).unwrap();
+        let app = {
+            let config = config.clone();
+            std::thread::spawn(move || {
+                let request = loop {
+                    if let Some(request) = take_window_request(&config) {
+                        break request;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                };
+                assert!(take_window_request(&config).is_none(), "read once");
+                answer_window_request(&config, &request.id, Ok(json!({ "visible": true, "edge": request.edge }))).unwrap();
+            })
+        };
+        let answer = toggle_window(&config, "edge", Some("left")).unwrap();
+        app.join().unwrap();
+        assert_eq!((&answer["visible"], &answer["edge"]), (&json!(true), &json!("left")));
+
+        let old = WindowRequest { id: "x".into(), action: "show".into(), edge: None, requested_at: now_ms() - 60_000 };
+        write_private(&window_request_file(&config), &serde_json::to_vec(&old).unwrap()).unwrap();
+        assert!(take_window_request(&config).is_none(), "nobody waits for this one any more");
+        retire_app(&config);
+        assert!(!app_pid_file(&config).exists());
+    }
 
     struct Fixture {
         config: Config,

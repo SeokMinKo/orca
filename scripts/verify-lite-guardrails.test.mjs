@@ -84,6 +84,7 @@ it('keeps agent and generated files out', () => {
     expect(after(path, '')).toContain(`${path}: agent files are not tracked`)
   }
   expect(after('target/debug/x', '')).toContain('generated files')
+  expect(after('scripts/__pycache__/a.pyc', null)).toContain('generated files')
   expect(after('AGENTS.md', 'changed')).toContain('AGENTS.md: was changed')
   expect(check(new Map([...repo].filter(([path]) => path !== 'package-lock.json'))).join()).toContain('package-lock.json: is missing')
 })
@@ -91,8 +92,19 @@ it('keeps agent and generated files out', () => {
 it('keeps the window as locked down as it is', () => {
   const capability = 'src-tauri/capabilities/default.json'
   expect(edited(capability, '"core:event:allow-listen"', '"core:event:allow-listen", "shell:allow-execute"')).toContain('grants "shell:allow-execute"')
+  expect(edited(capability, '"main", "sidecar"', '"main", "sidecar", "*"')).toContain('exactly the windows')
+  expect(edited('src-tauri/tauri.conf.json', "frame-src 'none'", "frame-src 'self'")).toContain('content security policy')
   expect(edited('src-tauri/tauri.conf.json', "connect-src ipc:", 'connect-src https: ipc:')).toContain('content security policy')
   expect(edited('src-tauri/tauri.conf.json', 'com.seokminko.orca-lite', 'com.other')).toContain('its own identifier')
+})
+
+it('keeps the page usable on every system and its frames inert', () => {
+  for (const code of ['if (event.metaKey) save()', '<b>⌘K</b>', 'kept on this Mac', 'Reveal in Finder']) {
+    expect(after('src/renderer/src/components/a.tsx', code)).toContain('shortcut-platform')
+  }
+  expect(after('src/renderer/src/components/a.tsx', '<iframe srcDoc={html} />')).toContain('sandbox empty')
+  expect(after('src/renderer/src/components/a.tsx', '<iframe sandbox="allow-scripts" srcDoc={html} />')).toContain('sandbox empty')
+  expect(after('src/renderer/src/components/a.tsx', '<iframe title={t} sandbox="" srcDoc={html} />')).toBe('')
 })
 
 it('has one workflow and one Windows helper', () => {
