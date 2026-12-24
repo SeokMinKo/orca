@@ -203,6 +203,28 @@ pub fn configure_mcp(agent: &str, args: &mut Vec<String>, env: &mut Vec<(String,
     }
 }
 
+// Only daemon jobs have a sender. The sibling CLI is first on the child PATH.
+// Workers may only report to their run. Bots may send and reply to local mail.
+fn allow_job_mail(args: &mut Vec<String>, env: &[(String, String)]) {
+    let get = |key: &str| env.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+    match get("ORCA_LITE_SENDER").and_then(|s| s.split_once(':')) {
+        Some(("dispatch", _)) => {
+            if let Some(run) = get("ORCA_LITE_RUN").and_then(|v| v.parse::<u64>().ok()) {
+                args.push("--allowedTools".into());
+                args.push(format!(
+                    "Bash(orca-lite orchestration send --to run:{run} --type worker_done --body *)"
+                ));
+            }
+        }
+        Some(("bot", _)) => args.extend(strings(&[
+            "--allowedTools",
+            "Bash(orca-lite orchestration reply --id *)",
+            "Bash(orca-lite orchestration send --to *)",
+        ])),
+        _ => {}
+    }
+}
+
 /// `mcp`: the enabled servers and the file that lists them for CLIs that read one.
 fn invocation(
     kind: Kind,
@@ -604,7 +626,10 @@ impl AgentRunner {
         } else {
             turn.prompt.to_owned()
         };
-        let call = invocation(kind, &base, &context, edit, session, turn.mcp);
+        let mut call = invocation(kind, &base, &context, edit, session, turn.mcp);
+        if edit && matches!(kind, Kind::Claude) {
+            allow_job_mail(&mut call.args, &turn.extra_env);
+        }
         let message_id = db.begin_owned_turn(turn.thread_id, turn.message, Some(std::process::id()))?;
         let started = Instant::now();
 
@@ -873,6 +898,69 @@ mod tests {
 
         fn thread(&self, agent: &str) -> i64 {
             self.db.create_thread("worktree", "/w", agent, "read").unwrap().id
+        }
+    }
+
+    #[tokio::test]
+    async fn headless_claude_limits_shell_to_mail_for_the_current_job() {
+        for (sender, mode, expected) in [
+            ("dispatch:8", "edit", "send --to run:7 --type worker_done --body *"),
+            ("bot:demo", "edit", "reply --id *"),
+            ("dispatch:8", "read", ""),
+            ("dispatch:8", "ask", ""),
+            ("", "edit", ""),
+        ] {
+            let f = fixture(
+                "claude",
+                r#"printf '%s\n' "$@" > args
+cat >/dev/null
+echo '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}'"#,
+            );
+            let id = f.db.create_thread("worktree", "/w", "claude", mode).unwrap().id;
+            let mut extra_env = vec![];
+            if !sender.is_empty() {
+                extra_env.push(("ORCA_LITE_SENDER".into(), sender.to_owned()));
+                extra_env.push(("ORCA_LITE_RUN".into(), "7".into()));
+            }
+            let turn = Turn {
+                thread_id: id,
+                message: "test",
+                prompt: "test",
+                cwd: f.tmp.path(),
+                approved: false,
+                extra_env,
+                mcp: (&[], Path::new("/unused")),
+            };
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            f.runner
+                .start(&f.db, &f.env, &f.emit, &turn, |o| {
+                    tx.send(o.status.to_string()).unwrap()
+                })
+                .unwrap();
+            assert_eq!(rx.await.unwrap(), "done");
+            let args = fs::read_to_string(f.tmp.path().join("args")).unwrap();
+            let mut allowed = vec![
+                "--strict-mcp-config",
+                "--print",
+                "--output-format",
+                "stream-json",
+                "--include-partial-messages",
+                "--verbose",
+                "--permission-mode",
+            ];
+            if mode == "edit" {
+                allowed.push("acceptEdits");
+            } else {
+                allowed.extend(["plan", "--permission-prompts", "none"]);
+            }
+            let rule = format!("Bash(orca-lite orchestration {expected})");
+            if !expected.is_empty() {
+                allowed.extend(["--allowedTools", &rule]);
+                if sender == "bot:demo" {
+                    allowed.push("Bash(orca-lite orchestration send --to *)");
+                }
+            }
+            assert_eq!(args.lines().collect::<Vec<_>>(), allowed);
         }
     }
 

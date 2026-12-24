@@ -5,9 +5,11 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::{BufRead, BufReader},
+    io::{ErrorKind, Read},
+    os::unix::process::CommandExt,
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
+    time::{Duration, Instant},
 };
 type Res<T> = Result<T, String>;
 fn err(e: impl ToString) -> String {
@@ -348,6 +350,18 @@ impl Plan {
                     fs::create_dir(&dir).map_err(err)?;
                 }
             }
+            match dst.symlink_metadata() {
+                Ok(meta) if meta.is_file() || meta.is_dir() => {
+                    let warning = json!({"phase":"setup","workspace":cwd,"status":"skipped",
+                        "output":format!("Preserved existing checkout path: {p}")});
+                    crate::log::log("warn", "worktree_destination_exists", warning.clone());
+                    emit(&warning);
+                    continue;
+                }
+                Ok(_) => return Err("Link or special file at worktree destination".into()),
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(err(e)),
+            }
             if self.spec.shared_paths.contains(p) {
                 std::os::unix::fs::symlink(src, dst).map_err(err)?;
             } else {
@@ -369,6 +383,22 @@ impl Plan {
 }
 fn hook(db: &Db, cwd: &Path, phase: &str, script: Option<&str>, emit: impl Fn(&Value)) -> Res<()> {
     let Some(script) = script else { return Ok(()) };
+    hook_with_timeout(db, cwd, phase, script, emit, Duration::from_secs(120))
+}
+
+fn hook_with_timeout(
+    db: &Db,
+    cwd: &Path,
+    phase: &str,
+    script: &str,
+    emit: impl Fn(&Value),
+    timeout: Duration,
+) -> Res<()> {
+    use std::os::{fd::OwnedFd, unix::net::UnixStream};
+    // A descendant can keep stdout open after the shell exits. Keep the group
+    // leader unreaped until EOF so its PID cannot be reused during cleanup.
+    let (mut reader, writer) = UnixStream::pair().map_err(err)?;
+    reader.set_read_timeout(Some(Duration::from_millis(50))).map_err(err)?;
     let key = format!("hook:{}", cwd.display());
     let event = |status: &str, s: &str| json!({"phase":phase,"workspace":cwd,"status":status,"output":s});
     db.set_setting(&key, &event("running", ""))?;
@@ -378,20 +408,67 @@ fn hook(db: &Db, cwd: &Path, phase: &str, script: Option<&str>, emit: impl Fn(&V
         .envs(crate::child_env::ChildEnv::start().vars())
         .current_dir(cwd)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::from(OwnedFd::from(writer)))
+        .process_group(0)
         .spawn()
         .map_err(err)?;
-    let mut output = String::new();
-    for line in BufReader::new(child.stdout.take().unwrap()).split(b'\n') {
-        let line = line.map_err(err)?;
-        let s = String::from_utf8_lossy(&line);
-        emit(&event("running", &s));
-        if output.len() < 65536 {
-            output.push_str(&s);
-            output.push('\n');
+    let started = Instant::now();
+    let mut output = Vec::new();
+    let mut buf = [0; 8192];
+    let mut eof = false;
+    let status = loop {
+        let failure = if started.elapsed() >= timeout {
+            ("timeout", format!("{phase} timed out after {} ms", timeout.as_millis()))
+        } else if !eof {
+            match reader.read(&mut buf) {
+                Ok(0) => {
+                    eof = true;
+                    continue;
+                }
+                Ok(n) => {
+                    output.extend_from_slice(&buf[..n.min(65536 - output.len())]);
+                    emit(&event("running", &String::from_utf8_lossy(&buf[..n])));
+                    continue;
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue
+                }
+                Err(e) => ("failed", err(e)),
+            }
+        } else {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(e) => ("failed", err(e)),
+            }
+        };
+        // SAFETY: the unreaped child leads a new process group created above.
+        if unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) } != 0 {
+            crate::log::log(
+                "warn",
+                "hook_group_kill_failed",
+                json!({"error":std::io::Error::last_os_error().to_string()}),
+            );
+            let _ = child.kill();
         }
-    }
-    let status = child.wait().map_err(err)?;
+        child.wait().map_err(err)?;
+        let record = event(
+            failure.0,
+            &format!("{}\n{}", String::from_utf8_lossy(&output), failure.1),
+        );
+        emit(&record);
+        db.set_setting(&key, &record)?;
+        return Err(failure.1);
+    };
+    let output = String::from_utf8_lossy(&output);
     let v = event(&status.to_string(), &output);
     emit(&v);
     db.set_setting(&key, &v)?;
@@ -399,5 +476,50 @@ fn hook(db: &Db, cwd: &Path, phase: &str, script: Option<&str>, emit: impl Fn(&V
         Ok(())
     } else {
         Err(format!("{phase} failed ({status}): {output}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hook_deadline_reaps_the_group_even_with_silent_inherited_stdout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Db::open(&tmp.path().join("db")).unwrap();
+        for script in [
+            "sleep 20 & echo $! > pid; wait",
+            "sleep 20 & echo $! > pid; exit 0",
+            "exec 1>&- 2>&-; sleep 20 & echo $! > pid; wait",
+        ] {
+            let started = Instant::now();
+            let e = hook_with_timeout(
+                &db,
+                tmp.path(),
+                "archive",
+                script,
+                |_| {},
+                Duration::from_millis(400),
+            )
+            .unwrap_err();
+            assert!(e.contains("timed out"), "{e}");
+            assert!(started.elapsed() < Duration::from_secs(4));
+            let pid = fs::read_to_string(tmp.path().join("pid"))
+                .unwrap()
+                .trim()
+                .parse::<i32>()
+                .unwrap();
+            for _ in 0..100 {
+                // SAFETY: signal zero checks existence without sending a signal.
+                if unsafe { libc::kill(pid, 0) } != 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // SAFETY: signal zero checks only the test child's PID.
+            assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+            let event = db.setting(&format!("hook:{}", tmp.path().display())).unwrap().unwrap();
+            assert_eq!(event["status"], "timeout");
+        }
     }
 }

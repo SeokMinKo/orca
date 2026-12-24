@@ -2013,8 +2013,12 @@ private func installedApplicationURL(_ query: String) -> URL? {
 }
 
 private func matches(_ app: AppDescriptor, query: String) -> Bool {
-    app.name.caseInsensitiveCompare(query) == .orderedSame ||
-        app.bundleId?.caseInsensitiveCompare(query) == .orderedSame
+    AppNameMatching.matches(
+        name: app.name,
+        bundleID: app.bundleId,
+        executable: app.app.executableURL?.lastPathComponent,
+        query: query
+    )
 }
 
 private func pidIsLive(_ pid: pid_t) -> Bool {

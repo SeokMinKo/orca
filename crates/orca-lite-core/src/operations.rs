@@ -84,17 +84,33 @@ pub fn bot(config: &Config, db: &Db, cmd: &str, p: &Value) -> Res<Value> {
             Ok(json!(bot))
         }
         "memory-forget" => {
-            let fact = required(p, "fact")?;
-            let bot = bots::get(config, slug)?;
-            let remaining = bot
-                .memory
-                .lines()
-                .filter(|l| l.trim().trim_start_matches("- ") != fact)
-                .collect::<Vec<_>>();
-            if remaining.len() == bot.memory.lines().count() {
-                return Err("Fact not found".into());
+            fn normalized(line: &str) -> &str {
+                let line = line.trim();
+                line.strip_prefix("- ").unwrap_or(line).trim()
             }
-            bots::save_doc(config, slug, "memory", &(remaining.join("\n") + "\n"))?;
+            let fact = normalized(required(p, "fact")?);
+            if fact.is_empty() || fact == "-" {
+                return Err("Provide the full text of one memory fact".into());
+            }
+            let bot = bots::get(config, slug)?;
+            let mut matches = bot
+                .memory
+                .split_inclusive('\n')
+                .enumerate()
+                .filter(|(_, l)| normalized(l) == fact);
+            let (index, _) = matches
+                .next()
+                .ok_or("Fact not found. Copy one complete line from MEMORY.md")?;
+            if matches.next().is_some() {
+                return Err("Multiple memory lines match. Edit MEMORY.md to disambiguate".into());
+            }
+            let remaining: String = bot
+                .memory
+                .split_inclusive('\n')
+                .enumerate()
+                .filter_map(|(i, line)| (i != index).then_some(line))
+                .collect();
+            bots::save_doc(config, slug, "memory", &remaining)?;
             Ok(json!({"forgotten":true}))
         }
         "work-list" => Ok(json!(db.rows(

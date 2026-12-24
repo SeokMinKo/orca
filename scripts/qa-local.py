@@ -67,8 +67,11 @@ def smoke(program, root):
     shared = root / "shared"
     env = dict(HOME=str(root), PATH="/usr/bin:/bin:/usr/sbin:/sbin", ORCA_BACKGROUND_LAUNCH="1",
                ORCA_LITE_SHARED_SKILLS_DIR=str(shared), ORCA_LITE_DATA_DIR=str(data))
+    tracked = ["copy-tracked", "link-tracked"]
+    for name in tracked:
+        (repo / name).write_text("committed")
     for args in [["init", "-q"], ["config", "user.name", "Test"], ["config", "user.email", "test@example.invalid"],
-                 ["commit", "-qm", "fixture", "--allow-empty"]]:
+                 ["add", *tracked], ["commit", "-qm", "fixture"]]:
         subprocess.run(["git", *args], env=env, cwd=repo, check=True)
 
     def run(*args, fail=False):
@@ -185,7 +188,9 @@ esac
         run("bot", "item", "answer", item, "--answer", "decision-test")
         chat("beta", "decision-test")
         print("handoff, reply and decision resumed", flush=True)
-        (repo / "orca.yaml").write_text("scripts:\n  setup: test -f copied && test -d shared\n  archive: exit 7\nworktree:\n  sharedDirectories: [shared]\n")
+        for name in tracked:
+            (repo / name).write_text("source changes")
+        (repo / "orca.yaml").write_text("copy_paths: [copy-tracked]\nsymlink_paths: [link-tracked]\nscripts:\n  setup: test -f copied && test -d shared\n  archive: exit 7\nworktree:\n  sharedDirectories: [shared]\n")
         (repo / ".gitignore").write_text("copied\nshared/\n")
         (repo / "shared").mkdir()
         (repo / "copied").write_text("fixture")
@@ -212,13 +217,34 @@ esac
         task = orch("task-create", "--title", "work", "--spec", "child-test")
         w = orch("worker-start", "--task", task["id"], "--agent", "/bin/cat")
         folder = Path(w["worktree"])
+        for name in tracked:
+            assert not (folder / name).is_symlink() and (folder / name).read_text() == "committed"
+        print("tracked copy and symlink targets preserved", flush=True)
         assert folder.is_dir() and (folder / "shared").is_symlink() and (folder / "copied").read_text() == "fixture"
         wait_for(lambda: orch("worker-show", w["id"])["status"] == "done")
         read = orch("worker-read", w["id"])
         assert "child-test" in read["result"] and "Dispatch" in read["result"]
-        orch("send", "--to", f"run:{current['id']}", "--from", f"dispatch:{w['id']}",
-             "--type", "worker_done", "--body", "finished-test")
+        def reports(dispatch):
+            return [msg for msg in orch("inbox", "--to", f"run:{current['id']}")
+                    if msg["type"] == "worker_done" and msg["sender"] == f"dispatch:{dispatch['id']}"]
+
+        fallback, = reports(w)
+        assert json.loads(fallback["body"])["outcome"] == "succeeded"
+        assert "child-test" in json.loads(fallback["body"])["result"]
+        direct = root / "report"
+        direct.write_text("#!/bin/sh\ncat >/dev/null\norca-lite orchestration send --to run:$ORCA_LITE_RUN --type worker_done --body finished-test\n")
+        direct.chmod(0o700)
+        reporter = orch("worker-start", "--agent", direct, "--spec", "send a direct report")
+        wait_for(lambda: orch("worker-show", reporter["id"])["status"] == "done")
         chat("alpha", "finished-test")
+        assert [msg["body"] for msg in reports(reporter)] == ["finished-test"]
+        failed = orch("worker-start", "--agent", "/usr/bin/false", "--spec", "fail without a report")
+        wait_for(lambda: orch("worker-show", failed["id"])["status"] == "failed")
+        failure, = reports(failed)
+        assert json.loads(failure["body"])["outcome"] == "failed"
+        for dispatch in [reporter, failed]:
+            orch("worker-release", dispatch["id"], "--force")
+        print("worker_done direct=1 fallback_success=1 fallback_failure=1", flush=True)
         orch("gate-create", "--question", "Missing", "--bot", "missing-bot", fail=True)
         assert not orch("gate-list")
         retry_agent = root / "retry-agent"

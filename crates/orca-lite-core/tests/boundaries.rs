@@ -224,3 +224,41 @@ fn explicit_mcp_approval_is_required_for_inspection_too() {
     assert!(skills::project_mcp(&db, root, Some("stale")).is_err());
     assert!(skills::active(&cfg, &db, root).unwrap().is_empty());
 }
+
+#[test]
+fn tracked_destinations_are_preserved_and_setup_still_runs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cwd = tmp.path().join("child");
+    fs::create_dir(&repo).unwrap();
+    fs::create_dir(&cwd).unwrap();
+    for name in ["tracked-copy", "tracked-link"] {
+        fs::write(repo.join(name), "source").unwrap();
+        fs::write(cwd.join(name), "checkout").unwrap();
+    }
+    let db = Db::open(&tmp.path().join("db")).unwrap();
+    fs::write(
+        repo.join("orca.yaml"),
+        "copy_paths: [tracked-copy]\nsymlink_paths: [tracked-link]\nscripts:\n  setup: echo ran > ready\n",
+    )
+    .unwrap();
+    let plan = Plan::read(&repo).unwrap();
+    plan.approve(&db, plan.describe(&db)["sha256"].as_str().unwrap())
+        .unwrap();
+    let warnings = std::cell::Cell::new(0);
+    plan.setup(&db, &cwd, |v| {
+        if v["status"] == "skipped" {
+            warnings.set(warnings.get() + 1);
+        }
+    })
+    .unwrap();
+    assert_eq!(warnings.get(), 2);
+    assert_eq!(fs::read_to_string(cwd.join("ready")).unwrap(), "ran\n");
+    for name in ["tracked-copy", "tracked-link"] {
+        assert_eq!(fs::read_to_string(cwd.join(name)).unwrap(), "checkout");
+        assert!(!cwd.join(name).is_symlink());
+    }
+    fs::remove_file(cwd.join("tracked-copy")).unwrap();
+    symlink(repo.join("tracked-link"), cwd.join("tracked-copy")).unwrap();
+    assert!(plan.setup(&db, &cwd, |_| {}).is_err());
+}

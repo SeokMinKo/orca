@@ -106,7 +106,10 @@ const AUTOMATION_FLAGS: [Flag; 7] = [
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut out = std::io::stdout().lock();
-    if matches!(args.first().map(String::as_str), None | Some("help" | "--help" | "-h")) {
+    let area_help = matches!(args.as_slice(), [area, flag]
+        if matches!(area.as_str(), "daemon" | "worktree" | "bot" | "orchestration" | "orchestrate" | "automations" | "mcp" | "computer")
+        && matches!(flag.as_str(), "--help" | "-h"));
+    if area_help || matches!(args.first().map(String::as_str), None | Some("help" | "--help" | "-h")) {
         let _ = out.write_all(USAGE.as_bytes());
         return ExitCode::SUCCESS;
     }

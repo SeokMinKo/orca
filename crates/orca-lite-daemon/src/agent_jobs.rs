@@ -52,6 +52,7 @@ impl Daemon {
                     "cancelled" => "stopped",
                     _ => "failed",
                 };
+                // Commit the run inbox fallback with the terminal task state before notifying waiters.
                 if let Err(e) = daemon.db.worker_finish(id, status, note) {
                     log("error", "worker_result_failed", json!({"id":id,"error":e}));
                 }

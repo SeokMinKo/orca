@@ -469,3 +469,29 @@ read -r input
     type_in(&client, info.id, "exit\n");
     wait_for("terminal freed session settings", || !file.exists());
 }
+
+#[test]
+fn daemon_help_has_no_side_effects() {
+    for flag in ["--help", "-h"] {
+        let home = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_orca-lite-daemon"))
+            .arg(flag)
+            .env_clear()
+            .env("HOME", home.path())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() > deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("help started a daemon");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("orca-lite-daemon"));
+        assert_eq!(home.path().read_dir().unwrap().count(), 0);
+    }
+}

@@ -8,7 +8,7 @@ use crate::{
     storage::Db,
     worktrees,
 };
-use rusqlite::{params, TransactionBehavior};
+use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -34,6 +34,20 @@ fn current(db: &Db, p: &Value) -> Res<i64> {
         .ok_or_else(|| "No current run".into())
 }
 fn task(db: &Db, p: &Value, run: i64, create: bool) -> Res<Value> {
+    if let Some(status) = p.get("status") {
+        const ALLOWED: &[&str] = &[
+            "pending",
+            "ready",
+            "dispatched",
+            "blocked",
+            "completed",
+            "failed",
+            "cancelled",
+        ];
+        if !status.as_str().is_some_and(|v| ALLOWED.contains(&v)) {
+            return Err(format!("Invalid task status. Choose one of {}", ALLOWED.join(", ")));
+        }
+    }
     let mut conn = db.conn();
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -149,6 +163,18 @@ fn wake(config: &Config, db: &Db, to: &str, body: &str, chat: Option<&str>, item
     }
     Ok(Value::Null)
 }
+// Both paths hold the SQLite writer lock through the check and insert. An
+// acknowledged worker report wins over the final model text, even after a retry.
+fn existing_report(tx: &rusqlite::Transaction<'_>, sender: &str, to: &str) -> Res<Option<i64>> {
+    tx.query_row(
+        "SELECT id FROM orch_messages WHERE recipient=?1 AND sender=?2 AND kind='worker_done' ORDER BY id LIMIT 1",
+        params![to, sender],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(err)
+}
+
 fn message(config: &Config, db: &Db, cmd: &str, p: &Value) -> Res<Value> {
     let parent = if cmd == "reply" {
         Some(one(db, "orch_messages", number(p, "id")?)?)
@@ -190,12 +216,48 @@ fn message(config: &Config, db: &Db, cmd: &str, p: &Value) -> Res<Value> {
         .and_then(|v| v["run_id"].as_i64())
         .or_else(|| current(db, p).ok());
     let reply = parent.as_ref().and_then(|v| v["id"].as_i64());
-    let id = insert(
-        db,
-        "INSERT INTO orch_messages(run_id,kind,sender,recipient,subject,body,chat,reply_to,created_at)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-        params![run, kind, from, to, subject, body, chat, reply, now_ms()],
-    )?;
+    let id = {
+        let mut conn = db.conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(err)?;
+        let dispatch = from.strip_prefix("dispatch:").filter(|_| kind == "worker_done");
+        let mut run = run;
+        if let Some(id) = dispatch {
+            let run_id: i64 = tx
+                .query_row(
+                    "SELECT run_id FROM orch_dispatches WHERE id=?1 AND status!='released'",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(err)?
+                .ok_or("Worker not found")?;
+            if to.starts_with("run:") && to != format!("run:{run_id}") {
+                return Err("Completion must target the worker's own run".into());
+            }
+            if let Some(existing) = existing_report(&tx, from, to)? {
+                drop(tx);
+                drop(conn);
+                return one(db, "orch_messages", existing);
+            }
+            run = Some(run_id);
+            tx.execute(
+                "UPDATE orch_dispatches SET result=?2,updated_at=?3 WHERE id=?1",
+                params![id, body, now_ms()],
+            )
+            .map_err(err)?;
+        }
+        tx.execute(
+            "INSERT INTO orch_messages(run_id,kind,sender,recipient,subject,body,chat,reply_to,created_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![run, kind, from, to, subject, body, chat, reply, now_ms()],
+        )
+        .map_err(err)?;
+        let id = tx.last_insert_rowid();
+        tx.commit().map_err(err)?;
+        id
+    };
     if let (Some(slug), Some(sender)) = (from.strip_prefix("bot:"), p["senderChat"].as_str()) {
         let thread = db.thread(sender.parse().map_err(err)?)?;
         if thread.kind == "bot" && thread.scope == slug {
@@ -203,15 +265,6 @@ fn message(config: &Config, db: &Db, cmd: &str, p: &Value) -> Res<Value> {
         }
     }
     let mut result = one(db, "orch_messages", id)?;
-    if kind == "worker_done" {
-        if let Some(dispatch) = from.strip_prefix("dispatch:") {
-            db.change_one(
-                "UPDATE orch_dispatches SET result=?2,updated_at=?3 WHERE id=?1 AND status!='released'",
-                params![dispatch, body, now_ms()],
-                "Worker not found",
-            )?;
-        }
-    }
     if kind != "status" {
         let item = if let Some(bot) = to.strip_prefix("bot:") {
             Some(db.create_item(bot, if subject.is_empty() { kind } else { subject }, body)?)
@@ -383,13 +436,36 @@ async fn start(config: &Config, db: &Db, p: &Value, run: i64) -> Res<Value> {
 impl Db {
     pub fn worker_finish(&self, id: i64, status: &str, result: &str) -> Res<()> {
         let mut conn = self.conn();
-        let tx = conn.transaction().map_err(err)?;
-        tx.execute(
-            "UPDATE orch_dispatches SET status=?2,result=COALESCE(result,?3),updated_at=?4
-             WHERE id=?1 AND status!='released'",
-            params![id, status, result, now_ms()],
-        )
-        .map_err(err)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(err)?;
+        let now = now_ms();
+        let Some((run, note)) = tx
+            .query_row(
+                "UPDATE orch_dispatches SET status=?2,result=COALESCE(result,?3),updated_at=?4
+                 WHERE id=?1 AND status IN ('starting','running') RETURNING run_id,result",
+                params![id, status, result, now],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(err)?
+        else {
+            return Ok(());
+        };
+        if matches!(status, "done" | "failed") {
+            let from = format!("dispatch:{id}");
+            let to = format!("run:{run}");
+            if existing_report(&tx, &from, &to)?.is_none() {
+                let outcome = if status == "done" { "succeeded" } else { "failed" };
+                let body = json!({"dispatch_id": id, "outcome": outcome, "result": note});
+                tx.execute(
+                    "INSERT INTO orch_messages(run_id,kind,sender,recipient,subject,body,created_at)
+                     VALUES(?1,'worker_done',?2,?3,'Daemon completion',?4,?5)",
+                    params![run, from, to, body.to_string(), now],
+                )
+                .map_err(err)?;
+            }
+        }
         tx.execute(
             "UPDATE orch_tasks SET status=?2,updated_at=?3 WHERE id=(SELECT task_id FROM orch_dispatches WHERE id=?1)",
             params![
@@ -470,7 +546,7 @@ pub async fn execute(config: &Config, db: &Db, cmd: &str, p: &Value) -> Res<Valu
         "inbox" | "check" => {
             let recipient = p["to"].as_str().or(p["from"].as_str()).unwrap_or("");
             let rows = db.rows(
-                "SELECT * FROM orch_messages
+                "SELECT *,kind AS type FROM orch_messages
                  WHERE (?1='' OR recipient=?1) AND (?2='inbox' OR read_at IS NULL) ORDER BY id",
                 params![recipient, cmd],
             )?;
@@ -552,6 +628,63 @@ pub async fn execute(config: &Config, db: &Db, cmd: &str, p: &Value) -> Res<Valu
                 )),
                 "worker-start" | "dispatch" => start(config, db, p, run).await,
                 _ => Err("Unknown orchestration command".into()),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completion_is_atomic_for_direct_failed_and_unreported_workers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = Config::at(&tmp.path().join("data")).unwrap();
+        let db = Db::open(&cfg.database()).unwrap();
+        db.conn()
+            .execute_batch(
+                "INSERT INTO orch_runs(id,title,coordinator,created_at,updated_at) VALUES(1,'test','owner',1,1)",
+            )
+            .unwrap();
+        for (id, status) in [(1, "done"), (2, "failed"), (3, "done"), (4, "stopped")] {
+            db.conn().execute("INSERT INTO orch_dispatches(id,run_id,agent_id,status,created_at,updated_at) VALUES(?1,1,'test','running',1,1)",[id]).unwrap();
+            let from = format!("dispatch:{id}");
+            let send = || {
+                message(
+                    &cfg,
+                    &db,
+                    "send",
+                    &json!({"from":from,"to":"run:1","run":1,"type":"worker_done","body":"by worker"}),
+                )
+                .unwrap()
+            };
+            if id == 1 {
+                send();
+            }
+            db.worker_finish(id, status, "daemon result").unwrap();
+            db.worker_finish(id, status, "second finish").unwrap();
+            if id == 1 || id == 3 {
+                send();
+            }
+            let reports = db
+                .rows(
+                    "SELECT * FROM orch_messages WHERE sender=?1 AND recipient='run:1' AND kind='worker_done'",
+                    [from],
+                )
+                .unwrap();
+            if id == 4 {
+                assert!(reports.is_empty());
+            } else {
+                assert_eq!(reports.len(), 1, "{reports:?}");
+                if id == 1 {
+                    assert_eq!(reports[0]["body"], "by worker");
+                } else {
+                    let body: Value = serde_json::from_str(reports[0]["body"].as_str().unwrap()).unwrap();
+                    assert_eq!(body["result"], "daemon result");
+                    assert_eq!(body["dispatch_id"], id);
+                    assert_eq!(body["outcome"], if id == 2 { "failed" } else { "succeeded" });
+                }
             }
         }
     }

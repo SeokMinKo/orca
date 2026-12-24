@@ -84,3 +84,70 @@ fn invalid_workspace_cannot_leave_a_partial_bot_or_modify_the_import_source() {
     assert_eq!(std::fs::metadata(folder.join("SOUL.md")).unwrap().len(), 2097153);
     assert_eq!(cli(root.path(), &["bot", "list"])["result"], serde_json::json!([]));
 }
+
+#[test]
+fn area_help_never_opens_a_profile() {
+    for area in [
+        "daemon",
+        "worktree",
+        "bot",
+        "orchestration",
+        "orchestrate",
+        "automations",
+        "mcp",
+        "computer",
+    ] {
+        for flag in ["--help", "-h"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let out = Command::new(env!("CARGO_BIN_EXE_orca-lite"))
+                .env_clear()
+                .env("HOME", tmp.path())
+                .args([area, flag])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success() && String::from_utf8_lossy(&out.stdout).contains(area),
+                "{area} {flag}"
+            );
+            assert_eq!(tmp.path().read_dir().unwrap().count(), 0);
+        }
+    }
+}
+
+#[test]
+fn invalid_task_status_never_reaches_sqlite() {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = |s: &str| cli(tmp.path(), &s.split_whitespace().collect::<Vec<_>>());
+    run("orchestrate run-create --title demo");
+    run("orchestrate task-create --title example");
+    let error = run("orchestrate task-update 1 --status complete")["error"].to_string();
+    assert!(
+        error.contains("Invalid task status") && error.contains("completed") && !error.contains("CHECK"),
+        "{error}"
+    );
+    assert_eq!(run("orchestrate task-list")["result"][0]["status"], "pending");
+    assert_eq!(run("orchestrate task-update 1 --status completed")["ok"], true);
+}
+
+#[test]
+fn forget_normalizes_one_bullet_and_refuses_ambiguous_matches() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let path = dir.join("data/bots/ada/MEMORY.md");
+    cli(dir, &["bot", "create", "--name", "Ada", "--agent", "/bin/cat"]);
+    let forget = |fact| cli(dir, &["bot", "memory", "forget", "--bot", "ada", "--fact", fact]);
+    let doc = "# Memory\n- 2026-12-24 local\n- keep\n";
+    for input in ["- 2026-12-24 local", "2026-12-24 local"] {
+        std::fs::write(&path, doc).unwrap();
+        let out = forget(input);
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "# Memory\n- keep\n");
+    }
+    let dup = "- repeat\nrepeat\n";
+    std::fs::write(&path, dup).unwrap();
+    for input in ["repeat", "absent", "- "] {
+        let v = forget(input);
+        assert_eq!(v["ok"], false, "{v}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), dup);
+    }
+}
