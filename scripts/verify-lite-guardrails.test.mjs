@@ -1,5 +1,22 @@
-import { describe, expect, it } from 'vitest'
+import { createRequire } from 'node:module'
+import assert from 'node:assert/strict'
 import { check, forbiddenModule, trackedFiles } from './verify-lite-guardrails.mjs'
+
+// Run the same mutations under the workspace runner and standalone Node.
+const runner = process.env.VITEST ? await import('vitest') : createRequire(import.meta.url)('node:test')
+const { describe } = runner
+const it = (label, fn) => runner.it(label, fn)
+it.each = (rows) => (label, fn) => rows.forEach((row) =>
+  it(label + ' ' + String(row), () => fn(...(Array.isArray(row) ? row : [row]))))
+const expect = (actual) => ({
+  toEqual: (value) => assert.deepEqual(actual, value),
+  toBe: (value) => assert.equal(actual, value),
+  toContain: (value) => assert.ok(actual.includes(value), value),
+  toMatch: (pattern) => assert.match(actual, pattern),
+  toHaveLength: (length) => assert.equal(actual.length, length),
+  toBeGreaterThan: (value) => assert.ok(actual > value),
+  not: { toContain: (value) => assert.ok(!actual.includes(value)) }
+})
 
 const repo = trackedFiles()
 /** What the checker says once `path` holds `text`. */
@@ -113,4 +130,16 @@ it('colors Markdown code, quotes, links and tables in both themes', () => {
   for (const token of light) {
     expect(markdownCss).toContain(`var(${token})`)
   }
+})
+
+it('isolates the inspector and blocks background probes', () => {
+  expect(after('crates/orca-lite-core/src/other.rs','use ureq::Agent;')).toContain('network')
+  expect(after('crates/orca-lite-daemon/src/scheduler.rs','inspect_mcp_server();')).toContain('inspector')
+  expect(after('crates/orca-lite-core/src/mcp_http.rs','use ureq::Agent;')).not.toContain('network')
+})
+
+it('blocks startup inspector calls and automatic permission escalation', () => {
+  expect(after('src/renderer/src/main.tsx', "invoke('inspect_mcp_server')")).toContain('inspector')
+  expect(after('crates/orca-lite-core/src/agents.rs', 'arg("--mode=auto")')).toContain('permission checks')
+  expect(after('src-tauri/src/main.rs', 'mcp_http :: inspect(&server)')).toContain('inspector')
 })

@@ -1,0 +1,97 @@
+use crate::{config::Config, git, orca_yaml::Plan, storage::Db};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+type Res<T> = Result<T, String>;
+
+pub async fn create(
+    db: &Db,
+    repo: &Path,
+    target: &Path,
+    branch: &str,
+    base: &str,
+    emit: impl Fn(&Value),
+) -> Res<PathBuf> {
+    let plan = Plan::read(repo)?;
+    plan.check(db)?;
+    let created = git::add_worktree(repo, target, branch, base).await?;
+    let id = git::register(db, repo.to_str().ok_or("Invalid repository path")?).await?;
+    db.record_worktree(id, &created.to_string_lossy(), base)?;
+    plan.setup(db, &created, emit)
+        .map_err(|e| format!("Created {} but setup failed: {e}", created.display()))?;
+    Ok(created)
+}
+pub async fn remove(
+    db: &Db,
+    repo: &Path,
+    path: &str,
+    force: bool,
+    delete_branch: bool,
+    emit: impl Fn(&Value),
+) -> Res<()> {
+    let cwd = Path::new(path).canonicalize().map_err(|e| e.to_string())?;
+    let busy: bool = db
+        .conn()
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM orch_dispatches WHERE worktree=?1 AND status IN ('starting','running'))
+         OR EXISTS (SELECT 1 FROM threads t JOIN messages m ON t.id=m.thread_id
+                    WHERE t.kind='worktree' AND t.scope=?1 AND m.status='running')",
+            [cwd.to_string_lossy().as_ref()],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if busy {
+        return Err("Stop the worker before removing this worktree".into());
+    }
+    if !git::worktrees(db, repo)
+        .await?
+        .iter()
+        .any(|w| !w.is_main && Path::new(&w.path).canonicalize().ok().as_ref() == Some(&cwd))
+    {
+        return Err("Not a child worktree".into());
+    }
+    Plan::read(repo)?.archive(db, &cwd, force, emit)?;
+    git::remove_worktree(repo, path, force, delete_branch).await?;
+    db.forget_worktree(&cwd.to_string_lossy())
+}
+pub async fn command(config: &Config, db: &Db, cmd: &str, p: &Value) -> Res<Value> {
+    let repo = Path::new(p["repo"].as_str().unwrap_or("."))
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    let emit = |v: &Value| eprintln!("{v}");
+    match cmd {
+        "list" => Ok(json!(git::worktrees(db, &repo).await?)),
+        "config" | "trust" => {
+            let plan = Plan::read(&repo)?;
+            if cmd == "trust" {
+                plan.approve(
+                    db,
+                    p["sha256"]
+                        .as_str()
+                        .ok_or("Review worktree config and supply --sha256")?,
+                )?;
+            }
+            Ok(plan.describe(db))
+        }
+        "create" => {
+            let branch = p["branch"]
+                .as_str()
+                .or(p["name"].as_str())
+                .or(p["id"].as_str())
+                .ok_or("--branch required")?;
+            let target = p["path"]
+                .as_str()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| config.worktrees_dir().join(git::folder_name(branch)));
+            let target = std::env::current_dir().map_err(|e| e.to_string())?.join(target);
+            Ok(
+                json!({"path":create(db,&repo,&target,branch,p["base"].as_str().unwrap_or("HEAD"),emit).await?,"branch":branch}),
+            )
+        }
+        "remove" => {
+            let path = p["path"].as_str().or(p["id"].as_str()).ok_or("--path required")?;
+            remove(db, &repo, path, p["force"] == true, false, emit).await?;
+            Ok(json!({"removed":path}))
+        }
+        _ => Err("Unknown worktree command".into()),
+    }
+}

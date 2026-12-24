@@ -65,7 +65,22 @@ pub struct Terminals {
 }
 
 impl Terminals {
-    pub fn create(&self, launch: Launch, keep: Keep, daemon: &Arc<Daemon>) -> Res<TerminalInfo> {
+    pub fn create(&self, mut launch: Launch, keep: Keep, daemon: &Arc<Daemon>) -> Res<TerminalInfo> {
+        let settings = if let Some(agent) = launch.agent_id.as_deref() {
+            let session =
+                orca_lite_core::skills::session(&daemon.config, &daemon.db, std::path::Path::new(&launch.cwd), agent)?;
+            orca_lite_core::agents::configure_mcp(
+                agent,
+                &mut launch.args,
+                &mut launch.env,
+                (&session.servers, &session.path),
+            );
+            Some(session)
+        } else {
+            None
+        };
+        // The GUI can detach. Keep the private settings file with the actual PTY owner.
+        let settings = Mutex::new(settings);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let stream = Arc::new(Mutex::new(Stream::default()));
         let session_ref: Arc<OnceLock<Weak<PtySession>>> = Arc::default();
@@ -97,8 +112,17 @@ impl Terminals {
         let on_event = {
             let (stream, daemon) = (Arc::clone(&stream), Arc::downgrade(daemon));
             Arc::new(move |event: HostEvent| {
-                if let HostEvent::Exit { pty_id, exit_code, signal } = event {
-                    let exit = Exit { code: exit_code, signal };
+                if let HostEvent::Exit {
+                    pty_id,
+                    exit_code,
+                    signal,
+                } = event
+                {
+                    drop(lock(&settings).take());
+                    let exit = Exit {
+                        code: exit_code,
+                        signal,
+                    };
                     lock(&stream).exit = Some(exit);
                     if let Some(daemon) = daemon.upgrade() {
                         daemon.tell_apps(&json!({ "event": "exit", "id": pty_id, "exit": exit }));
@@ -231,7 +255,9 @@ impl Terminals {
     pub fn reap_orphans(&self, after: Duration) -> Option<Duration> {
         let mut next = None;
         let abandoned = self.take(|t| {
-            let Some(left) = t.orphaned.map(|since| after.saturating_sub(since.elapsed())) else { return false };
+            let Some(left) = t.orphaned.map(|since| after.saturating_sub(since.elapsed())) else {
+                return false;
+            };
             if !left.is_zero() {
                 next = Some(next.map_or(left, |n: Duration| n.min(left)));
             }
@@ -289,7 +315,9 @@ fn stop(terminals: Vec<Terminal>) {
         session.dispose();
     }
     drain_pending_dispose_escalations(&sessions);
-    if !wait_until(KILL_GRACE, || !sessions.iter().any(|s| s.is_alive()) && !members.iter().any(is_running)) {
+    if !wait_until(KILL_GRACE, || {
+        !sessions.iter().any(|s| s.is_alive()) && !members.iter().any(is_running)
+    }) {
         orca_lite_core::log::log("error", "terminals_survived_a_stop", json!({ "leaders": leaders }));
     }
 }

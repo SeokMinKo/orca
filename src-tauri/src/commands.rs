@@ -17,18 +17,91 @@ const LOG_LINES: usize = 200;
 
 pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
     tauri::generate_handler![
-        bootstrap, settings_save, ui_ready, log_event, diagnostics_read, open_external, reveal,
-        repos_list, repo_pick, repo_add, repo_remove, worktree_add, worktree_remove, worktree_prune,
-        git_status, git_diff, git_stage, git_unstage, git_commit, git_branches, git_log,
-        fs_list, fs_read, fs_write, fs_files, fs_search, watch_start, drafts_list, draft_put, draft_delete,
-        pty_create, pty_attach, pty_ack, pty_write, pty_resize, pty_kill, pty_list, detach_daemon, shutdown_daemon,
-        agents_list, custom_agent_add, custom_agent_delete,
-        threads_list, thread_create, thread_update, thread_delete, thread_messages, chat_send, chat_cancel,
-        bots_list, bot_create, bot_update, bot_save_doc, bot_delete,
-        items_list, item_create, item_update, item_delete, item_comment, item_run,
-        handoffs_list, handoff_create,
-        skills_list, skill_create, skill_save, skill_delete, skill_toggle,
-        mcp_list, mcp_put, mcp_delete,
+        bootstrap,
+        settings_save,
+        ui_ready,
+        log_event,
+        diagnostics_read,
+        open_external,
+        reveal,
+        repos_list,
+        repo_pick,
+        repo_add,
+        repo_remove,
+        worktree_add,
+        worktree_remove,
+        worktree_prune,
+        git_status,
+        git_diff,
+        git_stage,
+        git_unstage,
+        git_commit,
+        git_branches,
+        git_log,
+        fs_list,
+        fs_read,
+        fs_write,
+        fs_files,
+        fs_search,
+        watch_start,
+        drafts_list,
+        draft_put,
+        draft_delete,
+        pty_create,
+        pty_attach,
+        pty_ack,
+        pty_write,
+        pty_resize,
+        pty_kill,
+        pty_list,
+        detach_daemon,
+        shutdown_daemon,
+        agents_list,
+        custom_agent_add,
+        custom_agent_delete,
+        threads_list,
+        thread_create,
+        thread_update,
+        thread_delete,
+        thread_messages,
+        chat_send,
+        chat_cancel,
+        bots_list,
+        bot_create,
+        bot_update,
+        bot_save_doc,
+        bot_delete,
+        items_list,
+        item_create,
+        item_update,
+        item_delete,
+        item_comment,
+        item_run,
+        handoffs_list,
+        handoff_create,
+        skills_list,
+        skill_create,
+        skill_save,
+        skill_delete,
+        skill_toggle,
+        mcp_list,
+        mcp_put,
+        mcp_delete,
+        repo_hooks,
+        hook_log,
+        diff_comments,
+        chat_to_terminal,
+        terminal_to_chat,
+        chat_decide,
+        skill_catalog,
+        skill_asset,
+        skill_set_enabled,
+        shared_skills_toggle,
+        project_mcp,
+        inspect_mcp_server,
+        orchestration_action,
+        item_answer,
+        bot_import,
     ]
 }
 
@@ -74,9 +147,19 @@ fn settings_save(app: Ctx<'_>, settings: Value) -> Res<()> {
 /// The page calls this once its first frame is on screen.
 #[tauri::command(async)]
 fn ui_ready(app: Ctx<'_>, painted: bool) {
-    let Some(elapsed) = diagnostics::process_age_ms() else { return };
-    if app.cold_start_ms.compare_exchange(-1, elapsed, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-        diagnostics::log("info", "ui_ready", json!({ "coldStartMs": elapsed, "painted": painted }));
+    let Some(elapsed) = diagnostics::process_age_ms() else {
+        return;
+    };
+    if app
+        .cold_start_ms
+        .compare_exchange(-1, elapsed, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        diagnostics::log(
+            "info",
+            "ui_ready",
+            json!({ "coldStartMs": elapsed, "painted": painted }),
+        );
     }
 }
 
@@ -132,7 +215,13 @@ async fn repo_pick(handle: tauri::AppHandle) -> Res<Option<String>> {
         let _ = tx.send(folder);
     });
     let folder = rx.await.map_err(|_| "The folder dialog closed unexpectedly")?;
-    folder.map(|f| f.into_path().map(|p| p.to_string_lossy().into_owned()).map_err(|e| e.to_string())).transpose()
+    folder
+        .map(|f| {
+            f.into_path()
+                .map(|p| p.to_string_lossy().into_owned())
+                .map_err(|e| e.to_string())
+        })
+        .transpose()
 }
 
 #[tauri::command]
@@ -173,10 +262,13 @@ async fn worktree_add(app: Ctx<'_>, repo_id: i64, branch: String, base: String, 
             parent.join(git::folder_name(branch))
         }
     };
-    let created = git::add_worktree(Path::new(&repo.path), &target, branch, base.trim()).await?;
-    let created = created.to_string_lossy().into_owned();
-    app.db.record_worktree(repo_id, &created, base.trim())?;
+    let result = orca_lite_core::worktrees::create(&app.db, Path::new(&repo.path), &target, branch, base.trim(), |v| {
+        (app.emit)("worktree://hook", v.clone())
+    })
+    .await;
     app.workspaces.refresh(&app.db).await?;
+    let created = result?;
+    let created = created.to_string_lossy().into_owned();
     Ok(created)
 }
 
@@ -188,7 +280,10 @@ async fn worktree_remove(app: Ctx<'_>, repo_id: i64, path: String, force: bool, 
         return Err("Stop the agent running in this worktree first".into());
     }
     app.watch.stop_if(Path::new(&path));
-    let result = git::remove_worktree(Path::new(&repo.path), &path, force, delete_branch).await;
+    let result = orca_lite_core::worktrees::remove(&app.db, Path::new(&repo.path), &path, force, delete_branch, |v| {
+        (app.emit)("worktree://hook", v.clone())
+    })
+    .await;
     // Keeping the branch can fail after the folder is gone, so look at the folder, not the result.
     if !Path::new(&path).exists() {
         app.ptys.kill_under(&path);
@@ -310,13 +405,25 @@ async fn pty_create(
     app: Ctx<'_>, workspace: String, cols: u16, rows: u16, agent_id: Option<String>, thread_id: Option<i64>,
 ) -> Res<TerminalInfo> {
     let cwd = app.workspace(&workspace).await?.to_string_lossy().into_owned();
-    let (program, args, title) = match agent_id {
+    if thread_id.is_some() && agent_id.is_none() {
+        return Err("Select an agent to resume".into());
+    }
+    let (program, args, title) = match agent_id.clone() {
         Some(id) => {
             let session = match thread_id {
-                Some(thread) => app.db.thread(thread)?.session_ref,
+                Some(thread) => {
+                    let t = app.db.thread(thread)?;
+                    if t.scope != cwd || t.kind != "worktree" || t.agent_id != id || app.agents.is_running(thread) {
+                        return Err("Session does not match this idle workspace".into());
+                    }
+                    Some(t.session_ref.ok_or("No provider session id was exposed")?)
+                }
                 None => None,
             };
-            let (program, args) = agents::terminal_command(&app.db, &app.env, &id, session.as_deref())?;
+            let (program, mut args) = agents::terminal_command(&app.db, &app.env, &id, None)?;
+            if let Some(s) = session {
+                args = agents::resume_args(&id, &s, &app.db.thread(thread_id.unwrap())?.mode)?;
+            }
             let title = program.rsplit('/').next().unwrap_or(&program).to_string();
             (program, args, title)
         }
@@ -329,7 +436,28 @@ async fn pty_create(
     let mut env = app.env.vars();
     env.push(("COLORTERM".into(), "truecolor".into()));
     env.push(("TERM_PROGRAM".into(), "OrcaLite".into()));
-    app.ptys.create(&Launch { program, args, cwd, title, env, cols, rows })
+    env.push((
+        crate::config::DATA_DIR_ENV.into(),
+        app.config.data_dir.to_string_lossy().into_owned(),
+    ));
+    let info = app.ptys.create(&Launch {
+        agent_id,
+        program,
+        args,
+        cwd,
+        title,
+        env,
+        cols,
+        rows,
+    })?;
+    if let Some(thread) = thread_id {
+        let t = app.db.thread(thread)?;
+        app.db.set_setting(
+            &format!("terminalChat:{}", info.id),
+            &json!({"id":thread,"session":t.session_ref,"cwd":info.cwd,"pid":info.pid}),
+        )?;
+    }
+    Ok(info)
 }
 
 #[tauri::command(async)]
@@ -403,33 +531,62 @@ impl App {
     async fn thread_cwd(&self, kind: &str, scope: &str) -> Res<PathBuf> {
         match kind {
             "worktree" => self.workspace(scope).await,
-            "bot" => bots::dir(&self.config, scope),
+            "bot" => bots::workspace(&self.config, &self.db, scope),
             _ => Err("Unknown chat kind".into()),
         }
     }
 
     async fn send(
-        &self, thread: &Thread, message: &str, finished: impl FnOnce(&agents::Outcome) + Send + 'static,
+        &self,
+        thread: &Thread,
+        message: &str,
+        approved: bool,
+        finished: impl FnOnce(&agents::Outcome) + Send + 'static,
     ) -> Res<i64> {
         let message = message.trim();
         if message.is_empty() {
             return Err("Enter a message".into());
         }
         let cwd = self.thread_cwd(&thread.kind, &thread.scope).await?;
-        let skills = skills_mcp::list_skills(&self.config, None, &self.disabled_skills()?);
+        let bot = (thread.kind == "bot").then_some(thread.scope.as_str());
+        let skills = skills_mcp::discover(&self.config, &self.db, Some(&cwd), bot, None)?;
         let skills = skills_mcp::skills_prompt(&skills);
         let history = self.db.messages(thread.id)?;
         let prompt = if thread.kind == "bot" {
-            let bot = bots::get(&self.config, &thread.scope)?;
+            let bot = bots::context(&self.config, &thread.scope)?;
             bots::prompt(&bot, &self.db.items(Some(&thread.scope))?, &skills, &history, message)
         } else if thread.session_ref.is_some() {
-            message.to_string()
+            format!("{skills}\n{message}")
         } else {
             workspace_prompt(&skills, &history, message)
         };
-        let (servers, mcp_file) = skills_mcp::enabled_mcp(&self.config)?;
-        let turn = agents::Turn { thread_id: thread.id, message, prompt: &prompt, cwd: &cwd, mcp: (&servers, &mcp_file) };
-        self.agents.start(&self.db, &self.env, &self.emit, &turn, finished)
+        let session = Arc::new(skills_mcp::session(&self.config, &self.db, &cwd, &thread.agent_id)?);
+        let cleanup = Arc::clone(&session);
+        let mut extra_env = vec![(
+            crate::config::DATA_DIR_ENV.into(),
+            self.config.data_dir.to_string_lossy().into_owned(),
+        )];
+        if let Some(slug) = bot {
+            extra_env.push(("ORCA_LITE_SENDER".into(), format!("bot:{slug}")));
+            extra_env.push(("ORCA_LITE_BOT".into(), slug.into()));
+            extra_env.push(("ORCA_LITE_CHAT".into(), thread.id.to_string()));
+        }
+        if !session.limits.is_empty() {
+            (self.emit)("agent://limits", json!({"thread":thread.id,"limits":session.limits}));
+        }
+        let turn = agents::Turn {
+            thread_id: thread.id,
+            message,
+            prompt: &prompt,
+            cwd: &cwd,
+            mcp: (&session.servers, &session.path),
+            approved,
+            extra_env,
+        };
+        self.agents.start(&self.db, &self.env, &self.emit, &turn, move |v| {
+            drop(cleanup);
+            finished(v)
+        })
     }
 }
 
@@ -491,7 +648,7 @@ fn thread_messages(app: Ctx<'_>, id: i64) -> Res<Vec<Message>> {
 #[tauri::command]
 async fn chat_send(app: Ctx<'_>, thread_id: i64, message: String) -> Res<i64> {
     let thread = app.db.thread(thread_id)?;
-    app.send(&thread, &message, |_| {}).await
+    app.send(&thread, &message, false, |_| {}).await
 }
 
 #[tauri::command(async)]
@@ -595,7 +752,7 @@ async fn item_run(app: Ctx<'_>, id: i64) -> Res<ItemRun> {
     app.db.set_item_status(id, "in_progress")?;
     let (db, emit, name) = (Arc::clone(&app.db), Arc::clone(&app.emit), bot.meta.name.clone());
     let started = app
-        .send(&thread, &message, move |outcome| {
+        .send(&thread, &message, false, move |outcome| {
             let (status, note) = match outcome.status {
                 "done" if outcome.content.is_empty() => ("waiting", "Finished without a written reply.".to_string()),
                 "done" => ("waiting", outcome.content.clone()),
@@ -631,7 +788,13 @@ fn handoff_create(app: Ctx<'_>, from: &str, to: &str, title: &str, body: &str) -
     }
     bots::dir(&app.config, from)?;
     bots::dir(&app.config, to)?;
-    app.db.create_handoff(from, to, check_title(title)?, body.trim())
+    let id = app.db.create_handoff(from, to, check_title(title)?, body.trim())?;
+    let item = id;
+    orca_lite_core::operations::launch(
+        &app.config,
+        json!({"bot":to,"item":item,"body":format!("{title} from {from}\n{body}")}),
+    )?;
+    Ok(id)
 }
 
 // --- skills and MCP
@@ -642,7 +805,7 @@ async fn skills_list(app: Ctx<'_>, workspace: Option<String>) -> Res<Vec<skills_
         Some(path) => Some(app.workspace(&path).await?),
         None => None,
     };
-    Ok(skills_mcp::list_skills(&app.config, root.as_deref(), &app.disabled_skills()?))
+    skills_mcp::discover(&app.config, &app.db, root.as_deref(), None, None)
 }
 
 #[tauri::command(async)]
@@ -676,11 +839,175 @@ fn mcp_list(app: Ctx<'_>) -> Res<Vec<skills_mcp::McpStatus>> {
 }
 
 #[tauri::command(async)]
-fn mcp_put(app: Ctx<'_>, server: skills_mcp::McpServer) -> Res<()> {
-    skills_mcp::put_mcp(&app.config, server)
+fn mcp_put(app: Ctx<'_>, server: Value) -> Res<()> {
+    skills_mcp::edit_mcp(&app.config, server)
 }
 
 #[tauri::command(async)]
 fn mcp_delete(app: Ctx<'_>, name: &str) -> Res<()> {
     skills_mcp::delete_mcp(&app.config, name)
+}
+
+#[tauri::command]
+async fn repo_hooks(app: Ctx<'_>, repo_id: i64, approve: Option<String>) -> Res<Value> {
+    let repo = app.db.repo(repo_id)?;
+    let plan = orca_lite_core::orca_yaml::Plan::read(Path::new(&repo.path))?;
+    if let Some(hash) = approve {
+        plan.approve(&app.db, &hash)?;
+    }
+    Ok(plan.describe(&app.db))
+}
+#[tauri::command]
+async fn hook_log(app: Ctx<'_>, workspace: String) -> Res<Option<Value>> {
+    let root = app.workspace(&workspace).await?;
+    app.db.setting(&format!("hook:{}", root.display()))
+}
+#[tauri::command]
+async fn diff_comments(app: Ctx<'_>, workspace: String, action: String, input: Value) -> Res<Value> {
+    let root = app.workspace(&workspace).await?;
+    app.db.diff(&root.to_string_lossy(), &action, &input)
+}
+#[tauri::command]
+async fn chat_to_terminal(app: Ctx<'_>, thread_id: i64, cols: u16, rows: u16) -> Res<TerminalInfo> {
+    let t = app.db.thread(thread_id)?;
+    pty_create(app, t.scope, cols, rows, Some(t.agent_id), Some(t.id)).await
+}
+#[tauri::command]
+async fn terminal_to_chat(app: Ctx<'_>, id: u32) -> Res<Thread> {
+    let link = app
+        .db
+        .setting(&format!("terminalChat:{id}"))?
+        .ok_or("No resumable chat for this terminal")?;
+    let t = app.db.thread(link["id"].as_i64().ok_or("Invalid terminal link")?)?;
+    app.workspace(&t.scope).await?;
+    let terminal = app
+        .ptys
+        .list()?
+        .into_iter()
+        .find(|v| v.id == id)
+        .ok_or("Terminal not found")?;
+    if t.session_ref.is_none()
+        || json!(t.session_ref) != link["session"]
+        || t.scope != terminal.cwd
+        || link["pid"] != terminal.pid
+    {
+        return Err("Terminal no longer belongs to this chat".into());
+    }
+    Ok(t)
+}
+#[tauri::command]
+async fn chat_decide(app: Ctx<'_>, thread_id: i64, message_id: i64, accept: bool, message: Option<String>) -> Res<i64> {
+    let thread = app.db.thread(thread_id)?;
+    if thread.mode != "ask" || app.agents.is_running(thread.id) {
+        return Err("No pending approval".into());
+    }
+    let native = matches!(thread.agent_id.as_str(), "claude" | "codex" | "antigravity" | "agy");
+    let prompt = if native {
+        let history = app.db.messages(thread.id)?;
+        let last = history.last().ok_or("No proposed plan")?;
+        if last.id != message_id
+            || last.status != "done"
+            || last.permission_mode.as_deref() != Some("ask")
+            || last.session_id.is_none()
+            || last.session_id != thread.session_ref
+        {
+            return Err("This plan is stale or cannot resume".into());
+        }
+        app.db.decide(message_id, accept)?;
+        "Execute only the approved plan in this workspace.".into()
+    } else {
+        message.ok_or("Review and confirm the requested action first")?
+    };
+    if !accept {
+        return Ok(0);
+    }
+    app.send(&thread, &prompt, true, |_| {}).await
+}
+#[tauri::command]
+async fn skill_catalog(app: Ctx<'_>, workspace: Option<String>, bot: Option<String>) -> Res<Vec<skills_mcp::Skill>> {
+    let root = match workspace {
+        Some(p) => Some(app.workspace(&p).await?),
+        None => None,
+    };
+    skills_mcp::discover(&app.config, &app.db, root.as_deref(), bot.as_deref(), None)
+}
+#[tauri::command]
+async fn skill_asset(
+    app: Ctx<'_>,
+    workspace: Option<String>,
+    bot: Option<String>,
+    path: String,
+    name: String,
+) -> Res<String> {
+    let skill = skill_catalog(app, workspace, bot)
+        .await?
+        .into_iter()
+        .find(|s| s.path == path)
+        .ok_or("Unknown skill")?;
+    skills_mcp::asset(&skill, &name)
+}
+#[tauri::command]
+async fn skill_set_enabled(
+    app: Ctx<'_>,
+    workspace: Option<String>,
+    bot: Option<String>,
+    path: String,
+    enabled: bool,
+) -> Res<()> {
+    let scope = if let Some(slug) = &bot {
+        format!("bot:{slug}")
+    } else if let Some(p) = &workspace {
+        format!("project:{}", app.workspace(p).await?.display())
+    } else {
+        "global".into()
+    };
+    if !skill_catalog(app.clone(), workspace, bot)
+        .await?
+        .iter()
+        .any(|s| s.path == path)
+    {
+        return Err("Unknown skill".into());
+    }
+    let key = format!("skills:{scope}");
+    let mut flags = app.db.setting(&key)?.unwrap_or(json!({}));
+    flags[path] = json!(enabled);
+    app.db.set_setting(&key, &flags)
+}
+#[tauri::command(async)]
+fn shared_skills_toggle(app: Ctx<'_>, enabled: bool) -> Res<()> {
+    app.db.set_setting("sharedSkills", &json!(enabled))
+}
+#[tauri::command]
+async fn project_mcp(app: Ctx<'_>, workspace: String, approve: Option<String>) -> Res<Value> {
+    let root = app.workspace(&workspace).await?;
+    skills_mcp::project_mcp(&app.db, &root, approve.as_deref())
+}
+#[tauri::command]
+async fn inspect_mcp_server(app: Ctx<'_>, name: String, workspace: Option<String>) -> Res<Value> {
+    let root = match workspace {
+        Some(p) => app.workspace(&p).await?,
+        None => app.config.data_dir.clone(),
+    };
+    let config = app.config.clone();
+    let db = app.db.clone();
+    tokio::task::spawn_blocking(move || skills_mcp::inspect_mcp_server(&config, &db, &root, &name))
+        .await
+        .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+async fn orchestration_action(app: Ctx<'_>, action: String, input: Value) -> Res<Value> {
+    if matches!(action.as_str(), "worker-start" | "dispatch") {
+        app.workspace(input["repo"].as_str().ok_or("Registered repository required")?)
+            .await?;
+    }
+    orca_lite_core::orchestration::execute(&app.config, &app.db, &action, &input).await
+}
+#[tauri::command(async)]
+fn item_answer(app: Ctx<'_>, id: i64, answer: &str) -> Res<Value> {
+    orca_lite_core::operations::bot(&app.config, &app.db, "item-answer", &json!({"id":id,"answer":answer}))
+}
+#[tauri::command(async)]
+fn bot_import(app: Ctx<'_>, from: &str, agent: &str) -> Res<Value> {
+    app.known_agent(agent)?;
+    orca_lite_core::operations::bot(&app.config, &app.db, "import", &json!({"from":from,"agent":agent}))
 }

@@ -1,15 +1,15 @@
 //! Orca Lite: a local-only desktop workbench for Git worktrees, terminals, agents and bots.
 
-mod agents;
+use orca_lite_core::agents;
 #[cfg(test)]
 mod bench;
-mod bots;
+use orca_lite_core::bots;
 mod commands;
 pub mod diagnostics;
 mod fs_watch;
-mod git;
+use orca_lite_core::git;
 mod pty;
-mod skills_mcp;
+use orca_lite_core::skills as skills_mcp;
 
 use orca_lite_core::{child_env, config, storage};
 use serde_json::{json, Value};

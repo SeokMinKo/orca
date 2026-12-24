@@ -1,5 +1,17 @@
 //! What the Orca Lite app, its daemon and its command line share.
 
+pub mod agents;
+pub mod bots;
+mod diff;
+pub mod git;
+pub mod mcp_http;
+pub mod operations;
+pub mod orca_yaml;
+pub mod orchestration;
+pub mod skills;
+mod tool_calls;
+pub mod worktrees;
+pub type Emit = std::sync::Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>;
 pub mod child_env;
 pub mod computer_use;
 pub mod config;

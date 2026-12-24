@@ -11,6 +11,7 @@ name = "orca-lite"
 path = "src/main.rs"
 
 [dependencies]
+tokio = { version = "1", features = ["rt"] }
 base64 = "0.22"
 libc = "0.2"
 orca-lite-core = { path = "../orca-lite-core" }

@@ -221,7 +221,12 @@ fn only_the_owner_with_the_token_gets_in() {
     }
     let token = std::fs::read_to_string(token_path(&setup.config)).unwrap();
     assert!(token.len() >= 64);
-    let hello = |token: &str| format!("{}\n", json!({ "id": 1, "method": "hello", "params": { "token": token, "role": "cli" } }));
+    let hello = |token: &str| {
+        format!(
+            "{}\n",
+            json!({ "id": 1, "method": "hello", "params": { "token": token, "role": "cli" } })
+        )
+    };
     for line in [
         hello("wrong"), hello(""), hello(&token[1..]), "{\"id\":1,\"method\":\"status\",\"params\":{}}\n".into(),
         "nonsense\n".into(), format!("{}\n", "x".repeat(8000)),
@@ -304,4 +309,163 @@ fn the_daemon_stays_for_a_schedule_runs_it_and_only_then_leaves() {
     assert!(run.started_at >= run.scheduled_for && run.started_at - run.scheduled_for < 1000, "on time");
     daemon.join().unwrap().unwrap();
     assert!(!socket_path(&setup.config).exists(), "with nothing left to do it leaves");
+}
+
+#[test]
+fn scheduled_bot_records_chat_without_app() {
+    let s = setup();
+    let db = Db::open(&s.config.database()).unwrap();
+    db.set_setting("sharedSkills", &json!(false)).unwrap();
+    let agent = orca_lite_core::agents::validate_custom("Local", "/bin/cat", vec![]).unwrap();
+    db.save_custom_agent(&agent).unwrap();
+    orca_lite_core::bots::create(
+        &s.config,
+        &orca_lite_core::bots::BotMeta {
+            name: "Test".into(),
+            agent_id: agent.id,
+            description: String::new(),
+            mode: "read".into(),
+        },
+        Some("soul-fixture"),
+    )
+    .unwrap();
+    let (client, _) = start(&s.config, Role::Cli);
+    client.call("automation_create",json!({"name":"wake","bot":"test","command":[],"prompt":"ping-fixture","at":orca_lite_core::log::now_ms()+300})).unwrap();
+    drop(client);
+    wait_for("bot run completion", || {
+        db.automation_runs(None, 1)
+            .unwrap()
+            .iter()
+            .any(|r| r.finished_at.is_some())
+    });
+    let run = db.automation_runs(None, 1).unwrap().pop().unwrap();
+    assert_eq!(run.status, "done", "{:?}", run.error);
+    let thread = &db.threads("bot", "test").unwrap()[0];
+    let reply = &db.messages(thread.id).unwrap()[1];
+    assert!(reply.content.contains("soul-fixture") && reply.content.contains("ping-fixture"));
+    assert_eq!(reply.status, "done");
+}
+
+#[test]
+fn agent_chat_pty_chat_preserves_the_session_and_tool_record() {
+    use orca_lite_core::{
+        agents::{resume_args, AgentRunner, Turn},
+        child_env::ChildEnv,
+        Emit,
+    };
+    let setup = setup();
+    let root = setup._dir.path();
+    let program = root.join("codex");
+    std::fs::write(&program,r#"#!/bin/sh
+if [ "$1" = resume ]; then
+    echo "$2" > in-terminal
+    echo "resumed-$2"
+    read -r input
+    exit
+fi
+cat >/dev/null
+case "$*" in
+  *"workspace-write"*"resume cp2-session"*) test "$(cat in-terminal)" = cp2-session || exit 3 ;;
+  *"read-only"*) : ;;
+  *) exit 4 ;;
+esac
+echo '{"type":"thread.started","thread_id":"cp2-session"}'
+echo '{"type":"item.completed","item":{"id":"1","type":"command_execution","command":"test","aggregated_output":"ok","exit_code":0,"status":"completed"}}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
+"#).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let db = Arc::new(Db::open(&setup.config.database()).unwrap());
+    let thread = db
+        .create_thread("worktree", root.to_str().unwrap(), "codex", "ask")
+        .unwrap();
+    let runner = Arc::new(AgentRunner::default());
+    let env = ChildEnv::with_path(&format!("{}:/usr/bin:/bin", root.display()));
+    let emit: Emit = Arc::new(|_, _| {});
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let go = |approved| {
+        runtime.block_on(async {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let turn = Turn {
+                thread_id: thread.id,
+                message: "request",
+                prompt: "request",
+                cwd: root,
+                approved,
+                extra_env: vec![],
+                mcp: (&[], Path::new("")),
+            };
+            runner
+                .start(&db, &env, &emit, &turn, |o| {
+                    let _ = tx.send(o.clone());
+                })
+                .unwrap();
+            assert_eq!(
+                db.interrupt_stale_messages().unwrap(),
+                0,
+                "GUI restart must not interrupt a live agent"
+            );
+            assert_eq!(rx.await.unwrap().status, "done");
+        })
+    };
+    go(false);
+    let session = db.thread(thread.id).unwrap().session_ref.unwrap();
+    assert_eq!(session, "cp2-session");
+    let (client, _) = start(&setup.config, Role::App);
+    let terminal:TerminalInfo=client.call_as("pty_create",json!({"program":program,"args":resume_args("codex",&session,"ask").unwrap(),"cwd":root,"env":[],"title":"resume","cols":80,"rows":24})).unwrap();
+    wait_for("resume session", || {
+        output(&client, terminal.id).contains("resumed-cp2-session")
+    });
+    type_in(&client, terminal.id, "done\n");
+    go(true);
+    let messages = db.messages(thread.id).unwrap();
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[1].permission_mode.as_deref(), Some("ask"));
+    assert_eq!(messages[3].permission_mode.as_deref(), Some("edit"));
+    assert_eq!(messages[1].session_id, messages[3].session_id);
+    assert!(!messages[1].tool_calls.is_empty());
+}
+
+#[test]
+fn terminal_mcp_session_cleans_up_on_child_exit() {
+    use orca_lite_core::skills;
+    let setup = setup();
+    let (client, _) = start(&setup.config, Role::App);
+    let root = setup._dir.path();
+    let path = root.join("claude");
+    std::fs::write(
+        &path,
+        r#"#!/bin/sh
+for arg; do
+  case "$arg" in
+    --mcp-config=*) cfg=${arg##*/};;
+    --strict-mcp-config) strict=1;;
+  esac
+done
+if [ "$strict" = 1 ] && [ -n "$cfg" ]; then echo "ready $cfg"; else echo "missing"; fi
+read -r input
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    skills::put_mcp(
+        &setup.config,
+        serde_json::from_value(json!({"name":"local","command":"/usr/bin/true"})).unwrap(),
+    )
+    .unwrap();
+    let info: TerminalInfo = client
+        .call_as(
+            "pty_create",
+            json!({"program":path,"agentId":"claude","args":[],"cwd":root,"env":[],"title":"test","cols":80,"rows":24}),
+        )
+        .unwrap();
+    wait_for("terminal initialized", || !output(&client, info.id).is_empty());
+    let text = output(&client, info.id);
+    assert!(text.starts_with("ready mcp-"), "{text}");
+    let file = setup.config.run_dir().join(text.split_whitespace().nth(1).unwrap());
+    assert!(file.is_file());
+    type_in(&client, info.id, "exit\n");
+    wait_for("terminal freed session settings", || !file.exists());
 }

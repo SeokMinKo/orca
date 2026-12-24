@@ -1,0 +1,145 @@
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::time::Instant;
+
+#[derive(Default)]
+pub struct Calls {
+    pub rows: Vec<Value>,
+    active: HashMap<String, (usize, Instant)>,
+}
+
+fn summary(v: &Value) -> String {
+    if v.is_null() {
+        String::new()
+    } else if let Some(text) = v.as_str() {
+        text.chars().take(512).collect()
+    } else {
+        v.to_string().chars().take(512).collect()
+    }
+}
+impl Calls {
+    fn record(&mut self, id: String, name: &str, target: &Value, status: &str, result: &Value, duration: Option<u64>) {
+        let index = self.active.get(&id).map(|p| p.0).unwrap_or_else(|| {
+            let i = self.rows.len();
+            self.rows.push(json!({"id":id,"name":name,"target":summary(target)}));
+            self.active.insert(id.clone(), (i, Instant::now()));
+            i
+        });
+        let row = &mut self.rows[index];
+        row["status"] = json!(status);
+        if status != "running" {
+            let elapsed = self.active.remove(&id).unwrap().1.elapsed().as_millis() as u64;
+            row["output"] = json!(summary(result));
+            row["durationMs"] = json!(duration.unwrap_or(elapsed));
+        }
+    }
+    pub fn accept(&mut self, v: &Value) {
+        let item = &v["item"];
+        if matches!(v["type"].as_str(), Some("item.started" | "item.completed")) {
+            let kind = item["type"].as_str().unwrap_or_default();
+            if matches!(
+                kind,
+                "command_execution" | "mcp_tool_call" | "file_change" | "web_search" | "tool_call"
+            ) {
+                let name = item["tool"].as_str().unwrap_or(kind);
+                let target = ["command", "changes", "arguments", "query"]
+                    .iter()
+                    .find_map(|k| item.get(*k))
+                    .unwrap_or(&Value::Null);
+                let status = if v["type"] == "item.started" {
+                    "running"
+                } else if item["exit_code"].as_i64().is_some_and(|c| c != 0)
+                    || item["status"] == "failed"
+                    || !item["error"].is_null()
+                {
+                    "failed"
+                } else {
+                    "done"
+                };
+                self.record(
+                    summary(&item["id"]),
+                    name,
+                    target,
+                    status,
+                    item.get("aggregated_output")
+                        .or_else(|| item.get("result"))
+                        .unwrap_or(&item["error"]),
+                    item["duration_ms"].as_u64(),
+                );
+            }
+        }
+        if v["parent_tool_use_id"].is_null() {
+            for b in v["message"]["content"].as_array().into_iter().flatten() {
+                match b["type"].as_str() {
+                    Some("tool_use") => {
+                        let input = &b["input"];
+                        let target = ["file_path", "command", "path", "pattern", "query"]
+                            .iter()
+                            .find_map(|k| input.get(*k))
+                            .unwrap_or(&Value::Null);
+                        self.record(
+                            summary(&b["id"]),
+                            b["name"].as_str().unwrap_or("Tool"),
+                            target,
+                            "running",
+                            &Value::Null,
+                            None,
+                        )
+                    }
+                    Some("tool_result") => self.record(
+                        summary(&b["tool_use_id"]),
+                        "Tool",
+                        &Value::Null,
+                        if b["is_error"] == true { "failed" } else { "done" },
+                        &b["content"],
+                        b["duration_ms"].as_u64(),
+                    ),
+                    _ => {}
+                }
+            }
+        }
+        let step = &v["step_update"];
+        if step["step_type"] == "tool" {
+            let id = step
+                .get("step_index")
+                .or_else(|| step.get("step_id"))
+                .unwrap_or(&step["tool_name"]);
+            self.record(
+                summary(id),
+                step["tool_name"].as_str().unwrap_or("Tool"),
+                &step["tool_info"]["parameters"],
+                match step["state"].as_str() {
+                    Some("ACTIVE") => "running",
+                    Some("DONE" | "SUCCESS") => "done",
+                    _ => "failed",
+                },
+                step.get("output").unwrap_or(&step["tool_info"]["result"]),
+                step["duration_ms"].as_u64(),
+            );
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn completions_match_calls_across_providers() {
+        let mut c = Calls::default();
+        for v in [
+            json!({"type":"item.started","item":{"type":"command_execution","id":"c","command":"ls"}}),
+            json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","id":"a","input":{"file_path":"src/lib.rs"}}]}}),
+            json!({"event":"step_update","step_update":{"step_type":"tool","step_index":7,"tool_name":"Edit","state":"ACTIVE"}}),
+            json!({"type":"item.completed","item":{"type":"command_execution","id":"c","aggregated_output":"out","exit_code":0,"duration_ms":32}}),
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a","content":"missing","is_error":true}]}}),
+            json!({"event":"step_update","step_update":{"step_type":"tool","step_index":7,"tool_name":"Edit","state":"DONE"}}),
+        ] {
+            c.accept(&v);
+        }
+        assert_eq!(c.rows.len(), 3);
+        assert_eq!(c.rows[0]["durationMs"], 32);
+        assert_eq!(c.rows[0]["output"], "out");
+        assert_eq!(c.rows[1]["target"], "src/lib.rs");
+        assert_eq!(c.rows[1]["status"], "failed");
+        assert_eq!(c.rows[2]["status"], "done");
+    }
+}

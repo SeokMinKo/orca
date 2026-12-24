@@ -45,10 +45,14 @@ impl Config {
         }
         refuse_foreign_dir(dir)?;
         for sub in ["", "bots", "skills", "logs", "worktrees", "run", "mcp"] {
+            if dir.join(sub).is_symlink() {
+                return Err(format!("Refusing linked data directory: {sub}"));
+            }
             create_private_dir(&dir.join(sub))
                 .map_err(|e| format!("Could not create {}: {e}", dir.join(sub).display()))?;
         }
         make_private(&dir.join("run"))?;
+        make_private(&dir.join("mcp"))?;
         let data_dir = fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         Ok(Self { data_dir })
     }
@@ -66,7 +70,7 @@ impl Config {
         self.data_dir.join("worktrees")
     }
     pub fn mcp_file(&self) -> PathBuf {
-        self.data_dir.join("mcp.json")
+        self.data_dir.join("mcp/mcp.json")
     }
     pub fn run_dir(&self) -> PathBuf {
         self.data_dir.join("run")
@@ -117,22 +121,33 @@ pub fn create_private_dir(dir: &Path) -> io::Result<()> {
 
 /// Writes through a temporary sibling so a crash never leaves a half-written file.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    write_mode(
+        path,
+        bytes,
+        fs::metadata(path).map_or(0o600, |m| m.permissions().mode() & 0o777),
+    )
+}
+
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_mode(path, bytes, 0o600)
+}
+
+fn write_mode(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     // Two writes of one file at the same time must not share a temporary one.
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-    let mode = fs::metadata(path).map_or(0o600, |m| m.permissions().mode() & 0o777);
     let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let tmp = dir.join(format!(".{}.{}.{seq}.tmp", name.to_string_lossy(), std::process::id()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&tmp)?;
     let result = (|| {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(mode)
-            .open(&tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;

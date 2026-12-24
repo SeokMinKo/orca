@@ -59,7 +59,14 @@ impl ChildEnv {
 
     pub fn vars(&self) -> Vec<(String, String)> {
         let mut vars = clean_vars(std::env::vars());
-        vars.insert("PATH".into(), self.path());
+        let mut path = self.path();
+        // Bundled workers need the sibling CLI even when the GUI was launched outside a shell.
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent().filter(|p| is_executable(&p.join("orca-lite"))) {
+                path = format!("{}:{path}", dir.display());
+            }
+        }
+        vars.insert("PATH".into(), path);
         vars.entry("LANG".into()).or_insert_with(|| "en_US.UTF-8".into());
         vars.into_iter().collect()
     }

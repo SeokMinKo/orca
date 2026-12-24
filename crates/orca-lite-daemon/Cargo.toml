@@ -15,6 +15,7 @@ name = "orca-lite-daemon"
 path = "src/main.rs"
 
 [dependencies]
+tokio = { version = "1", features = ["rt-multi-thread"] }
 base64 = "0.22"
 libc = "0.2"
 orca-lite-core = { path = "../orca-lite-core" }

@@ -21,10 +21,8 @@ fn every_answer_is_one_json_object_and_failures_set_the_exit_code() {
     }
     assert_eq!(run("automations list --json")["result"], serde_json::json!([]));
     for (line, code) in [
-        ("worktree list", "not_implemented"),
-        ("bot list", "not_implemented"),
-        ("orchestration send", "not_implemented"),
-        ("orchestrate run", "not_implemented"),
+        ("orchestration send", "failed"),
+        ("orchestrate run", "failed"),
         ("nonsense", "invalid_argument"),
         ("daemon", "invalid_argument"),
         ("daemon status extra", "invalid_argument"),

@@ -1,6 +1,7 @@
 //! The process that owns terminals and local schedules, so both survive the app being closed.
 //! It listens only on a Unix socket in the data directory, never on a network.
 
+mod agent_jobs;
 mod jobs;
 mod scheduler;
 mod terminals;
@@ -59,7 +60,9 @@ struct Connected {
 
 pub(crate) struct Daemon {
     pub(crate) config: Config,
-    pub(crate) db: Db,
+    pub(crate) db: Arc<Db>,
+    runner: Arc<orca_lite_core::agents::AgentRunner>,
+    chat_locks: Mutex<HashMap<i64, std::sync::Weak<Mutex<()>>>>,
     pub(crate) env: Arc<ChildEnv>,
     pub(crate) jobs: jobs::Jobs,
     terminals: Terminals,
@@ -76,8 +79,11 @@ pub(crate) struct Daemon {
 /// another daemon already serves this data directory.
 pub fn run(config: Config, options: Options) -> Res<()> {
     log::init(&config.runtime_log());
-    let Some(_only_one) = claim(&config)? else { return Ok(()) };
+    let Some(_only_one) = claim(&config)? else {
+        return Ok(());
+    };
     let db = Db::open(&config.database())?;
+    db.interrupt_stale_messages()?;
     let interrupted = db.interrupt_stale_runs()?;
 
     let token = random_hex(32);
@@ -90,7 +96,9 @@ pub fn run(config: Config, options: Options) -> Res<()> {
 
     let daemon = Arc::new(Daemon {
         config,
-        db,
+        db: Arc::new(db),
+        runner: Arc::default(),
+        chat_locks: Mutex::default(),
         env: ChildEnv::start(),
         jobs: jobs::Jobs::default(),
         terminals: Terminals::default(),
@@ -126,6 +134,7 @@ pub fn run(config: Config, options: Options) -> Res<()> {
     daemon.stop();
     let _ = keeper.join();
     // New work is refused by now, so this ends everything there is.
+    daemon.runner.shutdown();
     daemon.jobs.stop_all();
     daemon.terminals.stop_all();
     for path in [socket_path(&daemon.config), token_path(&daemon.config), pid_path(&daemon.config)] {
@@ -305,8 +314,10 @@ impl Daemon {
             }
             // Attaching answers by itself: no output may slip in between the answer and the first event.
             if method == "pty_attach" {
-                let attached = number(&request["params"], "id")
-                    .and_then(|pty| self.terminals.attach(pty, id, &outbox, |a| answer(&outbox, &request["id"], to_json(a))));
+                let attached = number(&request["params"], "id").and_then(|pty| {
+                    self.terminals
+                        .attach(pty, id, &outbox, |a| answer(&outbox, &request["id"], to_json(a)))
+                });
                 if let Err(e) = attached {
                     answer(&outbox, &request["id"], Err(e));
                 }
@@ -352,9 +363,11 @@ impl Daemon {
             }
             "pty_ack" => done(self.terminals.ack(number(params, "id")?, client, number(params, "bytes")?)),
             "pty_write" => done(self.terminals.write(number(params, "id")?, text(params, "data")?)),
-            "pty_resize" => {
-                done(self.terminals.resize(number(params, "id")?, number(params, "cols")?, number(params, "rows")?))
-            }
+            "pty_resize" => done(self.terminals.resize(
+                number(params, "id")?,
+                number(params, "cols")?,
+                number(params, "rows")?,
+            )),
             "pty_kill" => {
                 done(self.terminals.kill(number(params, "id")?))?;
                 self.wake();
@@ -372,6 +385,27 @@ impl Daemon {
             "end_app_terminals" => {
                 self.terminals.stop_owned_by_app();
                 Ok(Value::Null)
+            }
+            "agent_start" => self.submit(params.clone()).map(|(v, _)| v),
+            "worker_read" => {
+                let id = params["id"].as_i64().ok_or("Missing dispatch")?;
+                let thread = self
+                    .db
+                    .setting(&format!("workerThread:{id}"))?
+                    .and_then(|n| n.as_i64())
+                    .ok_or("Worker has no chat")?;
+                let mut messages = self.db.messages(thread)?;
+                self.runner.overlay(&mut messages);
+                to_json(messages)
+            }
+            "worker_stop" => {
+                let id = params["id"].as_i64().ok_or("Missing dispatch")?;
+                let thread = self
+                    .db
+                    .setting(&format!("workerThread:{id}"))?
+                    .and_then(|n| n.as_i64())
+                    .ok_or("Worker has no chat")?;
+                done(self.runner.cancel(thread))
             }
             "automation_create" => {
                 let new: NewAutomation = serde_json::from_value(params.clone()).map_err(|e| format!("Invalid automation: {e}"))?;

@@ -1,0 +1,403 @@
+//! A trust decision covers both the repository and the exact inputs to its hooks.
+use crate::{log::now_ms, storage::Db};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::{BufRead, BufReader},
+    path::{Component, Path, PathBuf},
+    process::{Command, Stdio},
+};
+type Res<T> = Result<T, String>;
+fn err(e: impl ToString) -> String {
+    e.to_string()
+}
+pub fn relative(path: &str) -> Res<()> {
+    if path.trim().is_empty()
+        || path.contains('\\')
+        || path.as_bytes().get(1) == Some(&b':')
+        || path
+            .split('/')
+            .any(|c| c.is_empty() || c == "." || c.eq_ignore_ascii_case(".git"))
+        || Path::new(path).components().any(|p| !matches!(p, Component::Normal(_)))
+    {
+        return Err(format!("Unsafe repository path: {path}"));
+    }
+    Ok(())
+}
+pub fn input(root: &Path, name: &str) -> Res<Option<String>> {
+    let p = root.join(name);
+    match fs::symlink_metadata(&p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Ok(m) if m.is_file() && m.len() <= 2097152 => fs::read_to_string(p).map(Some).map_err(err),
+        _ => Err(format!("Expected a regular file of at most 2 MiB: {name}")),
+    }
+}
+pub fn digest(data: &[u8]) -> String {
+    Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
+}
+pub fn trust(db: &Db, root: &Path, hash: &str, mcp: bool, approve: Option<&str>) -> Res<bool> {
+    let table = if mcp { "mcp_trust" } else { "repo_trust" };
+    let key = root.to_str().ok_or("Invalid repository path")?;
+    let conn = db.conn();
+    if let Some(approved) = approve {
+        if hash != approved || approved.is_empty() {
+            return Err("Review the changed configuration before approving".into());
+        }
+        conn.execute(
+            &format!("INSERT OR REPLACE INTO {table} VALUES (?1,?2,?3)"),
+            rusqlite::params![key, hash, now_ms()],
+        )
+        .map_err(err)?;
+    }
+    conn.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE repo=?1 AND sha256=?2)"),
+        [key, hash],
+        |r| r.get(0),
+    )
+    .map_err(err)
+}
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Scripts {
+    setup: Option<String>,
+    #[serde(alias = "teardown")]
+    archive: Option<String>,
+}
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Worktree {
+    shared_directories: Vec<String>,
+}
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Spec {
+    scripts: Scripts,
+    worktree: Worktree,
+    shared_paths: Vec<String>,
+    symlink_paths: Vec<String>,
+    copy_paths: Vec<String>,
+}
+pub struct Plan {
+    root: PathBuf,
+    pub hash: String,
+    spec: Spec,
+}
+fn tree(src: &Path, dst: Option<&Path>, depth: usize) -> Res<()> {
+    let meta = src.symlink_metadata().map_err(err)?;
+    if depth > 64 || src.file_name().is_some_and(|n| n.eq_ignore_ascii_case(".git")) || meta.is_symlink() {
+        return Err("Unsafe nested path in worktree configuration".into());
+    }
+    if meta.is_dir() {
+        if let Some(out) = dst {
+            fs::create_dir(out).map_err(err)?;
+        }
+        for entry in fs::read_dir(src).map_err(err)? {
+            let entry = entry.map_err(err)?;
+            tree(
+                &entry.path(),
+                dst.map(|p| p.join(entry.file_name())).as_deref(),
+                depth + 1,
+            )?;
+        }
+    } else if meta.is_file() {
+        if let Some(out) = dst {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut target = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(out)
+                .map_err(err)?;
+            std::io::copy(&mut fs::File::open(src).map_err(err)?, &mut target).map_err(err)?;
+            fs::set_permissions(out, meta.permissions()).map_err(err)?;
+        }
+    } else {
+        return Err("Special file in worktree configuration".into());
+    }
+    Ok(())
+}
+pub fn confined(root: &Path, name: &str) -> Res<PathBuf> {
+    relative(name)?;
+    let mut p = root.to_path_buf();
+    for part in name.split('/') {
+        p.push(part);
+        if p.is_symlink() {
+            return Err(format!("Link in {name}"));
+        }
+    }
+    if !p.canonicalize().map_err(err)?.starts_with(root) {
+        return Err("Outside repository".into());
+    }
+    Ok(p)
+}
+fn literal(value: &str) -> Res<String> {
+    let name = value.trim().replace('\\', "/");
+    let name = name.strip_prefix("./").unwrap_or(&name).trim_end_matches('/');
+    relative(name)?;
+    Ok(name.to_string())
+}
+
+// Use Git's own ignore syntax. Neither the pattern nor a matched filename is a shell command.
+fn git_paths(root: &Path, args: &[String], input: &[String]) -> Res<Vec<String>> {
+    use std::io::{Read, Write};
+    let mut child = Command::new("git")
+        .current_dir(root)
+        .args(["-c", "core.fsmonitor=false"])
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(err)?;
+    let mut stdin = child.stdin.take().unwrap();
+    let data = input.iter().flat_map(|s| s.bytes().chain([0])).collect::<Vec<_>>();
+    let writer = std::thread::spawn(move || stdin.write_all(&data));
+    let mut bytes = Vec::new();
+    let limit = 4 * 1024 * 1024;
+    let read = child.stdout.take().unwrap().take(limit + 1).read_to_end(&mut bytes);
+    if read.is_err() || bytes.len() as u64 > limit {
+        let _ = child.kill();
+    }
+    let status = child.wait().map_err(err)?;
+    writer.join().map_err(|_| "Git input stopped")?.map_err(err)?;
+    read.map_err(err)?;
+    if bytes.len() as u64 > limit {
+        return Err("Worktree listing exceeds 4 MiB".into());
+    }
+    if !(status.success() || args[0] == "check-ignore" && status.code() == Some(1)) {
+        return Err(format!("git {}: {status}", args[0]));
+    }
+    String::from_utf8(bytes)
+        .map_err(err)?
+        .split_terminator('\0')
+        .map(|s| {
+            relative(s)?;
+            Ok(s.to_string())
+        })
+        .collect()
+}
+
+fn ignored(root: &Path, paths: &[String]) -> Res<std::collections::HashSet<String>> {
+    if paths.is_empty() {
+        return Ok(Default::default());
+    }
+    let args = ["check-ignore".into(), "-z".into(), "--stdin".into()];
+    Ok(git_paths(root, &args, paths)?.into_iter().collect())
+}
+
+fn canonical_paths(root: &Path, spec: &mut Spec, include: Option<&str>) -> Res<()> {
+    let mut shared = vec![];
+    let mut copy = vec![];
+    let mut patterns = vec![];
+    for s in &spec.worktree.shared_directories {
+        shared.push(literal(s)?);
+    }
+    if let Some(data) = include {
+        if data.len() > 256 * 1024 {
+            return Err("Include file exceeds 256 KiB".into());
+        }
+        for value in data
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with('#'))
+        {
+            if value.contains(['*', '?']) || value.starts_with('!') {
+                relative(value.trim_start_matches('!').trim_end_matches('/'))?;
+                patterns.push(value);
+            } else {
+                copy.push(literal(value)?);
+            }
+            if copy.len() + patterns.len() > 1000 {
+                return Err("Too many include entries".into());
+            }
+        }
+    }
+    if !patterns.is_empty() {
+        let mut args = vec!["ls-files".into(), "--others".into(), "--ignored".into(), "-z".into()];
+        args.extend(patterns.iter().map(|s| format!("--exclude={s}")));
+        let hits = git_paths(root, &args, &[])?;
+        if hits.len() > 10000 {
+            return Err("Too many matching files".into());
+        }
+        let mut parents = std::collections::BTreeSet::new();
+        for file in &hits {
+            for parent in Path::new(file)
+                .ancestors()
+                .skip(1)
+                .filter(|p| !p.as_os_str().is_empty())
+            {
+                parents.insert(parent.to_string_lossy().into_owned());
+            }
+        }
+        let hidden = ignored(root, &parents.into_iter().collect::<Vec<_>>())?;
+        copy.extend(hits.into_iter().filter(|file| {
+            Path::new(file).ancestors().skip(1).all(|p| {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                name.is_empty()
+                    || name != "node_modules" && !hidden.contains(p.to_str().unwrap_or(""))
+                    || patterns
+                        .iter()
+                        .any(|s| !s.starts_with('!') && s.split('/').any(|part| part == name))
+            })
+        }));
+    }
+    let mut paths = shared.clone();
+    paths.extend_from_slice(&copy);
+    if paths.is_empty() {
+        return Ok(());
+    }
+    for p in &paths {
+        let mut current = root.to_owned();
+        for part in p.split('/') {
+            current.push(part);
+            if current.is_symlink() {
+                return Err(format!("Link in {p}"));
+            }
+        }
+    }
+    let allowed = if root.join(".git").exists() {
+        ignored(root, &paths)?
+    } else {
+        paths.into_iter().collect()
+    };
+    for s in shared {
+        if allowed.contains(&s) && root.join(&s).is_dir() && !spec.shared_paths.contains(&s) {
+            spec.shared_paths.push(s);
+        }
+    }
+    copy.sort();
+    for s in copy {
+        if allowed.contains(&s)
+            && root.join(&s).exists()
+            && !spec.copy_paths.iter().any(|p| Path::new(&s).starts_with(p))
+        {
+            spec.copy_paths.push(s);
+        }
+    }
+    Ok(())
+}
+fn inputs_hash(yaml: &Option<String>, include: &Option<String>) -> Res<String> {
+    Ok(match (yaml, include) {
+        (None, None) => String::new(),
+        (Some(s), None) => digest(s.as_bytes()),
+        _ => digest(&serde_json::to_vec(&(&yaml, &include)).map_err(err)?),
+    })
+}
+impl Plan {
+    pub fn read(root: &Path) -> Res<Self> {
+        let root = root.canonicalize().map_err(err)?;
+        let yaml = input(&root, "orca.yaml")?;
+        let include = input(&root, ".worktreeinclude")?;
+        let hash = inputs_hash(&yaml, &include)?;
+        let mut spec = if let Some(s) = yaml {
+            let value: serde_yaml::Value = serde_yaml::from_str(&s).map_err(err)?;
+            serde_yaml::from_value::<Spec>(value).map_err(err)?
+        } else {
+            Spec::default()
+        };
+        spec.shared_paths.append(&mut spec.symlink_paths);
+        canonical_paths(&root, &mut spec, include.as_deref())?;
+        let mut seen: Vec<&Path> = vec![];
+        for p in spec.shared_paths.iter().chain(&spec.copy_paths) {
+            relative(p)?;
+            if seen.iter().any(|s| s.starts_with(p) || Path::new(p).starts_with(s)) {
+                return Err("Overlapping worktree paths".into());
+            }
+            seen.push(Path::new(p));
+            let src = confined(&root, p)?;
+            if spec.copy_paths.contains(p) {
+                tree(&src, None, 0)?;
+            }
+        }
+        Ok(Self { root, hash, spec })
+    }
+    pub fn check(&self, db: &Db) -> Res<()> {
+        if self.hash
+            != inputs_hash(
+                &input(&self.root, "orca.yaml")?,
+                &input(&self.root, ".worktreeinclude")?,
+            )?
+        {
+            return Err("Worktree configuration changed. Review it again.".into());
+        }
+        if self.hash.is_empty() || trust(db, &self.root, &self.hash, false, None)? {
+            Ok(())
+        } else {
+            Err(format!("Trust Repo Hooks required: {}", self.hash))
+        }
+    }
+    pub fn approve(&self, db: &Db, hash: &str) -> Res<()> {
+        trust(db, &self.root, &self.hash, false, Some(hash)).map(|_| ())
+    }
+    pub fn describe(&self, db: &Db) -> Value {
+        json!({"sha256":self.hash,"trusted":self.check(db).is_ok(),"setup":self.spec.scripts.setup,"archive":self.spec.scripts.archive,"shared":self.spec.shared_paths,"copy":self.spec.copy_paths})
+    }
+    pub fn setup(&self, db: &Db, cwd: &Path, emit: impl Fn(&Value)) -> Res<()> {
+        self.check(db)?;
+        for p in self.spec.shared_paths.iter().chain(&self.spec.copy_paths) {
+            let src = confined(&self.root, p)?;
+            let dst = cwd.join(p);
+            let mut dir = cwd.to_path_buf();
+            for part in Path::new(p).parent().unwrap().components() {
+                dir.push(part);
+                if dir.is_symlink() {
+                    return Err("Link at worktree destination".into());
+                }
+                if !dir.exists() {
+                    fs::create_dir(&dir).map_err(err)?;
+                }
+            }
+            if self.spec.shared_paths.contains(p) {
+                std::os::unix::fs::symlink(src, dst).map_err(err)?;
+            } else {
+                tree(&src, Some(&dst), 0)?;
+            }
+        }
+        self.check(db)?;
+        hook(db, cwd, "setup", self.spec.scripts.setup.as_deref(), emit)
+    }
+    pub fn archive(&self, db: &Db, cwd: &Path, force: bool, emit: impl Fn(&Value)) -> Res<()> {
+        self.check(db)?;
+        let result = hook(db, cwd, "archive", self.spec.scripts.archive.as_deref(), emit);
+        if force {
+            Ok(())
+        } else {
+            result
+        }
+    }
+}
+fn hook(db: &Db, cwd: &Path, phase: &str, script: Option<&str>, emit: impl Fn(&Value)) -> Res<()> {
+    let Some(script) = script else { return Ok(()) };
+    let key = format!("hook:{}", cwd.display());
+    let event = |status: &str, s: &str| json!({"phase":phase,"workspace":cwd,"status":status,"output":s});
+    db.set_setting(&key, &event("running", ""))?;
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", &format!("exec 2>&1\n{script}")])
+        .env_clear()
+        .envs(crate::child_env::ChildEnv::start().vars())
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(err)?;
+    let mut output = String::new();
+    for line in BufReader::new(child.stdout.take().unwrap()).split(b'\n') {
+        let line = line.map_err(err)?;
+        let s = String::from_utf8_lossy(&line);
+        emit(&event("running", &s));
+        if output.len() < 65536 {
+            output.push_str(&s);
+            output.push('\n');
+        }
+    }
+    let status = child.wait().map_err(err)?;
+    let v = event(&status.to_string(), &output);
+    emit(&v);
+    db.set_setting(&key, &v)?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{phase} failed ({status}): {output}"))
+    }
+}

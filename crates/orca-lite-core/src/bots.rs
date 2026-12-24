@@ -15,7 +15,7 @@ const META: &str = "bot.json";
 const MAX_DOC_BYTES: usize = 256 * 1024;
 const HISTORY_MESSAGES: usize = 20;
 const HISTORY_CHARS: usize = 4_000;
-pub const ITEM_STATUSES: [&str; 4] = ["planned", "in_progress", "waiting", "done"];
+pub const ITEM_STATUSES: [&str; 6] = ["planned", "in_progress", "waiting", "done", "needs_you", "cancelled"];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -73,7 +73,7 @@ fn check_meta(meta: &BotMeta) -> Res<()> {
     if meta.name.trim().is_empty() || meta.name.chars().count() > 60 {
         return Err("Enter a name of up to 60 characters".into());
     }
-    if !matches!(meta.mode.as_str(), "read" | "edit") {
+    if !matches!(meta.mode.as_str(), "read" | "ask" | "edit") {
         return Err("Unknown permission mode".into());
     }
     Ok(())
@@ -125,7 +125,7 @@ pub fn list(config: &Config) -> Res<Vec<Bot>> {
         }
         match get(config, &slug) {
             Ok(bot) => bots.push(bot),
-            Err(e) => crate::diagnostics::log("warn", "bot_not_loaded", serde_json::json!({ "bot": slug, "error": e })),
+            Err(e) => crate::log::log("warn", "bot_not_loaded", serde_json::json!({ "bot": slug, "error": e })),
         }
     }
     bots.sort_by_key(|b| b.meta.name.to_lowercase());
@@ -178,7 +178,13 @@ pub fn prompt(bot: &Bot, items: &[BotItem], skills: &str, history: &[Message], m
         .rev()
         .filter(|m| !m.content.is_empty())
         .take(HISTORY_MESSAGES)
-        .map(|m| format!("{}: {}", m.role, m.content.chars().take(HISTORY_CHARS).collect::<String>()))
+        .map(|m| {
+            format!(
+                "{}: {}",
+                m.role,
+                m.content.chars().take(HISTORY_CHARS).collect::<String>()
+            )
+        })
         .collect();
     if !recent.is_empty() {
         let turns: Vec<_> = recent.into_iter().rev().collect();
@@ -186,6 +192,112 @@ pub fn prompt(bot: &Bot, items: &[BotItem], skills: &str, history: &[Message], m
     }
     text.push_str(&format!("\nReply to this message:\n{message}"));
     text
+}
+
+pub fn import(config: &Config, src: &std::path::Path, meta: &BotMeta) -> Res<Bot> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    if src.is_symlink() {
+        return Err("Refusing linked source".into());
+    }
+    let root = src.canonicalize().map_err(|e| e.to_string())?;
+    if config.data_dir.starts_with(&root) || root.starts_with(&config.data_dir) {
+        return Err("Overlapping bot trees".into());
+    }
+    let mut stack = vec![];
+    for name in [SOUL, MEMORY, "memory", "skills"] {
+        let p = root.join(name);
+        if p.is_symlink() || p.exists() {
+            stack.push(p)
+        }
+    }
+    let mut files = vec![];
+    let mut count = 0;
+    let mut total = 0;
+    while let Some(p) = stack.pop() {
+        count += 1;
+        if count > 512 || p.is_symlink() || !p.canonicalize().map_err(|e| e.to_string())?.starts_with(&root) {
+            return Err("Unsafe import or too many entries".into());
+        }
+        let rel = p.strip_prefix(&root).map_err(|e| e.to_string())?.to_path_buf();
+        if p.is_dir() && rel != std::path::Path::new(SOUL) && rel != std::path::Path::new(MEMORY) {
+            for entry in fs::read_dir(&p).map_err(|e| e.to_string())? {
+                stack.push(entry.map_err(|e| e.to_string())?.path());
+                if stack.len() > 512 {
+                    return Err("Too many entries".into());
+                }
+            }
+        } else if p.is_file() {
+            let mut data = vec![];
+            fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&p)
+                .map_err(|e| e.to_string())?
+                .take(2097153)
+                .read_to_end(&mut data)
+                .map_err(|e| e.to_string())?;
+            total += data.len();
+            if data.len() > 2097152 || total > 32 * 1024 * 1024 {
+                return Err("Import size limit".into());
+            }
+            files.push((rel, data));
+        } else {
+            return Err("Special file in bot import".into());
+        }
+    }
+    if !files.iter().any(|(p, _)| p == std::path::Path::new(SOUL)) {
+        return Err("Missing SOUL.md".into());
+    }
+    let bot = create(config, meta, None)?;
+    let dest = dir(config, &bot.slug)?;
+    let result = (|| {
+        for (name, bytes) in files {
+            let p = dest.join(name);
+            fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
+            write_atomic(&p, &bytes).map_err(|e| e.to_string())?;
+        }
+        get(config, &bot.slug)
+    })();
+    if result.is_err() {
+        delete(config, &bot.slug)?
+    }
+    result
+}
+pub fn context(config: &Config, slug: &str) -> Res<Bot> {
+    let mut bot = get(config, slug)?;
+    let topics = dir(config, slug)?.join("memory");
+    if topics.is_dir() && !topics.is_symlink() {
+        let mut entries = fs::read_dir(topics)
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let path = e.path();
+            if !path.is_symlink() && path.is_file() && path.extension().is_some_and(|s| s == "md") {
+                let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+                if bot.memory.len() + text.len() > 2097152 {
+                    return Err("Memory exceeds 2 MiB".into());
+                }
+                bot.memory
+                    .push_str(&format!("\n{}\n{text}", e.file_name().to_string_lossy()));
+            }
+        }
+    }
+    Ok(bot)
+}
+
+pub fn workspace(config: &Config, db: &crate::storage::Db, slug: &str) -> Result<std::path::PathBuf, String> {
+    let home = dir(config, slug)?;
+    let Some(v) = db.setting(&format!("botWorkspace:{slug}"))? else {
+        return Ok(home);
+    };
+    let path = std::path::PathBuf::from(v.as_str().ok_or("Invalid bot workspace")?);
+    if !path.is_dir() || path.canonicalize().map_err(|e| e.to_string())? != path {
+        return Err("Bot workspace missing or moved".into());
+    }
+    Ok(path)
 }
 
 #[cfg(test)]
@@ -252,10 +364,29 @@ mod tests {
         let mut bot = create(&config, &meta("Ada"), Some("soul-text")).unwrap();
         bot.memory = "memory-text".into();
         let item = |title: &str, status: &str| BotItem {
-            id: 1, bot: "ada".into(), title: title.into(), detail: String::new(), status: status.into(), updated_at: 0, comments: vec![],
+            id: 1,
+            bot: "ada".into(),
+            title: title.into(),
+            detail: String::new(),
+            status: status.into(),
+            updated_at: 0,
+            comments: vec![],
+            ask: None,
+            ask_options: vec![],
         };
         let message = |role: &str, content: &str| Message {
-            id: 1, thread_id: 1, role: role.into(), content: content.into(), tools: vec![], status: "done".into(), error: None, duration_ms: None, created_at: 0,
+            id: 1,
+            thread_id: 1,
+            role: role.into(),
+            content: content.into(),
+            tools: vec![],
+            tool_calls: vec![],
+            session_id: None,
+            permission_mode: None,
+            status: "done".into(),
+            error: None,
+            duration_ms: None,
+            created_at: 0,
         };
         let text = prompt(
             &bot,

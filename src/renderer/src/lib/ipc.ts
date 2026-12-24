@@ -3,7 +3,7 @@ import { listen } from '@tauri-apps/api/event'
 import { toast } from 'sonner'
 
 export type Theme = 'system' | 'light' | 'dark'
-export type AccessMode = 'read' | 'edit'
+export type AccessMode = 'read' | 'ask' | 'edit'
 
 export type Worktree = {
   path: string
@@ -96,6 +96,9 @@ export type Message = {
   role: 'user' | 'assistant'
   content: string
   tools: string[]
+  toolCalls?: { id: string; name: string; target: string; output?: string; durationMs?: number; status: string }[]
+  sessionId?: string | null
+  permissionMode?: AccessMode | null
   status: 'running' | 'done' | 'failed' | 'cancelled' | 'interrupted'
   error: string | null
   durationMs: number | null
@@ -103,13 +106,15 @@ export type Message = {
 }
 export type BotMeta = { name: string; description: string; agentId: string; mode: AccessMode }
 export type Bot = BotMeta & { slug: string; soul: string; memory: string }
-export type ItemStatus = 'planned' | 'in_progress' | 'waiting' | 'done'
+export type ItemStatus = 'planned' | 'in_progress' | 'waiting' | 'needs_you' | 'done' | 'cancelled'
 export type BotItem = {
   id: number
   bot: string
   title: string
   detail: string
   status: ItemStatus
+  ask?: string | null
+  askOptions?: string[]
   updatedAt: number
   comments: { id: number; author: string; body: string; createdAt: number }[]
 }
@@ -128,10 +133,14 @@ export type Skill = {
   description: string
   path: string
   content: string
-  source: 'local' | 'project'
+  source: 'local' | 'builtin' | 'project' | 'bot' | 'shared'
+  assets?: string[]
   enabled: boolean
 }
 export type McpServer = {
+  type?: 'stdio' | 'http' | 'sse'
+  url?: string
+  headers?: Record<string, string>
   name: string
   command: string
   args: string[]
@@ -149,6 +158,8 @@ export type Diagnostics = {
 }
 
 type Events = {
+  'agent://limits': { thread: number; limits: string[] }
+  'worktree://hook': { phase: 'setup' | 'archive'; workspace: string; status: string; output: string }
   'pty://data': { id: number; end: number; data: string }
   'pty://exit': { id: number; exit: Exit }
   'fs://changed': { root: string; paths: string[]; git: boolean; overflow: boolean }

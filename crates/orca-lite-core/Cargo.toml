@@ -7,6 +7,11 @@ license = "MIT"
 publish = false
 
 [dependencies]
+sha2 = "0.11"
+serde_yaml = "0.9"
+url = "2"
+ureq = { version = "3.6", default-features = false, features = ["rustls", "json"] }
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
 libc = "0.2"
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

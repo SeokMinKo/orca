@@ -2,8 +2,8 @@
 //! streams their replies and stores the conversation. Credentials stay with each CLI.
 
 use crate::child_env::ChildEnv;
-use crate::diagnostics;
-use crate::skills_mcp::McpServer;
+use crate::log as diagnostics;
+use crate::skills::McpServer;
 use crate::storage::{CustomAgent, Db, FinishedMessage, Message};
 use crate::Emit;
 use serde::Serialize;
@@ -60,12 +60,15 @@ pub struct AgentInfo {
 }
 
 fn agent_program(db: &Db, env: &ChildEnv, id: &str) -> Res<(Kind, PathBuf, Vec<String>)> {
+    let id = if id == "agy" { "antigravity" } else { id };
     if let Some(agent) = BUILT_IN.iter().find(|a| a.id == id) {
-        let path = agent
-            .programs
-            .iter()
-            .find_map(|p| env.find(p))
-            .ok_or_else(|| format!("{} is not installed (looked for {})", agent.name, agent.programs.join(", ")))?;
+        let path = agent.programs.iter().find_map(|p| env.find(p)).ok_or_else(|| {
+            format!(
+                "{} is not installed (looked for {})",
+                agent.name,
+                agent.programs.join(", ")
+            )
+        })?;
         return Ok((agent.kind, path, Vec::new()));
     }
     let custom = db.custom_agents()?.into_iter().find(|a| a.id == id).ok_or("Unknown agent")?;
@@ -160,6 +163,46 @@ fn strings(args: &[&str]) -> Vec<String> {
     args.iter().map(|a| a.to_string()).collect()
 }
 
+/// PTY and chat sessions must use the same transport and secret handling.
+pub fn configure_mcp(agent: &str, args: &mut Vec<String>, env: &mut Vec<(String, String)>, mcp: (&[McpServer], &Path)) {
+    match agent {
+        "claude" => {
+            if !args.iter().any(|s| s == "--strict-mcp-config") {
+                args.push("--strict-mcp-config".into());
+            }
+            if !mcp.0.is_empty() {
+                args.push(format!("--mcp-config={}", mcp.1.display()));
+                for server in mcp.0 {
+                    for (i, value) in server.headers.values().enumerate() {
+                        env.push((crate::skills::header_var(server, i), value.clone()));
+                    }
+                }
+            }
+        }
+        "codex" => {
+            for server in mcp.0 {
+                let key = format!("mcp_servers.{}", server.name);
+                if server.transport == "http" {
+                    args.extend(["-c".into(), format!("{key}.url={}", json!(server.url))]);
+                    for (i, (header, value)) in server.headers.iter().enumerate() {
+                        let var = crate::skills::header_var(server, i);
+                        args.extend(["-c".into(), format!("{key}.env_http_headers.{header}={}", json!(var))]);
+                        env.push((var, value.clone()));
+                    }
+                    continue;
+                }
+                args.extend(["-c".into(), format!("{key}.command={}", json!(server.command))]);
+                args.extend(["-c".into(), format!("{key}.args={}", json!(server.args))]);
+                // Values go through the environment: arguments are visible to every local process.
+                let names: Vec<&String> = server.env.keys().collect();
+                args.extend(["-c".into(), format!("{key}.env_vars={}", json!(names))]);
+                env.extend(server.env.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
+        }
+        _ => {}
+    }
+}
+
 /// `mcp`: the enabled servers and the file that lists them for CLIs that read one.
 fn invocation(
     kind: Kind,
@@ -173,28 +216,31 @@ fn invocation(
     let mut stdin = prompt.to_string();
     let args = match kind {
         Kind::Claude => {
-            let mut args = strings(&["--print", "--output-format", "stream-json", "--include-partial-messages", "--verbose"]);
-            args.extend(strings(&["--permission-mode", if can_edit { "acceptEdits" } else { "default" }]));
+            let mut args = strings(&[
+                "--strict-mcp-config",
+                "--print",
+                "--output-format",
+                "stream-json",
+                "--include-partial-messages",
+                "--verbose",
+            ]);
+            args.extend(strings(&[
+                "--permission-mode",
+                if can_edit { "acceptEdits" } else { "plan" },
+            ]));
+            if !can_edit {
+                args.extend(strings(&["--permission-prompts", "none"]));
+            }
             if let Some(session) = session {
                 args.extend(strings(&["--resume", session]));
             }
-            if !mcp.0.is_empty() {
-                args.push(format!("--mcp-config={}", mcp.1.display()));
-            }
+            configure_mcp("claude", &mut args, &mut env, mcp);
             args
         }
         Kind::Codex => {
             let mut args = strings(&["exec", "--json", "--skip-git-repo-check", "--sandbox"]);
             args.push(if can_edit { "workspace-write" } else { "read-only" }.into());
-            for server in mcp.0 {
-                let key = format!("mcp_servers.{}", server.name);
-                args.extend(["-c".into(), format!("{key}.command={}", json!(server.command))]);
-                args.extend(["-c".into(), format!("{key}.args={}", json!(server.args))]);
-                // Values go through the environment: arguments are visible to every local process.
-                let names: Vec<&String> = server.env.keys().collect();
-                args.extend(["-c".into(), format!("{key}.env_vars={}", json!(names))]);
-                env.extend(server.env.iter().map(|(k, v)| (k.clone(), v.clone())));
-            }
+            configure_mcp("codex", &mut args, &mut env, mcp);
             if let Some(session) = session {
                 args.extend(strings(&["resume", session]));
             }
@@ -218,6 +264,43 @@ fn invocation(
         }
     };
     Invocation { args, env, stdin }
+}
+
+pub fn resume_args(agent: &str, id: &str, mode: &str) -> Res<Vec<String>> {
+    if id.is_empty()
+        || id.starts_with('-')
+        || id.len() > 256
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        return Err("Missing or invalid session id".into());
+    }
+    let edit = mode == "edit";
+    Ok(match agent {
+        "codex" => strings(&[
+            "resume",
+            id,
+            "-s",
+            if edit { "workspace-write" } else { "read-only" },
+            "-a",
+            "on-request",
+        ]),
+        "claude" => strings(&[
+            "--resume",
+            id,
+            "--strict-mcp-config",
+            "--permission-mode",
+            if edit { "acceptEdits" } else { "plan" },
+        ]),
+        "agy" | "antigravity" => strings(&[
+            "--conversation",
+            id,
+            "--mode",
+            if edit { "accept-edits" } else { "plan" },
+        ]),
+        _ => return Err("This agent does not expose a resumable session".into()),
+    })
 }
 
 /// The same agent, interactive, for a terminal tab.
@@ -329,12 +412,16 @@ impl Parser {
     fn codex(&mut self, v: &Value) -> Vec<Event> {
         let item = &v["item"];
         match (v["type"].as_str(), item["type"].as_str()) {
-            (Some("thread.started"), _) => {
-                v["thread_id"].as_str().map(|s| Event::Session(s.into())).into_iter().collect()
-            }
-            (Some("item.completed"), Some("agent_message")) => {
-                item["text"].as_str().and_then(|t| self.text(t, true)).into_iter().collect()
-            }
+            (Some("thread.started"), _) => v["thread_id"]
+                .as_str()
+                .map(|s| Event::Session(s.into()))
+                .into_iter()
+                .collect(),
+            (Some("item.completed"), Some("agent_message")) => item["text"]
+                .as_str()
+                .and_then(|t| self.text(t, true))
+                .into_iter()
+                .collect(),
             (Some("item.started"), Some("command_execution")) => {
                 vec![Event::Tool(shorten("Run", item["command"].as_str().unwrap_or_default()))]
             }
@@ -358,9 +445,11 @@ impl Parser {
     fn antigravity(&mut self, v: &Value) -> Vec<Event> {
         let step = &v["step_update"];
         match (v["event"].as_str(), step["step_type"].as_str()) {
-            (Some("init"), _) => {
-                v["conversation_id"].as_str().map(|s| Event::Session(s.into())).into_iter().collect()
-            }
+            (Some("init"), _) => v["conversation_id"]
+                .as_str()
+                .map(|s| Event::Session(s.into()))
+                .into_iter()
+                .collect(),
             (Some("step_update"), Some("agent_response")) => {
                 let starts_block = !std::mem::replace(&mut self.in_block, true);
                 step["text_delta"].as_str().and_then(|t| self.text(t, starts_block)).into_iter().collect()
@@ -437,6 +526,8 @@ pub struct Turn<'a> {
     /// What the agent receives: the message plus any bot, skill and history context.
     pub prompt: &'a str,
     pub cwd: &'a Path,
+    pub approved: bool,
+    pub extra_env: Vec<(String, String)>,
     pub mcp: (&'a [McpServer], &'a Path),
 }
 
@@ -500,8 +591,21 @@ impl AgentRunner {
         let thread = db.thread(turn.thread_id)?;
         let (kind, program, base) = agent_program(db, env, &thread.agent_id)?;
         let session = thread.session_ref.as_deref();
-        let call = invocation(kind, &base, turn.prompt, thread.mode == "edit", session, turn.mcp);
-        let message_id = db.begin_turn(turn.thread_id, turn.message)?;
+        if let Some(id) = session {
+            resume_args(&thread.agent_id, id, &thread.mode)?;
+        }
+        if thread.mode == "ask" && !turn.approved && matches!(kind, Kind::Custom | Kind::Gemini) {
+            return Err("Confirm execution first: this CLI has no native approval mode".into());
+        }
+        let edit = thread.mode == "edit" || (turn.approved && thread.mode == "ask");
+        let mode = if edit { "edit" } else { thread.mode.as_str() }.to_owned();
+        let context = if !edit && matches!(kind, Kind::Custom | Kind::Gemini) {
+            format!("Read only. Do not write files or run changes.\n{}", turn.prompt)
+        } else {
+            turn.prompt.to_owned()
+        };
+        let call = invocation(kind, &base, &context, edit, session, turn.mcp);
+        let message_id = db.begin_owned_turn(turn.thread_id, turn.message, Some(std::process::id()))?;
         let started = Instant::now();
 
         let mut command = Command::new(&program);
@@ -511,6 +615,7 @@ impl AgentRunner {
             .env_clear()
             .envs(env.vars())
             .envs(call.env)
+            .envs(turn.extra_env.clone())
             .env("NO_COLOR", "1")
             .env("TERM", "dumb")
             .stdin(Stdio::piped())
@@ -553,6 +658,7 @@ impl AgentRunner {
             let errors = tokio::spawn(async move { read_tail(stderr).await });
 
             let mut session_seen = None;
+            let mut calls = crate::tool_calls::Calls::default();
             let mut failure = None;
             let mut cancelled = false;
             if let Some(stdout) = child.stdout.take() {
@@ -572,7 +678,7 @@ impl AgentRunner {
                     Event::Failed(reason) => failure = Some(reason),
                 };
                 tokio::select! {
-                    () = read_reply(stdout, Parser::new(kind), &mut on_event) => {}
+                    () = read_reply(stdout, Parser::new(kind), &mut calls, &mut on_event) => {}
                     () = cancel.notified() => cancelled = true,
                 }
             }
@@ -622,6 +728,21 @@ impl AgentRunner {
                     error: error.as_deref(),
                     duration_ms,
                 };
+                if let Err(e) = db.conn().execute(
+                    "UPDATE messages SET session_id=?2,permission_mode=?3,tool_calls_json=?4 WHERE id=?1",
+                    rusqlite::params![
+                        message_id,
+                        session_seen.as_ref().or(thread.session_ref.as_ref()),
+                        mode,
+                        json!(calls.rows).to_string()
+                    ],
+                ) {
+                    diagnostics::log(
+                        "error",
+                        "agent_metadata_not_saved",
+                        json!({"message":message_id,"error":e.to_string()}),
+                    );
+                }
                 if let Err(e) = db.finish_message(message_id, &done) {
                     diagnostics::log("error", "agent_result_not_saved", json!({ "message": message_id, "error": e }));
                 }
@@ -638,9 +759,13 @@ impl AgentRunner {
                 }
             }
             lock(&runner.running).remove(&thread_id);
-            diagnostics::log("info", "agent_finished", json!({
-                "thread": thread_id, "status": outcome.status, "error": outcome.error, "ms": started.elapsed().as_millis() as u64,
-            }));
+            diagnostics::log(
+                "info",
+                "agent_finished",
+                json!({
+                    "thread": thread_id, "status": outcome.status, "failed": outcome.error.is_some(), "ms": started.elapsed().as_millis() as u64,
+                }),
+            );
             finished(&outcome);
             emit("agent://done", json!({
                 "threadId": thread_id, "messageId": message_id, "status": outcome.status, "error": outcome.error,
@@ -653,6 +778,7 @@ impl AgentRunner {
 async fn read_reply(
     mut stdout: tokio::process::ChildStdout,
     mut parser: Parser,
+    calls: &mut crate::tool_calls::Calls,
     on_event: &mut (impl FnMut(Event) + Send),
 ) {
     let mut pending = Vec::new();
@@ -664,6 +790,9 @@ async fn read_reply(
             let complete = if read == 0 { pending.len() } else { pending.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1) };
             let rest = pending.split_off(complete);
             for line in String::from_utf8_lossy(&pending).lines() {
+                if let Ok(value) = serde_json::from_str::<Value>(line) {
+                    calls.accept(&value);
+                }
                 parser.line(line).into_iter().for_each(&mut *on_event);
             }
             pending = if rest.len() > MAX_LINE_BYTES { Vec::new() } else { rest };
@@ -732,6 +861,8 @@ mod tests {
                 message: prompt,
                 prompt,
                 cwd: self.tmp.path(),
+                approved: false,
+                extra_env: vec![],
                 mcp: (&[], Path::new("/unused")),
             };
             let started = self.runner.start(&self.db, &self.env, &self.emit, &turn, |o| {
@@ -745,6 +876,11 @@ mod tests {
         }
     }
 
+    #[test]
+    fn read_and_ask_do_not_grant_write_access() {
+        let call = invocation(Kind::Claude, &[], "x", false, None, (&[], Path::new("/unused")));
+        assert!(call.args.windows(2).any(|p| p == ["--permission-mode", "plan"]));
+    }
     #[test]
     fn reads_claude_streams_without_repeating_text() {
         let mut parser = Parser::new(Kind::Claude);
@@ -770,6 +906,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn resume_is_native_and_permission_bound() {
+        for (id, expected) in [("codex", "resume"), ("claude", "--resume"), ("agy", "--conversation")] {
+            let args = resume_args(id, "abc-123", "read").unwrap();
+            assert!(args.windows(2).any(|pair| pair == [expected, "abc-123"]));
+            assert!(args.iter().any(|s| s == "plan" || s == "read-only"));
+        }
+        assert!(resume_args("custom", "abc", "edit").is_err());
+        assert!(resume_args("codex", "--help", "ask").is_err());
+        for kind in [Kind::Claude, Kind::Codex, Kind::Antigravity] {
+            for edit in [false, true] {
+                let call = invocation(kind, &[], "task", edit, Some("abc"), (&[], Path::new("")));
+                let flags = call.args.join(" ");
+                assert!(flags.contains(match (kind, edit) {
+                    (Kind::Claude, true) => "acceptEdits",
+                    (Kind::Codex, true) => "workspace-write",
+                    (Kind::Codex, false) => "read-only",
+                    (Kind::Antigravity, true) => "accept-edits",
+                    _ => "plan",
+                }));
+            }
+        }
+    }
     #[test]
     fn reads_codex_events() {
         let mut parser = Parser::new(Kind::Codex);
@@ -805,8 +964,34 @@ mod tests {
     }
 
     #[test]
+    fn mcp_auth_survives_both_transports_without_argv_or_disk_values() {
+        let server:McpServer=serde_json::from_value(json!({"type":"http","name":"fixture","url":"http://127.0.0.1:8888","headers":{"Authorization":"fixture-value"}})).unwrap();
+        for kind in [Kind::Claude, Kind::Codex] {
+            let call = invocation(
+                kind,
+                &[],
+                "request",
+                false,
+                None,
+                (std::slice::from_ref(&server), Path::new("mcp.json")),
+            );
+            assert!(!call.args.join(" ").contains("fixture-value"));
+            assert_eq!(
+                call.env,
+                vec![(crate::skills::header_var(&server, 0), "fixture-value".into())]
+            );
+            if kind == Kind::Codex {
+                assert!(call.args.join(" ").contains("env_http_headers.Authorization"));
+            }
+        }
+    }
+
+    #[test]
     fn a_prompt_never_becomes_an_option_and_mcp_secrets_stay_out_of_arguments() {
         let server = McpServer {
+            transport: "stdio".into(),
+            url: String::new(),
+            headers: Default::default(),
             name: "files".into(),
             command: "npx".into(),
             args: vec!["-y".into()],
@@ -856,6 +1041,33 @@ mod tests {
         let outcome = done.await.unwrap();
         assert_eq!(outcome.status, "failed");
         assert_eq!(outcome.error.as_deref(), Some("the command permission was denied"));
+    }
+
+    #[tokio::test]
+    async fn agy_plan_session_and_tool_result_survive_a_second_turn() {
+        let f = fixture(
+            "agy",
+            r#"
+echo "$*" >> calls
+echo '{"event":"init","conversation_id":"agy-123"}'
+echo '{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"tool","step_index":2,"tool_name":"read","tool_info":{"parameters":{"file":"README.md"}}}}'
+echo '{"event":"step_update","step_update":{"state":"DONE","step_type":"tool","step_index":2,"tool_name":"read","output":"ok"}}'
+echo '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"answer"}}'
+echo '{"event":"result","result":{"status":"SUCCESS"}}'
+"#,
+        );
+        let thread = f.db.create_thread("worktree", "/w", "agy", "ask").unwrap().id;
+        for prompt in ["first", "second"] {
+            let (started, done) = f.start(thread, prompt);
+            started.unwrap();
+            assert_eq!(done.await.unwrap().status, "done");
+        }
+        let messages = f.db.messages(thread).unwrap();
+        assert_eq!(messages[1].session_id.as_deref(), Some("agy-123"));
+        assert_eq!(messages[3].tool_calls[0]["output"], "ok");
+        let calls = fs::read_to_string(f.tmp.path().join("calls")).unwrap();
+        assert!(calls.lines().all(|l| l.contains("--mode=plan")));
+        assert!(calls.lines().nth(1).unwrap().contains("--conversation=agy-123"));
     }
 
     #[tokio::test]

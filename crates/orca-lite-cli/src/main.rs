@@ -1,6 +1,7 @@
 //! `orca-lite`: the command line next to the app. Every command prints one JSON object.
 
 mod args;
+mod local;
 mod when;
 
 use args::{Args, Flag, Kind::*};
@@ -46,7 +47,15 @@ orca-lite <command> [flags]        Every command prints one JSON object.
   automations remove <id>
   automations runs [<id>] [--limit <n>]
 
-  worktree, bot, orchestration, orchestrate    Not available in this version yet.
+  worktree list|config|trust|create|remove [--repo path] [--branch branch] [--path dir] [--force]
+  bot list|create|import --from dir [--name slug] [--agent CLI] [--workspace path]
+  bot item add|list|show|set|comment|link|done|cancel|answer [id] [--bot slug]
+  bot memory forget --fact text | bot work list
+  orchestration (alias orchestrate)
+    run-create|run-use|run-current|run-list|run-show, task-create|task-list|task-update
+    worker-start|worker-show|worker-read|worker-stop|worker-release|worker-list
+    dispatch|dispatch-show|brief, send|reply|check|inbox|ask, gate-create|gate-resolve|gate-list
+  mcp list|put --file json|remove --name name|inspect --name name|project|trust --sha256 hash
 ";
 
 const COMPUTER_FLAGS: [Flag; 33] = [
@@ -120,8 +129,11 @@ fn failed(message: String) -> Failure {
 
 fn run(args: &[String]) -> Res<Value> {
     let (area, args) = args.split_first().ok_or_else(|| invalid("a command is missing"))?;
-    if matches!(area.as_str(), "worktree" | "bot" | "orchestration" | "orchestrate") {
-        return Err(Failure::new("not_implemented", format!("{area} is not available in this version yet")));
+    if matches!(
+        area.as_str(),
+        "worktree" | "bot" | "orchestration" | "orchestrate" | "mcp"
+    ) {
+        return local::run(area, args).map_err(failed);
     }
     let flags: &[Flag] = match area.as_str() {
         "computer" => &COMPUTER_FLAGS,
@@ -183,7 +195,9 @@ fn daemon(config: &Config, command: &str, args: &Args) -> Res<Value> {
         "status" | "stop" | "detach" => Client::connect(config, Role::Cli, |_| {}).map_err(failed)?,
         _ => return Err(invalid(format!("unknown daemon command: {command}"))),
     };
-    let Some(client) = client else { return Ok(json!({ "running": false })) };
+    let Some(client) = client else {
+        return Ok(json!({ "running": false }));
+    };
     if command == "detach" {
         client.call("client_detach", json!({})).map_err(failed)?;
     }
@@ -200,7 +214,10 @@ fn daemon(config: &Config, command: &str, args: &Args) -> Res<Value> {
 }
 
 fn automations(config: &Config, command: &str, args: &Args) -> Res<Value> {
-    let id = args.word().map_err(invalid)?.map(|id| id.parse::<i64>().map_err(|_| invalid(format!("not an automation id: {id}"))));
+    let id = args.word().map_err(invalid)?.map(|id| {
+        id.parse::<i64>()
+            .map_err(|_| invalid(format!("not an automation id: {id}")))
+    });
     let id = id.transpose()?;
     let db = || Db::open(&config.database()).map_err(failed);
     match command {
@@ -214,7 +231,7 @@ fn automations(config: &Config, command: &str, args: &Args) -> Res<Value> {
                 _ => return Err(invalid("use either --once --by <time> or --cron '<m h dom mon dow>'")),
             };
             let new = json!({
-                "name": args.text("name").ok_or_else(|| invalid("--name is missing"))?,
+                "name": args.text("name").or(args.text("bot")).ok_or_else(|| invalid("--name is missing"))?,
                 "bot": args.text("bot"), "prompt": args.text("prompt").unwrap_or_default(),
                 "command": args.rest, "cron": args.text("cron"), "at": at,
             });

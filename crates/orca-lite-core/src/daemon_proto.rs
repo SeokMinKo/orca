@@ -73,6 +73,8 @@ pub struct Attached {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Launch {
+    #[serde(default)]
+    pub agent_id: Option<String>,
     pub program: String,
     pub args: Vec<String>,
     pub cwd: String,
@@ -124,7 +126,9 @@ impl Client {
         let path = socket_path(config);
         let stream = match UnixStream::connect(&path) {
             Ok(stream) => stream,
-            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => return Ok(None),
+            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
+                return Ok(None)
+            }
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
         if !same_user(&stream) {

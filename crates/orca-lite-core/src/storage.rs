@@ -183,6 +183,9 @@ pub struct Message {
     pub role: String,
     pub content: String,
     pub tools: Vec<String>,
+    pub tool_calls: Vec<Value>,
+    pub session_id: Option<String>,
+    pub permission_mode: Option<String>,
     pub status: String,
     pub error: Option<String>,
     pub duration_ms: Option<i64>,
@@ -199,6 +202,8 @@ pub struct BotItem {
     pub status: String,
     pub updated_at: i64,
     pub comments: Vec<ItemComment>,
+    pub ask: Option<String>,
+    pub ask_options: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -379,13 +384,34 @@ impl Db {
         conn.pragma_update(None, "synchronous", "NORMAL").map_err(db_err)?;
         conn.pragma_update(None, "foreign_keys", true).map_err(db_err)?;
         migrate(&mut conn, path)?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS message_owners (
+            message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, pid INTEGER NOT NULL);
+            CREATE TRIGGER IF NOT EXISTS clear_message_owner AFTER UPDATE OF status ON messages
+            WHEN NEW.status != 'running' BEGIN DELETE FROM message_owners WHERE message_id=NEW.id; END;",
+        )
+        .map_err(db_err)?;
         Ok(Self { conn: Mutex::new(conn) })
     }
 
-    fn conn(&self) -> MutexGuard<'_, Connection> {
+    pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    pub(crate) fn rows(&self, sql: &str, args: impl rusqlite::Params) -> Res<Vec<Value>> {
+        self.list(sql, args, |r| {
+            let mut row = serde_json::Map::new();
+            for (i, key) in r.as_ref().column_names().iter().enumerate() {
+                let value = match r.get_ref(i)? {
+                    rusqlite::types::ValueRef::Text(s) => Value::from(String::from_utf8_lossy(s).into_owned()),
+                    rusqlite::types::ValueRef::Integer(n) => Value::from(n),
+                    _ => Value::Null,
+                };
+                row.insert(key.to_string(), value);
+            }
+            Ok(Value::Object(row))
+        })
+    }
     fn list<T>(
         &self,
         sql: &str,
@@ -399,7 +425,7 @@ impl Db {
     }
 
     /// Runs one write that must touch exactly one row.
-    fn change_one(&self, sql: &str, args: impl rusqlite::Params, missing: &str) -> Res<()> {
+    pub(crate) fn change_one(&self, sql: &str, args: impl rusqlite::Params, missing: &str) -> Res<()> {
         match self.conn().execute(sql, args).map_err(db_err)? {
             0 => Err(missing.to_string()),
             _ => Ok(()),
@@ -444,7 +470,9 @@ impl Db {
 
     pub fn worktree_base(&self, path: &str) -> Res<Option<String>> {
         self.conn()
-            .query_row("SELECT base_ref FROM worktree_meta WHERE path = ?1", [path], |r| r.get(0))
+            .query_row("SELECT base_ref FROM worktree_meta WHERE path = ?1", [path], |r| {
+                r.get(0)
+            })
             .optional()
             .map(Option::flatten)
             .map_err(db_err)
@@ -546,7 +574,7 @@ impl Db {
 
     pub fn messages(&self, thread_id: i64) -> Res<Vec<Message>> {
         self.list(
-            "SELECT id, thread_id, role, content, tools, status, error, duration_ms, created_at
+            "SELECT id, thread_id, role, content, tools, status, error, duration_ms, created_at,tool_calls_json,session_id,permission_mode
              FROM messages WHERE thread_id = ?1 ORDER BY id",
             [thread_id],
             |r| {
@@ -556,6 +584,9 @@ impl Db {
                     role: r.get(2)?,
                     content: r.get(3)?,
                     tools: json_list(r.get(4)?),
+                    tool_calls:serde_json::from_str(&r.get::<_,String>(9)?).unwrap_or_default(),
+                    session_id:r.get(10)?,
+                    permission_mode:r.get(11)?,
                     status: r.get(5)?,
                     error: r.get(6)?,
                     duration_ms: r.get(7)?,
@@ -565,8 +596,20 @@ impl Db {
         )
     }
 
+    pub fn is_replying(&self, thread: i64) -> Res<bool> {
+        self.conn()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE thread_id=?1 AND status='running')",
+                [thread],
+                |r| r.get(0),
+            )
+            .map_err(db_err)
+    }
     /// Stores the user's message and the reply it starts in one step; returns the reply's id.
     pub fn begin_turn(&self, thread_id: i64, prompt: &str) -> Res<i64> {
+        self.begin_owned_turn(thread_id, prompt, None)
+    }
+    pub(crate) fn begin_owned_turn(&self, thread_id: i64, prompt: &str, owner: Option<u32>) -> Res<i64> {
         let mut conn = self.conn();
         let now = now_ms();
         let tx = conn.transaction().map_err(db_err)?;
@@ -598,6 +641,10 @@ impl Db {
         )
         .map_err(db_err)?;
         let id = tx.last_insert_rowid();
+        if let Some(pid) = owner {
+            tx.execute("INSERT INTO message_owners VALUES(?1,?2)", params![id, pid])
+                .map_err(db_err)?;
+        }
         tx.commit().map_err(db_err)?;
         Ok(id)
     }
@@ -611,18 +658,40 @@ impl Db {
         )
     }
 
-    /// A reply still marked running at start-up belongs to a process that no longer exists.
+    /// The GUI and daemon may restart independently. Only reclaim replies without a live owner.
     pub fn interrupt_stale_messages(&self) -> Res<usize> {
-        self.conn()
-            .execute("UPDATE messages SET status = 'interrupted' WHERE status = 'running'", [])
-            .map_err(db_err)
+        let rows = self.list(
+            "SELECT id,pid FROM messages LEFT JOIN message_owners ON message_id=id WHERE status='running'",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i32>>(1)?)),
+        )?;
+        let mut count = 0;
+        for (id, pid) in rows {
+            if let Some(pid) = pid {
+                if pid > 0
+                    // SAFETY: signal 0 checks liveness without delivering a signal.
+                    && (unsafe { libc::kill(pid, 0) } == 0
+                        || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH))
+                {
+                    continue;
+                }
+            }
+            count += self
+                .conn()
+                .execute(
+                    "UPDATE messages SET status='interrupted' WHERE id=?1 AND status='running'",
+                    [id],
+                )
+                .map_err(db_err)?;
+        }
+        Ok(count)
     }
 
     // --- bot boards
 
     pub fn items(&self, bot: Option<&str>) -> Res<Vec<BotItem>> {
         let mut items = self.list(
-            "SELECT id, bot, title, detail, status, updated_at FROM bot_items
+            "SELECT id, bot, title, detail, status, updated_at,ask,ask_options FROM bot_items
              WHERE ?1 IS NULL OR bot = ?1 ORDER BY updated_at DESC, id DESC",
             [bot],
             |r| {
@@ -634,6 +703,8 @@ impl Db {
                     status: r.get(4)?,
                     updated_at: r.get(5)?,
                     comments: Vec::new(),
+                    ask: r.get(6)?,
+                    ask_options: json_list(r.get(7)?),
                 })
             },
         )?;
@@ -672,6 +743,11 @@ impl Db {
         )
     }
 
+    pub fn record_item_result(&self, id: i64, note: &str) -> Res<()> {
+        self.comment_item(id, "agent", note)?;
+        self.conn().execute("UPDATE bot_items SET status='waiting',updated_at=?2 WHERE id=?1 AND status IN ('planned','in_progress')",params![id,now_ms()]).map_err(db_err)?;
+        Ok(())
+    }
     pub fn set_item_status(&self, id: i64, status: &str) -> Res<()> {
         self.change_one(
             "UPDATE bot_items SET status = ?2, updated_at = ?3 WHERE id = ?1",
@@ -927,6 +1003,15 @@ impl Db {
         Ok(text.and_then(|t| serde_json::from_str(&t).ok()))
     }
 
+    pub fn decide(&self, id: i64, accept: bool) -> Res<()> {
+        self.conn()
+            .execute(
+                "INSERT INTO settings(key,value) VALUES(?1,?2)",
+                params![format!("approval:{id}"), accept.to_string()],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
     pub fn set_setting(&self, key: &str, value: &Value) -> Res<()> {
         self.conn()
             .execute(
@@ -980,7 +1065,11 @@ mod tests {
         let mut statement = conn.prepare(sql).unwrap();
         let columns = statement.column_count();
         let rows = statement
-            .query_map([], |r| (0..columns).map(|i| r.get::<_, rusqlite::types::Value>(i).map(|v| format!("{v:?}"))).collect::<Result<Vec<_>, _>>())
+            .query_map([], |r| {
+                (0..columns)
+                    .map(|i| r.get::<_, rusqlite::types::Value>(i).map(|v| format!("{v:?}")))
+                    .collect::<Result<Vec<_>, _>>()
+            })
             .unwrap();
         rows.map(|r| r.unwrap().join("|")).collect()
     }
@@ -1004,7 +1093,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("orca-lite.db");
         phase_1_database(&path);
-        let read = |conn: &Connection, (table, columns): &(&str, &str)| dump(conn, &format!("SELECT {columns} FROM {table} ORDER BY 1"));
+        let read = |conn: &Connection, (table, columns): &(&str, &str)| {
+            dump(conn, &format!("SELECT {columns} FROM {table} ORDER BY 1"))
+        };
         let before: Vec<_> = {
             let conn = Connection::open(&path).unwrap();
             PHASE_1_TABLES[..10].iter().map(|t| read(&conn, t)).collect()

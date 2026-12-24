@@ -40,10 +40,11 @@ pub fn run_due(daemon: &Arc<Daemon>) -> Res<Option<Duration>> {
     Ok(next.map(|at| Duration::from_millis((at - now_ms()).max(0) as u64)))
 }
 
-/// What an automation does. A bot answering a prompt by itself is added here with the bot runner.
-fn execute(daemon: &Daemon, automation: &Automation) -> Res<RunOutcome> {
+/// Commands and bot turns share the scheduler and shutdown accounting.
+fn execute(daemon: &Arc<Daemon>, automation: &Automation) -> Res<RunOutcome> {
     let Some((program, args)) = automation.command.split_first() else {
-        return Err("This version cannot start a bot from a schedule yet; give the automation a command".into());
+        let (_, result) = daemon.submit(json!({"bot":automation.bot,"body":automation.prompt,"chat":"new"}))?;
+        return result.recv().map_err(|_| "Scheduled bot stopped".into());
     };
     let program = daemon.env.find(program).ok_or_else(|| format!("{program} was not found"))?;
     let home = automation.bot.as_ref().map(|bot| daemon.config.bots_dir().join(bot)).filter(|dir| dir.is_dir());

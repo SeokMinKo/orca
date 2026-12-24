@@ -2,8 +2,8 @@
 //! `cargo test --release -p orca-lite --lib -- --ignored --nocapture bench`
 
 use crate::{git, pty, Emit};
-use orca_lite_core::daemon_proto::Launch;
 use base64::Engine;
+use orca_lite_core::daemon_proto::Launch;
 use serde_json::{json, Value};
 use std::fs;
 use std::future::Future;
@@ -43,7 +43,22 @@ async fn timed<T, F: Future<Output = Result<T, String>>>(mut call: impl FnMut(us
 #[tokio::test]
 #[ignore = "a measurement; run it by hand in release mode"]
 async fn bench() {
-    let (tmp, root) = git::tests::repo().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("bench");
+    fs::create_dir(&root).unwrap();
+    for args in [
+        vec!["init", "--initial-branch=main"],
+        vec!["config", "user.name", "Test"],
+        vec!["config", "user.email", "test@example.invalid"],
+        vec!["config", "commit.gpgsign", "false"],
+    ] {
+        assert!(std::process::Command::new("git")
+            .current_dir(&root)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
     for n in 0..FILES {
         let folder = root.join(format!("src/part{}", n % 40));
         fs::create_dir_all(&folder).unwrap();
@@ -77,6 +92,7 @@ async fn bench() {
     });
     let (ptys, _daemon) = pty::tests::manager(emit);
     let launch = || Launch {
+        agent_id: None,
         program: "/bin/cat".into(),
         args: vec![],
         cwd: "/".into(),

@@ -86,7 +86,9 @@ impl PtyManager {
 
     /// Includes the terminals an earlier run of the app left open.
     pub fn list(&self) -> Res<Vec<TerminalInfo>> {
-        let Some(connection) = self.connect(false)? else { return Ok(Vec::new()) };
+        let Some(connection) = self.connect(false)? else {
+            return Ok(Vec::new());
+        };
         let list: Vec<TerminalInfo> = connection.client.call_as("pty_list", json!({}))?;
         lock(&connection.running).extend(list.iter().filter(|t| t.exit.is_none()).map(|t| t.id));
         Ok(list)
@@ -193,6 +195,7 @@ pub(crate) mod tests {
 
     fn launch(program: &str, args: &[&str]) -> Launch {
         Launch {
+            agent_id: None,
             program: program.into(),
             args: args.iter().map(|a| a.to_string()).collect(),
             cwd: "/".into(),
