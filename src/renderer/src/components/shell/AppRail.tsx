@@ -3,11 +3,11 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { cn } from '@/lib/class-names'
 import { goTo, useApp, type Page } from '@/store/app-store'
 
-export const PAGE_LABELS: Record<Page, { label: string; icon: LucideIcon }> = {
+export const PAGE_LABELS: Record<Page, { label: string; icon: LucideIcon; heading?: string }> = {
   workspaces: { label: 'Workspaces', icon: FolderGit2 },
   bots: { label: 'Local Bots', icon: Bot },
   skills: { label: 'Skills & MCP', icon: Blocks },
-  settings: { label: 'Settings & Diagnostics', icon: Settings2 }
+  settings: { label: 'Settings & Diagnostics', heading: 'Settings', icon: Settings2 }
 }
 
 function RailButton({ page }: { page: Page }) {

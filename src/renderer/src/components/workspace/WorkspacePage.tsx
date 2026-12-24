@@ -47,7 +47,7 @@ function Workspace({ path, repo, branch, changes }: { path: string; repo: string
         </span>
       </ContentHeader>
       <HookHistory workspace={path} />
-      {tab === 'chat' ? <ChatPane kind="worktree" scope={path} placeholder={`Ask about ${repo}`} /> : null}
+      {tab === 'chat' ? <ChatPane kind="worktree" scope={path} placeholder={`Ask about ${repo} (${branch})`} /> : null}
       {terminalUsed || restored ? <TerminalPane workspace={path} visible={tab === 'terminal'} /> : null}
       {tab === 'files' ? <FilesPane workspace={path} /> : null}
       {tab === 'changes' ? <GitPane workspace={path} /> : null}

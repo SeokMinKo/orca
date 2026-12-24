@@ -19,11 +19,11 @@ export function Frame({ sidebar, children }: { sidebar: ReactNode; children: Rea
         <div className="relative flex shrink-0 flex-col bg-worktree-sidebar text-worktree-sidebar-foreground" style={{ width: width + 40 }}>
           <div className="titlebar-left" data-tauri-drag-region>
             <div className="titlebar-traffic-light-pad" data-tauri-drag-region />
-            <span data-tauri-drag-region className="min-w-0 flex-1 truncate text-xs font-medium">
-              {PAGE_LABELS[page].label}
+            <span data-tauri-drag-region title={PAGE_LABELS[page].label} className="min-w-0 flex-1 truncate text-xs font-medium">
+              {PAGE_LABELS[page].heading ?? PAGE_LABELS[page].label}
             </span>
             {restored.length > 0 && (
-              <button className="mr-2 rounded-md bg-muted px-2 py-1 text-2xs" title="Reconnected terminals"
+              <button className="mr-2 shrink-0 whitespace-nowrap rounded-md bg-muted px-2 py-1 text-2xs" title="Reconnected terminals"
                 onClick={() => {
                   const { id, cwd } = restored[0]
                   useApp.setState({ openTerminal: id })

@@ -1,9 +1,10 @@
-import { call, type TerminalInfo, type Skill, type Thread } from './ipc'
+import { call, type AccessMode, type TerminalInfo, type Skill, type Thread } from './ipc'
 
 export type HookLog = { phase: string; status: string; output: string; workspace: string }
-type HookPlan = { trusted: boolean; sha256: string; setup?: string; archive?: string; shared: string[]; copy: string[] }
+export type HookPlan = { trusted: boolean; sha256: string; setup?: string; archive?: string; shared: string[]; copy: string[] }
 export type Context = { workspace?: string; bot?: string }
 type RecordData = Record<string, unknown>
+type ProjectMcp = { sha256: string; names: string[]; trusted: boolean; allowed?: string[] }
 export const local = {
   hooks: (repoId: number, approve?: string) => call<HookPlan>('repo_hooks', { repoId, approve }),
   hookLog: (workspace: string) => call<HookLog | null>('hook_log', { workspace }),
@@ -17,9 +18,12 @@ export const local = {
   asset: (context: Context, path: string, name: string) => call<string>('skill_asset', { ...context, path, name }),
   toggle: (context: Context, path: string, enabled: boolean) => call('skill_set_enabled', { ...context, path, enabled }),
   shared: (enabled: boolean) => call('shared_skills_toggle', { enabled }),
-  projectMcp: (workspace: string, approve?: string) => call<{ sha256: string; names: string[]; trusted: boolean } | null>('project_mcp', { workspace, approve }),
+  projectMcp: (workspace: string, approve?: string) => call<ProjectMcp | null>('project_mcp', { workspace, approve }),
+  mcpProjectAllow: (workspace: string, name: string, allow: boolean) =>
+    call<ProjectMcp>('mcp_project_allow', { workspace, name, allow }),
+  workspaceVerifyBash: (enabled?: boolean) => call<boolean>('workspace_verify_bash', { enabled }),
   inspect: (name: string, workspace?: string) => call<{ status: string; tools: { name: string; description?: string }[] }>('inspect_mcp_server', { name, workspace }),
   orchestrate: (action: string, input: RecordData = {}) => call<unknown>('orchestration_action', { action, input }),
   answer: (id: number, answer: string) => call<unknown>('item_answer', { id, answer }),
-  importBot: (from: string, agent: string) => call<RecordData>('bot_import', { from, agent })
+  importBot: (from: string, agent?: string, mode?: AccessMode) => call<RecordData>('bot_import', { from, agent, mode })
 }

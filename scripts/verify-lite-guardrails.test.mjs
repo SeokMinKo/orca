@@ -239,3 +239,8 @@ it('blocks startup inspector calls and automatic permission escalation', () => {
   expect(after('crates/orca-lite-core/src/agents.rs', 'arg("--mode=auto")')).toContain('permission checks')
   expect(after('src-tauri/src/main.rs', 'mcp_http :: inspect(&server)')).toContain('inspector')
 })
+
+it('rejects a read-only literal in the review chat request', () => {
+  const path = 'src/renderer/src/components/git/Review.tsx'
+  expect(after(path, "call('thread_create', { mode: 'read' })")).toContain('use the selected review chat mode')
+})

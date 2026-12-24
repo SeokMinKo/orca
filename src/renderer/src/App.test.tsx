@@ -588,3 +588,17 @@ it('says which agent really answered, and starts over when the next one takes ov
   expect(document.querySelector('article summary')!.textContent).toBe('Fallback: claude → codex (rate_limit)')
   expect(document.querySelector('article details')!.textContent).toContain('usage limit reached')
 })
+
+it('imports an absolute Windows folder with automatic agent selection and chosen access', async () => {
+  ANSWERS.bot_import = { slug: 'rev' }
+  await press('Local Bots')
+  await press('Import bot')
+  await type('Absolute folder path', 'C:\\Bots\\reviewer')
+  const select = document.querySelector<HTMLSelectElement>('[aria-label="Import access mode"]')!
+  await act(async () => {
+    select.value = 'edit'
+    select.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  await press('Import copy')
+  expect(calls).toContainEqual(['bot_import', { from: 'C:\\Bots\\reviewer', agent: undefined, mode: 'edit' }])
+})

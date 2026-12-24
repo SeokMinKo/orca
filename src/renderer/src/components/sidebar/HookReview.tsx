@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { on, report, type Repo } from '@/lib/ipc'
-import { local, type HookLog } from '@/lib/local'
+import { local, type HookLog, type HookPlan } from '@/lib/local'
 import { useLoad } from '@/lib/use-load'
 import { ErrorNote, FormDialog } from '../shell/common'
 
@@ -15,14 +15,19 @@ function usePlan(repo: Repo) {
 export function HooksBadge({ repo }: { repo: Repo }) {
   const [open, setOpen] = useState(false)
   const { data, error, reload } = usePlan(repo)
+  const { busy, approve } = useTrust(repo.id, reload)
+  const toTrust = data?.sha256 && !data.trusted ? data.sha256 : null
   useEffect(() => { void reload() }, [repo, reload])
   if (!data?.sha256 && !error) return null
   return <>
     <Button size="xs" variant="ghost-muted" onClick={() => setOpen(true)} title={data?.sha256 ?? error ?? ''}>
       {data?.trusted ? 'Trusted' : 'Review hooks'}
     </Button>
-    {open && <FormDialog title={repo.name + ' · Worktree configuration'} submit="Done" onClose={() => setOpen(false)}
-      onSubmit={() => setOpen(false)}><HookReview repo={repo} /></FormDialog>}
+    {open && <FormDialog title={repo.name + ' · Worktree configuration'} submit={toTrust ? 'Trust Repo Hooks' : 'Done'}
+      busy={busy} onClose={() => setOpen(false)}
+      onSubmit={() => toTrust ? approve(toTrust) : setOpen(false)}>
+      {error ? <ErrorNote retry={reload}>{error}</ErrorNote> : data?.sha256 && <HookPreview plan={data} />}
+    </FormDialog>}
   </>
 }
 
@@ -36,27 +41,49 @@ export function HookReview({ repo, path }: { repo: Repo; path?: string }) {
   }), [path])
   if (error) return <ErrorNote retry={reload}>{error}</ErrorNote>
   if (!data?.sha256) return null
+  return <section className="grid min-w-0 gap-2">
+    <HookPreview plan={data} />
+    {!data.trusted && <TrustHooks repo={repo} sha256={data.sha256} reload={reload} />}
+    {log && <details open className="text-xs">
+      <summary className="cursor-pointer font-medium">{log.phase} · {log.status}</summary>
+      <HookOutput log={log} />
+    </details>}
+  </section>
+}
+
+function HookPreview({ plan }: { plan: HookPlan }) {
+  const script = [
+    plan.setup && 'Setup\n' + plan.setup, plan.archive && 'Archive\n' + plan.archive,
+    plan.shared.length && 'Shared · ' + plan.shared.join(', '), plan.copy.length && 'Copies · ' + plan.copy.join(', ')
+  ].filter(Boolean).join('\n')
   return (
-    <section className="scrollbar-sleek grid max-h-56 gap-2 overflow-auto rounded-lg border bg-muted/50 p-3 text-xs">
-      <strong>{data.trusted ? 'Trusted configuration' : 'Review before running repository scripts'}</strong>
-      <code className="break-all text-muted-foreground select-text">SHA-256 {data.sha256}</code>
-      <pre className="whitespace-pre-wrap break-all select-text">{[
-        data.setup && 'Setup\n' + data.setup, data.archive && 'Archive\n' + data.archive,
-        data.shared.length && 'Shared · ' + data.shared.join(', '), data.copy.length && 'Copies · ' + data.copy.join(', ')
-      ].filter(Boolean).join('\n')}</pre>
-      {!data.trusted && <Button type="button" size="sm" className="justify-self-start" onClick={() =>
-        local.hooks(repo.id, data.sha256).then(reload).catch((e) => { report('Approval failed', e); void reload() })
-      }>Trust Repo Hooks</Button>}
-      {log && <HookOutput log={log} />}
+    <section className="grid min-w-0 gap-2 rounded-lg border bg-muted/50 p-3 text-xs">
+      <strong>{plan.trusted ? 'Trusted configuration' : 'Review before running repository scripts'}</strong>
+      <code className="break-all text-muted-foreground select-text">SHA-256 {plan.sha256}</code>
+      {script && <pre className="scrollbar-sleek max-h-56 overflow-auto whitespace-pre-wrap break-all select-text">{script}</pre>}
     </section>
   )
 }
 
+function useTrust(repoId: number, reload: () => Promise<unknown>) {
+  const [busy, setBusy] = useState(false)
+  const approve = (sha256: string) => {
+    setBusy(true)
+    void local.hooks(repoId, sha256)
+      .catch((e) => report('Approval failed', e))
+      .finally(async () => { await reload(); setBusy(false) })
+  }
+  return { busy, approve }
+}
+
+function TrustHooks({ repo, sha256, reload }: { repo: Repo; sha256: string; reload: () => Promise<unknown> }) {
+  const { busy, approve } = useTrust(repo.id, reload)
+  return <Button type="button" size="sm" className="justify-self-start" disabled={busy}
+    onClick={() => approve(sha256)}>Trust Repo Hooks</Button>
+}
+
 function HookOutput({ log }: { log: HookLog }) {
-  return <details open className="text-xs">
-    <summary className="cursor-pointer font-medium">{log.phase} · {log.status}</summary>
-    <pre className="scrollbar-sleek max-h-40 overflow-auto whitespace-pre-wrap break-all select-text">{log.output}</pre>
-  </details>
+  return <pre className="scrollbar-sleek max-h-40 overflow-auto whitespace-pre-wrap break-all select-text">{log.output}</pre>
 }
 
 export function HookHistory({ workspace }: { workspace: string }) {

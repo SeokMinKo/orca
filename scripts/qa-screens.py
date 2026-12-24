@@ -76,7 +76,10 @@ def fixtures(profile):
     repo.mkdir()
     source = repo / "total.ts"
     source.write_text("export function total(prices: number[]) {\n  return prices.reduce((a, b) => a + b)\n}\n")
-    (repo / "orca.yaml").write_text("scripts:\n  setup: echo Workspace ready\n  archive: echo Review archived\n")
+    (repo / "orca.yaml").write_text(
+        "scripts:\n  setup: echo Workspace ready\n  archive: |\n    echo Review archived\n"
+        + "".join(f"    # Archive review step {step}\n" for step in range(1, 33))
+    )
     (repo / ".mcp.json").write_text(json.dumps({"mcpServers": {"project-tools": {"command": "/bin/cat"}}}))
     for args in (["init", "-q", "-b", "main"], ["add", "."], ["commit", "-qm", "Start Atlas"]):
         subprocess.run(["git", "-c", "user.name=QA", "-c", "user.email=qa@example.com", *args],
@@ -95,7 +98,8 @@ def fixtures(profile):
         (profile.data / "skills", "notes", "Summarize the latest workspace changes."),
         (profile.root / "shared", "checklist", "Review release notes and test coverage."),
         (repo / "skills", "checkout", "Trace cart totals and rounding rules."),
-        (profile.data / "bots/atlas/skills", "triage", "Sort incoming requests by impact.")):
+        (profile.data / "bots/atlas/skills", "triage",
+         "Sort incoming requests by impact. " + "ReleaseReadinessChecklist" * 32)):
         path = folder / name
         (path / "references").mkdir(parents=True)
         (path / "SKILL.md").write_text(f"---\nname: {name}\ndescription: |\n  {description}\n---\n\nRead the release checklist.\n")
@@ -110,19 +114,23 @@ def fixtures(profile):
         profile.cli("mcp", "put", "--file", file)
     now = int(time.time()*1000)
     with sqlite3.connect(profile.db) as db:
-        db.execute("INSERT INTO threads VALUES(1,'worktree',?,'Empty cart totals','codex','ask','sample',?,?)",
+        db.execute("INSERT INTO threads(id,kind,scope,title,agent_id,mode,session_ref,created_at,updated_at) VALUES(1,'worktree',?,'Empty cart totals','codex','ask','sample',?,?)",
                    (str(repo), now, now))
         db.execute("""INSERT INTO messages(thread_id,role,content,status,created_at)
                       VALUES(1,'user','How should we handle an empty shopping cart?','done',?)""", (now,))
-        tools = [dict(id="read", name="Read file", target="total.ts", durationMs=14, status="completed",
-                      output="return prices.reduce((a, b) => a + b)")]
+        tools = [
+            dict(id="read", name="Read file", target="total.ts", durationMs=14, status="completed",
+                 output="return prices.reduce((a, b) => a + b)"),
+            dict(id="mcp", name="mcp__catalog__lookup", target="cart rules", durationMs=3, status="failed",
+                 output="Permission denied"),
+        ]
         db.execute("""INSERT INTO messages(thread_id,role,content,status,created_at,session_id,permission_mode,tool_calls_json)
                    VALUES(1,'assistant',?,'done',?,'sample','ask',?)""",
                    ("The reducer needs a starting value. I can set it to zero and add a regression test for an empty cart.", now, json.dumps(tools)))
         trace = dict(fellBack=True, primary=dict(agentId="claude", model="opus", effort="high"),
                      actual=dict(agentId="codex", model="gpt-5-codex", effort="high"), category="rate_limit",
                      attempts=[dict(agentId="claude", model="opus", effort="high", category="rate_limit", error="usage limit reached")])
-        db.execute("INSERT INTO threads VALUES(2,'bot','atlas','Release notes','claude','read',NULL,?,?)", (now, now))
+        db.execute("INSERT INTO threads(id,kind,scope,title,agent_id,mode,session_ref,created_at,updated_at) VALUES(2,'bot','atlas','Release notes','claude','read',NULL,?,?)", (now, now))
         db.execute("INSERT INTO messages(thread_id,role,content,status,created_at) VALUES(2,'user','Summarize the release notes.','done',?)", (now,))
         db.execute("""INSERT INTO messages(thread_id,role,content,status,created_at,fallback_json)
                    VALUES(2,'assistant','The release adds a starting value to the cart total, so an empty cart no longer fails.','done',?,?)""",
@@ -148,7 +156,7 @@ def capture(profile, scene, out):
     workspace = None
     if scene == 13:
         plan = profile.cli("worktree", "config")
-        if plan["setup"] != "echo Workspace ready" or plan["archive"] != "echo Review archived":
+        if plan["setup"] != "echo Workspace ready" or not plan["archive"].startswith("echo Review archived\n"):
             raise ValueError("Fixture hooks changed")
         profile.cli("worktree", "trust", "--sha256", plan["sha256"])
         workspace = profile.cli("worktree", "create", "--branch", "review")["path"]
@@ -188,6 +196,12 @@ def capture(profile, scene, out):
     target.write_bytes(data)
     if workspace:
         profile.cli("worktree", "remove", "--path", workspace)
+    if scene in (3, 6):
+        rows = probe["read_log"](profile.data)[seen:]
+        layout = next((row["data"] for row in rows if row["event"] == "qa_layout" and row["data"]["scene"] == scene), None)
+        if not layout:
+            raise ValueError(f"Missing layout evidence for scene {scene}")
+        info["layout"] = layout
     return dict(file=target.name, bytes=len(data), sha256=hashlib.sha256(data).hexdigest(), **info)
 
 

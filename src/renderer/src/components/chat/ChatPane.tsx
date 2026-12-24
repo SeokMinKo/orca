@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { ArrowUp, ChevronRight, Copy, MessageSquarePlus, Square, SquareTerminal, Trash2, Wrench } from 'lucide-react'
+import { TriangleAlert, ArrowUp, ChevronRight, Copy, MessageSquarePlus, Square, SquareTerminal, Trash2, Wrench } from 'lucide-react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { LoadingSpinner } from '@/components/ui/LoadingSpinner'
@@ -87,7 +87,17 @@ const ENDED: Partial<Record<Message['status'], string>> = {
   failed: 'Failed'
 }
 
-function MessageRow({ message, agent, root }: { message: Message; agent: string; root: string }) {
+type ToolActions = { openTerminal?: () => void; manageMcp: () => void }
+
+function toolFailure(output = ''): string {
+  if (/hook error|pretooluse|posttooluse/i.test(output)) return 'Hook blocked'
+  if (/requires approval|haven't granted|requested permissions|permission denied|not allowed|operation not permitted|eperm/i.test(output)) {
+    return 'Permission blocked'
+  }
+  return 'Tool failed'
+}
+
+function MessageRow({ message, agent, root, actions }: { message: Message; agent: string; root: string; actions: ToolActions }) {
   if (message.role === 'user') {
     return (
       <div className="flex justify-end">
@@ -98,8 +108,28 @@ function MessageRow({ message, agent, root }: { message: Message; agent: string;
     )
   }
   const running = message.status === 'running'
+  const failed = message.toolCalls?.filter((tool) => tool.status === 'failed') ?? []
   return (
     <article className="group/message min-w-0 text-chat-foreground" aria-busy={running}>
+      {failed.length > 0 && (
+        <aside role="status" className="mb-2 grid gap-2 rounded-lg border bg-muted p-3 text-xs">
+          <strong className="flex items-center gap-2 text-chat-warning">
+            <TriangleAlert className="size-4 shrink-0" aria-hidden="true" />
+            {failed.length} tool {failed.length === 1 ? 'call' : 'calls'} blocked or failed
+          </strong>
+          <ul className="grid gap-0.5 break-words">
+            {failed.map((tool, index) => <li key={tool.id ?? index}>{tool.name} · {toolFailure(tool.output)}</li>)}
+          </ul>
+          <div className="flex flex-wrap gap-2">
+            {failed.some((tool) => tool.name.startsWith('mcp__')) && (
+              <Button size="xs" variant="outline" onClick={actions.manageMcp}>Manage MCP Permissions</Button>
+            )}
+            {actions.openTerminal && (
+              <Button size="xs" variant="outline" onClick={actions.openTerminal}><SquareTerminal /> Open in Terminal</Button>
+            )}
+          </div>
+        </aside>
+      )}
       {/* Paths inside this workspace read better without its long location. */}
       {message.toolCalls?.length ? message.toolCalls.map((tool, i) => (
         <details key={tool.id ?? i} className="mb-2 rounded-lg border bg-card p-2 text-xs">
@@ -149,7 +179,7 @@ function MessageRow({ message, agent, root }: { message: Message; agent: string;
   )
 }
 
-function Transcript({ messages, agent, root }: { messages: Message[]; agent: (message: Message) => string; root: string }) {
+function Transcript({ messages, agent, root, actions }: { messages: Message[]; agent: (message: Message) => string; root: string; actions: ToolActions }) {
   const box = useRef<HTMLDivElement>(null)
   const follow = useRef(true)
   useLayoutEffect(() => {
@@ -170,7 +200,7 @@ function Transcript({ messages, agent, root }: { messages: Message[]; agent: (me
     >
       <div className="mx-auto grid max-w-(--chat-content-max-width) gap-5 px-6 py-6">
         {messages.map((message) => (
-          <MessageRow key={message.id} message={message} agent={agent(message)} root={root} />
+          <MessageRow key={message.id} message={message} agent={agent(message)} root={root} actions={actions} />
         ))}
       </div>
     </div>
@@ -198,12 +228,17 @@ export function ChatPane({
   const threads = useLoad(`threads:${kind}:${scope}`, () => call<Thread[]>('threads_list', { kind, scope }))
   const requested = useApp((s) => s.openChat)
   const resume = kind === 'worktree' && requested?.workspace === scope ? requested.id : null
-  useEffect(() => {
-    if (resume) useApp.setState({ openChat: null })
-  }, [resume])
   const [chosen, setChosen] = useState<number | 'new' | null>(openThread ?? resume ?? null)
-  const thread =
-    chosen === 'new' ? undefined : (threads.data?.find((t) => t.id === chosen) ?? threads.data?.[0])
+  const { reload: reloadThreads } = threads
+  useEffect(() => {
+    if (resume === null) return
+    setChosen(resume)
+    useApp.setState({ openChat: null })
+    void reloadThreads()
+  }, [resume, reloadThreads])
+  const selection = resume ?? chosen
+  const thread = selection === 'new' ? undefined
+    : selection === null ? threads.data?.[0] : threads.data?.find((t) => t.id === selection)
   const messages = useLoad(`messages:${thread?.id}`, () =>
     thread ? call<Message[]>('thread_messages', { id: thread.id }) : Promise.resolve([])
   )
@@ -222,7 +257,6 @@ export function ChatPane({
   const running = messages.data?.some((m) => m.status === 'running') ?? false
 
   const { reload: reloadMessages } = messages
-  const { reload: reloadThreads } = threads
   const threadId = thread?.id
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -339,6 +373,7 @@ export function ChatPane({
   const ask = useApp((state) => state.ask)
   const asked = ask?.kind === kind && ask.scope === scope ? ask.prompt : null
   const ready = agents !== null && threads.data !== null && messages.data !== null
+    && (typeof selection !== 'number' || !!thread)
   useEffect(() => {
     if (asked === null || !ready) return
     useApp.setState({ ask: null })
@@ -398,7 +433,14 @@ export function ChatPane({
       {limits.map((reason) => <p key={reason} className="px-5 text-xs text-muted-foreground">{reason}</p>)}
       {messages.error ? <ErrorNote retry={messages.reload}>{messages.error}</ErrorNote> : null}
       {messages.data && messages.data.length > 0 ? (
-        <Transcript key={threadId} messages={messages.data} agent={answering} root={scope} />
+        <Transcript key={threadId} messages={messages.data} agent={answering} root={scope} actions={{
+          manageMcp: () => {
+            useApp.setState({ skillsSection: 'mcp' })
+            goTo(kind === 'worktree' ? { page: 'skills', workspace: scope } : { page: 'skills' })
+          },
+          openTerminal: kind === 'worktree' && native && thread?.sessionRef && !running
+            ? () => void openInTerminal(scope, agentId, thread) : undefined
+        }} />
       ) : (
         <Empty title={noAgents ? 'No agent CLI found' : `Ask an agent on ${thisComputer()}`}>
           {noAgents ? (

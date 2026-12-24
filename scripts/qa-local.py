@@ -162,7 +162,12 @@ def smoke(program, root):
         relay.write_text("""#!/bin/sh
 set -eu
 body=$(cat)
-last=$(printf '%s' "$body" | tail -n 1)
+last=$(printf '%s\\n' "$body" | awk '
+  /^Reply to this message:$/ { reply=1; last=""; next }
+  /^<available_skills>$/ { reply=0 }
+  reply && NF { last=$0 }
+  END { print last }
+')
 case "$last" in
   relay-first)
     orca-lite orchestrate send --type question --to bot:responder --body relay-second

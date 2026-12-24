@@ -65,6 +65,7 @@ type State = {
   openFile: { path: string; line?: number } | null
   /** A terminal another panel started and wants shown. */
   openTerminal: number | null
+  skillsSection: 'skills' | 'mcp'
   openChat: { workspace: string; id: number } | null
   showBot: { slug: string; view: 'chat' | 'items' } | null
   /** The bot on screen, while the page of bots shows one. */
@@ -85,6 +86,7 @@ export const useApp = create<State>(() => ({
   dialog: null,
   openFile: null,
   openTerminal: null,
+  skillsSection: 'skills',
   openChat: null,
   showBot: null,
   activeBot: null,

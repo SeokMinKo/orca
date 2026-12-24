@@ -331,6 +331,10 @@ fn outbox_wakes_a_bot_once_without_a_connectable_socket() {
         &s.config, &db, "send", &json!({"to":to, "type":"handoff", "body":"process this exactly once"})
     ));
     let (client, _) = start(&s.config, Role::Cli);
+    // Measure a running daemon, after its login shell has resolved the agent environment.
+    let warm = client.call("agent_start", json!({"bot":bot.slug,"body":"warm up agent environment"})).unwrap();
+    let thread = warm["threadId"].as_i64().unwrap();
+    wait_for("warm agent reply", || db.messages(thread).unwrap().last().is_some_and(|row| row.status == "done"));
     let socket = socket_path(&s.config);
     let parked = socket.with_extension("parked");
     std::fs::rename(&socket, &parked).unwrap();
@@ -346,19 +350,20 @@ fn outbox_wakes_a_bot_once_without_a_connectable_socket() {
         assert!(began.elapsed() < Duration::from_secs(2), "wake did not complete within two seconds");
         std::thread::sleep(Duration::from_millis(10));
     }
+    let elapsed = began.elapsed();
+    assert!(elapsed < Duration::from_secs(2), "outbox wake took {elapsed:?}");
     let id = pending["id"].as_i64().unwrap();
     for _ in 0..2 {
         assert_eq!(client.call("wake_mail", json!({"id":id})).unwrap()["alreadyDelivered"], true);
     }
-    wait_for("outbox reply", || db.threads("bot", &bot.slug).unwrap().first()
-        .is_some_and(|t| db.messages(t.id).unwrap().iter().any(|m| m.status == "done")));
-    let thread = &db.threads("bot", &bot.slug).unwrap()[0];
-    let messages = db.messages(thread.id).unwrap();
-    assert_eq!(messages.len(), 2);
-    assert!(messages[1].content.contains("process this exactly once"));
+    wait_for("outbox reply", || db.messages(thread).unwrap().last().is_some_and(|row| {
+        row.role == "assistant" && row.status == "done" && row.content.contains("process this exactly once")
+    }));
+    let messages = db.messages(thread).unwrap();
+    assert_eq!(messages.len(), 4, "one warmup turn and one outbox turn");
     let log = std::fs::read_to_string(s.config.runtime_log()).unwrap();
     assert!(log.contains("orchestration_outbox_woken"));
-    eprintln!("outbox delivery completed after {:?}, one user turn", began.elapsed());
+    eprintln!("outbox wake acknowledged after {elapsed:?}, one outbox turn");
 }
 
 #[test]

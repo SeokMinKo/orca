@@ -163,6 +163,7 @@ export type McpServer = {
   args: string[]
   env: Record<string, string>
   enabled: boolean
+  allowTools?: boolean
 }
 export type McpStatus = McpServer & { path: string | null }
 export type ProcessMemory = { pid: number; name: string; rssBytes: number; footprintBytes: number }

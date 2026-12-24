@@ -103,6 +103,8 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         skill_set_enabled,
         shared_skills_toggle,
         project_mcp,
+        mcp_project_allow,
+        workspace_verify_bash,
         inspect_mcp_server,
         orchestration_action,
         item_answer,
@@ -1101,6 +1103,22 @@ async fn project_mcp(app: Ctx<'_>, workspace: String, approve: Option<String>) -
     skills_mcp::project_mcp(&app.db, &root, approve.as_deref())
 }
 #[tauri::command]
+async fn mcp_project_allow(app: Ctx<'_>, workspace: String, name: String, allow: bool) -> Res<Value> {
+    let root = app.workspace(&workspace).await?;
+    skills_mcp::set_project_mcp_allow(&app.db, &root, &name, allow)
+}
+
+#[tauri::command(async)]
+fn workspace_verify_bash(app: Ctx<'_>, enabled: Option<bool>) -> Res<bool> {
+    if let Some(enabled) = enabled {
+        app.db.set_setting("workspaceVerifyBash", &json!(enabled))?;
+        orca_lite_core::log::log("info", "workspace_verify_bash_changed", json!({"enabled":enabled}));
+        return Ok(enabled);
+    }
+    Ok(app.db.setting("workspaceVerifyBash")? != Some(json!(false)))
+}
+
+#[tauri::command]
 async fn inspect_mcp_server(app: Ctx<'_>, name: String, workspace: Option<String>) -> Res<Value> {
     let root = match workspace {
         Some(p) => app.workspace(&p).await?,
@@ -1125,9 +1143,12 @@ fn item_answer(app: Ctx<'_>, id: i64, answer: &str) -> Res<Value> {
     orca_lite_core::operations::bot(&app.config, &app.db, "item-answer", &json!({"id":id,"answer":answer}))
 }
 #[tauri::command(async)]
-fn bot_import(app: Ctx<'_>, from: &str, agent: &str) -> Res<Value> {
-    app.known_agent(agent)?;
-    orca_lite_core::operations::bot(&app.config, &app.db, "import", &json!({"from":from,"agent":agent}))
+fn bot_import(app: Ctx<'_>, from: &str, agent: Option<String>, mode: Option<String>) -> Res<Value> {
+    let agent = agent.as_deref().map(str::trim).filter(|agent| !agent.is_empty());
+    if let Some(agent) = agent {
+        app.known_agent(agent)?;
+    }
+    orca_lite_core::operations::bot(&app.config, &app.db, "import", &json!({"from":from,"agent":agent,"mode":mode}))
 }
 
 #[tauri::command(async)]

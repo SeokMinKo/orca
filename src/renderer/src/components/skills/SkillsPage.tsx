@@ -15,9 +15,6 @@ import { findWorktree, useApp } from '@/store/app-store'
 import { ContentHeader, Empty, ErrorNote, Field, FormDialog, IconButton, SideHeading, SideRow } from '../shell/common'
 import { Frame } from '../shell/Frame'
 
-type Section = 'skills' | 'mcp'
-let lastSection: Section = 'skills'
-
 function NewSkill({ onClose, onSaved }: { onClose: () => void; onSaved: () => void }) {
   const [name, setName] = useState('')
   const [description, setDescription] = useState('')
@@ -157,13 +154,13 @@ function Skills() {
           A skill is a SKILL.md file with instructions for one kind of task.
         </Empty>
       ) : (
-        <div className="scrollbar-sleek min-h-0 flex-1 overflow-y-auto">
-          <div className="mx-auto grid max-w-3xl gap-8 p-6">
+        <div className="scrollbar-sleek min-h-0 flex-1 overflow-x-hidden overflow-y-auto">
+          <div className="mx-auto grid min-w-0 max-w-3xl gap-8 p-6">
             {groups.map(({ title, hint, list }) =>
               list && list.length > 0 ? (
-                <section key={title} aria-label={title}>
+                <section key={title} className="min-w-0" aria-label={title}>
                   <h2 className="text-settings-heading font-semibold">{title}</h2>
-                  <p className="mb-3 text-settings-detail text-muted-foreground">{hint}</p>
+                  <p className="mb-3 line-clamp-2 text-settings-detail break-words whitespace-normal text-muted-foreground">{hint}</p>
                   <ul className="divide-y divide-border rounded-xl border border-border bg-card">
                     {list.map((skill) => (
                       <li key={skill.path} className="flex items-center gap-3 px-4 py-2.5">
@@ -173,7 +170,7 @@ function Skills() {
                           className="min-w-0 flex-1 rounded text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
                         >
                           <span className="block truncate text-sm font-medium">{skill.name}</span>
-                          <span className="block truncate text-xs text-muted-foreground">{skill.description || 'No description'}</span>
+                          <span className="line-clamp-2 text-xs break-words whitespace-normal text-muted-foreground">{skill.description || 'No description'}</span>
                         </button>
                         <Badge variant="compactMuted">{skill.source}</Badge>
                         {skill.source === 'local' && <IconButton label={'Delete ' + skill.name} onClick={() => setDeleting(skill)}>
@@ -244,7 +241,7 @@ function McpForm({ server, onClose, onSaved }: { server: McpServer | null; onClo
     try {
       await call('mcp_put', {
         server: {
-          name: name.trim(), type, enabled: server?.enabled ?? true,
+          name: name.trim(), type, enabled: server?.enabled ?? true, allowTools: server?.allowTools ?? false,
           ...(type === 'stdio' ? { command: command.trim(), args: splitArgs(args), env: parseEnv(env) } : {
             url: url.trim(),
             headers: clear ? {} : headers.some((h) => h.value)
@@ -320,15 +317,26 @@ function Inspect({ name, workspace }: { name: string; workspace?: string }) {
     } catch (e) { setError(errorText(e)) } finally { setBusy(false) }
   }
   return <div className="grid gap-1 text-xs">
-    <Button size="xs" variant="outline" disabled={busy} onClick={() => void inspect()}>
+    <Button size="xs" variant="outline" className="w-auto shrink-0 justify-self-start" disabled={busy} onClick={() => void inspect()}>
       {busy ? 'Connecting…' : 'Test / Inspect Tools'}
     </Button>
     {error && <ErrorNote>{error}</ErrorNote>}
-    {result && <div className="scrollbar-sleek max-h-44 max-w-sm overflow-auto break-words select-text" role="status">
+    {result && <div className="scrollbar-sleek mt-1 max-h-44 max-w-sm overflow-auto rounded-md bg-muted p-2 break-words select-text" role="status">
       <strong>{result.status} · {result.tools.length} tools</strong>
       {result.tools.map((tool) => <p key={tool.name}><code>{tool.name}</code> {tool.description}</p>)}
     </div>}
   </div>
+}
+
+function ToolCallPermission({ name, allowed, disabled, change }: {
+  name: string; allowed: boolean; disabled?: boolean; change: (allow: boolean) => void
+}) {
+  return (
+    <label className="flex shrink-0 items-center gap-2 text-xs">
+      Allow tool calls
+      <Switch aria-label={'Allow tool calls for ' + name} checked={allowed} disabled={disabled} onCheckedChange={change} />
+    </label>
+  )
 }
 
 function McpServers() {
@@ -338,6 +346,7 @@ function McpServers() {
   const servers = useLoad('mcp', () => call<McpStatus[]>('mcp_list'))
   const [editing, setEditing] = useState<McpServer | 'new' | null>(null)
   const { reload } = servers
+  const [changingPermission, setChangingPermission] = useState(false)
   const change = (what: string, work: Promise<unknown>): void => {
     work.catch((e) => report(what, e)).finally(() => void reload())
   }
@@ -355,13 +364,23 @@ function McpServers() {
       {servers.error ? <ErrorNote retry={reload}>{servers.error}</ErrorNote> : null}
       <div className="scrollbar-sleek max-h-[45%] overflow-auto border-b p-4">
         <div className="mx-auto grid max-w-3xl gap-2 text-xs text-muted-foreground">
-          <p>Claude · --mcp-config  /  Codex · -c (stdio &amp; HTTP)  /  agy, Gemini and custom CLIs · no session injection</p>
+          <p>Allow tool calls only for servers you trust to run without a prompt in Claude Workspace Edit. Tool access is off by default.</p>
           {project.error && <ErrorNote retry={project.reload}>{project.error}</ErrorNote>}
           {workspace && spec && <section className="grid gap-2 rounded-lg border bg-card p-3">
             <strong className="text-foreground">.mcp.json · {spec.trusted ? 'Trusted' : 'Blocked until approved'}</strong>
             <code className="break-all select-text">{workspace} · SHA-256 {spec.sha256}</code>
-            {spec.names.map((name) => <div className="flex items-start justify-between" key={name}>
-              <span>{name}</span>{spec.trusted && <Inspect name={name} workspace={workspace} />}
+            {spec.names.map((name) => <div className="flex flex-wrap items-start justify-between gap-2" key={name}>
+              <span className="min-w-0 flex-1 break-words">{name}</span>
+              {spec.trusted && <>
+                <Inspect name={name} workspace={workspace} />
+                <ToolCallPermission name={name} allowed={spec.allowed?.includes(name) ?? false} disabled={changingPermission}
+                  change={(allow) => {
+                    setChangingPermission(true)
+                    void local.mcpProjectAllow(workspace, name, allow)
+                      .catch((error) => report('Could not change project tool access', error))
+                      .finally(async () => { await project.reload(); setChangingPermission(false) })
+                  }} />
+              </>}
             </div>)}
             {!spec.trusted && <Button size="sm" className="justify-self-start" onClick={() =>
               local.projectMcp(workspace, spec.sha256).then(project.reload)
@@ -377,9 +396,10 @@ function McpServers() {
         <div className="scrollbar-sleek min-h-0 flex-1 overflow-y-auto">
           <ul className="mx-auto my-6 max-w-3xl divide-y divide-border rounded-xl border border-border bg-card">
             {servers.data?.map(({ path, ...server }) => (
-              <li key={server.name} className="flex items-center gap-3 px-4 py-2.5">
+              <li key={server.name} className="flex flex-wrap items-start gap-3 px-4 py-2.5">
                 <button
                   type="button"
+                  aria-label={'Edit ' + server.name}
                   onClick={() => setEditing(server)}
                   className="min-w-0 flex-1 rounded text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
@@ -392,6 +412,13 @@ function McpServers() {
                   </span>
                 </button>
                 {server.enabled && <Inspect key={JSON.stringify([server.type, server.command, server.url])} name={server.name} />}
+                <ToolCallPermission name={server.name} allowed={server.allowTools ?? false} disabled={!server.enabled || changingPermission}
+                  change={(allowTools) => {
+                    setChangingPermission(true)
+                    void call('mcp_put', { server: { ...server, allowTools } })
+                      .catch((error) => report('Could not change tool access', error))
+                      .finally(async () => { await reload(); setChangingPermission(false) })
+                  }} />
                 <IconButton
                   label={`Remove ${server.name}`}
                   onClick={() => change('Could not remove the server', call('mcp_delete', { name: server.name }))}
@@ -418,17 +445,16 @@ function McpServers() {
 }
 
 export function SkillsPage() {
-  const [section, setSection] = useState(lastSection)
-  lastSection = section
+  const section = useApp((state) => state.skillsSection)
   return (
     <Frame
       sidebar={
         <>
           <SideHeading>For your agents</SideHeading>
-          <SideRow active={section === 'skills'} icon={<BookOpen className="size-3.5 text-muted-foreground" />} onClick={() => setSection('skills')}>
+          <SideRow active={section === 'skills'} icon={<BookOpen className="size-3.5 text-muted-foreground" />} onClick={() => useApp.setState({ skillsSection: 'skills' })}>
             Skills
           </SideRow>
-          <SideRow active={section === 'mcp'} icon={<Plug className="size-3.5 text-muted-foreground" />} onClick={() => setSection('mcp')}>
+          <SideRow active={section === 'mcp'} icon={<Plug className="size-3.5 text-muted-foreground" />} onClick={() => useApp.setState({ skillsSection: 'mcp' })}>
             MCP servers
           </SideRow>
         </>

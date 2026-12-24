@@ -1,7 +1,7 @@
 import { Orchestration, ImportBot } from './Orchestration'
 import { Schedules } from './Schedules'
 import { useCallback, useEffect, useState } from 'react'
-import { ArrowRight, ArrowRightLeft, Bot as BotIcon, Plus } from 'lucide-react'
+import { ArrowRight, ArrowRightLeft, Bot as BotIcon, Clock, Download, Network, Plus } from 'lucide-react'
 import { toast } from 'sonner'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -356,9 +356,9 @@ export function BotsPage() {
             ))}
           </div>
           <div className="flex flex-col py-2">
-            <SideRow active={false} onClick={() => setImporting(true)}>Import bot</SideRow>
-            <SideRow active={selected === ':runs'} onClick={() => setSelected(':runs')}>Orchestration</SideRow>
-            <SideRow active={selected === ':schedules'} onClick={() => setSelected(':schedules')}>Automations</SideRow>
+            <SideRow active={false} icon={<Download className="size-3.5 text-muted-foreground" />} onClick={() => setImporting(true)}>Import bot</SideRow>
+            <SideRow active={selected === ':runs'} icon={<Network className="size-3.5 text-muted-foreground" />} onClick={() => setSelected(':runs')}>Orchestration</SideRow>
+            <SideRow active={selected === ':schedules'} icon={<Clock className="size-3.5 text-muted-foreground" />} onClick={() => setSelected(':schedules')}>Automations</SideRow>
             <SideRow
               active={selected === HANDOFFS}
               icon={<ArrowRightLeft className="size-3.5 text-muted-foreground" />}

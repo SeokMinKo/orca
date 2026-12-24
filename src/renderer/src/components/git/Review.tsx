@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import type { DiffLine } from '@/lib/diff'
-import { call, errorText, report, type Thread } from '@/lib/ipc'
+import { call, errorText, report, type AccessMode, type Thread } from '@/lib/ipc'
 import { local } from '@/lib/local'
 import { useLoad } from '@/lib/use-load'
 import { goTo, preferredAgent, useApp } from '@/store/app-store'
@@ -17,6 +17,7 @@ export function useReview(workspace: string) {
   const [edit, setEdit] = useState<Partial<ReviewNote> | null>(null)
   const [body, setBody] = useState('')
   const [busy, setBusy] = useState(false)
+  const [mode, setMode] = useState<AccessMode>('ask')
   const [error, setError] = useState('')
   const { data, reload, error: loadError } = useLoad('review:' + workspace, () =>
     local.diff(workspace, 'list') as Promise<ReviewNote[]>)
@@ -50,10 +51,14 @@ export function useReview(workspace: string) {
       const agent = preferredAgent(agents, settings.agentId)
       if (!agent) throw Error('Add an agent in Settings first')
       const thread = await call<Thread>('thread_create', {
-        kind: 'worktree', scope: workspace, agentId: agent.id, mode: 'read'
+        kind: 'worktree', scope: workspace, agentId: agent.id, mode
       })
-      await call('chat_send', { threadId: thread.id, message })
-      useApp.setState({ openChat: { workspace, id: thread.id } })
+      const needsConfirmation = mode === 'ask' && (agent.custom || agent.id === 'gemini')
+      if (!needsConfirmation) await call('chat_send', { threadId: thread.id, message })
+      useApp.setState({
+        openChat: { workspace, id: thread.id },
+        ...(needsConfirmation ? { ask: { kind: 'worktree', scope: workspace, prompt: String(message) } } : {})
+      })
       goTo({ page: 'workspaces', workspace, tab: 'chat' })
     } catch (e) { report('Could not send review', e) } finally { setBusy(false) }
   }
@@ -67,9 +72,18 @@ export function useReview(workspace: string) {
             onClick={() => change(n)}>{n.status} · {n.path} · {n.side} {n.line_start} · {n.body}</button>)}
         </div>
       </details>
-      <Button size="xs" variant="outline" disabled={!count || busy} onClick={() => void send()}>
-        Send open comments to Agent Chat
-      </Button>
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        <select aria-label="Review chat mode" disabled={busy} value={mode}
+          className="rounded-md border bg-background px-2 py-1 text-xs"
+          onChange={(event) => setMode(event.target.value as AccessMode)}>
+          <option value="ask">Ask</option>
+          <option value="edit">Workspace Edit</option>
+          <option value="read">Read only</option>
+        </select>
+        <Button size="xs" variant="outline" disabled={!count || busy} onClick={() => void send()}>
+          Send open comments to Agent Chat
+        </Button>
+      </div>
     </div>}
     {edit && <FormDialog title={edit.path + ' · ' + edit.side + ' line ' + edit.line_start}
       busy={busy} error={error} disabled={!body.trim()} onClose={() => setEdit(null)}

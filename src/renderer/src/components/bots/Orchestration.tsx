@@ -2,10 +2,10 @@ import { useEffect, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
-import { errorText, report, type Bot, type Message } from '@/lib/ipc'
+import { errorText, report, type AccessMode, type Bot, type Message } from '@/lib/ipc'
 import { local } from '@/lib/local'
 import { useLoad } from '@/lib/use-load'
-import { preferredAgent, refreshRepos, useApp } from '@/store/app-store'
+import { installedAgents, preferredAgent, refreshRepos, useApp } from '@/store/app-store'
 import { AgentPicker } from '../chat/AgentPicker'
 import { ContentHeader, ErrorNote, Field, FormDialog, PillTab } from '../shell/common'
 import { Decision } from './Decisions'
@@ -30,20 +30,33 @@ function useLive<T>(key: string, read: () => Promise<T>) {
 }
 
 export function ImportBot({ close, imported }: { close: () => void; imported: (slug: string) => void }) {
-  const { settings, agents } = useApp.getState()
-  const [agent, setAgent] = useState(preferredAgent(agents, settings.agentId)?.id ?? '')
+  const agents = useApp((state) => state.agents)
+  const [agent, setAgent] = useState('')
+  const [mode, setMode] = useState<AccessMode>('read')
   const [from, setFrom] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   return <FormDialog title="Import bot" description="Copy SOUL.md, MEMORY.md, memory and skills from one folder. The source stays read-only."
-    onClose={close} disabled={!agent || !from.startsWith('/')} submit="Import copy" error={error} busy={busy}
+    onClose={close} disabled={!/^(\/|[A-Za-z]:[\\/]|\\\\)/.test(from.trim())} submit="Import copy" error={error} busy={busy}
     onSubmit={() => {
       setBusy(true)
-      local.importBot(from, agent).then((bot) => imported(String(bot.slug)))
+      local.importBot(from.trim(), agent || undefined, mode).then((bot) => imported(String(bot.slug)))
         .catch((e) => setError(errorText(e))).finally(() => setBusy(false))
     }}>
     <Field label="Source folder"><Input autoFocus placeholder="Absolute folder path" value={from} onChange={(e) => setFrom(e.target.value)} /></Field>
-    <Field label="Agent"><AgentPicker value={agent} onChange={setAgent} /></Field>
+    <Field label="Agent">
+      <select aria-label="Import agent" className={select} value={agent} onChange={(e) => setAgent(e.target.value)}>
+        <option value="">Automatic</option>
+        {installedAgents(agents).map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
+      </select>
+    </Field>
+    <Field label="Access">
+      <select aria-label="Import access mode" className={select} value={mode} onChange={(e) => setMode(e.target.value as AccessMode)}>
+        <option value="read">Read only</option>
+        <option value="ask">Ask</option>
+        <option value="edit">Workspace Edit</option>
+      </select>
+    </Field>
   </FormDialog>
 }
 

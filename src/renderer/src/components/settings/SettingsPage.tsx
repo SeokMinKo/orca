@@ -10,6 +10,7 @@ import { joinArgs, megabytes, splitArgs } from '@/lib/format'
 import { call, errorText, report, type Diagnostics, type Theme } from '@/lib/ipc'
 import { formatShortcut, isMac, shortcutOf } from '@/lib/keyboard/shortcut-platform'
 import { changeWindow, useSidecarWindow } from '@/lib/sidecar'
+import { local } from '@/lib/local'
 import { useLoad } from '@/lib/use-load'
 import { preferredAgent, refreshAgents, updateSettings, useApp } from '@/store/app-store'
 import { AgentPicker, ModePicker } from '../chat/AgentPicker'
@@ -220,6 +221,8 @@ function Agents() {
   const agents = useApp((state) => state.agents)
   const { agentId, mode } = useApp((state) => state.settings)
   const [adding, setAdding] = useState(false)
+  const verify = useLoad('workspace-verify-bash', () => local.workspaceVerifyBash())
+  const [savingVerify, setSavingVerify] = useState(false)
   return (
     <>
       <Group title="New chats">
@@ -229,6 +232,20 @@ function Agents() {
         <Row label="Access" hint="Each chat can change this">
           <ModePicker value={mode} onChange={(next) => updateSettings({ mode: next })} />
         </Row>
+      </Group>
+      <Group title="Workspace Edit permissions">
+        <Row label="Allow workspace verification commands in Workspace Edit"
+          hint="Claude can run common tests, builds, lint checks, and read-only Git commands without another prompt.">
+          <Switch aria-label="Allow workspace verification commands in Workspace Edit"
+            checked={verify.data ?? true} disabled={verify.data == null || savingVerify}
+            onCheckedChange={(enabled) => {
+              setSavingVerify(true)
+              void local.workspaceVerifyBash(enabled)
+                .catch((error) => report('Could not change verification permissions', error))
+                .finally(async () => { await verify.reload(); setSavingVerify(false) })
+            }} />
+        </Row>
+        {verify.error && <ErrorNote retry={verify.reload}>{verify.error}</ErrorNote>}
       </Group>
       <Group
         title="Agent CLIs"

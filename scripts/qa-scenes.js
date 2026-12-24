@@ -73,6 +73,7 @@ async (scene) => {
         break
       case 2:
         await wait('Approve & Apply')
+        await wait('Manage MCP Permissions')
         await press('Read file')
         await wait('tool output', () => document.querySelector('details[open] pre')?.textContent.includes('reduce'))
         break
@@ -179,6 +180,30 @@ async (scene) => {
           content.getBoundingClientRect().bottom <= parent.getBoundingClientRect().bottom + 1 &&
           getComputedStyle(parent, '::details-content').opacity !== '0'
       })
+    }
+    if (scene === 3) {
+      const dialog = document.querySelector('[role=dialog]')
+      const action = [...dialog.querySelectorAll('button')].find(button => button.textContent.trim() === 'Trust Repo Hooks')
+      const preview = dialog.querySelector('pre')
+      const { top, right, bottom, left, width, height } = action.getBoundingClientRect()
+      const viewport = { width: window.innerWidth, height: window.innerHeight }
+      if (!width || !height || left < 0 || top < 0 || right > viewport.width || bottom > viewport.height ||
+          !action.closest('[data-slot=dialog-footer]') || preview.scrollHeight <= preview.clientHeight) {
+        throw Error('Hook trust button is not fully visible beside a scrollable script')
+      }
+      await invoke('log_event', { level: 'info', event: 'qa_layout',
+        data: { scene, top, right, bottom, left, width, height, viewport, previewHeight: preview.clientHeight, scriptHeight: preview.scrollHeight } })
+    }
+    if (scene === 6) {
+      const section = document.querySelector('section[aria-label="Bot"]')
+      const card = [...section.querySelectorAll('li')].find(row => row.textContent.includes('triage'))
+      const dimensions = [section, card, section.closest('.overflow-y-auto')].map(node => ({
+        clientWidth: node.clientWidth, scrollWidth: node.scrollWidth
+      }))
+      if (dimensions.some(({ clientWidth, scrollWidth }) => !clientWidth || scrollWidth > clientWidth)) {
+        throw Error('Long skill description causes horizontal overflow')
+      }
+      await invoke('log_event', { level: 'info', event: 'qa_layout', data: { scene, dimensions } })
     }
     await window.__TAURI_INTERNALS__.invoke('ui_ready', { painted: true })
   } catch (error) {
