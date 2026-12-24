@@ -188,6 +188,10 @@ fn known_paths() -> Vec<PathBuf> {
     .collect()
 }
 
+pub fn find_installed(program: &str) -> Option<PathBuf> {
+    find_in_path(program, &merge_paths(None))
+}
+
 fn merge_paths(probed: Option<&str>) -> String {
     let inherited = std::env::var("PATH").unwrap_or_default();
     let mut seen = std::collections::HashSet::new();

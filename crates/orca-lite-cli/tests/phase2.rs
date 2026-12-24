@@ -12,6 +12,52 @@ fn cli(dir: &Path, args: &[&str]) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 #[test]
+fn bot_slugs_are_explicit_or_readable_and_deletion_removes_workspace_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    assert_eq!(cli(dir, &["bot", "create", "--name", "리뷰어", "--agent", "codex"])["result"]["slug"], "ribyueo");
+    assert_eq!(cli(dir, &["bot", "create", "--name", "자비스", "--slug", "reviewer", "--repo", ".", "--agent", "codex"])["result"]["slug"], "reviewer");
+    assert_eq!(cli(dir, &["bot", "create", "--name", "invalid", "--slug", "../x"])["ok"], false);
+    assert_eq!(cli(dir, &["bot", "delete", "reviewer"])["ok"], true);
+    let config = orca_lite_core::config::Config::at(&dir.join("data")).unwrap();
+    let db = orca_lite_core::storage::Db::open(&config.database()).unwrap();
+    assert!(db.setting("botWorkspace:reviewer").unwrap().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn dirty_worktree_rejection_runs_no_archive_hook() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let repo = dir.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git").current_dir(&repo).args(args).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    };
+    git(&["init"]);
+    let archive = dir.join("archive.log");
+    std::fs::write(repo.join("orca.yaml"), format!("scripts:\n  archive: \"echo ran >> '{}'\"\n", archive.display())).unwrap();
+    git(&["add", "."]);
+    git(&["-c","user.name=Test","-c","user.email=test@example.invalid","commit","-m","Initial"]);
+    let run = |args: &[&str]| {
+        let mut flags = args.to_vec();
+        flags.extend(["--repo", repo.to_str().unwrap()]);
+        cli(dir, &flags)
+    };
+    let config = run(&["worktree","config"]);
+    assert_eq!(run(&["worktree","trust","--sha256", config["result"]["sha256"].as_str().unwrap()])["ok"], true);
+    let child = dir.join("child");
+    let path = child.to_str().unwrap();
+    assert_eq!(run(&["worktree","create","--branch","child","--base","","--path",path])["ok"], true);
+    std::fs::write(child.join("dirty"), "new").unwrap();
+    assert_eq!(run(&["worktree","remove","--path",path])["ok"], false);
+    assert!(!archive.exists());
+    assert_eq!(run(&["worktree","remove","--path",path,"--force"])["ok"], true);
+    assert_eq!(std::fs::read_to_string(archive).unwrap(), "ran\n");
+}
+
+#[test]
 fn dag_rejects_cycles_and_cross_run_dependencies() {
     let root = tempfile::tempdir().unwrap();
     let run = |s: &str| cli(root.path(), &s.split_whitespace().collect::<Vec<_>>());
@@ -101,12 +147,16 @@ fn area_help_never_opens_a_profile() {
     ] {
         for flag in ["--help", "-h"] {
             let tmp = tempfile::tempdir().unwrap();
-            let out = Command::new(env!("CARGO_BIN_EXE_orca-lite"))
-                .env_clear()
-                .env("HOME", tmp.path())
-                .args([area, flag])
-                .output()
-                .unwrap();
+            let mut command = Command::new(env!("CARGO_BIN_EXE_orca-lite"));
+            command.env_clear().env("HOME", tmp.path());
+            #[cfg(windows)]
+            {
+                command.env("USERPROFILE", tmp.path()).env("LOCALAPPDATA", tmp.path());
+                if let Some(systemroot) = std::env::var_os("SYSTEMROOT") {
+                    command.env("SYSTEMROOT", systemroot);
+                }
+            }
+            let out = command.args([area, flag]).output().unwrap();
             assert!(
                 out.status.success() && String::from_utf8_lossy(&out.stdout).contains(area),
                 "{area} {flag}"

@@ -14,8 +14,9 @@ pub async fn create(
     let plan = Plan::read(repo)?;
     plan.check(db)?;
     let created = git::add_worktree(repo, target, branch, base).await?;
+    let commit = git::resolve_commit(&created, "HEAD").await?;
     let id = git::register(db, repo.to_str().ok_or("Invalid repository path")?).await?;
-    db.record_worktree(id, &created.to_string_lossy(), base)?;
+    db.record_worktree(id, &created.to_string_lossy(), &commit)?;
     plan.setup(db, &created, emit)
         .map_err(|e| format!("Created {} but setup failed: {e}", created.display()))?;
     Ok(created)
@@ -48,6 +49,10 @@ pub async fn remove(
         .any(|w| !w.is_main && crate::platform::canonicalize(Path::new(&w.path)).ok().as_ref() == Some(&cwd))
     {
         return Err("Not a child worktree".into());
+    }
+    if !force && !git::status(&cwd).await?.files.is_empty() {
+        crate::log::log("warn", "worktree_remove_dirty", json!({"worktree":cwd}));
+        return Err("Worktree contains modified or untracked files; use --force to remove it".into());
     }
     Plan::read(repo)?.archive(db, &cwd, force, emit)?;
     git::remove_worktree(repo, path, force, delete_branch).await?;

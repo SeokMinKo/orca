@@ -2,11 +2,11 @@
 use crate::{
     bots,
     config::Config,
-    daemon_proto::{Client, Role},
+    daemon_proto::{Client, LaunchError, Role},
     fallback,
     log::now_ms,
-    operations::{agent, launch, number, required, Res},
-    storage::Db,
+    operations::{agent, launch, launch_request, number, required, Res},
+    storage::{Db, WORKER_CONTEXT, WORKER_CONTEXT_END},
     worktrees,
 };
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
@@ -145,25 +145,101 @@ fn validate_recipient(config: &Config, db: &Db, to: &str) -> Res<()> {
     }
     Ok(())
 }
-fn wake(config: &Config, db: &Db, to: &str, body: &str, chat: Option<&str>, item: Option<i64>) -> Res<Value> {
-    let mut target = to.to_owned();
+fn wake_target(db: &Db, to: &str) -> Res<String> {
     if let Some(id) = to.strip_prefix("run:") {
         let run = one(db, "orch_runs", id.parse().map_err(err)?)?;
-        target = run["coordinator"].as_str().unwrap_or_default().into();
+        return Ok(run["coordinator"].as_str().unwrap_or_default().into());
     }
+    Ok(to.into())
+}
+
+pub fn wake_request(db: &Db, to: &str, body: &str, chat: Option<&str>, item: Option<i64>) -> Res<Option<Value>> {
+    let target = wake_target(db, to)?;
     if let Some(slug) = target.strip_prefix("bot:") {
-        return launch(config, json!({"bot":slug,"body":body,"chat":chat,"item":item}));
+        return Ok(Some(json!({"bot":slug,"body":body,"chat":chat,"item":item})));
     }
     if let Some(id) = target.strip_prefix("dispatch:") {
         let id = id.parse::<i64>().map_err(err)?;
-        let worker = one(db, "orch_dispatches", id)?;
+        let worker = db.worker(id)?;
         if worker["status"] == "released" {
             return Err("Worker already released".into());
         }
-        return launch(config, json!({"dispatch":id,"body":body}));
+        if worker["status"] == "running" {
+            return Err("Worker unavailable".into());
+        }
+        return Ok(Some(json!({"dispatch":id,"body":body})));
     }
-    Ok(Value::Null)
+    Ok(None)
 }
+
+fn wake(config: &Config, db: &Db, to: &str, body: &str, chat: Option<&str>, item: Option<i64>) -> Res<Value> {
+    wake_request(db, to, body, chat, item)?.map_or(Ok(Value::Null), |request| launch(config, request))
+}
+
+fn worker_wake_context(db: &Db, id: i64) -> Res<String> {
+    let worker = db.worker(id)?;
+    let path = worker["worktree"].as_str().unwrap_or_default();
+    let branch = worker["branch"].as_str().unwrap_or_default();
+    let task = worker["task_id"].as_i64().map(|id| id.to_string()).unwrap_or_default();
+    let files = if path.is_empty() {
+        Vec::new()
+    } else {
+        crate::git::changed_files_summary(Path::new(path), db.worktree_base(path)?.as_deref())
+    };
+    Ok(format_worker_done_wake(id, &task, path, branch, &files))
+}
+
+fn format_worker_done_wake(id: i64, task: &str, worktree: &str, branch: &str, files: &[String]) -> String {
+    format!("{WORKER_CONTEXT}\ndispatch_id: {id}\ntask_id: {task}\nworker_worktree_path: {worktree}\nworker_branch: {branch}\nchanged_files: {}\n{WORKER_CONTEXT_END}\n\n", json!(files))
+}
+
+const OUTBOX_LEASE_MS: i64 = 10_000;
+pub const OUTBOX_MAX_ATTEMPTS: i64 = 5;
+
+impl Db {
+    pub fn has_outbox_mail(&self) -> Res<bool> {
+        self.conn().query_row("SELECT EXISTS(SELECT 1 FROM orch_messages WHERE wake_pending=1)", [], |row| row.get(0)).map_err(err)
+    }
+
+    pub fn outbox_mail(&self, id: i64) -> Res<Option<Value>> {
+        Ok(self.rows("SELECT * FROM orch_messages WHERE id=?1 AND wake_pending=1", [id])?.pop())
+    }
+
+    pub fn claim_outbox_mail(&self) -> Res<Vec<(i64, i64)>> {
+        let now = now_ms();
+        let mut conn = self.conn();
+        let due: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM orch_messages WHERE wake_pending=1
+            AND (wake_claimed_at IS NULL OR wake_claimed_at<?1))", [now - OUTBOX_LEASE_MS], |row| row.get(0)).map_err(err)?;
+        if !due {
+            return Ok(Vec::new());
+        }
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(err)?;
+        let ids = {
+            let mut query = tx.prepare("SELECT id FROM orch_messages WHERE wake_pending=1
+                AND (wake_claimed_at IS NULL OR wake_claimed_at<?1) ORDER BY id LIMIT 16").map_err(err)?;
+            let ids = query.query_map([now - OUTBOX_LEASE_MS], |row| row.get::<_, i64>(0)).map_err(err)?;
+            ids.collect::<Result<Vec<_>, _>>().map_err(err)?
+        };
+        let mut claimed = Vec::with_capacity(ids.len());
+        for id in ids {
+            tx.execute("UPDATE orch_messages SET wake_claimed_at=?2,wake_attempts=wake_attempts+1
+                WHERE id=?1 AND wake_pending=1 AND (wake_claimed_at IS NULL OR wake_claimed_at<?3)",
+                params![id, now, now - OUTBOX_LEASE_MS]).map_err(err)?;
+            if tx.changes() == 1 {
+                claimed.push((id, now));
+            }
+        }
+        tx.commit().map_err(err)?;
+        Ok(claimed)
+    }
+
+    pub fn record_mail_wake(&self, id: i64, lease: Option<i64>, retry: bool, error: Option<&str>) -> Res<()> {
+        self.conn().execute("UPDATE orch_messages SET wake_pending=?3,wake_claimed_at=NULL,wake_error=?4
+            WHERE id=?1 AND wake_pending=1 AND (?2 IS NULL OR wake_claimed_at=?2)",
+            params![id, lease, retry, error]).map(|_| ()).map_err(err)
+    }
+}
+
 // Both paths hold the SQLite writer lock through the check and insert. An
 // acknowledged worker report wins over the final model text, even after a retry.
 fn existing_report(tx: &rusqlite::Transaction<'_>, sender: &str, to: &str) -> Res<Option<i64>> {
@@ -217,11 +293,23 @@ fn message(config: &Config, db: &Db, cmd: &str, p: &Value) -> Res<Value> {
         .and_then(|v| v["run_id"].as_i64())
         .or_else(|| current(db, p).ok());
     let reply = parent.as_ref().and_then(|v| v["id"].as_i64());
+    let context = if let Some(id) = from.strip_prefix("dispatch:").filter(|_| kind == "worker_done" && to != "owner") {
+        worker_wake_context(db, id.parse().map_err(err)?)?
+    } else {
+        String::new()
+    };
+    let target = wake_target(db, to)?;
+    let should_wake = kind != "status" && target != "owner" && !target.is_empty();
+    let sender_chat = if let (Some(slug), Some(sender)) = (from.strip_prefix("bot:"), p["senderChat"].as_str()) {
+        let thread = db.thread(sender.parse().map_err(err)?)?;
+        (thread.kind == "bot" && thread.scope == slug).then_some(sender)
+    } else {
+        None
+    };
+    let lease = now_ms();
     let id = {
         let mut conn = db.conn();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(err)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(err)?;
         let dispatch = from.strip_prefix("dispatch:").filter(|_| kind == "worker_done");
         let mut run = run;
         if let Some(id) = dispatch {
@@ -245,42 +333,59 @@ fn message(config: &Config, db: &Db, cmd: &str, p: &Value) -> Res<Value> {
             run = Some(run_id);
             tx.execute(
                 "UPDATE orch_dispatches SET result=?2,updated_at=?3 WHERE id=?1",
-                params![id, body, now_ms()],
+                params![id, body, lease],
             )
             .map_err(err)?;
         }
-        tx.execute(
-            "INSERT INTO orch_messages(run_id,kind,sender,recipient,subject,body,chat,reply_to,created_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-            params![run, kind, from, to, subject, body, chat, reply, now_ms()],
-        )
-        .map_err(err)?;
-        let id = tx.last_insert_rowid();
-        tx.commit().map_err(err)?;
-        id
-    };
-    if let (Some(slug), Some(sender)) = (from.strip_prefix("bot:"), p["senderChat"].as_str()) {
-        let thread = db.thread(sender.parse().map_err(err)?)?;
-        if thread.kind == "bot" && thread.scope == slug {
-            db.set_setting(&format!("replyChat:{id}"), &json!(sender))?;
-        }
-    }
-    let mut result = one(db, "orch_messages", id)?;
-    if kind != "status" {
-        let item = if let Some(bot) = to.strip_prefix("bot:") {
-            Some(db.create_item(bot, if subject.is_empty() { kind } else { subject }, body)?)
+        let item = if let Some(bot) = to.strip_prefix("bot:").filter(|_| should_wake && !matches!(kind, "reply" | "worker_done")) {
+            tx.execute("INSERT INTO bot_items(bot,title,detail,status,created_at,updated_at) VALUES(?1,?2,?3,'planned',?4,?4)",
+                params![bot, if subject.is_empty() { kind } else { subject }, body, lease]).map_err(err)?;
+            Some(tx.last_insert_rowid())
         } else {
             None
         };
-        result["execution"] = wake(
-            config,
-            db,
-            to,
-            &format!("Message {id} from {from} ({kind})\n{subject}\n{body}"),
-            chat,
-            item,
-        )?;
+        tx.execute(
+            "INSERT INTO orch_messages(run_id,kind,sender,recipient,subject,body,chat,reply_to,created_at,wake_pending,wake_claimed_at,wake_item_id)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![run, kind, from, to, subject, body, chat, reply, lease, should_wake, should_wake.then_some(lease), item],
+        ).map_err(err)?;
+        let id = tx.last_insert_rowid();
+        if should_wake {
+            let wake_body = format!("{context}Message {id} from {from} ({kind})\n{subject}\n{body}");
+            tx.execute("UPDATE orch_messages SET wake_body=?2 WHERE id=?1", params![id, wake_body]).map_err(err)?;
+        }
+        if let Some(sender) = sender_chat {
+            tx.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,?2)",
+                params![format!("replyChat:{id}"), json!(sender).to_string()]).map_err(err)?;
+        }
+        tx.commit().map_err(err)?;
+        id
+    };
+    if !should_wake {
+        let mut result = one(db, "orch_messages", id)?;
+        if kind != "status" {
+            result["execution"] = Value::Null;
+        }
+        return Ok(result);
     }
+    let (delivery, execution) = match launch_request(config, "wake_mail", json!({"id":id})) {
+        Ok(value) => {
+            db.record_mail_wake(id, Some(lease), false, None)?;
+            ("direct", value)
+        }
+        Err(LaunchError::Transport(error)) => {
+            db.record_mail_wake(id, Some(lease), true, Some(&error))?;
+            crate::log::log("warn", "orchestration_wake_outbox_fallback", json!({"id":id,"recipient":to,"error":error}));
+            ("outbox_pending", json!({"queued":true,"via":"outbox","socketError":error}))
+        }
+        Err(LaunchError::Domain(error)) => {
+            db.record_mail_wake(id, Some(lease), false, Some(&error))?;
+            return Err(error);
+        }
+    };
+    let mut result = one(db, "orch_messages", id)?;
+    result["delivery"] = json!(delivery);
+    result["execution"] = execution;
     Ok(result)
 }
 fn gate(config: &Config, db: &Db, p: &Value, run: i64, create: bool) -> Res<Value> {
@@ -332,7 +437,7 @@ fn gate(config: &Config, db: &Db, p: &Value, run: i64, create: bool) -> Res<Valu
         config,
         db,
         &to,
-        &format!("Decision for {}: {answer}", gate["question"]),
+        &format!("Decision for {}: {answer}", gate["question"].as_str().unwrap_or_default()),
         chat.as_ref().and_then(Value::as_str),
         None,
     ) {
@@ -409,7 +514,7 @@ async fn start(config: &Config, db: &Db, p: &Value, run: i64) -> Res<Value> {
         "Run {run}, Task {tid}, Dispatch {id}. Coordinator {coordinator}. \
          Work only in your child worktree. \
          Report with orca-lite orchestration send --to run:{run} --type worker_done --body <result>.\n{}\n{spec}",
-        task["title"]
+        task["title"].as_str().unwrap_or_default()
     );
     let launch_result = async {
         db.change_one(
@@ -436,6 +541,16 @@ async fn start(config: &Config, db: &Db, p: &Value, run: i64) -> Res<Value> {
 }
 impl Db {
     pub fn worker_finish(&self, id: i64, status: &str, result: &str) -> Res<()> {
+        let context = if matches!(status, "done" | "failed") {
+            let worker = self.rows(
+                "SELECT run_id FROM orch_dispatches WHERE id=?1 AND status IN ('starting','running')", [id])?.pop();
+            let Some(worker) = worker else { return Ok(()); };
+            let run = worker["run_id"].as_i64().ok_or("Missing worker run")?;
+            let target = wake_target(self, &format!("run:{run}"))?;
+            if target.is_empty() || target == "owner" { None } else { Some(worker_wake_context(self, id)?) }
+        } else {
+            None
+        };
         let mut conn = self.conn();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -460,9 +575,10 @@ impl Db {
                 let outcome = if status == "done" { "succeeded" } else { "failed" };
                 let body = json!({"dispatch_id": id, "outcome": outcome, "result": note});
                 tx.execute(
-                    "INSERT INTO orch_messages(run_id,kind,sender,recipient,subject,body,created_at)
-                     VALUES(?1,'worker_done',?2,?3,'Daemon completion',?4,?5)",
-                    params![run, from, to, body.to_string(), now],
+                    "INSERT INTO orch_messages(run_id,kind,sender,recipient,subject,body,created_at,wake_pending,wake_body)
+                     VALUES(?1,'worker_done',?2,?3,'Daemon completion',?4,?5,?6,?7)",
+                    params![run, from, to, body.to_string(), now, context.is_some(),
+                        context.as_ref().map(|context| format!("{context}Worker {id} completed:\n{note}"))],
                 )
                 .map_err(err)?;
             }
@@ -637,6 +753,106 @@ pub async fn execute(config: &Config, db: &Db, cmd: &str, p: &Value) -> Res<Valu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undeliverable_mail_persists_and_reply_does_not_create_an_item() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = Config::at(&tmp.path().join("data")).unwrap();
+        let db = Db::open(&cfg.database()).unwrap();
+        let bot = crate::bots::create(&cfg, &serde_json::from_value(json!({"name":"Ada","agentId":"codex"})).unwrap(), None).unwrap();
+        let parent = message(&cfg, &db, "send", &json!({"from":format!("bot:{}", bot.slug),"to":"owner","body":"Question"})).unwrap();
+        let reply = message(&cfg, &db, "reply", &json!({"id":parent["id"],"body":"Answer"})).unwrap();
+        assert_eq!(reply["delivery"], "outbox_pending");
+        assert!(db.items(Some(&bot.slug)).unwrap().is_empty());
+        let row = one(&db, "orch_messages", reply["id"].as_i64().unwrap()).unwrap();
+        assert_eq!(row["wake_pending"], 1);
+        assert!(row["wake_claimed_at"].is_null());
+        assert!(row["wake_body"].as_str().unwrap().contains("Answer"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_domain_error_is_not_queued() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        let tmp = tempfile::Builder::new().prefix("ow").tempdir_in("/tmp").unwrap();
+        let cfg = Config::at(&tmp.path().join("d")).unwrap();
+        let db = Db::open(&cfg.database()).unwrap();
+        db.conn().execute_batch(
+            "INSERT INTO orch_runs(id,title,coordinator,created_at,updated_at) VALUES(1,'review','owner',1,1);
+             INSERT INTO orch_dispatches(id,run_id,agent_id,status,created_at,updated_at) VALUES(1,1,'codex','running',1,1);"
+        ).unwrap();
+        std::fs::write(crate::daemon_proto::token_path(&cfg), "fixture").unwrap();
+        let listener = UnixListener::bind(crate::daemon_proto::endpoint(&cfg)).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            for (method, response) in [
+                ("hello", json!({"ok":true,"result":{"protocol":crate::daemon_proto::PROTOCOL}})),
+                ("wake_mail", json!({"ok":false,"error":"Worker unavailable"})),
+            ] {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(request["method"], method);
+                let mut response = response;
+                response["id"] = request["id"].clone();
+                writeln!(stream, "{response}").unwrap();
+            }
+        });
+        let error = message(&cfg, &db, "send", &json!({"to":"dispatch:1","body":"follow up"})).unwrap_err();
+        server.join().unwrap();
+        assert_eq!(error, "Worker unavailable");
+        let rows = db.rows("SELECT wake_pending,wake_attempts,wake_error FROM orch_messages", []).unwrap();
+        assert_eq!(rows, [json!({"wake_pending":0,"wake_attempts":0,"wake_error":"Worker unavailable"})]);
+    }
+
+    #[test]
+    fn both_completion_paths_attach_worktree_and_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("checkout");
+        std::fs::create_dir(&work).unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git").current_dir(&work).args(args).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8(output.stdout).unwrap()
+        };
+        git(&["init"]);
+        let commit = |msg| git(&["-c","user.name=Test","-c","user.email=test@example.invalid","commit","-m",msg]);
+        std::fs::write(work.join("initial.txt"), "first").unwrap();
+        git(&["add","."]);
+        commit("Initial");
+        let base = git(&["rev-parse","HEAD"]);
+        std::fs::write(work.join("committed.txt"), "second").unwrap();
+        git(&["add","."]);
+        commit("Change");
+        std::fs::write(work.join("untracked.txt"), "third").unwrap();
+
+        let cfg = Config::at(&tmp.path().join("data")).unwrap();
+        let db = Db::open(&cfg.database()).unwrap();
+        let path = work.to_str().unwrap();
+        let repo = db.add_repo(path, "work").unwrap();
+        db.record_worktree(repo, path, base.trim()).unwrap();
+        db.conn().execute_batch(
+            "INSERT INTO orch_runs(id,title,coordinator,created_at,updated_at) VALUES(1,'review','bot:ada',1,1);
+             INSERT INTO orch_tasks(id,run_id,title,created_at,updated_at) VALUES(2,1,'review',1,1);"
+        ).unwrap();
+        for id in [3, 4] {
+            db.conn().execute("INSERT INTO orch_dispatches(id,run_id,task_id,agent_id,worktree,branch,status,created_at,updated_at)
+                VALUES(?1,1,2,'codex',?2,'review/child','running',1,1)", params![id, path]).unwrap();
+        }
+        message(&cfg, &db, "send", &json!({"from":"dispatch:3","to":"run:1","type":"worker_done","body":"manual"})).unwrap();
+        db.worker_finish(4, "done", "automatic").unwrap();
+        let rows = db.rows("SELECT wake_body FROM orch_messages ORDER BY id", []).unwrap();
+        assert_eq!(rows.len(), 2);
+        for (row, id) in rows.iter().zip([3, 4]) {
+            let text = row["wake_body"].as_str().unwrap();
+            for expected in [format!("dispatch_id: {id}"), format!("worker_worktree_path: {path}"), "task_id: 2".into(),
+                "worker_branch: review/child".into(), "committed.txt".into(), "untracked.txt".into()] {
+                assert!(text.contains(&expected), "{text}");
+            }
+        }
+    }
 
     #[test]
     fn completion_is_atomic_for_direct_failed_and_unreported_workers() {

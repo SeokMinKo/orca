@@ -53,6 +53,11 @@ const BUILT_IN: [BuiltIn; 4] = [
     BuiltIn { id: "gemini", name: "Gemini CLI", programs: &["gemini"], kind: Kind::Gemini },
 ];
 
+pub(crate) fn default_agent() -> &'static str {
+    BUILT_IN.iter().find(|agent| agent.programs.iter().any(|program| crate::child_env::find_installed(program).is_some()))
+        .map_or("codex", |agent| agent.id)
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentInfo {
@@ -234,20 +239,37 @@ fn allow_job_mail(args: &mut Vec<String>, env: &[(String, String)]) {
     match get("ORCA_LITE_SENDER").and_then(|s| s.split_once(':')) {
         Some(("dispatch", _)) => {
             if let Some(run) = get("ORCA_LITE_RUN").and_then(|v| v.parse::<u64>().ok()) {
-                args.push("--allowedTools".into());
                 args.push(format!(
                     "Bash(orca-lite orchestration send --to run:{run} --type worker_done --body *)"
                 ));
             }
         }
         Some(("bot", _)) => args.extend(strings(&[
-            "--allowedTools",
             "Bash(orca-lite orchestration reply --id *)",
             "Bash(orca-lite orchestration send --to *)",
         ])),
         _ => {}
     }
 }
+
+const WORKSPACE_VERIFY_BASH_TOOLS: &[&str] = &[
+    "Bash(node --test)", "Bash(node --test *)",
+    "Bash(npm test)", "Bash(npm test *)",
+    "Bash(npm run test)", "Bash(npm run test *)",
+    "Bash(npm run typecheck)", "Bash(npm run typecheck *)",
+    "Bash(npm run lint)", "Bash(npm run lint *)",
+    "Bash(npm run build)", "Bash(npm run build *)",
+    "Bash(npm run check:guardrails)",
+    "Bash(cargo test)", "Bash(cargo test *)",
+    "Bash(cargo check)", "Bash(cargo check *)",
+    "Bash(cargo clippy)", "Bash(cargo clippy *)",
+    "Bash(pytest)", "Bash(pytest *)",
+    "Bash(python3 -m unittest)", "Bash(python3 -m unittest *)",
+    "Bash(go test)", "Bash(go test *)",
+    "Bash(git status)", "Bash(git status *)",
+    "Bash(git diff)", "Bash(git diff *)",
+    "Bash(git log)", "Bash(git log *)",
+];
 
 /// `mcp`: the enabled servers and the file that lists them for CLIs that read one.
 fn invocation(
@@ -612,6 +634,8 @@ pub struct Turn<'a> {
     pub message: &'a str,
     /// What the agent receives: the message plus any bot, skill and history context.
     pub prompt: &'a str,
+    pub skills_hash: Option<&'a str>,
+    pub skills_prompt: &'a str,
     pub cwd: &'a Path,
     pub approved: bool,
     pub extra_env: Vec<(String, String)>,
@@ -638,6 +662,9 @@ struct Job {
     thread_id: i64,
     message_id: i64,
     prompt: String,
+    skills_hash: Option<String>,
+    skills_prompt: String,
+    knows_skills: bool,
     cwd: PathBuf,
     edit: bool,
     extra_env: Vec<(String, String)>,
@@ -698,17 +725,45 @@ impl Job {
             }
             _ => (self.mcp.0.as_slice(), self.mcp.1.as_path()),
         };
-        let context = if !self.edit && matches!(kind, Kind::Custom | Kind::Gemini) {
-            format!("Read only. Do not write files or run changes.\n{}", self.prompt)
-        } else {
+        let context = if first && self.knows_skills {
             self.prompt.clone()
+        } else {
+            format!("{}{}", self.prompt, self.skills_prompt)
+        };
+        let context = if !self.edit && matches!(kind, Kind::Custom | Kind::Gemini) {
+            format!("Read only. Do not write files or run changes.\n{context}")
+        } else {
+            context
         };
         let base = with_placeholders(base, target);
         let session = self.session.as_deref().filter(|_| first);
         let mut call = invocation(kind, &base, &context, self.edit, session, mcp);
         choose_model(kind, target, &mut call);
         if self.edit && kind == Kind::Claude {
-            allow_job_mail(&mut call.args, &self.extra_env);
+            let verify = match self.db.setting("workspaceVerifyBash") {
+                Ok(value) => value != Some(json!(false)),
+                Err(error) => {
+                    diagnostics::log("warn", "workspace_verification_setting_failed", json!({"thread":self.thread_id,"error":error}));
+                    false
+                }
+            };
+            let mut rules = Vec::new();
+            allow_job_mail(&mut rules, &self.extra_env);
+            if verify {
+                rules.extend(WORKSPACE_VERIFY_BASH_TOOLS.iter().map(|&rule| rule.to_owned()));
+            }
+            for server in mcp.0.iter().filter(|server| server.enabled && server.allow_tools) {
+                let namespace = format!("{}__", server.name);
+                if mcp.0.iter().any(|other| other.enabled && !other.allow_tools && other.name.starts_with(&namespace)) {
+                    diagnostics::log("warn", "mcp_tool_namespace_overlap", json!({"thread":self.thread_id,"server":server.name}));
+                    continue;
+                }
+                rules.push(format!("mcp__{namespace}*"));
+            }
+            if !rules.is_empty() {
+                call.args.push("--allowedTools".into());
+                call.args.extend(rules);
+            }
         }
 
         let mut command = Command::new(&program);
@@ -875,6 +930,10 @@ impl Job {
             diagnostics::log("warn", "bot_fallback_switch", json!({
                 "thread": self.thread_id, "message": self.message_id, "from": target, "to": targets[next], "category": reason,
             }));
+            let issues = crate::tool_calls::classify_issues(&attempt.calls);
+            if !issues.is_empty() {
+                diagnostics::log("warn", "agent_tool_issues", json!({"thread":self.thread_id,"message":self.message_id,"agent":target.agent_id,"issues":issues}));
+            }
             *lock(&self.partial) = Partial::default();
             (self.emit)("agent://fallback", json!({
                 "threadId": self.thread_id, "messageId": self.message_id, "from": target, "to": targets[next], "category": reason,
@@ -968,6 +1027,9 @@ impl AgentRunner {
             thread_id: turn.thread_id,
             message_id,
             prompt: turn.prompt.to_owned(),
+            skills_hash: turn.skills_hash.map(str::to_owned),
+            skills_prompt: turn.skills_prompt.to_owned(),
+            knows_skills: session.is_some() && turn.skills_hash.is_some_and(|hash| thread.knows_skills(hash)),
             cwd: turn.cwd.to_owned(),
             edit,
             extra_env: turn.extra_env.clone(),
@@ -1018,19 +1080,29 @@ impl AgentRunner {
                 }
                 Outcome { status: attempt.status, content: done.content.to_string(), error: attempt.error.clone() }
             };
+            let issues = crate::tool_calls::classify_issues(&attempt.calls);
+            if !issues.is_empty() {
+                diagnostics::log("warn", "agent_tool_issues", json!({"thread":thread_id,"message":message_id,"issues":issues}));
+            }
             // A failed resume must not keep pointing every later turn at a session that is gone, and
             // a session belongs to the agent that made it.
             let own = winner.as_ref().is_none_or(|w| w.agent_id == thread.agent_id);
             let had_session = thread.session_ref.is_some();
-            let session = attempt.session.as_deref().filter(|_| own && !(outcome.status == "failed" && had_session));
+            let session = attempt.session.as_deref()
+                .or(job.session.as_deref().filter(|_| outcome.status == "done" && own))
+                .filter(|_| own && !(outcome.status == "failed" && had_session));
             if session.is_some() || (had_session && (outcome.status == "failed" || !own)) {
-                if let Err(e) = db.set_session_ref(thread_id, session) {
-                    diagnostics::log("warn", "agent_session_not_saved", json!({ "thread": thread_id, "error": e }));
+                if let Err(error) = db.set_session_ref(thread_id, session) {
+                    diagnostics::log("warn", "agent_session_not_saved", json!({"thread":thread_id,"error":error}));
+                } else if outcome.status == "done" && session.is_some() && job.skills_hash.is_some() {
+                    if let Err(error) = db.set_thread_skills_state(thread_id, session, job.skills_hash.as_deref()) {
+                        diagnostics::log("warn", "agent_skills_state_not_saved", json!({"thread":thread_id,"error":error}));
+                    }
                 }
             }
             lock(&runner.running).remove(&thread_id);
             diagnostics::log(
-                "info",
+                if outcome.status == "failed" { "error" } else { "info" },
                 "agent_finished",
                 json!({
                     "thread": thread_id, "status": outcome.status, "failed": outcome.error.is_some(), "ms": started.elapsed().as_millis() as u64,
@@ -1038,7 +1110,7 @@ impl AgentRunner {
             );
             finished(&outcome);
             (job.emit)("agent://done", json!({
-                "threadId": thread_id, "messageId": message_id, "status": outcome.status, "error": outcome.error,
+                "threadId": thread_id, "messageId": message_id, "status": outcome.status, "error": outcome.error, "toolIssues": issues,
             }));
         });
         Ok(message_id)
@@ -1136,6 +1208,8 @@ mod tests {
                 thread_id: thread,
                 message: prompt,
                 prompt,
+                skills_hash: None,
+                skills_prompt: "",
                 cwd: self.tmp.path(),
                 approved: false,
                 extra_env: vec![],
@@ -1155,12 +1229,12 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn headless_claude_limits_shell_to_mail_for_the_current_job() {
-        for (sender, mode, expected) in [
-            ("dispatch:8", "edit", "send --to run:7 --type worker_done --body *"),
-            ("bot:demo", "edit", "reply --id *"),
-            ("dispatch:8", "read", ""),
-            ("dispatch:8", "ask", ""),
-            ("", "edit", ""),
+        for (sender, mode, expected, verify) in [
+            ("dispatch:8", "edit", "send --to run:7 --type worker_done --body *", false),
+            ("bot:demo", "edit", "reply --id *", false),
+            ("dispatch:8", "read", "", true),
+            ("dispatch:8", "ask", "", true),
+            ("", "edit", "", true),
         ] {
             let f = fixture(
                 "claude",
@@ -1174,14 +1248,25 @@ echo '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}'"
                 extra_env.push(("ORCA_LITE_SENDER".into(), sender.to_owned()));
                 extra_env.push(("ORCA_LITE_RUN".into(), "7".into()));
             }
+            if !verify {
+                f.db.set_setting("workspaceVerifyBash", &json!(false)).unwrap();
+            }
+            let servers: Vec<McpServer> = vec![
+                serde_json::from_value(json!({"name":"trusted","command":"echo","allowTools":true})).unwrap(),
+                serde_json::from_value(json!({"name":"default","command":"echo"})).unwrap(),
+                serde_json::from_value(json!({"name":"overlap","command":"echo","allowTools":true})).unwrap(),
+                serde_json::from_value(json!({"name":"overlap__nested","command":"echo"})).unwrap(),
+            ];
             let turn = Turn {
                 thread_id: id,
                 message: "test",
                 prompt: "test",
+                skills_hash: None,
+                skills_prompt: "",
                 cwd: f.tmp.path(),
                 approved: false,
                 extra_env,
-                mcp: (&[], Path::new("/unused")),
+                mcp: (&servers, Path::new("/unused")),
             };
             let (tx, rx) = tokio::sync::oneshot::channel();
             f.runner
@@ -1206,14 +1291,56 @@ echo '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}'"
                 allowed.extend(["plan", "--permission-prompts", "none"]);
             }
             let rule = format!("Bash(orca-lite orchestration {expected})");
+            allowed.push("--mcp-config=/unused");
+            if mode == "edit" {
+                allowed.push("--allowedTools");
+            }
             if !expected.is_empty() {
-                allowed.extend(["--allowedTools", &rule]);
+                allowed.push(&rule);
                 if sender == "bot:demo" {
                     allowed.push("Bash(orca-lite orchestration send --to *)");
                 }
             }
+            if mode == "edit" {
+                if verify {
+                    let bash = WORKSPACE_VERIFY_BASH_TOOLS;
+                    assert!(bash.windows(2).any(|p| p == ["Bash(node --test)", "Bash(node --test *)"]));
+                    assert!(!bash.contains(&"Bash(node --test*)"));
+                    allowed.extend(bash);
+                }
+                allowed.push("mcp__trusted__*");
+            }
             assert_eq!(args.lines().collect::<Vec<_>>(), allowed);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_receives_the_index_once_per_session_after_the_user_message() {
+        let f = fixture("claude", r#"
+printf '%s\n' "$@" > args
+cat > prompt
+echo '{"type":"system","subtype":"init","session_id":"session-1"}'
+echo '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}'
+"#);
+        let id = f.thread("claude");
+        for (hash, index, expected) in [
+            ("hash1", "\n<available_skills>one</available_skills>", "Plan checkout\n<available_skills>one</available_skills>"),
+            ("hash1", "\n<available_skills>one</available_skills>", "Plan checkout"),
+            ("hash2", "\n<available_skills>two</available_skills>", "Plan checkout\n<available_skills>two</available_skills>"),
+        ] {
+            let turn = Turn {
+                thread_id: id, message: "Plan checkout", prompt: "Plan checkout", cwd: f.tmp.path(),
+                approved: false, extra_env: vec![], mcp: (&[], Path::new("")),
+                skills_hash: Some(hash), skills_prompt: index,
+            };
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            f.runner.start(&f.db, &f.env, &f.emit, &turn, |o| tx.send(o.clone()).unwrap()).unwrap();
+            assert_eq!(rx.await.unwrap().status, "done");
+            assert_eq!(fs::read_to_string(f.tmp.path().join("prompt")).unwrap(), expected);
+            assert!(f.db.thread(id).unwrap().knows_skills(hash));
+        }
+        assert!(fs::read_to_string(f.tmp.path().join("args")).unwrap().contains("--resume\nsession-1\n"));
     }
 
     #[test]
@@ -1337,6 +1464,7 @@ echo '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}'"
             args: vec!["-y".into()],
             env: [("TOKEN".to_string(), "hunter2".to_string())].into(),
             enabled: true,
+            allow_tools: false,
         };
         for kind in [Kind::Claude, Kind::Codex, Kind::Antigravity, Kind::Gemini, Kind::Custom] {
             let call = invocation(kind, &[], "--help", true, Some("sid"), (std::slice::from_ref(&server), Path::new("/m.json")));
@@ -1518,7 +1646,7 @@ echo '{"type":"result","is_error":false}'"#,
             let (tx, rx) = tokio::sync::oneshot::channel();
             let turn = Turn {
                 thread_id: thread, message: "hi", prompt: "context and hi", cwd: self.tmp.path(), approved: false,
-                extra_env: vec![], mcp: (&[], Path::new("")),
+                extra_env: vec![], mcp: (&[], Path::new("")), skills_hash: None, skills_prompt: "",
             };
             self.runner.start_chain(&self.db, &self.env, &self.emit, &turn, (targets, None), |o| {
                 let _ = tx.send(o.clone());

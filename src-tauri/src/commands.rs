@@ -700,11 +700,11 @@ impl App {
         let skills = skills_mcp::skills_prompt(&skills);
         let history = self.db.messages(thread.id)?;
         let prompt = if let Some(bot) = &bot {
-            bots::prompt(bot, &self.db.items(Some(&thread.scope))?, &skills, &history, message)
+            bots::prompt(bot, &self.db.items(Some(&thread.scope))?, "", &history, message)
         } else if thread.session_ref.is_some() {
-            format!("{skills}\n{message}")
+            message.to_owned()
         } else {
-            workspace_prompt(&skills, &history, message)
+            workspace_prompt(&history, message)
         };
         let session = Arc::new(skills_mcp::session(&self.config, &self.db, &cwd, &thread.agent_id)?);
         let cleanup = Arc::clone(&session);
@@ -720,10 +720,13 @@ impl App {
         if !session.limits.is_empty() {
             (self.emit)("agent://limits", json!({"thread":thread.id,"limits":session.limits}));
         }
+        let skills_hash = skills_mcp::skills_fingerprint_of(&skills);
         let turn = agents::Turn {
             thread_id: thread.id,
             message,
             prompt: &prompt,
+            skills_hash: Some(&skills_hash),
+            skills_prompt: &skills,
             cwd: &cwd,
             mcp: (&session.servers, &session.path),
             approved,
@@ -737,22 +740,17 @@ impl App {
 }
 
 /// Without a provider session to resume, the recent conversation goes along with the message.
-fn workspace_prompt(skills: &str, history: &[Message], message: &str) -> String {
+fn workspace_prompt(history: &[Message], message: &str) -> String {
     let recent: Vec<String> = history
         .iter()
         .filter(|m| !m.content.is_empty())
         .map(|m| format!("{}: {}", m.role, m.content.chars().take(4_000).collect::<String>()))
         .collect();
     let recent = &recent[recent.len().saturating_sub(20)..];
-    if skills.is_empty() && recent.is_empty() {
+    if recent.is_empty() {
         return message.to_string();
     }
-    let history = if recent.is_empty() {
-        String::new()
-    } else {
-        format!("\n<conversation_so_far>\n{}\n</conversation_so_far>\n", recent.join("\n\n"))
-    };
-    format!("{skills}{history}\n{message}")
+    format!("{message}\n<conversation_so_far>\n{}\n</conversation_so_far>\n", recent.join("\n\n"))
 }
 
 #[tauri::command(async)]
@@ -834,11 +832,7 @@ fn bot_save_doc(app: Ctx<'_>, slug: &str, doc: &str, text: &str) -> Res<bots::Bo
 
 #[tauri::command(async)]
 fn bot_delete(app: Ctx<'_>, slug: &str) -> Res<()> {
-    if app.db.threads("bot", slug)?.iter().any(|t| app.agents.is_running(t.id)) {
-        return Err("Stop this bot's reply first".into());
-    }
-    bots::delete(&app.config, slug)?;
-    app.db.forget_bot(slug)
+    orca_lite_core::operations::delete_bot(&app.config, &app.db, slug)
 }
 
 fn check_title(title: &str) -> Res<&str> {

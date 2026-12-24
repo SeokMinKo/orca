@@ -48,7 +48,9 @@ orca-lite <command> [flags]        Every command prints one JSON object.
   automations runs [<id>] [--limit <n>]
 
   worktree list|config|trust|create|remove [--repo path] [--branch branch] [--path dir] [--force]
-  bot list|create|update|import --from dir [--name slug] [--agent CLI] [--workspace path]
+  bot list | delete <slug> | update <slug>
+  bot create --name name | import --from dir [--name name]
+    [--slug slug] [--agent CLI] [--mode read|ask|edit] [--workspace path]
     Also for orchestration worker-start: [--model <m>] [--effort none|low|medium|high|xhigh|max]
       [--fallback '<agent>[,<model>[,<effort>]]']...   Asked in this order when the agent cannot answer.
       [--fallback-json '[{\"agentId\":\"codex\",\"model\":\"m\",\"effort\":\"high\"}]']
@@ -66,6 +68,7 @@ orca-lite <command> [flags]        Every command prints one JSON object.
   sidecar toggle-window [--show | --hide | --edge left|right]
 
   mcp list|put --file json|remove --name name|inspect --name name|project|trust --sha256 hash
+  mcp allow --name name [--repo path] [--disable]
 ";
 
 const COMPUTER_FLAGS: [Flag; 33] = [

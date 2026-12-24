@@ -119,9 +119,37 @@ impl Calls {
         }
     }
 }
+pub fn classify_issues(rows: &[Value]) -> Vec<Value> {
+    rows.iter().filter(|row| row["status"] == "failed").map(|row| {
+        let output = row["output"].as_str().unwrap_or_default().to_ascii_lowercase();
+        let kind = if ["hook error", "pretooluse", "posttooluse"].iter().any(|s| output.contains(s)) {
+            "hook_blocked"
+        } else if ["requires approval", "haven't granted", "requested permissions", "permission denied",
+                   "not allowed", "operation not permitted", "eperm"].iter().any(|s| output.contains(s)) {
+            "permission_blocked"
+        } else {
+            "tool_failed"
+        };
+        json!({"kind":kind,"id":row["id"],"name":row["name"]})
+    }).collect()
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn failed_calls_are_classified_without_copying_tool_output() {
+        let rows = [
+            json!({"id":"a","name":"Bash","status":"failed","output":"Requested permissions for a private command"}),
+            json!({"id":"b","name":"Edit","status":"failed","output":"PreToolUse hook error"}),
+            json!({"id":"c","name":"Bash","status":"failed","output":"exit code 1"}),
+            json!({"id":"d","name":"Read","status":"done"}),
+        ];
+        let issues = classify_issues(&rows);
+        let kinds: Vec<_> = issues.iter().map(|issue| issue["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["permission_blocked", "hook_blocked", "tool_failed"]);
+        assert!(issues.iter().all(|issue| issue.get("output").is_none()));
+    }
+
     #[test]
     fn completions_match_calls_across_providers() {
         let mut c = Calls::default();

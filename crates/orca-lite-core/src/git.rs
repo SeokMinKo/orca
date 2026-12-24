@@ -70,6 +70,47 @@ async fn run(cwd: &Path, args: &[&str]) -> Res<String> {
     run_with(cwd, args, None).await
 }
 
+pub async fn resolve_commit(cwd: &Path, base: &str) -> Res<String> {
+    Ok(run(cwd, &["rev-parse", "--verify", "--end-of-options", &format!("{base}^{{commit}}")]).await?.trim().to_string())
+}
+
+pub fn changed_files_summary(worktree: &Path, base_ref: Option<&str>) -> Vec<String> {
+    use crate::log::log;
+    use serde_json::json;
+
+    // The mail path can already be inside a Tokio runtime. Keep this bounded Git read outside it.
+    let result = std::thread::scope(|scope| scope.spawn(|| {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?
+            .block_on(async {
+                let status = status(worktree).await?;
+                let mut files: Vec<_> = status.files.into_iter().map(|change| change.path).collect();
+                if let Some(base) = base_ref {
+                    let base = resolve_commit(worktree, base).await?;
+                    let head = resolve_commit(worktree, "HEAD").await?;
+                    if base != head {
+                        let names = run(worktree, &["diff", "--name-only", "--no-ext-diff", "--no-textconv", "-z", &base, &head, "--"]).await?;
+                        files.extend(names.split_terminator('\0').map(str::to_owned));
+                    }
+                }
+                let mut seen = HashSet::new();
+                files.retain(|path| seen.insert(path.clone()));
+                files.truncate(50);
+                Ok::<_, String>(files)
+            })
+    }).join());
+    match result {
+        Ok(Ok(files)) => files,
+        Ok(Err(error)) => {
+            log("warn", "worker_changed_files_failed", json!({"error":error}));
+            Vec::new()
+        }
+        Err(_) => {
+            log("error", "worker_changed_files_failed", json!({"error":"Git worker panicked"}));
+            Vec::new()
+        }
+    }
+}
+
 // --- which directories the app may work in
 
 /// Repositories the user registered and their worktrees. Everything that takes a path checks it here.

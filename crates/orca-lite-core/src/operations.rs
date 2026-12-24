@@ -2,7 +2,7 @@
 use crate::{
     agents, bots,
     config::Config,
-    daemon_proto::{Client, Role},
+    daemon_proto::{Client, LaunchError, Role},
     fallback,
     log::now_ms,
     storage::Db,
@@ -25,7 +25,9 @@ pub fn number(p: &Value, key: &str) -> Res<i64> {
         .ok_or_else(|| format!("--{key} must be a positive id"))
 }
 pub fn agent(db: &Db, p: &Value) -> Res<String> {
-    let name = p["agent"].as_str().unwrap_or("codex");
+    let name = p["agent"].as_str().unwrap_or_else(|| {
+        if p["command"].is_string() { "codex" } else { agents::default_agent() }
+    });
     if Path::new(name).is_absolute() || p["command"].is_string() {
         let args = p["arg"]
             .as_array()
@@ -42,8 +44,31 @@ pub fn agent(db: &Db, p: &Value) -> Res<String> {
     }
 }
 pub fn launch(config: &Config, params: Value) -> Res<Value> {
-    Client::connect_or_start(config, Role::Cli, |_| {})?.call("agent_start", params)
+    launch_request(config, "agent_start", params).map_err(|error| error.to_string())
 }
+
+pub fn launch_request(config: &Config, method: &str, params: Value) -> Result<Value, LaunchError> {
+    Client::connect_or_start(config, Role::Cli, |_| {}).map_err(LaunchError::Transport)?.call_typed(method, params)
+}
+pub fn delete_bot(config: &Config, db: &Db, slug: &str) -> Res<()> {
+    bots::dir(config, slug)?;
+    let mut conn = db.conn();
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+    let running = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM messages m JOIN threads t ON m.thread_id=t.id
+          WHERE t.kind='bot' AND t.scope=?1 AND m.status='running')",
+        [slug], |row| row.get::<_, bool>(0),
+    ).map_err(|e| e.to_string())?;
+    if running {
+        return Err("Stop this bot's reply first".into());
+    }
+    bots::delete(config, slug)?;
+    Db::forget_bot_rows(&tx, slug)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    crate::log::log("info", "bot_deleted", json!({"bot":slug}));
+    Ok(())
+}
+
 pub fn bot(config: &Config, db: &Db, cmd: &str, p: &Value) -> Res<Value> {
     let slug = p["bot"].as_str().unwrap_or_default();
     match cmd {
@@ -76,9 +101,9 @@ pub fn bot(config: &Config, db: &Db, cmd: &str, p: &Value) -> Res<Value> {
             };
             let bot = if cmd == "import" {
                 required(p, "from")?;
-                bots::import(config, src, &meta)?
+                bots::import_with_slug(config, src, &meta, p["slug"].as_str())?
             } else {
-                bots::create(config, &meta, p["soul"].as_str())?
+                bots::create_with_slug(config, &meta, p["soul"].as_str(), p["slug"].as_str())?
             };
             if let Some(root) = workspace {
                 if let Err(e) = db.set_setting(&format!("botWorkspace:{}", bot.slug), &json!(root)) {
@@ -113,6 +138,11 @@ pub fn bot(config: &Config, db: &Db, cmd: &str, p: &Value) -> Res<Value> {
                 meta.fallback_models = fallback::from_flags(db, &meta.agent_id, &Value::Object(flags))?[1..].to_vec();
             }
             Ok(json!(bots::update_meta(config, slug, &meta)?))
+        }
+        "delete" | "remove" => {
+            let slug = p["bot"].as_str().or(p["id"].as_str()).ok_or("--bot required")?;
+            delete_bot(config, db, slug)?;
+            Ok(json!({"deleted":slug}))
         }
         "memory-forget" => {
             fn normalized(line: &str) -> &str {

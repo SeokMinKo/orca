@@ -3,6 +3,7 @@
 
 mod agent_jobs;
 mod jobs;
+mod outbox;
 mod scheduler;
 mod terminals;
 
@@ -62,6 +63,7 @@ pub(crate) struct Daemon {
     pub(crate) db: Arc<Db>,
     runner: Arc<orca_lite_core::agents::AgentRunner>,
     chat_locks: Mutex<HashMap<i64, std::sync::Weak<Mutex<()>>>>,
+    delivery_locks: Mutex<HashMap<i64, std::sync::Weak<Mutex<()>>>>,
     pub(crate) env: Arc<ChildEnv>,
     pub(crate) jobs: jobs::Jobs,
     terminals: Terminals,
@@ -98,6 +100,7 @@ pub fn run(config: Config, options: Options) -> Res<()> {
         db: Arc::new(db),
         runner: Arc::default(),
         chat_locks: Mutex::default(),
+        delivery_locks: Mutex::default(),
         env: ChildEnv::start(),
         jobs: jobs::Jobs::default(),
         terminals: Terminals::default(),
@@ -253,7 +256,8 @@ impl Daemon {
     fn keep_house(self: &Arc<Self>, options: &Options) {
         let mut idle_since: Option<Instant> = None;
         while !self.is_stopping() {
-            let mut sleep = Duration::from_secs(5);
+            let mut sleep = Duration::from_millis(500);
+            outbox::drain_due(self);
             match scheduler::run_due(self) {
                 Ok(Some(next)) => sleep = sleep.min(next),
                 Ok(None) => {}
@@ -265,7 +269,11 @@ impl Daemon {
             let idle = self.status().is_ok_and(|s| {
                 s.live_terminals == 0 && s.active_automations == 0 && s.running_jobs == 0 && s.clients == 0
             });
-            if idle {
+            let pending = self.db.has_outbox_mail().unwrap_or_else(|error| {
+                log::log("error", "orchestration_outbox_status_failed", json!({"error":error}));
+                true
+            });
+            if idle && !pending {
                 let left = options.idle_after.saturating_sub(idle_since.get_or_insert_with(Instant::now).elapsed());
                 if left.is_zero() {
                     log::log("info", "daemon_idle", json!({}));
@@ -405,6 +413,7 @@ impl Daemon {
                 Ok(Value::Null)
             }
             "agent_start" => self.submit(params.clone()).map(|(v, _)| v),
+            "wake_mail" => outbox::deliver(self, params["id"].as_i64().ok_or("Missing message id")?, None),
             "worker_read" => {
                 let id = params["id"].as_i64().ok_or("Missing dispatch")?;
                 let thread = self

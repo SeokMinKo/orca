@@ -112,7 +112,21 @@ pub enum Event {
     Closed,
 }
 
-type Waiting = HashMap<u64, SyncSender<Res<Value>>>;
+#[derive(Debug)]
+pub enum LaunchError {
+    Transport(String),
+    Domain(String),
+}
+
+impl std::fmt::Display for LaunchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transport(error) | Self::Domain(error) => f.write_str(error),
+        }
+    }
+}
+
+type Waiting = HashMap<u64, SyncSender<Result<Value, LaunchError>>>;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
@@ -186,14 +200,18 @@ impl Client {
     }
 
     pub fn call(&self, method: &str, params: Value) -> Res<Value> {
+        self.call_typed(method, params).map_err(|error| error.to_string())
+    }
+
+    pub fn call_typed(&self, method: &str, params: Value) -> Result<Value, LaunchError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = sync_channel(1);
-        lock(&self.waiting).as_mut().ok_or("The daemon is not running any more")?.insert(id, tx);
+        lock(&self.waiting).as_mut().ok_or_else(|| LaunchError::Transport("The daemon is not running any more".into()))?.insert(id, tx);
         let line = format!("{}\n", json!({ "id": id, "method": method, "params": params }));
         let sent = lock(&self.writer).write_all(line.as_bytes());
         let answer = match sent {
-            Ok(()) => rx.recv_timeout(CALL_TIMEOUT).unwrap_or_else(|_| Err(format!("The daemon did not answer {method}"))),
-            Err(e) => Err(format!("The daemon cannot be reached: {e}")),
+            Ok(()) => rx.recv_timeout(CALL_TIMEOUT).unwrap_or_else(|_| Err(LaunchError::Transport(format!("The daemon did not answer {method}")))),
+            Err(e) => Err(LaunchError::Transport(format!("The daemon cannot be reached: {e}"))),
         };
         if let Some(waiting) = lock(&self.waiting).as_mut() {
             waiting.remove(&id);
@@ -248,7 +266,7 @@ fn read_replies(reader: BufReader<impl Read>, waiting: &Mutex<Option<Waiting>>, 
         let answer = if message["ok"] == true {
             Ok(message["result"].take())
         } else {
-            Err(message["error"].as_str().unwrap_or("The daemon refused").to_string())
+            Err(LaunchError::Domain(message["error"].as_str().unwrap_or("The daemon refused").to_string()))
         };
         let sender = message["id"].as_u64().and_then(|id| lock(waiting).as_mut()?.remove(&id));
         if let Some(sender) = sender {

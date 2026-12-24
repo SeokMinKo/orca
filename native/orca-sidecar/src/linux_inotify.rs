@@ -578,7 +578,7 @@ fn send_bounded(
         Ok(()) => true,
         Err(mpsc::TrySendError::Full(dropped)) => {
             match dropped {
-                BatchItem::CrawlNewDir(dir) => state.defer_crawl_dir(dir),
+                BatchItem::NewDir { dir, .. } => state.defer_crawl_dir(dir),
                 BatchItem::Overflow => state.request_full_rescan(),
                 BatchItem::RootDeleted => {
                     if let Ok(mut guard) = fatal_error.lock() {
@@ -904,19 +904,6 @@ fn run_inotify_reader(
             let Some(kind) = mask_to_kind(mask) else {
                 continue;
             };
-            if kind == "create"
-                && !filter.is_shallow()
-                && is_dir
-                && !send_bounded(
-                    &tx,
-                    &overflow_pending,
-                    &fatal_error,
-                    &state,
-                    BatchItem::CrawlNewDir(path.clone()),
-                )
-            {
-                return;
-            }
             let Some(path_str) = path.to_str() else {
                 // Non-UTF-8 Linux filename cannot be losslessly serialized to JSON; trigger rescan.
                 if !send_bounded(&tx, &overflow_pending, &fatal_error, &state, BatchItem::Overflow)
@@ -931,17 +918,13 @@ fn run_inotify_reader(
             } else {
                 None
             };
-            if !send_bounded(
-                &tx,
-                &overflow_pending,
-                &fatal_error,
-                &state,
-                BatchItem::Event(WatcherEvent {
-                    kind,
-                    path: path_str.to_string(),
-                    is_directory,
-                }),
-            ) {
+            let event = WatcherEvent { kind, path: path_str.to_string(), is_directory };
+            let item = if kind == "create" && !filter.is_shallow() && is_dir {
+                BatchItem::NewDir { event, dir: path }
+            } else {
+                BatchItem::Event(event)
+            };
+            if !send_bounded(&tx, &overflow_pending, &fatal_error, &state, item) {
                 return;
             }
         }
@@ -1023,7 +1006,7 @@ mod tests {
             .register_tree(filter.root(), &filter, &stop, false, 0, None)
             .unwrap();
 
-        // Fill the channel so CrawlNewDir is dropped.
+        // Fill the channel so NewDir is dropped.
         assert!(send_bounded(
             &tx,
             &overflow_pending,
@@ -1041,7 +1024,10 @@ mod tests {
             &overflow_pending,
             &fatal_error,
             &state,
-            BatchItem::CrawlNewDir(new_sub.clone()),
+            BatchItem::NewDir {
+                event: WatcherEvent { kind: "create", path: new_sub.to_string_lossy().into_owned(), is_directory: None },
+                dir: new_sub.clone(),
+            },
         ));
         assert!(overflow_pending.load(Ordering::Acquire));
 

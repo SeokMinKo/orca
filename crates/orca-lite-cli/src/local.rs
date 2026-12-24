@@ -21,13 +21,13 @@ fn parse(args: &[String]) -> Res<Value> {
             params["id"] = json!(key);
             continue;
         };
-        if name == "force" {
-            params["force"] = json!(true);
+        if matches!(name, "force" | "disable") {
+            params[name] = json!(true);
             continue;
         }
         if !matches!(
             name,
-            "id" | "name"
+            "id" | "name" | "slug"
                 | "bot"
                 | "item"
                 | "agent"
@@ -146,6 +146,7 @@ pub fn run(area: &str, args: &[String]) -> Res<Value> {
                 }
                 "list" => Ok(json!(skills::mcp_servers(&cfg)?)),
                 "project" => skills::project_mcp(&db, root, None),
+                "allow" => skills::set_mcp_allow(&cfg, &db, p["repo"].as_str().map(Path::new), required(&p, "name")?, p["disable"] != true),
                 "trust" => skills::project_mcp(&db, root, Some(required(&p, "sha256")?)),
                 _ => Err("Unknown MCP command".into()),
             }

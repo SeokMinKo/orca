@@ -70,6 +70,7 @@ impl Daemon {
                 error: outcome.error,
             });
             drop(_ticket);
+            crate::outbox::drain_due(&daemon);
             daemon.wake();
         });
         let accepted = ack.recv().map_err(|_| "Job stopped before launch")??;
@@ -175,18 +176,21 @@ impl Daemon {
             bots::prompt(
                 &bot,
                 &self.db.items(Some(&bot.slug))?,
-                &skills,
+                "",
                 &self.db.messages(thread.id)?,
                 message,
             )
         } else {
-            format!("{skills}\n{message}")
+            message.to_owned()
         };
         let session = skills::session(&self.config, &self.db, &cwd, &thread.agent_id)?;
+        let skills_hash = skills::skills_fingerprint_of(&skills);
         let turn = Turn {
             thread_id: thread.id,
             message,
             prompt: &prompt,
+            skills_hash: Some(&skills_hash),
+            skills_prompt: &skills,
             cwd: &cwd,
             mcp: (&session.servers, &session.path),
             approved: false,

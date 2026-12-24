@@ -102,6 +102,22 @@ impl TestSidecar {
         while self.rx.try_recv().is_ok() {}
     }
 
+    fn wait_for_quiet(&self, id: u64, quiet: Duration, limit: Duration) {
+        let deadline = Instant::now() + limit;
+        let mut quiet_until = Instant::now() + quiet;
+        while Instant::now() < deadline.min(quiet_until) {
+            match self.rx.recv_timeout(deadline.min(quiet_until).saturating_duration_since(Instant::now())) {
+                Ok(msg) if msg["id"] == id && matches!(msg["op"].as_str(), Some("overflow" | "events")) => {
+                    quiet_until = Instant::now() + quiet;
+                }
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => panic!("Watcher disconnected during overflow recovery"),
+            }
+        }
+        assert!(Instant::now() >= quiet_until, "Watcher burst did not settle within {limit:?}");
+    }
+
     fn shutdown(mut self) {
         drop(self.stdin);
         let _ = self.child.wait();
@@ -301,6 +317,8 @@ fn cross_platform_watcher_parity_and_handle_release() {
     sidecar.wait_for("burst-overflow", t, |m| {
         m["op"] == "overflow" && m["id"] == 3
     });
+
+    sidecar.wait_for_quiet(3, Duration::from_millis(250), Duration::from_secs(3));
 
     // Overflow invalidates the current batch, not the subscription. Verify the
     // watcher can still crawl a populated move and deliver the next write.

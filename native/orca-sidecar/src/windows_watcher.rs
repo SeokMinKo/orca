@@ -1013,28 +1013,15 @@ fn dispatch_win_event(
     if kind == "update" && is_real_dir {
         return;
     }
-    if kind == "create" && !filter.is_shallow() && is_real_dir {
-        send_bounded_win(
-            tx,
-            overflow_pending,
-            shallow_dirty,
-            fatal_error,
-            BatchItem::CrawlNewDir(path.to_path_buf()),
-        );
-    }
-    send_bounded_win(
-        tx,
-        overflow_pending,
-        shallow_dirty,
-        fatal_error,
-        BatchItem::Event(WatcherEvent {
-            kind,
-            path: path.to_string_lossy().into_owned(),
-            is_directory: if include_dir_meta && kind != "delete" {
-                Some(pub_is_dir)
-            } else {
-                None
-            },
-        }),
-    );
+    let event = WatcherEvent {
+        kind,
+        path: path.to_string_lossy().into_owned(),
+        is_directory: if include_dir_meta && kind != "delete" { Some(pub_is_dir) } else { None },
+    };
+    let item = if kind == "create" && !filter.is_shallow() && is_real_dir {
+        BatchItem::NewDir { event, dir: path.to_path_buf() }
+    } else {
+        BatchItem::Event(event)
+    };
+    send_bounded_win(tx, overflow_pending, shallow_dirty, fatal_error, item);
 }

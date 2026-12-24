@@ -13,6 +13,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 type Res<T> = Result<T, String>;
 
+pub const MAX_SKILLS_PROMPT_BYTES: usize = 16 * 1024;
+const MAX_BUILTIN_PROMPT_BYTES: usize = 2 * 1024;
 const MAX_SKILL_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
@@ -163,7 +165,8 @@ pub fn asset(s: &Skill, name: &str) -> Res<String> {
 }
 /// With `inside` set, a skill whose file really lives somewhere else, through a symlink, is left out.
 fn read_skills(dir: &Path, inside: Option<&Path>, source: &'static str, disabled: &[String]) -> Vec<Skill> {
-    let mut skills: Vec<Skill> = fs::read_dir(dir)
+    let mut skills = BTreeMap::<String, (bool, Skill)>::new();
+    let candidates = fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
@@ -171,7 +174,8 @@ fn read_skills(dir: &Path, inside: Option<&Path>, source: &'static str, disabled
             let name = entry.file_name().to_string_lossy().into_owned();
             let path = entry.path().join("SKILL.md");
             let small = fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= MAX_SKILL_BYTES as u64);
-            if !valid_name(&name) || !small || (inside.is_none() && (crate::platform::is_link(&path) || crate::platform::is_link(&entry.path()))) {
+            let linked = crate::platform::is_link(&path) || crate::platform::is_link(&entry.path());
+            if !valid_name(&name) || !small || (source == "builtin" && linked) {
                 return None;
             }
             let real = crate::platform::canonicalize(&path).ok()?;
@@ -179,7 +183,7 @@ fn read_skills(dir: &Path, inside: Option<&Path>, source: &'static str, disabled
                 return None;
             }
             let content = fs::read_to_string(&real).ok()?;
-            Some(Skill {
+            Some((linked, Skill {
                 description: metadata(&content)["description"].as_str().unwrap_or_default().into(),
                 enabled: source == "project" || !disabled.contains(&name),
                 path: real.to_string_lossy().into_owned(),
@@ -191,9 +195,17 @@ fn read_skills(dir: &Path, inside: Option<&Path>, source: &'static str, disabled
                     .into(),
                 content,
                 source,
-            })
-        })
-        .collect();
+            }))
+        });
+    for (linked, skill) in candidates {
+        let keep = skills.get(&skill.path).is_none_or(|(prev_linked, prev)| {
+            (linked, &skill.name) < (*prev_linked, &prev.name)
+        });
+        if keep {
+            skills.insert(skill.path.clone(), (linked, skill));
+        }
+    }
+    let mut skills: Vec<_> = skills.into_values().map(|(_, skill)| skill).collect();
     skills.sort_by_key(|s| s.name.to_lowercase());
     skills
 }
@@ -252,20 +264,51 @@ pub fn delete_skill(config: &Config, name: &str) -> Res<()> {
     fs::remove_dir_all(dir).map_err(|e| format!("{name}: {e}"))
 }
 
-/// Keep the same enabled skill bodies and source paths in interactive and scheduled prompts.
+fn utf8_prefix(text: &str, bytes: usize) -> &str {
+    &text[..text.floor_char_boundary(bytes)]
+}
+
 pub fn skills_prompt(skills: &[Skill]) -> String {
-    let lines: Vec<String> = skills
-        .iter()
-        .filter(|s| s.enabled)
-        .map(|s| format!("- {}: {} ({})\n{}", s.name, s.description, s.path, s.content))
-        .collect();
-    if lines.is_empty() {
+    const HEADER: &str = "\n<available_skills>\nRead a skill's SKILL.md on demand when relevant. Inside OrcaLite, prefer built-in orca-lite-* commands over external orca-cli skills.\n";
+    const FOOTER: &str = "</available_skills>\n";
+    let mut enabled: Vec<_> = skills.iter().filter(|s| s.enabled).collect();
+    if enabled.is_empty() {
         return String::new();
     }
-    format!(
-        "\n<available_skills>\nUse the following skills when relevant to the task.\n{}\n</available_skills>\n",
-        lines.join("\n")
-    )
+    enabled.sort_by_key(|s| (match s.source {
+        "bot" => 0, "project" => 1, "builtin" => 2, "local" => 3, _ => 4,
+    }, &s.name, &s.path));
+    let mut prompt = HEADER.to_owned();
+    for (index, s) in enabled.iter().enumerate() {
+        let description: String = s.description.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect();
+        let mut line = format!("- {} [{}]: {}", s.name, s.source, description);
+        if s.path.starts_with("builtin:") {
+            let body = s.content.strip_prefix("---\n")
+                .and_then(|text| text.split_once("\n---\n")).map_or(s.content.as_str(), |(_, body)| body);
+            line.push('\n');
+            line.push_str(utf8_prefix(body.trim(), MAX_BUILTIN_PROMPT_BYTES.saturating_sub(line.len() + 1)));
+            line.push('\n');
+        } else {
+            line.push_str(&format!(" (path: {})\n", s.path.replace(['\r', '\n'], " ")));
+        }
+        let omitted = format!("(+ {} more skills omitted)\n", enabled.len() - index);
+        let reserve = if index + 1 == enabled.len() { 0 } else { omitted.len() };
+        if prompt.len() + line.len() + reserve + FOOTER.len() > MAX_SKILLS_PROMPT_BYTES {
+            prompt.push_str(&omitted);
+            break;
+        }
+        prompt.push_str(&line);
+    }
+    prompt.push_str(FOOTER);
+    prompt
+}
+
+pub fn skills_fingerprint_of(prompt: &str) -> String {
+    crate::orca_yaml::digest(prompt.as_bytes())
+}
+
+pub fn skills_fingerprint(skills: &[Skill]) -> String {
+    skills_fingerprint_of(&skills_prompt(skills))
 }
 
 // --- MCP
@@ -289,6 +332,8 @@ pub struct McpServer {
     pub env: BTreeMap<String, String>,
     #[serde(default = "enabled")]
     pub enabled: bool,
+    #[serde(default)]
+    pub allow_tools: bool,
 }
 
 fn stdio() -> String {
@@ -351,6 +396,7 @@ fn to_json(servers: &[McpServer], with_state: bool) -> Value {
             };
             if with_state {
                 value["enabled"] = json!(s.enabled);
+                value["allowTools"] = json!(s.allow_tools);
             }
             (s.name.clone(), value)
         })
@@ -471,14 +517,60 @@ pub fn project_mcp(db: &Db, root: &Path, approve: Option<&str>) -> Res<Value> {
     let list = parse_servers(&data)?;
     let names: Vec<_> = list.iter().map(|s| &s.name).collect();
     let trusted = crate::orca_yaml::trust(db, &root, &hash, true, approve)?;
-    Ok(json!({"sha256":hash,"trusted":trusted,"names":names}))
+    let flags = project_mcp_flags(db, &root)?;
+    let allowed: Vec<_> = names.iter().filter(|name| flags.get(name.as_str()) == Some(&hash)).collect();
+    Ok(json!({"sha256":hash,"trusted":trusted,"names":names,"allowed":allowed}))
 }
+fn project_mcp_key(root: &Path) -> String {
+    format!("mcpAllow:{}", root.display())
+}
+
+fn project_mcp_flags(db: &Db, root: &Path) -> Res<BTreeMap<String, String>> {
+    db.setting(&project_mcp_key(root))?.map(serde_json::from_value).transpose()
+        .map(|flags| flags.unwrap_or_default()).map_err(|e| e.to_string())
+}
+
+pub fn set_project_mcp_allow(db: &Db, root: &Path, name: &str, allow: bool) -> Res<Value> {
+    let root = crate::platform::canonicalize(root).map_err(|e| e.to_string())?;
+    let state = project_mcp(db, &root, None)?;
+    if !state["names"].as_array().is_some_and(|names| names.iter().any(|n| n == name)) {
+        return Err("MCP server not found in this project".into());
+    }
+    if allow && state["trusted"] != true {
+        return Err("Review and trust the current MCP file first".into());
+    }
+    let hash = if allow { Some(state["sha256"].as_str().ok_or("Missing MCP file hash")?) } else { None };
+    db.conn().execute(
+        "INSERT INTO settings(key,value) VALUES(?1,json_patch('{}',json_object(?2,?3)))
+         ON CONFLICT(key) DO UPDATE SET value=json_patch(settings.value,json_object(?2,?3))",
+        rusqlite::params![project_mcp_key(&root), name, hash],
+    ).map_err(|error| error.to_string())?;
+    crate::log::log("info", "project_mcp_tool_access_changed", json!({"server":name,"allowTools":allow}));
+    project_mcp(db, &root, None)
+}
+
+pub fn set_mcp_allow(config: &Config, db: &Db, root: Option<&Path>, name: &str, allow: bool) -> Res<Value> {
+    if let Some(root) = root {
+        return set_project_mcp_allow(db, root, name, allow);
+    }
+    let _registry = lock_registry();
+    let mut servers = mcp_servers(config)?;
+    let server = servers.iter_mut().find(|s| s.name == name).ok_or("MCP server not found")?;
+    server.allow_tools = allow;
+    save_mcp(config, &servers)?;
+    crate::log::log("info", "mcp_tool_access_changed", json!({"server":name,"allowTools":allow}));
+    Ok(json!({"name":name,"allowTools":allow}))
+}
+
 pub fn active(config: &Config, db: &Db, root: &Path) -> Res<Vec<McpServer>> {
     let root = crate::platform::canonicalize(root).map_err(|e| e.to_string())?;
     let mut servers = mcp_servers(config)?;
     if let Some(data) = crate::orca_yaml::input(&root, ".mcp.json")? {
-        if crate::orca_yaml::trust(db, &root, &crate::orca_yaml::digest(data.as_bytes()), true, None)? {
-            for s in parse_servers(&data)? {
+        let hash = crate::orca_yaml::digest(data.as_bytes());
+        if crate::orca_yaml::trust(db, &root, &hash, true, None)? {
+            let flags = project_mcp_flags(db, &root)?;
+            for mut s in parse_servers(&data)? {
+                s.allow_tools = flags.get(&s.name) == Some(&hash);
                 if servers.iter().any(|a| s.name == a.name) {
                     return Err("Duplicate MCP server name".into());
                 }
@@ -541,6 +633,67 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let config = Config::at(&tmp.path().join("data")).unwrap();
         (tmp, config)
+    }
+
+    #[test]
+    fn disk_skill_bodies_stay_out_of_the_bounded_index() {
+        let (tmp, config) = config();
+        let db = Db::open(&config.database()).unwrap();
+        for n in 0..100 {
+            create_skill(&config, &format!("skill-{n:02}"), &"설명".repeat(100)).unwrap();
+            save_skill(&config, &format!("skill-{n:02}"), &format!("---\ndescription: {}\n---\n{}",
+                "설명".repeat(100), "PRIVATE SKILL BODY".repeat(200))).unwrap();
+        }
+        let skills = discover(&config, &db, None, None, Some(tmp.path())).unwrap();
+        let prompt = skills_prompt(&skills);
+        assert!(prompt.len() <= 16 * 1024, "index has {} bytes", prompt.len());
+        assert!(!prompt.contains("PRIVATE SKILL BODY"));
+        assert!(prompt.contains("(+ ") && prompt.ends_with("</available_skills>\n"));
+        assert!(prompt.find("[builtin]").unwrap() < prompt.find("[local]").unwrap());
+        assert!(prompt.contains("prefer built-in orca-lite-* commands"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_catalog_prefers_real_directories_to_aliases() {
+        let (tmp, config) = config();
+        let db = Db::open(&config.database()).unwrap();
+        let shared = tmp.path().join("shared");
+        fs::create_dir_all(shared.join("real")).unwrap();
+        fs::write(shared.join("real/SKILL.md"), "instructions").unwrap();
+        std::os::unix::fs::symlink(shared.join("real"), shared.join("alias")).unwrap();
+        let external = tmp.path().join("external");
+        fs::create_dir(&external).unwrap();
+        fs::write(external.join("SKILL.md"), "instructions").unwrap();
+        std::os::unix::fs::symlink(&external, shared.join("linked")).unwrap();
+        let names: Vec<_> = discover(&config, &db, None, None, Some(&shared)).unwrap()
+            .into_iter().filter(|s| s.source == "shared").map(|s| s.name).collect();
+        assert_eq!(names, ["linked", "real"]);
+    }
+
+    #[test]
+    fn project_tools_require_explicit_approval_of_the_current_file() {
+        let (tmp, config) = config();
+        let db = Db::open(&config.database()).unwrap();
+        let root = tmp.path();
+        let file = root.join(".mcp.json");
+        let write = |suffix: &str| {
+            fs::write(&file, format!("{}{}", json!({"mcpServers":{"test":{"command":"echo","allowTools":true}}}), suffix)).unwrap();
+            let state = project_mcp(&db, root, None).unwrap();
+            project_mcp(&db, root, state["sha256"].as_str()).unwrap();
+        };
+        write("");
+        assert!(!active(&config, &db, root).unwrap()[0].allow_tools);
+        set_project_mcp_allow(&db, root, "test", true).unwrap();
+        let servers = active(&config, &db, root).unwrap();
+        assert!(servers[0].allow_tools);
+        assert_eq!(project_mcp(&db, root, None).unwrap()["allowed"], json!(["test"]));
+        assert!(to_json(&servers, false)["mcpServers"]["test"].get("allowTools").is_none());
+        set_project_mcp_allow(&db, root, "test", false).unwrap();
+        assert!(!active(&config, &db, root).unwrap()[0].allow_tools);
+        set_project_mcp_allow(&db, root, "test", true).unwrap();
+        write(" ");
+        assert!(!active(&config, &db, root).unwrap()[0].allow_tools);
     }
 
     #[test]
@@ -629,6 +782,7 @@ mod tests {
             args: vec!["-c".into()],
             env: [("KEY".to_string(), "v".to_string())].into(),
             enabled,
+            allow_tools: false,
         };
         put_mcp(&config, server("on", true)).unwrap();
         put_mcp(&config, server("off", false)).unwrap();
@@ -661,6 +815,7 @@ mod tests {
             args: vec![],
             env: BTreeMap::new(),
             enabled: true,
+            allow_tools: false,
         };
         assert!(put_mcp(&config, server).unwrap_err().contains("mcp.json"));
         assert_eq!(fs::read_to_string(config.mcp_file()).unwrap(), "{ nope");
@@ -676,6 +831,7 @@ mod tests {
             args: vec![],
             env: BTreeMap::new(),
             enabled,
+            allow_tools: false,
         }
     }
 
@@ -733,7 +889,7 @@ mod tests {
         symlink(outside.join("leak/SKILL.md"), skills.join("file-link/SKILL.md")).unwrap();
         symlink(project.join("shared/inside"), skills.join("inside")).unwrap();
         let names = |root: &Path| {
-            list_skills(&config, Some(root), &[])
+            let mut names = list_skills(&config, Some(root), &[])
                 .into_iter()
                 .map(|s| {
                     PathBuf::from(s.path)
@@ -744,7 +900,9 @@ mod tests {
                         .to_string_lossy()
                         .into_owned()
                 })
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            names.sort();
+            names
         };
         assert_eq!(names(&project), ["inside", "own"]);
 

@@ -85,7 +85,30 @@ fn slug_for(name: &str) -> String {
         name.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
     let joined = dashed.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-");
     let short = joined.chars().take(40).collect::<String>().trim_matches('-').to_string();
-    if short.is_empty() { "bot".into() } else { short }
+    if !short.is_empty() {
+        return short;
+    }
+    const INITIAL: [&str; 19] = ["g","kk","n","d","tt","r","m","b","pp","s","ss","","j","jj","ch","k","t","p","h"];
+    const VOWEL: [&str; 21] = ["a","ae","ya","yae","eo","e","yeo","ye","o","wa","wae","oe","yo","u","wo","we","wi","yu","eu","ui","i"];
+    const FINAL: [&str; 28] = ["","k","k","k","n","n","n","t","l","k","m","p","l","l","p","l","m","p","p","t","t","ng","t","t","k","t","p","t"];
+    let mut romanized = String::new();
+    for c in name.chars() {
+        let value = c as usize;
+        if (0xAC00..=0xD7A3).contains(&value) {
+            let syllable = value - 0xAC00;
+            romanized.push_str(INITIAL[syllable / (21 * 28)]);
+            romanized.push_str(VOWEL[(syllable / 28) % 21]);
+            romanized.push_str(FINAL[syllable % 28]);
+        } else if !romanized.is_empty() && !romanized.ends_with('-') {
+            romanized.push('-');
+        }
+    }
+    romanized.truncate(romanized.len().min(40));
+    if romanized.is_empty() {
+        format!("bot-{}", &crate::orca_yaml::digest(name.as_bytes())[..6])
+    } else {
+        romanized.trim_end_matches('-').to_owned()
+    }
 }
 
 fn check_meta(meta: &BotMeta) -> Res<()> {
@@ -105,12 +128,27 @@ fn save_meta(dir: &std::path::Path, meta: &BotMeta) -> Res<()> {
 }
 
 pub fn create(config: &Config, meta: &BotMeta, soul: Option<&str>) -> Res<Bot> {
+    create_with_slug(config, meta, soul, None)
+}
+
+pub fn create_with_slug(config: &Config, meta: &BotMeta, soul: Option<&str>, requested: Option<&str>) -> Res<Bot> {
     check_meta(meta)?;
+    let dir_free = |slug: &str| fs::symlink_metadata(config.bots_dir().join(slug)).is_err_and(|e| e.kind() == ErrorKind::NotFound);
     let base = slug_for(&meta.name);
-    let slug = (1..100)
-        .map(|n| if n == 1 { base.clone() } else { format!("{base}-{n}") })
-        .find(|s| !config.bots_dir().join(s).exists())
-        .ok_or("Too many bots share this name")?;
+    let slug = if let Some(slug) = requested {
+        if !valid_slug(slug) {
+            return Err("Use lowercase letters, digits and hyphens in a slug (up to 48 characters)".into());
+        }
+        if !dir_free(slug) {
+            return Err("Bot slug is already in use".into());
+        }
+        slug.to_owned()
+    } else {
+        (1..100)
+            .map(|n| if n == 1 { base.clone() } else { format!("{base}-{n}") })
+            .find(|slug| dir_free(slug))
+            .ok_or("Too many bots share this name")?
+    };
     let dir = config.bots_dir().join(&slug);
     create_private_dir(&dir).map_err(|e| format!("{slug}: {e}"))?;
     let default_soul = format!(
@@ -229,6 +267,10 @@ pub fn prompt(bot: &Bot, items: &[BotItem], skills: &str, history: &[Message], m
 }
 
 pub fn import(config: &Config, src: &std::path::Path, meta: &BotMeta) -> Res<Bot> {
+    import_with_slug(config, src, meta, None)
+}
+
+pub fn import_with_slug(config: &Config, src: &std::path::Path, meta: &BotMeta, slug: Option<&str>) -> Res<Bot> {
     use std::io::Read;
     if crate::platform::is_link(src) {
         return Err("Refusing linked source".into());
@@ -279,7 +321,7 @@ pub fn import(config: &Config, src: &std::path::Path, meta: &BotMeta) -> Res<Bot
     if !files.iter().any(|(p, _)| p == std::path::Path::new(SOUL)) {
         return Err("Missing SOUL.md".into());
     }
-    let bot = create(config, meta, None)?;
+    let bot = create_with_slug(config, meta, None, slug)?;
     let dest = dir(config, &bot.slug)?;
     let result = (|| {
         for (name, bytes) in files {
@@ -362,7 +404,9 @@ mod tests {
     #[test]
     fn names_in_any_script_get_a_usable_folder() {
         let (_tmp, config) = config();
-        assert_eq!(create(&config, &meta("리뷰어"), None).unwrap().slug, "bot");
+        assert_eq!(create(&config, &meta("리뷰어"), None).unwrap().slug, "ribyueo");
+        assert_eq!(create(&config, &meta("자비스"), None).unwrap().slug, "jabiseu");
+        assert_ne!(slug_for("中文"), slug_for("日本語"));
         assert_eq!(create(&config, &meta("../../x"), None).unwrap().slug, "x");
         assert!(create(&config, &meta("  "), None).is_err());
     }

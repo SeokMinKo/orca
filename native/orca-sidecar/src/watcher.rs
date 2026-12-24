@@ -270,7 +270,7 @@ struct ActiveSubscription {
 
 pub(crate) enum BatchItem {
     Event(WatcherEvent),
-    CrawlNewDir(PathBuf),
+    NewDir { event: WatcherEvent, dir: PathBuf },
     #[cfg(target_os = "windows")]
     WatchShallowParent(PathBuf),
     #[cfg(target_os = "windows")]
@@ -1371,19 +1371,17 @@ where
     if !should_emit {
         return false;
     }
-    if kind == "create" && !filter.is_shallow() && is_real_dir_now {
-        emit(BatchItem::CrawlNewDir(path.to_path_buf()));
-    }
     let is_directory = if include_dir_meta && kind != "delete" {
         Some(pub_is_dir_now)
     } else {
         None
     };
-    emit(BatchItem::Event(WatcherEvent {
-        kind,
-        path: path.to_string_lossy().into_owned(),
-        is_directory,
-    }));
+    let event = WatcherEvent { kind, path: path.to_string_lossy().into_owned(), is_directory };
+    emit(if kind == "create" && !filter.is_shallow() && is_real_dir_now {
+        BatchItem::NewDir { event, dir: path.to_path_buf() }
+    } else {
+        BatchItem::Event(event)
+    });
     false
 }
 
@@ -1429,6 +1427,26 @@ fn merge_event(pending: &mut HashMap<String, WatcherEvent>, ev: WatcherEvent) {
     } else {
         pending.insert(ev.path.clone(), ev);
     }
+}
+
+fn merge_directory_batch(
+    pending: &mut HashMap<String, WatcherEvent>,
+    event: WatcherEvent,
+    children: impl IntoIterator<Item = WatcherEvent>,
+    crawl_overflowed: bool,
+    max_batch: usize,
+) -> bool {
+    if !crawl_overflowed {
+        merge_event(pending, event);
+        for child in children {
+            merge_event(pending, child);
+        }
+        if pending.len() <= max_batch {
+            return false;
+        }
+    }
+    pending.clear();
+    true
 }
 
 struct CoalescerConfig {
@@ -1494,7 +1512,7 @@ fn run_coalescer(rx: mpsc::Receiver<BatchItem>, cfg: CoalescerConfig) {
                         break;
                     };
                     match queued {
-                        BatchItem::CrawlNewDir(dir) => linux_state.defer_crawl_dir(dir),
+                        BatchItem::NewDir { dir, .. } => linux_state.defer_crawl_dir(dir),
                         BatchItem::Overflow => linux_state.request_full_rescan(),
                         BatchItem::RootDeleted => {
                             terminal_err = Some("File watcher root was deleted".into());
@@ -1527,7 +1545,7 @@ fn run_coalescer(rx: mpsc::Receiver<BatchItem>, cfg: CoalescerConfig) {
                             terminal_err = Some(message);
                             break;
                         }
-                        BatchItem::Event(_) | BatchItem::CrawlNewDir(_) | BatchItem::Overflow => {}
+                        BatchItem::Event(_) | BatchItem::NewDir { .. } | BatchItem::Overflow => {}
                     }
                 }
             }
@@ -1690,15 +1708,11 @@ fn run_coalescer(rx: mpsc::Receiver<BatchItem>, cfg: CoalescerConfig) {
                     }
                 }
             }
-            Some(BatchItem::CrawlNewDir(dir)) => {
-                // On macOS, FSEvents keeps ItemCreated sticky on existing dirs; skip re-crawling them.
+            Some(BatchItem::NewDir { event, dir }) => {
                 #[cfg(target_os = "macos")]
-                {
-                    let dir_key = dir.to_string_lossy().into_owned();
-                    if seen_created.contains(&dir_key) {
-                        continue;
-                    }
-                }
+                let crawl = !seen_created.contains(&event.path);
+                #[cfg(target_os = "windows")]
+                let crawl = true;
                 let mut synthesized = Vec::new();
                 #[cfg(target_os = "linux")]
                 let (overflowed, fatal_err) = match linux_state.register_tree(
@@ -1714,7 +1728,7 @@ fn run_coalescer(rx: mpsc::Receiver<BatchItem>, cfg: CoalescerConfig) {
                 };
                 #[cfg(not(target_os = "linux"))]
                 let (overflowed, fatal_err) = (
-                    crawl_dir_tree(
+                    crawl && crawl_dir_tree(
                         &dir,
                         &filter,
                         &stop,
@@ -1730,26 +1744,16 @@ fn run_coalescer(rx: mpsc::Receiver<BatchItem>, cfg: CoalescerConfig) {
                     emitter.emit_for_gen(gen_id, &WatcherToHostMessage::WatchError { id, message });
                     return;
                 }
-                if overflowed {
-                    pending.clear();
+                if merge_directory_batch(&mut pending, event, synthesized, overflowed, max_batch) {
                     flush_at = None;
                     #[cfg(target_os = "macos")]
                     seen_created.clear();
+                    if let Some(c) = &canary {
+                        c.note_native_delivery();
+                    }
                     emitter.emit_for_gen(gen_id, &WatcherToHostMessage::Overflow { id });
-                } else if !synthesized.is_empty() {
-                    if flush_at.is_none() {
-                        flush_at = Some(Instant::now() + window);
-                    }
-                    for ev in synthesized {
-                        merge_event(&mut pending, ev);
-                    }
-                    if pending.len() > max_batch {
-                        pending.clear();
-                        flush_at = None;
-                        #[cfg(target_os = "macos")]
-                        seen_created.clear();
-                        emitter.emit_for_gen(gen_id, &WatcherToHostMessage::Overflow { id });
-                    }
+                } else if flush_at.is_none() {
+                    flush_at = Some(Instant::now() + window);
                 }
             }
             Some(BatchItem::RootDeleted) => {
@@ -1892,6 +1896,28 @@ fn flush_pending_macos(
     if emitter.emit_for_gen(gen_id, &WatcherToHostMessage::Events { id, events }) {
         // Outbound queue overflow dropped this batch: clear cache so recreated paths re-crawl cleanly.
         seen_created.clear();
+    }
+}
+
+#[cfg(test)]
+mod cross_platform_tests {
+    use super::*;
+
+    #[test]
+    fn new_directory_and_children_cross_the_batch_limit_together() {
+        let create = |path: &str| WatcherEvent {
+            kind: "create", path: path.into(), is_directory: None,
+        };
+        let mut pending = HashMap::new();
+        merge_event(&mut pending, create("burst/already-pending"));
+        let BatchItem::NewDir { event, .. } = (BatchItem::NewDir {
+            dir: PathBuf::from("burst/recovered"), event: create("burst/recovered"),
+        }) else { unreachable!() };
+        assert!(merge_directory_batch(&mut pending, event, [create("burst/recovered/child")], false, 2));
+        assert!(pending.is_empty(), "overflow must not leave an orphan directory or child");
+
+        assert!(!merge_directory_batch(&mut pending, create("burst/recovered"), [], false, 2));
+        assert!(pending.contains_key("burst/recovered"), "a skipped crawl still keeps the directory event");
     }
 }
 

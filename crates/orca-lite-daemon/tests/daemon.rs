@@ -317,6 +317,51 @@ fn the_daemon_stays_for_a_schedule_runs_it_and_only_then_leaves() {
 }
 
 #[test]
+fn outbox_wakes_a_bot_once_without_a_connectable_socket() {
+    use orca_lite_core::{agents, bots, orchestration};
+    let s = setup();
+    let db = Db::open(&s.config.database()).unwrap();
+    db.set_setting("sharedSkills", &json!(false)).unwrap();
+    let agent = agents::validate_custom("Fixture", "/bin/cat", vec![]).unwrap();
+    db.save_custom_agent(&agent).unwrap();
+    let bot = bots::create(&s.config, &serde_json::from_value(json!({"name":"Ada","agentId":agent.id})).unwrap(), None).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let to = format!("bot:{}", bot.slug);
+    let request = || runtime.block_on(orchestration::execute(
+        &s.config, &db, "send", &json!({"to":to, "type":"handoff", "body":"process this exactly once"})
+    ));
+    let (client, _) = start(&s.config, Role::Cli);
+    let socket = socket_path(&s.config);
+    let parked = socket.with_extension("parked");
+    std::fs::rename(&socket, &parked).unwrap();
+    std::os::unix::fs::symlink(&socket, &socket).unwrap();
+    let began = Instant::now();
+    let pending = request();
+    std::fs::remove_file(&socket).unwrap();
+    std::fs::rename(&parked, &socket).unwrap();
+    let pending = pending.unwrap();
+    assert_eq!(pending["delivery"], "outbox_pending");
+    assert_eq!(pending["execution"]["via"], "outbox");
+    while db.has_outbox_mail().unwrap() {
+        assert!(began.elapsed() < Duration::from_secs(2), "wake did not complete within two seconds");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let id = pending["id"].as_i64().unwrap();
+    for _ in 0..2 {
+        assert_eq!(client.call("wake_mail", json!({"id":id})).unwrap()["alreadyDelivered"], true);
+    }
+    wait_for("outbox reply", || db.threads("bot", &bot.slug).unwrap().first()
+        .is_some_and(|t| db.messages(t.id).unwrap().iter().any(|m| m.status == "done")));
+    let thread = &db.threads("bot", &bot.slug).unwrap()[0];
+    let messages = db.messages(thread.id).unwrap();
+    assert_eq!(messages.len(), 2);
+    assert!(messages[1].content.contains("process this exactly once"));
+    let log = std::fs::read_to_string(s.config.runtime_log()).unwrap();
+    assert!(log.contains("orchestration_outbox_woken"));
+    eprintln!("outbox delivery completed after {:?}, one user turn", began.elapsed());
+}
+
+#[test]
 fn scheduled_bot_records_chat_without_app() {
     let s = setup();
     let db = Db::open(&s.config.database()).unwrap();
@@ -393,6 +438,7 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
         runtime.block_on(async {
             let (tx, rx) = tokio::sync::oneshot::channel();
             let turn = Turn {
+                skills_hash: None, skills_prompt: "",
                 thread_id: thread.id,
                 message: "request",
                 prompt: "request",
