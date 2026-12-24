@@ -1,4 +1,5 @@
-import { memo, useState } from 'react'
+import type { useReview } from './Review'
+import { Fragment, memo, useState } from 'react'
 import { ChevronDown, ChevronRight, SquareArrowOutUpRight } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/class-names'
@@ -16,7 +17,9 @@ const ROW: Record<DiffLine['kind'], string> = {
 }
 const MARK: Record<DiffLine['kind'], string> = { context: ' ', added: '+', removed: '-', note: '' }
 
-function Lines({ file }: { file: DiffFile }) {
+type Props = { file: DiffFile; review: ReturnType<typeof useReview> }
+
+function Lines({ file, review }: Props) {
   const [all, setAll] = useState(false)
   const total = file.hunks.reduce((sum, hunk) => sum + hunk.lines.length, 0)
   let left = all ? Infinity : MAX_LINES
@@ -31,13 +34,21 @@ function Lines({ file }: { file: DiffFile }) {
               <tbody key={index}>
                 <tr className="bg-muted/60 text-2xs text-muted-foreground">
                   <td colSpan={2} className="select-none" />
-                  <td className="px-2 whitespace-pre">{hunk.header}</td>
+                  <td className="px-2 whitespace-pre">
+                    <button className="hover:underline" onClick={() => review.at(file.path, lines[0], hunk.header)}>{hunk.header}</button>
+                  </td>
                 </tr>
                 {lines.map((line, row) => (
-                  <tr key={row} data-diff={line.kind} className={ROW[line.kind]}>
+                  <Fragment key={row}>
+                  <tr data-diff={line.kind} className={ROW[line.kind]}
+                    onClick={() => { if (!window.getSelection()?.toString()) review.at(file.path, line) }}>
                     {[line.oldLine, line.newLine].map((number, side) => (
                       <td key={side} className="w-10 min-w-10 px-2 text-right text-2xs text-muted-foreground/70 tabular-nums select-none">
-                        {number}
+                        {number && <button aria-label={'Comment on ' + (side ? 'new' : 'old') + ' line ' + number}
+                          className="w-full hover:text-foreground hover:underline"
+                          onClick={(e) => { e.stopPropagation(); review.at(file.path, side ? line : { ...line, newLine: null }) }}>
+                          {number}
+                        </button>}
                       </td>
                     ))}
                     <td className="px-2 whitespace-pre">
@@ -53,6 +64,15 @@ function Lines({ file }: { file: DiffFile }) {
                       {line.text}
                     </td>
                   </tr>
+                  {review.notes.filter((note) => note.path === file.path &&
+                    note.line_start === (note.side === 'old' ? line.oldLine : line.newLine)).map((note) => (
+                    <tr key={note.id}><td colSpan={3} className="bg-card p-2 font-sans text-xs">
+                      <button className="w-full rounded-md border px-3 py-2 text-left hover:bg-muted" onClick={() => review.change(note)}>
+                        <strong>{note.status}</strong> · {note.body}
+                      </button>
+                    </td></tr>
+                  ))}
+                  </Fragment>
                 ))}
               </tbody>
             )
@@ -75,7 +95,7 @@ const NOTES: Record<DiffFile['change'], string> = {
   renamed: 'Renamed without other changes'
 }
 
-export const DiffFileView = memo(function DiffFileView({ file }: { file: DiffFile }) {
+export const DiffFileView = memo(function DiffFileView({ file, review }: Props) {
   const [open, setOpen] = useState(true)
   return (
     <section
@@ -104,7 +124,7 @@ export const DiffFileView = memo(function DiffFileView({ file }: { file: DiffFil
       </header>
       {open ? (
         file.hunks.length > 0 ? (
-          <Lines file={file} />
+          <Lines file={file} review={review} />
         ) : (
           <p className="p-3 text-xs text-muted-foreground">{file.binary ? 'Binary file' : NOTES[file.change]}</p>
         )

@@ -599,10 +599,15 @@ pub(crate) mod tests {
         fs::write(path.join("a.txt"), "only here\n").unwrap();
         stage(&path, &["a.txt".into()]).await.unwrap();
         commit(&path, "unmerged").await.unwrap();
+        let tip = run(&path, &["rev-parse", "HEAD"]).await.unwrap();
         let error = remove_worktree(&root, path.to_str().unwrap(), true, true).await.unwrap_err();
         assert!(error.contains("branch was kept"), "{error}");
         assert!(!path.exists());
-        assert_eq!(branches(&root).await.unwrap(), ["main", "work"]);
+        // Commit timestamps can tie or cross a second boundary during this test.
+        let mut kept = branches(&root).await.unwrap();
+        kept.sort();
+        assert_eq!(kept, ["main", "work"]);
+        assert_eq!(run(&root, &["rev-parse", "refs/heads/work"]).await.unwrap(), tip);
     }
 
     #[tokio::test]

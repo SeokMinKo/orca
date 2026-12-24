@@ -1,7 +1,9 @@
-import { useEffect } from 'react'
+import { useEffect, useState } from 'react'
 import { Toaster } from '@/components/ui/sonner'
 import { TooltipProvider } from '@/components/ui/tooltip'
-import { on } from '@/lib/ipc'
+import { FormDialog } from './components/shell/common'
+import { Button } from './components/ui/button'
+import { call, on, report, type TerminalInfo } from '@/lib/ipc'
 import { goTo, refreshRepos, useApp } from '@/store/app-store'
 import { BotsPage } from './components/bots/BotsPage'
 import { CommandPalette } from './components/shell/CommandPalette'
@@ -17,7 +19,9 @@ function onShortcut(event: KeyboardEvent): void {
   }
   const key = event.key.toLowerCase()
   const tab = TAB_LABELS[Number(key) - 1]
-  if (key === 'k' || key === 'p') {
+  if (key === 'q') {
+    useApp.setState({ quitting: true })
+  } else if (key === 'k' || key === 'p') {
     useApp.setState(({ paletteOpen }) => ({ paletteOpen: !paletteOpen }))
   } else if (key === ',') {
     goTo({ page: 'settings' })
@@ -30,9 +34,45 @@ function onShortcut(event: KeyboardEvent): void {
   event.stopPropagation()
 }
 
+function QuitDialog() {
+  const [busy, setBusy] = useState(false)
+  const close = () => useApp.setState({ quitting: false })
+  const quit = async (terminate: boolean) => {
+    setBusy(true)
+    try {
+      await call('settings_save', { settings: useApp.getState().settings })
+      await (terminate ? call('shutdown_daemon') : call('detach_daemon'))
+      close()
+    } catch (e) {
+      setBusy(false)
+      report('Could not quit', e)
+    }
+  }
+  return (
+    <FormDialog title="Quit OrcaLite?" busy={busy} onClose={close}
+      description="Keep terminal sessions and scheduled work available after closing, or stop the daemon and every running terminal and worker."
+      submit="Keep sessions running" onSubmit={() => void quit(false)}>
+      <Button type="button" variant="destructive" disabled={busy} onClick={() => void quit(true)}>
+        Terminate all sessions
+      </Button>
+    </FormDialog>
+  )
+}
+
 export function App({ onReady }: { onReady?: () => void }) {
   const page = useApp((state) => state.settings.page)
 
+  const quitting = useApp((state) => state.quitting)
+  useEffect(() => {
+    const stop = on('app://quit', () => useApp.setState({ quitting: true }))
+    void call<TerminalInfo[]>('pty_list').then((items) => {
+      useApp.setState({ reconnected: items.filter((item) => !item.exit) })
+    }).catch((e) => report('Could not reconnect to terminals', e))
+    const exited = on('pty://exit', ({ id }) => useApp.setState((state) => ({
+      reconnected: state.reconnected.filter((item) => item.id !== id)
+    })))
+    return () => { stop(); exited() }
+  }, [])
   useEffect(() => onReady?.(), [onReady])
   useEffect(() => {
     // Capture, so the terminal and the editor do not see these first.
@@ -65,6 +105,7 @@ export function App({ onReady }: { onReady?: () => void }) {
       {page === 'settings' ? <SettingsPage /> : null}
       <CommandPalette />
       <RepoDialogs />
+      {quitting && <QuitDialog />}
       <Toaster />
     </TooltipProvider>
   )

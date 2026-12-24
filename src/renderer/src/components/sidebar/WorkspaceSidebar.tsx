@@ -1,3 +1,4 @@
+import { HooksBadge } from './HookReview'
 import { useState } from 'react'
 import { ChevronDown, ChevronRight, Ellipsis, FolderPlus, GitBranch, Lock, Plus, TriangleAlert } from 'lucide-react'
 import { toast } from 'sonner'
@@ -148,6 +149,7 @@ function RepoSection({ repo }: { repo: Repo }) {
             {repo.name}
           </span>
         </button>
+        {!repo.error && <HooksBadge repo={repo} />}
         <IconButton label="New worktree" disabled={!!repo.error} onClick={() => openDialog({ kind: 'add-worktree', repo })}>
           <Plus />
         </IconButton>

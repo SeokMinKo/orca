@@ -1,6 +1,6 @@
 import { useRef, type PointerEvent, type ReactNode } from 'react'
 import { Search } from 'lucide-react'
-import { updateSettings, useApp } from '@/store/app-store'
+import { goTo, updateSettings, useApp } from '@/store/app-store'
 import { AppRail, PAGE_LABELS } from './AppRail'
 import { IconButton } from './common'
 
@@ -42,6 +42,7 @@ function ResizeHandle() {
 /** Every page is the same three columns: rail, its own sidebar, and one content card. */
 export function Frame({ sidebar, children }: { sidebar: ReactNode; children: ReactNode }) {
   const width = useApp((state) => state.settings.sidebarWidth)
+  const restored = useApp((state) => state.reconnected)
   const page = useApp((state) => state.settings.page)
   return (
     <div className="app-layout flex h-screen flex-col overflow-hidden bg-background text-foreground">
@@ -52,6 +53,16 @@ export function Frame({ sidebar, children }: { sidebar: ReactNode; children: Rea
             <span data-tauri-drag-region className="min-w-0 flex-1 truncate text-xs font-medium">
               {PAGE_LABELS[page].label}
             </span>
+            {restored.length > 0 && (
+              <button className="mr-2 rounded-md bg-muted px-2 py-1 text-2xs" title="Reconnected terminals"
+                onClick={() => {
+                  const { id, cwd } = restored[0]
+                  useApp.setState({ openTerminal: id })
+                  goTo({ page: 'workspaces', tab: 'terminal', workspace: cwd })
+                }}>
+                {restored.length} restored
+              </button>
+            )}
             <IconButton
               label="Search and commands  ⌘K"
               side="bottom"

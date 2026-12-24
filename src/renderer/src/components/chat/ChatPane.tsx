@@ -21,6 +21,7 @@ import {
   type Thread,
   type ThreadKind
 } from '@/lib/ipc'
+import { local } from '@/lib/local'
 import { useLoad } from '@/lib/use-load'
 import { goTo, installedAgents, preferredAgent, updateSettings, useApp } from '@/store/app-store'
 import { ContentHeader, Empty, ErrorNote, FormDialog, IconButton } from '../shell/common'
@@ -73,7 +74,17 @@ function MessageRow({ message, agent, root }: { message: Message; agent: string;
   return (
     <article className="group/message min-w-0 text-chat-foreground" aria-busy={running}>
       {/* Paths inside this workspace read better without its long location. */}
-      <Tools tools={message.tools.map((tool) => tool.replaceAll(`${root}/`, ''))} />
+      {message.toolCalls?.length ? message.toolCalls.map((tool, i) => (
+        <details key={tool.id ?? i} className="mb-2 rounded-lg border bg-card p-2 text-xs">
+          <summary className="cursor-pointer">
+            <span className="font-medium">{tool.name}</span>
+            <span className="ml-2 rounded-md bg-muted px-1.5 py-0.5 text-2xs">{tool.status}</span>
+            {tool.durationMs != null && <span className="ml-2 text-muted-foreground">{tool.durationMs} ms</span>}
+            <code className="mt-1 block truncate text-muted-foreground">{tool.target}</code>
+          </summary>
+          <pre className="scrollbar-sleek mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-all select-text">{tool.target}{'\n'}{tool.output}</pre>
+        </details>
+      )) : <Tools tools={message.tools.map((tool) => tool.replaceAll(`${root}/`, ''))} />}
       {message.content ? <Markdown text={message.content} /> : null}
       {message.error ? <ErrorNote>{message.error}</ErrorNote> : null}
       <footer className="mt-1.5 flex h-6 items-center gap-2 text-xs text-chat-foreground-faint">
@@ -155,7 +166,12 @@ export function ChatPane({
   const agents = useApp((state) => state.agents)
   const settings = useApp((state) => state.settings)
   const threads = useLoad(`threads:${kind}:${scope}`, () => call<Thread[]>('threads_list', { kind, scope }))
-  const [chosen, setChosen] = useState<number | 'new' | null>(openThread ?? null)
+  const requested = useApp((s) => s.openChat)
+  const resume = kind === 'worktree' && requested?.workspace === scope ? requested.id : null
+  useEffect(() => {
+    if (resume) useApp.setState({ openChat: null })
+  }, [resume])
+  const [chosen, setChosen] = useState<number | 'new' | null>(openThread ?? resume ?? null)
   const thread =
     chosen === 'new' ? undefined : (threads.data?.find((t) => t.id === chosen) ?? threads.data?.[0])
   const messages = useLoad(`messages:${thread?.id}`, () =>
@@ -234,6 +250,10 @@ export function ChatPane({
         await threads.reload()
         setChosen(target.id)
       }
+      if (mode === 'ask' && !native) {
+        setConfirm(message)
+        return
+      }
       await call('chat_send', { threadId: target.id, message })
       type('')
       await Promise.all([messages.reload(), threads.reload()])
@@ -245,6 +265,39 @@ export function ChatPane({
     }
   }
 
+  const [confirm, setConfirm] = useState('')
+  const [limits, setLimits] = useState<string[]>([])
+  useEffect(() => {
+    setLimits([])
+    return on('agent://limits', (event) => {
+      if (event.thread === threadId) setLimits(event.limits)
+    })
+  }, [threadId])
+  useEffect(() => {
+    if (kind !== 'bot') return
+    const timer = setInterval(() => { void reloadThreads(); void reloadMessages() }, 2200)
+    return () => clearInterval(timer)
+  }, [kind, reloadThreads, reloadMessages])
+  const native = ['claude', 'codex', 'agy', 'antigravity'].includes(agentId)
+  const last = messages.data?.at(-1)
+  const pending = mode === 'ask' && last?.role === 'assistant' && last.status === 'done'
+    && last.permissionMode === 'ask' && !last.decided && last.sessionId && last.sessionId === thread?.sessionRef
+  const decide = async (accept: boolean) => {
+    if (!thread || sending) return
+    setSending(true)
+    try {
+      await local.approve(thread.id, confirm ? 0 : last!.id, accept, confirm || undefined)
+      if (confirm && accept) type('')
+      setConfirm('')
+    } catch (e) {
+      report('Could not apply decision', e)
+    } finally {
+      await Promise.all([reloadMessages(), reloadThreads()])
+      setSending(false)
+    }
+  }
+  const context = kind === 'bot' ? { bot: scope } : { workspace: scope }
+  const skills = useLoad('quick:' + draftKey, () => local.skills(context))
   const noAgents = agents !== null && installedAgents(agents).length === 0
 
   return (
@@ -269,6 +322,12 @@ export function ChatPane({
           <span className="px-2 text-xs text-muted-foreground">New chat</span>
         )}
         <div className="flex-1" data-tauri-drag-region />
+        {thread && kind === 'worktree' && (
+          <Button size="xs" variant="ghost" disabled={running || !native || !thread.sessionRef}
+            onClick={() => void openInTerminal(scope, agentId, thread)}>
+            <SquareTerminal /> Open in Terminal
+          </Button>
+        )}
         <IconButton label="New chat" side="bottom" disabled={!thread} onClick={() => setChosen('new')}>
           <MessageSquarePlus />
         </IconButton>
@@ -279,6 +338,11 @@ export function ChatPane({
         ) : null}
       </ContentHeader>
       {threads.error ? <ErrorNote retry={threads.reload}>{threads.error}</ErrorNote> : null}
+      {(!native && agentId || thread && !thread.sessionRef && !running) &&
+        <p className="px-5 py-1 text-xs text-muted-foreground">
+          {!native ? 'This CLI has no native access controls or session switching. Read only is a prompt instruction.' : 'No resumable session ID yet.'}
+        </p>}
+      {limits.map((reason) => <p key={reason} className="px-5 text-xs text-muted-foreground">{reason}</p>)}
       {messages.error ? <ErrorNote retry={messages.reload}>{messages.error}</ErrorNote> : null}
       {messages.data && messages.data.length > 0 ? (
         <Transcript key={threadId} messages={messages.data} agent={agentName} root={scope} />
@@ -296,6 +360,21 @@ export function ChatPane({
           )}
         </Empty>
       )}
+      {pending && (
+        <div className="mx-auto mb-3 w-full max-w-(--chat-content-max-width) px-6">
+          <div className="flex flex-wrap items-center gap-2 rounded-xl border bg-card p-3 text-xs">
+            <strong className="mr-auto">Allow this plan to edit the workspace?</strong>
+            <Button size="sm" variant="ghost" disabled={sending} onClick={() => void decide(false)}>Deny</Button>
+            {kind === 'worktree' && <Button size="sm" variant="outline" disabled={sending}
+              onClick={() => void openInTerminal(scope, agentId, thread, last?.id)}>Open Interactive PTY</Button>}
+            <Button size="sm" disabled={sending} onClick={() => void decide(true)}>Approve &amp; Apply</Button>
+          </div>
+        </div>
+      )}
+      {confirm && <FormDialog title="Allow this CLI to run?" description="This agent has no native permission controls."
+        onClose={() => setConfirm('')} busy={sending} submit="Approve & Apply" onSubmit={() => void decide(true)}>
+        <p className="max-h-48 overflow-auto whitespace-pre-wrap text-sm">{confirm}</p>
+      </FormDialog>}
       <form
         className="mx-auto w-full max-w-(--chat-content-max-width) px-6 pb-4"
         onSubmit={(event) => {
@@ -321,7 +400,18 @@ export function ChatPane({
           <div className="flex items-center gap-1.5 p-2">
             <AgentPicker value={agentId} disabled={running} onChange={(id) => void configure({ agentId: id, mode })} />
             <ModePicker value={mode} disabled={running} onChange={(next) => void configure({ agentId, mode: next })} />
-            {kind === 'worktree' && agentId ? (
+            {skills.data?.some((s) => s.enabled) && (
+              <Select value="" onValueChange={(path) => {
+                const skill = skills.data?.find((s) => s.path === path)
+                if (skill) type(draft + (draft ? ' ' : '') + '$' + skill.name + ' ')
+              }}>
+                <SelectTrigger size="xs" aria-label="Reference a skill">Skills</SelectTrigger>
+                <SelectContent>{skills.data.filter((s) => s.enabled).map((s) => (
+                  <SelectItem key={s.path} value={s.path}>{s.name} · {s.source}</SelectItem>
+                ))}</SelectContent>
+              </Select>
+            )}
+            {kind === 'worktree' && agentId && !thread ? (
               <IconButton label={`Open ${agentName} in a terminal`} onClick={() => void openInTerminal(scope, agentId, thread)}>
                 <SquareTerminal />
               </IconButton>
@@ -376,14 +466,14 @@ export function ChatPane({
 }
 
 /** The terminal continues the chat's own session when the CLI supports it. */
-async function openInTerminal(workspace: string, agentId: string, thread: Thread | undefined): Promise<void> {
+async function openInTerminal(workspace: string, agentId: string, thread: Thread | undefined, decisionId?: number): Promise<void> {
   try {
-    const terminal = await call<{ id: number }>('pty_create', {
+    const terminal = thread ? await local.toTerminal(thread.id, 100, 30, decisionId) : await call<{ id: number }>('pty_create', {
       workspace,
       cols: 100,
       rows: 30,
       agentId,
-      threadId: thread?.id ?? null
+      threadId: null
     })
     useApp.setState({ openTerminal: terminal.id })
     goTo({ page: 'workspaces', tab: 'terminal' })

@@ -15,7 +15,8 @@ import { call, on, report, type TerminalInfo } from '@/lib/ipc'
 import { encodeBase64, openTerminal } from '@/lib/terminal-feed'
 import { TERMINAL_THEMES, useIsDark } from '@/lib/theme'
 import { useLoad } from '@/lib/use-load'
-import { installedAgents, useApp } from '@/store/app-store'
+import { local } from '@/lib/local'
+import { goTo, installedAgents, useApp } from '@/store/app-store'
 import { ContentHeader, Empty, ErrorNote, FormDialog, IconButton, PillTab } from '../shell/common'
 
 const encoder = new TextEncoder()
@@ -108,6 +109,7 @@ export function TerminalPane({ workspace, visible }: { workspace: string; visibl
   const requested = useApp((state) => state.openTerminal)
   const { reload } = list
   const terminals = list.data ?? []
+  const restored = useApp((state) => state.reconnected)
   const current = terminals.find((terminal) => terminal.id === active) ?? terminals.at(-1)
 
   useEffect(() => on('pty://exit', () => void reload()), [reload])
@@ -165,6 +167,14 @@ export function TerminalPane({ workspace, visible }: { workspace: string; visibl
             </div>
           ))}
         </div>
+        {current && restored.some((s) => s.id === current.id && s.pid === current.pid) &&
+          <span className="text-2xs text-muted-foreground">Reconnected</span>}
+        {current && <Button size="xs" variant="ghost" onClick={() => {
+          void local.toChat(current.id).then((chat) => {
+            useApp.setState({ openChat: { workspace: chat.scope, id: chat.id } })
+            goTo({ workspace: chat.scope, tab: 'chat' })
+          }).catch((e) => report('Cannot return to chat', e))
+        }}>Return to Chat</Button>}
         <IconButton label="New terminal" side="bottom" onClick={() => void create(null)}>
           <Plus />
         </IconButton>

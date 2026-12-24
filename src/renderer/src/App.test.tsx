@@ -31,12 +31,13 @@ const ANSWERS: Record<string, unknown> = {
   bots_list: [{ slug: 'rev', name: 'Reviewer', description: '', agentId: 'claude', mode: 'read', soul: '', memory: '' }],
   items_list: [{ id: 3, bot: 'rev', title: 'Look', detail: '', status: 'planned', updatedAt: 0, comments: [] }],
   handoffs_list: [],
+  skill_catalog: [{ name: 's', description: 'd', path: '/s', content: '', source: 'local', enabled: true }],
   skills_list: [{ name: 's', description: 'd', path: '/s', content: '', source: 'local', enabled: true }],
   mcp_list: [{ name: 'files', command: 'npx', args: [], env: {}, enabled: true, path: null }],
   diagnostics_read: { coldStartMs: 1, processes: [], log: [], logPath: '/data/runtime.jsonl' }
 }
 
-const before = { ...ANSWERS, worktree_remove: null }
+const before = { ...ANSWERS, repo_hooks: null, diff_comments: null, worktree_remove: null }
 
 let root: Root
 let calls: [string, unknown][]
@@ -62,6 +63,7 @@ afterEach(async () => {
   act(() => root.unmount())
   document.body.replaceChildren()
   useApp.setState({ dialog: null, repos: null, agents: null, paletteOpen: false })
+  for (const key of Object.keys(ANSWERS)) if (!(key in before)) delete ANSWERS[key]
   Object.assign(ANSWERS, before)
 })
 
@@ -202,6 +204,8 @@ it.each([
   await type('Search worktrees, files and actions', label)
   expect(paletteItems()).toEqual([label])
   await press(label, '[cmdk-item]')
+  expect(calls.map(([name]) => name)).not.toContain(command)
+  await press(command === 'detach_daemon' ? 'Keep sessions running' : 'Terminate all sessions')
   expect(calls.map(([name]) => name)).toContain(command)
 })
 
@@ -254,4 +258,138 @@ it('greys out Commit until something is staged and described', async () => {
   const commit = [...document.querySelectorAll('button')].find((button) => nameOf(button) === 'Commit')!
   expect(commit.disabled).toBe(true)
   expect(commit.className).toContain('disabled:bg-foreground/12')
+})
+
+it('only offers approval for the current undecided session', async () => {
+  const plan = { ...message, id: 32, role: 'assistant', status: 'done', sessionId: 'plan1', permissionMode: 'ask' }
+  ANSWERS.threads_list = [{ ...thread, mode: 'ask', sessionRef: 'plan1' }]
+  ANSWERS.thread_messages = [plan]
+  await act(async () => updateSettings({ page: 'settings' }))
+  await act(async () => updateSettings({ page: 'workspaces' }))
+  await settle()
+  expect(document.body.textContent).toContain('Approve & Apply')
+  ANSWERS.thread_messages = [{ ...plan, decided: true }]
+  await act(async () => updateSettings({ page: 'settings' }))
+  await act(async () => updateSettings({ page: 'workspaces' }))
+  await settle()
+  expect(document.body.textContent).not.toContain('Approve & Apply')
+})
+
+it('passes the reviewed message id only on explicit interactive approval', async () => {
+  ANSWERS.threads_list = [{ ...thread, mode: 'ask', sessionRef: 'plan2' }]
+  ANSWERS.thread_messages = [{ ...message, id: 33, role: 'assistant', sessionId: 'plan2', permissionMode: 'ask' }]
+  ANSWERS.chat_to_terminal = { id: 17, cwd: thread.scope }
+  await act(async () => updateSettings({ page: 'settings' }))
+  await act(async () => updateSettings({ page: 'workspaces' }))
+  await settle()
+  expect(calls.some(([name]) => name === 'chat_to_terminal')).toBe(false)
+  await press('Open Interactive PTY')
+  expect(calls).toContainEqual(['chat_to_terminal', { threadId: 7, cols: 100, rows: 30, decisionId: 33 }])
+  expect(calls.some(([name]) => name === 'chat_send')).toBe(false)
+})
+
+it('binds hook approval to the previewed hash before creating a worktree', async () => {
+  ANSWERS.repo_hooks = ({ approve }: { approve?: string }) => ({
+    sha256: 'reviewed', trusted: approve === 'reviewed', setup: 'echo setup', archive: '', shared: [], copy: []
+  })
+  await press('New worktree')
+  expect(dialogText()).toContain('echo setup')
+  await press('Trust Repo Hooks')
+  expect(calls).toContainEqual(['repo_hooks', { repoId: 1, approve: 'reviewed' }])
+})
+
+it('retains old-side coordinates and the exact snippet on a deletion', async () => {
+  ANSWERS.git_diff = { patch: 'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -5 +5 @@\n-before\n+after\n', truncated: false }
+  ANSWERS.diff_comments = []
+  await act(async () => updateSettings({ tab: 'changes' }))
+  await settle()
+  await press('Comment on old line 5')
+  await type('Review comment', 'Keep this')
+  await press('Add comment')
+  expect(calls).toContainEqual(['diff_comments', { workspace: '/w/feature', action: 'create',
+    input: { path: 'a.ts', side: 'old', lineStart: 5, snippet: 'before', body: 'Keep this' } }])
+})
+
+it('requires explicit inspection and current project trust', async () => {
+  ANSWERS.project_mcp = { names: ['untrusted'], trusted: false, sha256: 'project-hash' }
+  await act(async () => updateSettings({ page: 'skills' }))
+  await settle()
+  await press('MCP servers')
+  expect(document.body.textContent).toContain('project-hash')
+  expect(calls.some(([name]) => name === 'inspect_mcp_server')).toBe(false)
+  expect(document.body.textContent?.match(/Test \/ Inspect Tools/g)).toHaveLength(1)
+  ANSWERS.inspect_mcp_server = { status: 'connected', tools: [{ name: 'list_files', description: 'Read listings' }] }
+  await press('Test / Inspect Tools')
+  expect(calls.filter(([name]) => name === 'inspect_mcp_server')).toEqual([['inspect_mcp_server', { name: 'files' }]])
+  expect(document.body.textContent).toContain('Read listings')
+  await press('Trust Project MCP')
+  expect(calls).toContainEqual(['project_mcp', { workspace: '/w/feature', approve: 'project-hash' }])
+})
+
+it('answers a needs-you item with the exact selected option', async () => {
+  ANSWERS.items_list = [{ id: 55, bot: 'rev', title: 'Review', detail: '', status: 'needs_you', ask: 'Which change?', askOptions: ['First', 'Second'], updatedAt: 0, comments: [] }]
+  await act(async () => updateSettings({ page: 'bots' }))
+  await settle()
+  await press('Items1', '[role=tab]')
+  await press('Second')
+  expect(calls).toContainEqual(['item_answer', { id: 55, answer: 'Second' }])
+})
+
+it('routes a gate choice to its run and id, even with another run present', async () => {
+  ANSWERS.orchestration_action = ({action}: {action: string}) => {
+    if (action === 'run-list') return [{id: 40, title: 'Newest'}, {id: 3, title: 'Old'}]
+    if (action === 'gate-list') return [{id: 2, status: 'open', question: 'Proceed?', options: '["Go","Hold"]'}]
+    return []
+  }
+  await act(async () => updateSettings({page: 'bots'}))
+  await settle()
+  await press('Orchestration')
+  await press('Hold')
+  expect(calls).toContainEqual(['orchestration_action', {action: 'gate-resolve', input: {run: 40, gate: 2, answer: 'Hold'}}])
+})
+
+it('reads computer permissions on demand without opening System Settings', async () => {
+  ANSWERS.computer_preferences = true
+  ANSWERS.computer_permissions = { accessibility: 'granted', screenshots: 'not-granted' }
+  await act(async () => updateSettings({ page: 'settings' }))
+  await settle()
+  expect(calls.some(([name]) => name === 'computer_permissions')).toBe(false)
+  await press('Computer Use')
+  expect(document.body.textContent).toContain('Granted')
+  expect(document.body.textContent).toContain('Not granted')
+  await press('Refresh')
+  expect(calls.filter(([name]) => name === 'computer_permissions')).toHaveLength(2)
+  expect(calls.some(([name]) => name === 'open_privacy_settings')).toBe(false)
+})
+
+it('renders structured tool results in a collapsed card with elapsed time', async () => {
+  ANSWERS.thread_messages = [{ ...message, role: 'assistant', toolCalls: [
+    { id: 'a', name: 'Read file', target: 'lib.ts', output: 'first line', durationMs: 13, status: 'completed' }
+  ] }]
+  await act(async () => updateSettings({ page: 'settings' }))
+  await act(async () => updateSettings({ page: 'workspaces' }))
+  await settle()
+  const tool = document.querySelector('article details') as HTMLDetailsElement
+  expect(tool.open).toBe(false)
+  expect(tool.querySelector('summary')?.textContent).toContain('13 ms')
+  expect(tool.querySelector('pre')?.textContent).toContain('first line')
+})
+
+it('creates a one-shot automation for the selected bot in Unix milliseconds', async () => {
+  ANSWERS.automation_action = []
+  await act(async () => updateSettings({ page: 'bots' }))
+  await settle()
+  await press('Automations')
+  const prompt = document.querySelector('form textarea')!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(prompt, 'Check changes')
+    prompt.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  const start = Date.now()
+  await press('Create automation')
+  const actions = calls.filter(([name]) => name === 'automation_action').map(([, args]) => args)
+  const create = actions.find((args) => (args as { action: string }).action === 'create') as { input: { at: number } }
+  expect(create.input).toMatchObject({ bot: 'rev', prompt: 'Check changes' })
+  expect(create.input.at).toBeGreaterThanOrEqual(start + 60000)
+  expect(create.input.at).toBeLessThanOrEqual(Date.now() + 60000)
 })

@@ -9,7 +9,7 @@ import {
   CommandList
 } from '@/components/ui/command'
 import { baseName } from '@/lib/format'
-import { call, report, type Theme } from '@/lib/ipc'
+import { call, type Theme } from '@/lib/ipc'
 import { useLoad } from '@/lib/use-load'
 import { allWorktrees, findWorktree, goTo, openInEditor, PAGES, updateSettings, useApp } from '@/store/app-store'
 import { PAGE_LABELS } from './AppRail'
@@ -21,8 +21,8 @@ const THEMES: { theme: Theme; label: string; icon: typeof Sun }[] = [
   { theme: 'system', label: 'Match the system theme', icon: Monitor }
 ]
 const QUITS = [
-  { label: 'Quit and keep terminals running', icon: LogOut, quit: () => call('detach_daemon') },
-  { label: 'Quit and stop all terminals', icon: Power, quit: () => call('shutdown_daemon') }
+  { label: 'Quit and keep terminals running', icon: LogOut },
+  { label: 'Quit and stop all terminals', icon: Power }
 ]
 const MAX_FILES = 50
 
@@ -145,11 +145,11 @@ function Results({ query, run }: { query: string; run: (action: () => void) => v
               {label}
             </CommandItem>
           ))}
-          {quits.map(({ label, icon: Icon, quit }) => (
+          {quits.map(({ label, icon: Icon }) => (
             <CommandItem
               key={label}
               value={label}
-              onSelect={() => run(() => void quit().catch((error) => report('Could not quit', error)))}
+              onSelect={() => run(() => useApp.setState({ quitting: true }))}
             >
               <Icon />
               {label}

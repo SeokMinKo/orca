@@ -1,3 +1,5 @@
+import { Orchestration, ImportBot } from './Orchestration'
+import { Schedules } from './Schedules'
 import { useCallback, useEffect, useState } from 'react'
 import { ArrowRight, ArrowRightLeft, Bot as BotIcon, Plus } from 'lucide-react'
 import { toast } from 'sonner'
@@ -234,8 +236,13 @@ function BotView({
   const [thread, setThread] = useState<number | null>(null)
   const items = useLoad(`items:${bot.slug}`, () => call<BotItem[]>('items_list', { bot: bot.slug }))
   const { reload } = items
+  useEffect(() => {
+    if (view !== 'items') return
+    const timer = setInterval(reload, 2200)
+    return () => clearInterval(timer)
+  }, [view, reload])
   useEffect(() => on('bots://changed', () => void reload()), [reload])
-  const open = (items.data ?? []).filter((item) => item.status !== 'done').length
+  const open = (items.data ?? []).filter((item) => !['done', 'cancelled'].includes(item.status)).length
   return (
     <>
       <ContentHeader>
@@ -287,12 +294,13 @@ function BotView({
 
 export function BotsPage() {
   const bots = useLoad('bots', () => call<Bot[]>('bots_list'))
+  const [importing, setImporting] = useState(false)
   const [selected, setSelected] = useState(lastOpen.bot)
   const [view, setView] = useState<View>(lastOpen.view)
   const [creating, setCreating] = useState(false)
   lastOpen = { bot: selected, view }
   const list = bots.data ?? []
-  const bot = selected === HANDOFFS ? undefined : (list.find((b) => b.slug === selected) ?? list[0])
+  const bot = selected?.startsWith(':') ? undefined : (list.find((b) => b.slug === selected) ?? list[0])
   const { reload } = bots
   const reloadBots = useCallback(() => void reload(), [reload])
 
@@ -323,6 +331,9 @@ export function BotsPage() {
             ))}
           </div>
           <div className="flex flex-col py-2">
+            <SideRow active={false} onClick={() => setImporting(true)}>Import bot</SideRow>
+            <SideRow active={selected === ':runs'} onClick={() => setSelected(':runs')}>Orchestration</SideRow>
+            <SideRow active={selected === ':schedules'} onClick={() => setSelected(':schedules')}>Automations</SideRow>
             <SideRow
               active={selected === HANDOFFS}
               icon={<ArrowRightLeft className="size-3.5 text-muted-foreground" />}
@@ -335,7 +346,14 @@ export function BotsPage() {
       }
     >
       {bots.error ? <ErrorNote retry={reloadBots}>{bots.error}</ErrorNote> : null}
-      {selected === HANDOFFS ? (
+      {importing && <ImportBot close={() => setImporting(false)} imported={(slug) => {
+        setImporting(false)
+        setSelected(slug)
+        setView('chat')
+        reloadBots()
+      }} />}
+      {selected === ':runs' ? <Orchestration bots={list} /> :
+        selected === ':schedules' ? <Schedules bots={list} /> : selected === HANDOFFS ? (
         <HandoffLog bots={list} />
       ) : bot ? (
         <BotView

@@ -13,6 +13,7 @@ import {
 beforeEach(() => useApp.setState({ settings: DEFAULT_SETTINGS, repos: null }))
 
 describe('settings', () => {
+  it('preserves the two-stage ask mode across restart', () => expect(readSettings({ mode: 'ask' }).mode).toBe('ask'))
   it('replaces unknown and out-of-range values', () => {
     expect(
       readSettings({ theme: 'neon', page: 'phone', tab: 'files', terminalFontSize: 900, sidebarWidth: 'x' })

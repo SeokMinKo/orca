@@ -383,6 +383,7 @@ mod tests {
             tool_calls: vec![],
             session_id: None,
             permission_mode: None,
+            decided: false,
             status: "done".into(),
             error: None,
             duration_ms: None,

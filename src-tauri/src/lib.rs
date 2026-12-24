@@ -59,6 +59,7 @@ fn open_window(app: &tauri::App, dark: Option<bool>, background: bool) -> tauri:
         .title("OrcaLite")
         .inner_size(1360.0, 860.0)
         .min_inner_size(900.0, 560.0)
+        .visible(!background)
         .focused(!background)
         .on_navigation(|url| {
             url.scheme() == "tauri" || (cfg!(debug_assertions) && url.host_str() == Some("localhost"))
@@ -71,7 +72,9 @@ fn open_window(app: &tauri::App, dark: Option<bool>, background: bool) -> tauri:
             .traffic_light_position(tauri::LogicalPosition::new(13.0, 18.0));
         if background {
             // A covered window would otherwise stop painting while a test reads it.
-            window = window.background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled);
+            window = window
+                .initialization_script("window.__ORCA_LITE_HIDDEN = true")
+                .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled);
         }
     }
     // Matches the page's first paint so a dark window does not flash white.
@@ -144,9 +147,21 @@ pub fn run() {
         }
     };
     app.run(|handle, event| {
-        if let RunEvent::Exit = event {
-            handle.state::<App>().shutdown();
-            diagnostics::log("info", "app_exit", json!({}));
+        let confirm = || (handle.state::<App>().emit)("app://quit", Value::Null);
+        match event {
+            RunEvent::ExitRequested { api, code: None, .. } => {
+                api.prevent_exit();
+                confirm();
+            }
+            RunEvent::WindowEvent { event: tauri::WindowEvent::CloseRequested { api, .. }, .. } => {
+                api.prevent_close();
+                confirm();
+            }
+            RunEvent::Exit => {
+                handle.state::<App>().shutdown();
+                diagnostics::log("info", "app_exit", json!({}));
+            }
+            _ => (),
         }
     });
 }

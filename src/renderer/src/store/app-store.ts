@@ -57,6 +57,9 @@ type State = {
   openFile: { path: string; line?: number } | null
   /** A terminal another panel started and wants shown. */
   openTerminal: number | null
+  openChat: { workspace: string; id: number } | null
+  reconnected: { id: number; cwd: string; pid: number }[]
+  quitting: boolean
 }
 
 export const useApp = create<State>(() => ({
@@ -68,7 +71,10 @@ export const useApp = create<State>(() => ({
   paletteOpen: false,
   dialog: null,
   openFile: null,
-  openTerminal: null
+  openTerminal: null,
+  openChat: null,
+  reconnected: [],
+  quitting: false
 }))
 
 const pick = <T extends string>(value: unknown, allowed: readonly T[], fallback: T): T =>
@@ -88,7 +94,7 @@ export function readSettings(raw: Record<string, unknown>): Settings {
     tab: pick(raw.tab, TABS, d.tab),
     workspace: typeof raw.workspace === 'string' ? raw.workspace : null,
     agentId: typeof raw.agentId === 'string' ? raw.agentId : null,
-    mode: pick(raw.mode, ['read', 'edit'] as const, d.mode),
+    mode: pick(raw.mode, ['read', 'ask', 'edit'] as const, d.mode),
     terminalFontSize: clamp(raw.terminalFontSize, 9, 24, d.terminalFontSize),
     sidebarWidth: clamp(raw.sidebarWidth, 200, 420, d.sidebarWidth)
   }

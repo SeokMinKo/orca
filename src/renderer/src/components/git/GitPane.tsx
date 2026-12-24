@@ -10,6 +10,7 @@ import { ImeTextarea } from '@/lib/text-input/ime/ime-text-field'
 import { useLoad } from '@/lib/use-load'
 import { refreshRepos } from '@/store/app-store'
 import { ContentHeader, Empty, ErrorNote, IconButton, PillTab } from '../shell/common'
+import { useReview } from './Review'
 import { DiffFileView } from './DiffView'
 
 type Scope = 'staged' | 'unstaged'
@@ -125,6 +126,7 @@ export function GitPane({ workspace }: { workspace: string }) {
   const [message, setMessage] = useState('')
   const [busy, setBusy] = useState(false)
   const [revision, setRevision] = useState(0)
+  const review = useReview(workspace)
   const status = useLoad(`status:${workspace}`, () => call<GitStatus>('git_status', { workspace }))
   const files = status.data?.files ?? []
   const staged = files.filter(isStaged)
@@ -248,6 +250,7 @@ export function GitPane({ workspace }: { workspace: string }) {
             </Button>
           ) : null}
         </ContentHeader>
+        {review.panel}
         {diff.error ? <ErrorNote retry={reloadDiff}>{diff.error}</ErrorNote> : null}
         {parsed && parsed.length === 0 ? (
           <Empty icon={<GitCommitHorizontal />} title="No changes to show">
@@ -261,7 +264,7 @@ export function GitPane({ workspace }: { workspace: string }) {
               </p>
             ) : null}
             {parsed?.map((file) => (
-              <DiffFileView key={file.path} file={file} />
+              <DiffFileView key={file.path} file={file} review={review} />
             ))}
           </div>
         )}

@@ -57,6 +57,14 @@ type Res<T> = Result<T, Failure>;
 
 /// Runs one command in a helper of its own.
 pub fn run(config: &Config, command: &str, params: Value) -> Res<Value> {
+    if !matches!(command, "permissions" | "capabilities") {
+        let enabled = crate::storage::Db::open(&config.database())
+            .and_then(|db| db.setting("computerEnabled"))
+            .map_err(|e| Failure::new("settings", e))?;
+        if enabled.is_some_and(|v| v != true) {
+            return Err(Failure::new("disabled", "Computer Use is disabled in Settings"));
+        }
+    }
     run_with(config, || sibling(HELPER_PROGRAM).map_err(|e| Failure::new("helper_missing", e)), command, params)
 }
 
@@ -379,6 +387,14 @@ mod tests {
         std::fs::write(&program, format!("#!/bin/sh\necho $$ > {}\n{script}\n", tmp.path().join("pid").display())).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         (tmp, config, program)
+    }
+
+    #[test]
+    fn disabled_computer_use_blocks_actions_before_launch() {
+        let (_dir, config, _) = setup("exit 0");
+        let db = crate::storage::Db::open(&config.database()).unwrap();
+        db.set_setting("computerEnabled", &json!(false)).unwrap();
+        assert_eq!(run(&config, "click", json!({})).unwrap_err().code, "disabled");
     }
 
     fn left_behind(config: &Config) -> Vec<String> {

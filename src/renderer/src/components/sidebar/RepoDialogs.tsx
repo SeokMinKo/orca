@@ -1,3 +1,4 @@
+import { HookReview } from './HookReview'
 import { useState } from 'react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
@@ -117,6 +118,7 @@ function AddWorktree({ repo }: { repo: Repo }) {
         })
       }
     >
+      <HookReview repo={repo} />
       <Field label="New branch">
         <Input
           autoFocus
@@ -168,7 +170,7 @@ function RemoveWorktree({ repo, tree }: { repo: Repo; tree: Worktree }) {
           Deletes the folder <span className="font-mono text-xs break-all">{tree.path}</span> with its chats and terminals.
         </>
       }
-      submit={busy ? 'Removing' : 'Remove'}
+      submit={busy ? 'Removing' : force ? 'Force remove' : 'Remove'}
       destructive
       busy={busy}
       disabled={tree.changes > 0 && !force}
@@ -185,10 +187,17 @@ function RemoveWorktree({ repo, tree }: { repo: Repo; tree: Worktree }) {
         })
       }
     >
+      <HookReview repo={repo} path={tree.path} />
+      {error && !tree.changes && (
+        <label className="flex gap-2 text-sm">
+          <Checkbox checked={force} onCheckedChange={(v) => setForce(v === true)} />
+          Force remove even if archive fails. Uncommitted edits will be lost.
+        </label>
+      )}
       {tree.changes > 0 ? (
         <label className="flex items-center gap-2 text-sm">
           <Checkbox checked={force} onCheckedChange={(v) => setForce(v === true)} />
-          Discard {tree.changes} uncommitted {tree.changes === 1 ? 'change' : 'changes'}
+          Discard {tree.changes} uncommitted {tree.changes === 1 ? 'change' : 'changes'} and force removal even if archive fails
         </label>
       ) : null}
       {tree.branch ? (

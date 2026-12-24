@@ -1,3 +1,4 @@
+import { HookHistory } from '../sidebar/HookReview'
 import { useEffect, useState } from 'react'
 import { FolderGit2, GitBranch } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -16,6 +17,7 @@ function Workspace({ path, repo, branch, changes }: { path: string; repo: string
   const tab = useApp((state) => state.settings.tab)
   // Kept once opened, so a running program keeps its screen while another tab shows.
   const [terminalUsed, setTerminalUsed] = useState(false)
+  const restored = useApp((state) => state.reconnected.some((term) => term.cwd === path))
   if (tab === 'terminal' && !terminalUsed) {
     setTerminalUsed(true)
   }
@@ -43,8 +45,9 @@ function Workspace({ path, repo, branch, changes }: { path: string; repo: string
           <span className="truncate text-foreground">{branch}</span>
         </span>
       </ContentHeader>
+      <HookHistory workspace={path} />
       {tab === 'chat' ? <ChatPane kind="worktree" scope={path} placeholder={`Ask about ${repo}`} /> : null}
-      {terminalUsed ? <TerminalPane workspace={path} visible={tab === 'terminal'} /> : null}
+      {terminalUsed || restored ? <TerminalPane workspace={path} visible={tab === 'terminal'} /> : null}
       {tab === 'files' ? <FilesPane workspace={path} /> : null}
       {tab === 'changes' ? <GitPane workspace={path} /> : null}
     </>

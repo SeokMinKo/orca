@@ -79,11 +79,14 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         item_run,
         handoffs_list,
         handoff_create,
-        skills_list,
+        automation_action,
+        computer_preferences,
+        computer_permissions,
+        open_privacy_settings,
         skill_create,
         skill_save,
         skill_delete,
-        skill_toggle,
+        shared_skills_enabled,
         mcp_list,
         mcp_put,
         mcp_delete,
@@ -108,10 +111,6 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
 impl App {
     async fn workspace(&self, path: &str) -> Res<PathBuf> {
         self.workspaces.authorize(&self.db, path).await
-    }
-
-    fn disabled_skills(&self) -> Res<Vec<String>> {
-        Ok(self.db.setting("disabledSkills")?.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default())
     }
 
     fn known_agent(&self, id: &str) -> Res<()> {
@@ -144,9 +143,35 @@ fn settings_save(app: Ctx<'_>, settings: Value) -> Res<()> {
     app.db.set_setting("ui", &settings)
 }
 
-/// The page calls this once its first frame is on screen.
+/// Background windows do not receive animation frames. Require WebKit to render
+/// the committed document into a native image, without showing or storing it.
 #[tauri::command(async)]
-fn ui_ready(app: Ctx<'_>, painted: bool) {
+fn ui_ready(app: Ctx<'_>, window: tauri::WebviewWindow, painted: bool) -> Res<()> {
+    #[cfg(target_os = "macos")]
+    if std::env::var("ORCA_BACKGROUND_LAUNCH").as_deref() == Ok("1") {
+        use tauri::Manager;
+        let handle = window.app_handle().clone();
+        return window.with_webview(move |view| {
+            let done = block2::RcBlock::new(move |image: *mut objc2_app_kit::NSImage, error: *mut objc2_foundation::NSError| {
+                record_ready(&handle.state::<App>(), error.is_null() && !image.is_null(), "wk_snapshot");
+            });
+            // SAFETY: Tauri supplies a live WKWebView on the main thread. WebKit
+            // copies the completion block and owns the image for the callback.
+            unsafe {
+                let web = &*view.inner().cast::<objc2_web_kit::WKWebView>();
+                // Render the entire viewport at thumbnail scale. A Retina-sized
+                // copy would charge the launch probe for extra GPU surfaces.
+                let snapshot = objc2_web_kit::WKSnapshotConfiguration::new(objc2::MainThreadMarker::new_unchecked());
+                snapshot.setSnapshotWidth(Some(&objc2_foundation::NSNumber::numberWithInt(340)));
+                web.takeSnapshotWithConfiguration_completionHandler(Some(&snapshot), &done);
+            }
+        }).map_err(|e| e.to_string());
+    }
+    record_ready(&app, painted, if painted { "animation_frame" } else { "timer" });
+    Ok(())
+}
+
+fn record_ready(app: &App, painted: bool, source: &str) {
     let Some(elapsed) = diagnostics::process_age_ms() else {
         return;
     };
@@ -158,7 +183,7 @@ fn ui_ready(app: Ctx<'_>, painted: bool) {
         diagnostics::log(
             "info",
             "ui_ready",
-            json!({ "coldStartMs": elapsed, "painted": painted }),
+            json!({ "coldStartMs": elapsed, "painted": painted, "renderSource": source }),
         );
     }
 }
@@ -403,6 +428,7 @@ async fn draft_delete(app: Ctx<'_>, workspace: String, path: String) -> Res<()> 
 #[tauri::command]
 async fn pty_create(
     app: Ctx<'_>, workspace: String, cols: u16, rows: u16, agent_id: Option<String>, thread_id: Option<i64>,
+    decision_id: Option<i64>,
 ) -> Res<TerminalInfo> {
     let cwd = app.workspace(&workspace).await?.to_string_lossy().into_owned();
     if thread_id.is_some() && agent_id.is_none() {
@@ -422,7 +448,12 @@ async fn pty_create(
             };
             let (program, mut args) = agents::terminal_command(&app.db, &app.env, &id, None)?;
             if let Some(s) = session {
-                args = agents::resume_args(&id, &s, &app.db.thread(thread_id.unwrap())?.mode)?;
+                let thread = app.db.thread(thread_id.unwrap())?;
+                args = agents::resume_args(&id, &s, &thread.mode)?;
+                if let Some(mid) = decision_id {
+                    args = agents::resume_args(&id, &s, "edit")?;
+                    app.db.decide(&thread, mid, true)?;
+                }
             }
             let title = program.rsplit('/').next().unwrap_or(&program).to_string();
             (program, args, title)
@@ -799,15 +830,6 @@ fn handoff_create(app: Ctx<'_>, from: &str, to: &str, title: &str, body: &str) -
 
 // --- skills and MCP
 
-#[tauri::command]
-async fn skills_list(app: Ctx<'_>, workspace: Option<String>) -> Res<Vec<skills_mcp::Skill>> {
-    let root = match workspace {
-        Some(path) => Some(app.workspace(&path).await?),
-        None => None,
-    };
-    skills_mcp::discover(&app.config, &app.db, root.as_deref(), None, None)
-}
-
 #[tauri::command(async)]
 fn skill_create(app: Ctx<'_>, name: &str, description: &str) -> Res<()> {
     skills_mcp::create_skill(&app.config, name.trim(), description)
@@ -821,16 +843,6 @@ fn skill_save(app: Ctx<'_>, name: &str, content: &str) -> Res<()> {
 #[tauri::command(async)]
 fn skill_delete(app: Ctx<'_>, name: &str) -> Res<()> {
     skills_mcp::delete_skill(&app.config, name)
-}
-
-#[tauri::command(async)]
-fn skill_toggle(app: Ctx<'_>, name: &str, enabled: bool) -> Res<()> {
-    let mut disabled = app.disabled_skills()?;
-    disabled.retain(|n| n != name);
-    if !enabled {
-        disabled.push(name.to_string());
-    }
-    app.db.set_setting("disabledSkills", &json!(disabled))
 }
 
 #[tauri::command(async)]
@@ -854,6 +866,7 @@ async fn repo_hooks(app: Ctx<'_>, repo_id: i64, approve: Option<String>) -> Res<
     let plan = orca_lite_core::orca_yaml::Plan::read(Path::new(&repo.path))?;
     if let Some(hash) = approve {
         plan.approve(&app.db, &hash)?;
+        (app.emit)("app://trust", json!(repo_id));
     }
     Ok(plan.describe(&app.db))
 }
@@ -868,9 +881,9 @@ async fn diff_comments(app: Ctx<'_>, workspace: String, action: String, input: V
     app.db.diff(&root.to_string_lossy(), &action, &input)
 }
 #[tauri::command]
-async fn chat_to_terminal(app: Ctx<'_>, thread_id: i64, cols: u16, rows: u16) -> Res<TerminalInfo> {
+async fn chat_to_terminal(app: Ctx<'_>, thread_id: i64, cols: u16, rows: u16, decision_id: Option<i64>) -> Res<TerminalInfo> {
     let t = app.db.thread(thread_id)?;
-    pty_create(app, t.scope, cols, rows, Some(t.agent_id), Some(t.id)).await
+    pty_create(app, t.scope, cols, rows, Some(t.agent_id), Some(t.id), decision_id).await
 }
 #[tauri::command]
 async fn terminal_to_chat(app: Ctx<'_>, id: u32) -> Res<Thread> {
@@ -903,17 +916,7 @@ async fn chat_decide(app: Ctx<'_>, thread_id: i64, message_id: i64, accept: bool
     }
     let native = matches!(thread.agent_id.as_str(), "claude" | "codex" | "antigravity" | "agy");
     let prompt = if native {
-        let history = app.db.messages(thread.id)?;
-        let last = history.last().ok_or("No proposed plan")?;
-        if last.id != message_id
-            || last.status != "done"
-            || last.permission_mode.as_deref() != Some("ask")
-            || last.session_id.is_none()
-            || last.session_id != thread.session_ref
-        {
-            return Err("This plan is stale or cannot resume".into());
-        }
-        app.db.decide(message_id, accept)?;
+        app.db.decide(&thread, message_id, accept)?;
         "Execute only the approved plan in this workspace.".into()
     } else {
         message.ok_or("Review and confirm the requested action first")?
@@ -1010,4 +1013,58 @@ fn item_answer(app: Ctx<'_>, id: i64, answer: &str) -> Res<Value> {
 fn bot_import(app: Ctx<'_>, from: &str, agent: &str) -> Res<Value> {
     app.known_agent(agent)?;
     orca_lite_core::operations::bot(&app.config, &app.db, "import", &json!({"from":from,"agent":agent}))
+}
+
+#[tauri::command(async)]
+fn shared_skills_enabled(app: Ctx<'_>) -> Res<bool> {
+    Ok(app.db.setting("sharedSkills")? != Some(json!(false)))
+}
+
+#[tauri::command(async)]
+fn automation_action(app: Ctx<'_>, action: &str, input: Value) -> Res<Value> {
+    use orca_lite_core::daemon_proto::{Client, Role};
+    match action {
+        "list" => Ok(json!(app.db.automations()?)),
+        "runs" => Ok(json!(app.db.automation_runs(None, 100)?)),
+        "create" => {
+            let bot = input["bot"].as_str().ok_or("Choose a bot")?;
+            bots::dir(&app.config, bot)?;
+            let prompt = input["prompt"].as_str().filter(|v| !v.trim().is_empty()).ok_or("Prompt required")?;
+            Client::connect_or_start(&app.config, Role::Cli, |_| {})?.call("automation_create", json!({
+                "name":input["name"], "bot":bot, "prompt":prompt, "command":[],
+                "cron":input["cron"], "at":input["at"]
+            }))
+        }
+        "remove" => {
+            let id = input["id"].as_i64().ok_or("Missing automation")?;
+            match Client::connect(&app.config, Role::Cli, |_| {})? {
+                Some(client) => client.call("automation_delete", json!({"id":id})),
+                None => Ok(json!(app.db.delete_automation(id)?)),
+            }
+        }
+        _ => Err("Unknown schedule action".into()),
+    }
+}
+
+#[tauri::command(async)]
+fn computer_preferences(app: Ctx<'_>, enabled: Option<bool>) -> Res<bool> {
+    if let Some(value) = enabled {
+        app.db.set_setting("computerEnabled", &json!(value))?;
+    }
+    Ok(app.db.setting("computerEnabled")?.is_none_or(|v| v == true))
+}
+
+#[tauri::command(async)]
+fn computer_permissions(app: Ctx<'_>) -> Res<Value> {
+    orca_lite_core::computer_use::run(&app.config, "permissions", json!({})).map_err(|e| e.message)
+}
+
+#[tauri::command(async)]
+fn open_privacy_settings(section: &str) -> Res<()> {
+    let pane = match section {
+        "accessibility" => "Accessibility",
+        "screenshots" => "ScreenCapture",
+        _ => return Err("Unknown privacy pane".into()),
+    };
+    open_with(&[&format!("x-apple.systempreferences:com.apple.preference.security?Privacy_{pane}")])
 }

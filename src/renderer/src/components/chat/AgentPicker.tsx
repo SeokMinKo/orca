@@ -65,8 +65,9 @@ export function ModePicker({
         <SelectItem value="read" description="The agent reads and answers">
           Read only
         </SelectItem>
+        <SelectItem value="ask" description="Review a plan before allowing edits">Ask</SelectItem>
         <SelectItem value="edit" description="The agent may also change files">
-          Can edit files
+          Workspace Edit
         </SelectItem>
       </SelectContent>
     </Select>

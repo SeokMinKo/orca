@@ -4,6 +4,7 @@ import mark from '@/assets/app-icons/orca-blue-preview.webp'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { joinArgs, megabytes, splitArgs } from '@/lib/format'
 import { call, errorText, report, type Diagnostics, type Theme } from '@/lib/ipc'
@@ -13,10 +14,11 @@ import { AgentPicker, ModePicker } from '../chat/AgentPicker'
 import { ContentHeader, ErrorNote, Field, FormDialog, IconButton, SideHeading, SideRow } from '../shell/common'
 import { Frame } from '../shell/Frame'
 
-type Section = 'appearance' | 'agents' | 'diagnostics'
+type Section = 'appearance' | 'agents' | 'computer' | 'diagnostics'
 const SECTIONS: { section: Section; label: string; icon: typeof Bot }[] = [
   { section: 'appearance', label: 'Appearance', icon: Palette },
   { section: 'agents', label: 'Agents', icon: Bot },
+  { section: 'computer', label: 'Computer Use', icon: Monitor },
   { section: 'diagnostics', label: 'Diagnostics', icon: Activity }
 ]
 let lastSection: Section = 'appearance'
@@ -46,6 +48,34 @@ function Row({ label, hint, children }: { label: ReactNode; hint?: ReactNode; ch
       {children}
     </div>
   )
+}
+
+function ComputerSettings() {
+  const enabled = useLoad('computer-enabled', () => call<boolean>('computer_preferences'))
+  const permissions = useLoad('computer-access', () =>
+    call<{ accessibility: string; screenshots: string; sessionLocked: boolean }>('computer_permissions'))
+  return <>
+    <Group title="Computer Use" hint="A local helper runs only for the requested command. Turning this off blocks control commands and leaves permission checks available.">
+      <Row label="Allow Computer Use" hint="This does not change macOS permissions.">
+        <Switch aria-label="Allow Computer Use" checked={enabled.data === true} disabled={enabled.data == null}
+          onCheckedChange={(value) => call('computer_preferences', { enabled: value }).then(enabled.reload)
+            .catch((e) => report('Could not change Computer Use', e))} />
+      </Row>
+      {enabled.error && <ErrorNote retry={enabled.reload}>{enabled.error}</ErrorNote>}
+    </Group>
+    <Group title="macOS permissions" hint="Check access for this app in Privacy & Security."
+      action={<Button size="sm" variant="outline" onClick={() => void permissions.reload()}><RefreshCw /> Refresh</Button>}>
+      {permissions.error && <ErrorNote retry={permissions.reload}>{permissions.error}</ErrorNote>}
+      {(['accessibility', 'screenshots'] as const).map((section) => (
+        <Row key={section} label={section === 'accessibility' ? 'Accessibility' : 'Screen Recording'}>
+          <Badge variant="compactMuted">{permissions.error ? 'Unknown' : !permissions.data ? 'Checking…' :
+            permissions.data[section] === 'granted' ? 'Granted' : 'Not granted'}</Badge>
+          <Button size="sm" variant="ghost" onClick={() => call('open_privacy_settings', { section })
+            .catch((e) => report('Could not open System Settings', e))}>Open System Settings</Button>
+        </Row>
+      ))}
+    </Group>
+  </>
 }
 
 function Appearance() {
@@ -287,6 +317,7 @@ export function SettingsPage() {
         <div className="mx-auto grid max-w-[720px] gap-8 px-8 py-8">
           {section === 'appearance' ? <Appearance /> : null}
           {section === 'agents' ? <Agents /> : null}
+          {section === 'computer' && <ComputerSettings />}
           {section === 'diagnostics' ? <DiagnosticsSection /> : null}
         </div>
       </div>

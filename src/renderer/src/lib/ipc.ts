@@ -98,6 +98,7 @@ export type Message = {
   tools: string[]
   toolCalls?: { id: string; name: string; target: string; output?: string; durationMs?: number; status: string }[]
   sessionId?: string | null
+  decided?: boolean
   permissionMode?: AccessMode | null
   status: 'running' | 'done' | 'failed' | 'cancelled' | 'interrupted'
   error: string | null
@@ -158,6 +159,8 @@ export type Diagnostics = {
 }
 
 type Events = {
+  'app://quit': null
+  'app://trust': number
   'agent://limits': { thread: number; limits: string[] }
   'worktree://hook': { phase: 'setup' | 'archive'; workspace: string; status: string; output: string }
   'pty://data': { id: number; end: number; data: string }

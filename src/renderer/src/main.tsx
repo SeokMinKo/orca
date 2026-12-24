@@ -34,6 +34,10 @@ function installErrorLog(): void {
 
 /** Two frames after React commits, the first one is on screen; a covered window may never get them. */
 function reportReady(): void {
+  if ('__ORCA_LITE_HIDDEN' in window) {
+    call('ui_ready', { painted: false }).catch((error) => log('error', 'snapshot_failed', { reason: errorText(error) }))
+    return
+  }
   const send = (painted: boolean): void => {
     clearTimeout(fallback)
     call('ui_ready', { painted }).catch((error) => log('warn', 'ui_ready_failed', { reason: errorText(error) }))

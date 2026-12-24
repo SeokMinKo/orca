@@ -1,3 +1,5 @@
+import { Decision } from './Decisions'
+import { local } from '@/lib/local'
 import { useState } from 'react'
 import { ArrowRightLeft, MessageSquare, Play, Plus, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
@@ -19,7 +21,9 @@ import { ErrorNote, Field, FormDialog, IconButton } from '../shell/common'
 export const STATUSES: { status: ItemStatus; label: string }[] = [
   { status: 'planned', label: 'Planned' },
   { status: 'in_progress', label: 'In progress' },
-  { status: 'waiting', label: 'Waiting for you' },
+  { status: 'needs_you', label: 'Needs you' },
+  { status: 'waiting', label: 'Waiting' },
+  { status: 'cancelled', label: 'Cancelled' },
   { status: 'done', label: 'Done' }
 ]
 
@@ -190,7 +194,7 @@ function ItemDialog({
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            {STATUSES.map(({ status: value, label }) => (
+            {STATUSES.filter((s) => s.status !== 'needs_you' || item.status === 'needs_you').map(({ status: value, label }) => (
               <SelectItem key={value} value={value}>
                 {label}
               </SelectItem>
@@ -287,8 +291,8 @@ export function ItemBoard({
           New item
         </Button>
       </div>
-      <div className="grid min-h-0 flex-1 grid-cols-4 gap-3 p-4">
-        {STATUSES.map(({ status, label }) => {
+      <div className="scrollbar-sleek grid min-h-0 flex-1 auto-cols-[minmax(12rem,1fr)] grid-flow-col grid-rows-1 gap-3 overflow-x-auto p-4">
+        {STATUSES.filter((s) => !['needs_you', 'cancelled'].includes(s.status) || items.some((i) => i.status === s.status)).map(({ status, label }) => {
           const column = items.filter((i) => i.status === status)
           return (
             <section key={status} aria-label={label} className="flex min-h-0 flex-col rounded-lg bg-muted/50">
@@ -315,6 +319,8 @@ export function ItemBoard({
                         ) : null}
                       </span>
                     </button>
+                    {status === 'needs_you' && <Decision question={i.ask || i.title} options={i.askOptions}
+                      answer={async (value) => { await local.answer(i.id, value); await reload() }} />}
                     {status === 'planned' ? (
                       <IconButton label={`Run ${i.title}`} className="absolute top-1.5 right-1.5" onClick={() => run(i)}>
                         <Play />

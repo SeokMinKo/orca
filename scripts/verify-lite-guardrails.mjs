@@ -52,15 +52,16 @@ const CAPABILITIES = [
 ]
 /** Each one was a real defect or a promise the app makes; see the message. */
 const BANNED_CODE = [
-  [/^(crates\/orca-lite-daemon\/|src-tauri\/src\/(lib|main)\.rs|src\/renderer\/(?!src\/lib\/local\.ts$))/, /\bmcp_http\s*::|\binspect_mcp_server\s*\(|\b(?:invoke|call)(?:<[^>]+>)?\(\s*['"]inspect_mcp_server['"]/, 'never start the MCP inspector in a background loop'],
+  [/^src\/renderer\/src\/(?!components\/skills\/)/, /\blocal\s*\.\s*inspect\s*\(/, 'never invoke the inspector outside the explicit tools view'],
+  [/^(crates\/orca-lite-daemon\/|crates\/orca-lite-core\/src\/(?!skills\.rs$)|src-tauri\/src\/(?!commands\.rs$)|src\/renderer\/(?!src\/lib\/local\.ts$))/, /\bmcp_http\s*::|\binspect_mcp_server\s*\(|\b(?:invoke|call)(?:<[^>]+>)?\(\s*['"]inspect_mcp_server['"]/, 'never start the MCP inspector in a background loop'],
   [/^native\/computer-use-(linux|windows)\//, /[\s\S]*/, 'unsupported computer helper'],
   [/\.css$/, /--app-layout-modal-blur/, 'an inherited custom property left the window blurred after a dialog closed; use the plain rule'],
-  [/^(src-tauri|crates\/[^/]+|native\/orca-terminal-host)\/src\//, /"-D"|"--delete", "--force"/, 'force-deleting a branch drops unmerged commits; use -d'],
-  [/^(src-tauri|crates\/[^/]+|native\/orca-terminal-host)\/src\//, /dangerously|bypassPermissions|yolo|danger-full-access|--mode(?:=|["']\s*,\s*["'])auto\b/i, "never switch off an agent's own permission checks"],
-  [/^(src-tauri|crates\/[^/]+|native\/orca-terminal-host)\/src\//, /RegexBuilder::new\((?![\s\S]{0,200}multi_line\(true\))/, 'without multi_line, ^ and $ miss every line but the first'],
+  [/^(src-tauri|crates\/[^/]+|native\/(?:orca-terminal-host|orca-sidecar))\/src\//, /"-D"|"--delete", "--force"/, 'force-deleting a branch drops unmerged commits; use -d'],
+  [/^(src-tauri|crates\/[^/]+|native\/(?:orca-terminal-host|orca-sidecar))\/src\//, /dangerously|bypassPermissions|yolo|danger-full-access|--mode(?:=|["']\s*,\s*["'])auto\b/i, "never switch off an agent's own permission checks"],
+  [/^(src-tauri|crates\/[^/]+|native\/(?:orca-terminal-host|orca-sidecar))\/src\//, /RegexBuilder::new\((?![\s\S]{0,200}multi_line\(true\))/, 'without multi_line, ^ and $ miss every line but the first'],
   [/^src\/renderer\//, /\bMap\.groupBy|Object\.groupBy/, 'missing before Safari 17.4; macOS 13 has 16'],
-  [/^src\/renderer\//, /\bfetch\(|XMLHttpRequest|WebSocket\(|sendBeacon|EventSource\(/, 'the page never talks to a network'],
-  [/^(?!crates\/orca-lite-core\/src\/mcp_http\.rs$)(src-tauri|crates\/[^/]+|native\/orca-terminal-host)\/src\//, /\breqwest|\bhyper::|\bureq\b|TcpStream|TcpListener|UdpSocket/, 'the core never talks to a network'],
+  [/^src\/renderer\//, /\bfetch\s*\(|XMLHttpRequest|WebSocket\s*\(|sendBeacon|EventSource\s*\(/, 'the page never talks to a network'],
+  [/^(?!crates\/orca-lite-core\/src\/mcp_http\.rs$)(src-tauri|crates\/[^/]+|native\/(?:orca-terminal-host|orca-sidecar))\/src\//, /\breqwest|\bhyper::|\bureq\b|TcpStream|TcpListener|UdpSocket/, 'the core never talks to a network'],
   [/^crates\/orca-lite-daemon\//, /\bumask\(/, "the mask belongs to the whole process, so two threads changing it leave it wrong; give each file its mode"],
   [/^native\/computer-use-macos\//, /stablyai|github\.electron|isElectronSidecar|isBunSidecar/i, 'the helper trusts only the programs of this app']
 ]
@@ -129,8 +130,12 @@ export function check(files) {
         }
       }
     }
+    // Exempt only the single-path glob fallback (multiline changes its semantics).
+    const code = path === 'native/orca-sidecar/src/filter.rs'
+      ? text.replace(/RegexBuilder::new\(pattern\)\s*\.case_insensitive\(case_insensitive\)\s*\.build\(\)/, '')
+      : text
     for (const [where, pattern, why] of BANNED_CODE) {
-      if (where.test(path) && pattern.test(text)) fail(path, why)
+      if (where.test(path) && pattern.test(code)) fail(path, why)
     }
   }
 

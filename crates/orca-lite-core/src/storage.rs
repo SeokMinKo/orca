@@ -186,6 +186,7 @@ pub struct Message {
     pub tool_calls: Vec<Value>,
     pub session_id: Option<String>,
     pub permission_mode: Option<String>,
+    pub decided: bool,
     pub status: String,
     pub error: Option<String>,
     pub duration_ms: Option<i64>,
@@ -574,7 +575,8 @@ impl Db {
 
     pub fn messages(&self, thread_id: i64) -> Res<Vec<Message>> {
         self.list(
-            "SELECT id, thread_id, role, content, tools, status, error, duration_ms, created_at,tool_calls_json,session_id,permission_mode
+            "SELECT id, thread_id, role, content, tools, status, error, duration_ms, created_at,tool_calls_json,session_id,permission_mode,
+             EXISTS(SELECT 1 FROM settings WHERE key='approval:' || messages.id)
              FROM messages WHERE thread_id = ?1 ORDER BY id",
             [thread_id],
             |r| {
@@ -587,6 +589,7 @@ impl Db {
                     tool_calls:serde_json::from_str(&r.get::<_,String>(9)?).unwrap_or_default(),
                     session_id:r.get(10)?,
                     permission_mode:r.get(11)?,
+                    decided:r.get(12)?,
                     status: r.get(5)?,
                     error: r.get(6)?,
                     duration_ms: r.get(7)?,
@@ -641,6 +644,11 @@ impl Db {
         )
         .map_err(db_err)?;
         let id = tx.last_insert_rowid();
+        // SQLite can reuse the last two rowids after a chat is deleted.
+        tx.execute(
+            "DELETE FROM settings WHERE key IN (?1, ?2)",
+            params![format!("approval:{}", id - 1), format!("approval:{id}")],
+        ).map_err(db_err)?;
         if let Some(pid) = owner {
             tx.execute("INSERT INTO message_owners VALUES(?1,?2)", params![id, pid])
                 .map_err(db_err)?;
@@ -1003,15 +1011,20 @@ impl Db {
         Ok(text.and_then(|t| serde_json::from_str(&t).ok()))
     }
 
-    pub fn decide(&self, id: i64, accept: bool) -> Res<()> {
-        self.conn()
-            .execute(
-                "INSERT INTO settings(key,value) VALUES(?1,?2)",
-                params![format!("approval:{id}"), accept.to_string()],
-            )
-            .map_err(db_err)?;
-        Ok(())
+    /// Reserve the current plan exactly once, including interactive resumes.
+    pub fn decide(&self, thread: &Thread, id: i64, accept: bool) -> Res<()> {
+        self.change_one(
+            "INSERT OR IGNORE INTO settings(key,value)
+             SELECT 'approval:' || m.id, ?1 FROM messages m JOIN threads t ON t.id=m.thread_id
+             WHERE m.id=?2 AND t.id=?3 AND t.mode='ask' AND t.agent_id=?4
+               AND m.permission_mode='ask' AND m.status='done' AND m.role='assistant'
+               AND m.session_id=t.session_ref AND t.session_ref=?5
+               AND NOT EXISTS (SELECT 1 FROM messages WHERE thread_id=t.id AND id>m.id)",
+            params![accept.to_string(), id, thread.id, thread.agent_id, thread.session_ref],
+            "This plan is stale, already decided or cannot resume",
+        )
     }
+
     pub fn set_setting(&self, key: &str, value: &Value) -> Res<()> {
         self.conn()
             .execute(
@@ -1280,6 +1293,29 @@ mod tests {
         db.finish_message(reply, &done).unwrap();
         db.begin_turn(thread.id, "two").unwrap();
         assert_eq!(db.messages(thread.id).unwrap()[1].tools, ["Read a"]);
+    }
+
+    #[test]
+    fn ask_decision_is_single_use_and_does_not_follow_a_reused_rowid() {
+        let (_tmp, db) = open();
+        let plan = || {
+            let t = db.create_thread("worktree", "/r", "codex", "ask").unwrap();
+            db.set_session_ref(t.id, Some("s1")).unwrap();
+            let id = db.begin_turn(t.id, "propose a change").unwrap();
+            db.conn().execute(
+                "UPDATE messages SET status='done', permission_mode='ask', session_id='s1' WHERE id=?1", [id],
+            ).unwrap();
+            (t.id, id)
+        };
+        let (thread, id) = plan();
+        db.decide(&db.thread(thread).unwrap(), id, true).unwrap();
+        assert!(db.decide(&db.thread(thread).unwrap(), id, false).is_err());
+        assert!(db.messages(thread).unwrap()[1].decided);
+        db.delete_thread(thread).unwrap();
+        let (next, second) = plan();
+        assert!(!db.messages(next).unwrap()[1].decided);
+        db.begin_turn(next, "different plan").unwrap();
+        assert!(db.decide(&db.thread(next).unwrap(), second, true).is_err());
     }
 
     #[test]
