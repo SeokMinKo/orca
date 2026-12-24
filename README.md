@@ -2,133 +2,118 @@
 
 # OrcaLite
 
-Orca의 로컬 핵심(병렬 Git 워크트리, 에이전트 CLI, 터미널, 파일·Diff, 로컬 봇, 스킬·MCP)만 남기고 Electron을 Tauri v2 + Rust로 바꾼 1인용 macOS 데스크톱 앱입니다. 계정, 클라우드, 텔레메트리, 자동 업데이트가 없습니다. 앱 자체는 네트워크 요청을 하지 않고, 외부 통신은 사용자가 이미 로그인해 둔 CLI와 직접 등록한 MCP 서버만 합니다.
+OrcaLite는 한 대의 Mac에서 여러 Git 워크트리와 로컬 에이전트를 함께 쓰는 Tauri v2 앱입니다. 터미널을 남겨 둔 채 앱을 닫거나, 봇에 예약 작업을 맡기거나, 변경 줄의 리뷰 의견을 에이전트 대화로 보낼 수 있습니다.
 
-[Orca](https://github.com/SeokMinKo/orca) v1.4.214(`7c405dda43a0`)에서 갈라졌습니다. MIT 라이선스입니다.
-
-## 실측 벤치마크
-
-Mac mini(M4, 16 GB), macOS 27.2, 2026-12-24, 릴리스 빌드 기준입니다.
-
-| 메모리 | OrcaLite | Orca (Electron) |
-| --- | ---: | ---: |
-| 물리 메모리 사용량(`phys_footprint`) | **98 MB** | 805 MB |
-| RSS 합계 | 224 MB | 362 MB |
-| 프로세스 | 4개 | 5개 |
-
-- OrcaLite는 저장소 하나와 Diff를 연 상태로 다섯 번 실행한 중앙값입니다. `orca-lite`와 이 앱에 딸린 WebKit 프로세스 3개를 모두 더했습니다.
-- 쓰는 동안에는 늘어납니다. 대화, 터미널, 편집기, 봇, 설정 화면을 라이트·다크로 모두 연 뒤에는 197 MB(RSS 294 MB)였습니다. WebKit GPU/캔버스 캐시에 따라 전 화면 순회 시 약 200–280 MB 범위까지 변동할 수 있습니다.
-- Orca는 같은 Mac에서 **실제로 쓰고 있던** 앱의 메인과 `Orca Helper` 프로세스를 더한 값입니다. 열린 작업이 더 많아 같은 조건의 비교는 아닙니다.
-- Orca의 RSS는 macOS가 메모리를 압축하면 줄어들어 측정마다 크게 바뀝니다. 비교에는 물리 메모리 사용량이 더 맞습니다.
-
-| 속도 | 중앙값 | 범위 |
-| --- | ---: | ---: |
-| 콜드 스타트(프로세스 생성 → 첫 화면) | 393 ms | 380–479 ms |
-| 새 데이터 폴더로 처음 실행 | 1,259 ms | 1회 |
-| 워크트리 생성(파일 2,000개) | 154 ms | 147–213 ms |
-| 상태 조회(50개 변경) | 9.5 ms | 8.8–12.3 ms |
-| 전체 Diff(50개 변경) | 25 ms | 24–36 ms |
-| 터미널 열기 | 1.0 ms | 0.7–2.5 ms |
-| 터미널 입력 → 에코 | 0.013 ms | 0.009–0.030 ms |
-
-Git과 터미널 시간은 화면 표시를 뺀 Rust 코어의 응답 시간입니다. 앱 번들은 12 MB입니다. 다시 재려면:
-
-```bash
-python3 scripts/qa-launch.py --compare /Applications/Orca.app
-cargo test --release -p orca-lite --lib -- --ignored --nocapture bench
-```
-
-## 구조
-
-```text
-┌────────────── WKWebView (src/renderer) ──────────────┐
-│ React 19 · Tailwind v4 · Radix · xterm · CodeMirror  │
-└───────────────┬──────────────────────▲───────────────┘
-     타입이 고정된 invoke 명령     pty:// agent:// fs:// 이벤트
-┌───────────────▼──────────────────────┴───────────────┐
-│ orca-lite (src-tauri, Rust 단일 프로세스)              │
-│ git · pty · fs_watch · agents · bots · skills_mcp     │
-│ storage(SQLite) · config · diagnostics                │
-└──────┬──────────────────┬────────────────────┬───────┘
- orca-terminal-host   orca-sidecar      git · claude · codex · agy …
- (Unix PTY)           (감시 필터)        (argv 배열로만 실행)
-```
-
-| 모듈 | 맡은 일 |
-| --- | --- |
-| `git.rs` | 저장소 등록, 워크트리 생성·삭제·정리, 상태, Diff, 스테이징, 커밋, 로그 |
-| `pty.rs` | 여러 터미널 세션, 흐름 제어, 종료 코드, 앱 종료 시 자식 프로세스 정리 |
-| `fs_watch.rs` | 파일 트리, 읽기·쓰기(디스크 충돌 감지), 정규식 본문 검색, 변경 감시 |
-| `agents.rs` | CLI 탐지, 실시간 스트리밍, 취소, 대화 이어가기 |
-| `bots.rs` | 로컬 봇의 `SOUL.md`·`MEMORY.md`, 아이템 보드, 봇 간 핸드오프 |
-| `skills_mcp.rs` | 스킬 생성·편집·켜고 끄기, stdio MCP 서버 목록 |
-| `storage.rs` · `config.rs` | SQLite 저장소와 격리된 데이터 폴더 |
-| `diagnostics.rs` | 시작 시간, 프로세스별 메모리, 구조화 로그 |
-
-안전 장치:
-
-- 웹뷰에는 파일·셸 권한이 없습니다. 모든 작업은 Rust 명령을 거치고, 경로는 정규화한 뒤 등록된 저장소·봇 폴더 안인지 확인합니다.
-- CSP는 앱 자신의 리소스와 IPC만 허용합니다. 답변 속 이미지는 불러오지 않고, 링크는 기본 브라우저에서 엽니다.
-- CLI 자격 증명은 읽거나 저장하지 않습니다. 에이전트의 기본 권한은 읽기 전용이고, 편집 권한은 대화 화면에서 직접 고릅니다.
-- 커밋하지 않은 변경이 있는 워크트리는 한 번 더 확인해야 지워지고, 병합되지 않은 브랜치는 지워지지 않습니다.
-
-## 데이터 위치
-
-기본값은 `~/.orca-lite`이고 `ORCA_LITE_DATA_DIR`(절대 경로)로 바꿀 수 있습니다. 기존 Orca의 데이터는 읽거나 쓰지 않습니다.
-
-```text
-orca-lite.db              저장소, 대화, 아이템, 핸드오프, 설정
-bots/<이름>/               SOUL.md · MEMORY.md · bot.json
-skills/<이름>/SKILL.md     직접 만든 스킬
-mcp.json                  MCP 서버
-worktrees/                새 워크트리
-logs/runtime.jsonl        실행·오류 로그
-```
+기준은 [Orca v1.4.214](https://github.com/stablyai/orca/tree/7c405dda43a08cfccd61cbcf28b15bbaaa65846f)입니다. MIT 라이선스를 따릅니다.
 
 ## 빌드와 실행
 
-macOS 13 이상, Xcode Command Line Tools, Rust stable, Node 20 이상, Git이 필요합니다.
+macOS 13.4 이상, Xcode와 Swift 6 도구, Rust stable, Node.js 22.12 이상, npm, Git을 사용합니다. 스크립트는 로컬용 임시 서명과 검증을 수행합니다. 배포용 공증은 포함하지 않습니다.
 
 ```bash
 npm ci
-npx tauri dev                    # 개발
-npx tauri build --bundles app    # target/release/bundle/macos/OrcaLite.app
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
+scripts/build-release-app.sh
+APP="$CARGO_TARGET_DIR/release/bundle/macos/OrcaLite.app"
+BIN="$APP/Contents/MacOS"
+codesign --verify --deep --strict "$APP"
+du -sm "$APP"
+open "$APP"
 ```
 
-서명하지 않은 개인용 빌드입니다. 다른 Mac으로 옮기면 처음 열 때 Gatekeeper 확인이 뜹니다.
+에이전트는 **Settings → Agents**에서 설정하고 각 CLI에서 직접 로그인합니다. `⌘K` 또는 `⌘P`로 명령과 파일을 찾고, `⌘1`부터 `⌘4`까지 Chat, Terminal, Files, Changes를 전환합니다. `⌘,`는 설정, `⌘S`는 저장, `⌘↩`는 커밋입니다.
 
-에이전트는 설치된 CLI(`claude`, `codex`, `agy`, `gemini`)를 자동으로 찾고, 다른 CLI는 **Settings → Agents**에서 추가합니다. 로그인은 각 CLI에서 합니다.
+## Phase 2 실행 구조
 
-| 단축키 | 동작 |
+| Contents/MacOS | 담당 작업 |
 | --- | --- |
-| `⌘K` · `⌘P` | 명령과 파일 찾기 |
-| `⌘1`–`⌘4` | Chat · Terminal · Files · Changes |
-| `⌘,` | 설정 |
-| `⌘S` · `⌘↩` | 저장 · 커밋 |
+| `OrcaLite` | Tauri와 시스템 WebKit으로 UI를 표시합니다. Rust 명령이 Git, 편집, 검색과 파일 감시를 처리합니다. |
+| `orca-lite` | 워크트리, 봇, 자동화, 오케스트레이션, MCP, Computer Use를 다루는 로컬 CLI입니다. |
+| `orca-lite-daemon` | Unix 소켓에서 여러 클라이언트에 PTY와 스크롤백을 제공하고 앱이 닫혀도 예약된 봇을 실행합니다. |
+| `orca-computer-use-macos` | 권한 조회 또는 명시한 작업에만 실행되는 Swift 도우미입니다. 시스템 권한이 필요합니다. |
 
-### 검사
+세 Rust 프로그램은 `crates/orca-lite-core`의 설정과 SQLite 스키마를 공유합니다. `Contents/Resources/builtin-skills`에 오케스트레이션과 Computer Use 사용법이 들어 있습니다.
+
+- 데이터 위치는 `ORCA_LITE_DATA_DIR`에 절대 경로로 지정할 수 있습니다. 대화·아이템·승인 기록은 `orca-lite.db`, 봇과 스킬은 `bots/`와 `skills/`, MCP 등록 정보는 `mcp/`, 실행 로그는 `logs/runtime.jsonl`에 저장됩니다. 원본 봇 가져오기는 지정한 폴더에서 허용된 파일만 읽습니다.
+- 데몬의 `run/`은 소유자 전용입니다. 소켓과 토큰은 0600이며 연결마다 UID를 검사합니다. Computer Use 도우미는 호출 프로그램도 확인합니다. 렌더러에 네트워크 API를 열지 않습니다. 사용자가 실행한 에이전트, 신뢰한 셸 훅, 직접 등록한 MCP 서버는 네트워크를 사용할 수 있습니다.
+- `orca.yaml`·`.worktreeinclude`와 `.mcp.json`의 신뢰 범위는 검토한 내용의 SHA-256에 묶입니다. 변경되면 다시 승인해야 합니다. 훅은 사용자 권한으로 실행되므로 명령과 공유 경로를 먼저 확인하세요.
+- **Keep sessions running**은 앱을 닫고 PTY를 유지합니다. **Terminate all sessions**는 데몬까지 멈춥니다. 데몬이 중지된 동안 예약 작업이 실행되지는 않습니다. 스크롤백은 세션마다 최근 256 KiB까지 복원됩니다.
+
+## Executable Parity Matrix
+
+원본 `main@7c405dda`와 로컬 작업 단위로 대조했습니다. 아래 Rust 테스트 이름은 `cargo test --workspace <이름>`의 필터입니다. **로컬 실험**은 아래의 `qa-local.py` 전체 실행, 번호는 `qa-screens.py`로 재현하는 화면입니다. 화면 검사는 별도 프로필의 예제 데이터를 사용합니다.
+
+| 원본 기능 | OrcaLite 동작과 범위 | 재현 방법 |
+| --- | --- | --- |
+| Phase 1 · 저장소와 병렬 워크트리 | 생성·삭제, 상태, 스테이징·커밋, 로그 | `worktree_lifecycle`, `stages_unstages_diffs_and_commits` |
+| Phase 1 · 파일과 검색 | 트리, CodeMirror 편집, 디스크 충돌 감지, 검색과 실시간 감시 | `cargo test --workspace fs_watch`, `stress-phase2.py` |
+| Phase 1 · 에이전트 대화 | 설치 CLI 실행, 출력 스트리밍, 취소와 대화 저장 | `runs_a_cli_stores_the_reply_and_resumes_its_session` |
+| Phase 1 · 데스크톱 UI | 명령 팔레트, 테마, 설정과 페이지 전환 | `npm run test`, 화면 01–08 |
+| Phase 2 · 세션 유지 | 종료 방식을 선택하고 같은 PTY에 다시 연결 | `stress-phase2.py`, 화면 01·14 |
+| Phase 2 · Chat ↔ Terminal | 세션 ID를 제공하는 CLI의 네이티브 재개, 툴 결과, Read only / Ask / Workspace Edit | `resume_is_native_and_permission_bound`, `read_and_ask_do_not_grant_write_access`, 화면 02 |
+| Phase 2 · 저장소 훅 | 공유·복사, setup, archive 또는 teardown, 실패 시 삭제 중단 | `exact_trust_duplicate_and_nested_escape`, `changing_a_reviewed_hook_before_setup_is_rejected`, 로컬 실험, 화면 03·13 |
+| Phase 2 · Diff 리뷰 | 줄 단위 작성·수정·해결·재개·삭제, 열린 의견만 Chat으로 전송 | `comments_are_scoped_and_only_open_feedback_is_sent`, 화면 04·12 |
+| Phase 2 · CLI와 봇 | 워크트리, 아이템, 봇 실행, 메시지와 작업 기록 | 로컬 실험, 화면 05 |
+| v2.1 · 로컬 협업 | 읽기 전용 가져오기, handoff와 reply, Needs you 응답, 일회성·cron 예약 | `imported_memory_is_private_and_cannot_escape`, 로컬 실험, 화면 05·11 |
+| v2.1 · 4계층 스킬 | 앱·내장, 사용자 공용, 프로젝트, 봇 스킬의 탐색·자산 보기·토글·주입 | `four_layers_and_scoped_assets`, 화면 06·10 |
+| v2.1 · MCP | stdio, Streamable HTTP, SSE 등록과 도구 조회, 프로젝트 신뢰 검토 | `mcp_http::tests`, `mcp_requires_current_hash_and_clears_session_files`, 로컬 실험, 화면 07 |
+| v2.2 · Computer Use | macOS 권한 상태와 온디맨드 도우미, 16개 CLI 명령 | `swift test`와 `"$BIN/orca-lite" computer capabilities`, 화면 08 |
+| v2.2 · orchestration / orchestrate | Run, 의존 작업, 격리 워커, 메시지, 브리핑, 승인 게이트 | 로컬 실험에서 실행·읽기·중지·회수와 게이트 응답 확인, 화면 09 |
+
+### 재현 명령
+
+저장소 루트에서 앞의 빌드와 같은 셸을 사용합니다. Python 3.9 이상이 필요하며 PNG 검사에는 Pillow가 설치된 Python을 사용합니다. 증거 폴더는 저장소 밖에 만듭니다.
 
 ```bash
+(cd native/computer-use-macos && swift build -c release && swift test)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-npm run typecheck && npm run test && npm run build
-npm run check:guardrails         # 제거한 기능, 비밀 값, 개인 경로, 외부 주소가 다시 들어왔는지
-python3 scripts/qa-launch.py     # 빌드한 앱을 임시 데이터 폴더로 실행해 시작 시간과 메모리 측정
+npm run typecheck && npm run test && npm run build && npm run check:guardrails
+node --test scripts/verify-lite-guardrails.test.mjs
+python3 -B scripts/test-qa-launch.py
+python3 -B scripts/test-phase2.py
+OUT="$(mktemp -d)"
+export ORCA_BACKGROUND_LAUNCH=1
+python3 -B scripts/qa-launch.py --out "$OUT/bench.json"
+python3 -B scripts/stress-phase2.py --out "$OUT/stress.json"
+python3 -B scripts/qa-local.py "$BIN/orca-lite"
+python3 -B scripts/qa-screens.py --out "$OUT/screenshots"
 ```
 
-테스트에서 앱을 직접 띄울 때는 `ORCA_BACKGROUND_LAUNCH=1`을 주면 포커스를 가져가지 않습니다.
+`qa-launch.py`는 최초 1회와 이후 프로세스 재시작 5회를 분리합니다. 가려진 창은 WebKit 스냅샷 완료 시각까지 측정하고, 재시작 4초 뒤 GUI·WebKit·데몬의 물리 메모리를 합산합니다. `stress-phase2.py`는 최소 6 GiB 여유 공간을 확인하고 전용 경로에 새 Git 저장소를 만듭니다. 같은 이름의 기존 디렉터리가 있으면 중단하며 직접 만든 저장소는 종료 시 삭제합니다.
 
-## 유지한 것과 제거한 것
+`qa-screens.py`는 격리된 앱에서 실제 컨트롤을 누르고 WKWebView의 PNG를 받습니다. 숨김 창에서 일시 정지되는 터미널 그리기는 타이머로 진행하고 유한 애니메이션은 마지막 프레임까지 진행합니다. `manifest.json`에 화면별 해상도, 바이트, SHA-256과 픽셀 검사를 기록합니다. 채팅과 결정 카드는 저장된 예제 상태를 보여 줍니다. 에이전트와 봇 실행은 별도 로컬 테스트 CLI로 검증합니다.
 
-| 유지 | 구현 |
-| --- | --- |
-| 병렬 워크트리, 상태, Diff, 스테이징, 커밋, 로그 | `git` CLI를 Rust에서 실행 |
-| 터미널 | `orca-terminal-host`의 Unix PTY + xterm |
-| 에이전트 대화 | 설치된 CLI 실행, SQLite에 저장 |
-| 파일 트리, 편집, 검색, 실시간 감시 | Rust + CodeMirror 6 |
-| 로컬 봇, 아이템, 핸드오프 | 로컬 파일 + SQLite |
-| 스킬, MCP | 로컬 폴더 + `mcp.json` |
-| 디자인 | Orca의 색상 토큰, 글꼴, 마스코트, Radix 컴포넌트, 라이트·다크 테마 |
+## 릴리스 실측
+
+2026-12-24 Mac mini에서 별도 프로필로 측정했습니다. 용량은 파일 크기 합계이며 메모리는 MiB입니다.
+
+| 항목 | 측정값 | 판정 기준 |
+| --- | --- | --- |
+| 번들 | 21.16 MB (21,157,290 B) | 30 MB 이하 |
+| 프로필 최초 실행 | 389 ms | 재시작 통계와 별도 |
+| 재시작 5회 | 중앙값 320 ms (299–325 ms) | 중앙값 500 ms 이하 |
+| 유휴 물리 메모리 | 중앙값 99.6 (99.2–100.5) | 중앙값 130 이하 |
+| 유휴 네트워크 소켓·Computer Use 도우미·종료 후 잔여 PID | 각 6회 모두 0건 | 모두 0건 |
+
+중첩 디렉터리에 파일 10,500개를 커밋한 뒤 6개 PTY가 동시에 출력하는 동안 앱을 6회 기동·분리했습니다. 같은 6개 PID에서 매번 스크롤백 복원과 새 출력 수신을 확인했습니다. 연속 구독자와 재접속 구독자가 받은 바이트를 대조하고 완전한 출력 2,031줄의 순서를 검사했습니다.
+
+| 부하 | 표본 수 | p50 / p95 / 최대 (ms) |
+| --- | ---: | ---: |
+| 생성·수정·삭제 시작부터 감시 로그 관측까지 | 36 | 174.014 / 184.803 / 189.852 |
+| Git 상태 조회 | 36 | 56.111 / 89.264 / 92.928 |
+| PTY 출력부터 연속 구독자 수신까지 | 2031 | 0.101 / 0.29 / 2.678 |
+
+부하 중 GUI·WebKit·데몬 합계는 204.3–219.0 MiB였습니다. 각 분리 직후 데몬 RSS는 5.0–5.61 MiB, 물리 메모리는 3.0–3.61 MiB, 열린 FD는 43–43개였습니다. 측정 구간의 변동 폭을 각각 12 MiB, 8 MiB, 4개 이내로 검사합니다. 종료 후 추적 중인 PID와 소켓은 0건이었고 임시 저장소는 삭제됐습니다.
+
+## 지원 범위와 한계
+
+- Claude Code, Codex, agy는 CLI가 세션 ID를 반환할 때 Chat과 Terminal에서 같은 대화를 재개합니다. Ask의 쓰기 단계에는 명시적 승인이 필요합니다. 커스텀 CLI는 네이티브 읽기 전용 권한이나 세션 재개를 보장할 수 없습니다.
+- Claude는 세션 설정 파일, Codex는 호출별 설정으로 지원되는 MCP 전송을 주입합니다. agy·Gemini·커스텀 CLI의 세션 한정 MCP 주입은 지원하지 않습니다. 로컬 실험은 stdio와 루프백 HTTP·SSE를 사용하므로 실제 사내 서버 연결과 외부 모델 응답은 별도 확인이 필요합니다.
+- 벤치마크의 네트워크 수치는 유휴 프로세스 표본입니다. 장시간 실행의 누수나 모든 환경에서의 무통신을 보증하지 않습니다. Computer Use 권한은 운영체제와 앱 서명 상태에 따라 달라집니다.
+- 루트 `AGENTS.md`는 원본의 파일과 명령을 설명합니다. 이 브랜치의 빌드와 검증에는 위 명령을 사용합니다.
+
+### 의도적으로 제외한 기능
 
 | 제거 | 범위 |
 | --- | --- |
@@ -139,28 +124,4 @@ python3 scripts/qa-launch.py     # 빌드한 앱을 임시 데이터 폴더로 �
 | 클라우드와 계정 | 관리형 서버, 임시 VM, 원격 정책, OAuth, 플러그인 마켓 |
 | 원격 | SSH 호스트, 원격 런타임, WSL |
 | 수집과 배포 | 텔레메트리, 크래시 리포트, 별점 요청, 자동 업데이트 |
-| 기타 | `orca` CLI, 펫 창, 팝아웃 창, 자동화 스케줄러 |
-
-### 네이티브 크레이트
-
-원본 `native/`의 25개 중 2개를 라이브러리로 이어 쓰고 23개를 제거했습니다.
-
-| 크레이트 | 처리 | 이유 |
-| --- | --- | --- |
-| `orca-terminal-host` | 유지 | PTY 엔진. `lib.rs`를 추가해 앱에 직접 연결 |
-| `orca-sidecar` | 유지 | 파일 감시 필터. `lib.rs`를 추가해 앱에 직접 연결 |
-| `process-footprint-macos`, `process-query-macos` | 제거 | `diagnostics.rs`가 시스템 호출로 직접 측정 |
-| `provider-exec` | 제거 | `agents.rs`가 CLI를 직접 실행 |
-| `journal-file-lock` | 제거 | SQLite가 잠금 처리 |
-| `worktree-cow-clone` | 제거 | `git worktree add`만 사용 |
-| `computer-use-linux`, `computer-use-macos`, `computer-use-windows` | 제거 | 컴퓨터 제어 기능 제거 |
-| `keyboard-layout-macos`, `macos-history-swipe`, `macos-menu-dead-key`, `macos-shipit-scheduling`, `menu-bar-macos`, `notification-status-macos`, `socket-owner-macos` | 제거 | Electron 보완용 또는 제거한 기능 전용 |
-| `linux-launcher-badge`, `wayland-clipboard` | 제거 | Linux 전용 |
-| `windows-agent-hook`, `windows-cli-launcher`, `windows-notifications`, `windows-power`, `windows-registry`, `windows-security` | 제거 | Windows 전용 |
-
-## 알려진 한계
-
-- macOS 전용입니다. Windows·Linux 빌드는 확인하지 않았습니다.
-- Claude Code, Codex, Antigravity는 실제 대화로 확인했습니다. Gemini CLI는 설치돼 있지 않아 실제 실행은 확인하지 못했습니다.
-- 앱을 종료하면 터미널과 실행 중인 답변도 끝납니다. 대화 기록은 남고 다음 메시지에서 이어집니다.
-- 루트 `AGENTS.md`는 원본 그대로라, 제거한 파일과 `pnpm` 명령을 아직 언급합니다. 이 저장소에서는 위 명령을 쓰세요.
+| 기타 | `orca` CLI, 펫 창, 팝아웃 창, 원격 자동화 |

@@ -1,0 +1,129 @@
+// Only navigate real controls on the hidden fixture profile. No DOM replacement.
+async (scene) => {
+  const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
+  const wait = async (label, read = () => document.body.innerText.includes(label)) => {
+    const deadline = Date.now() + 12000
+    while (Date.now() < deadline) {
+      const value = read()
+      if (value) return value
+      await delay(60)
+    }
+    throw Error('Missing ' + label)
+  }
+  const press = async label => {
+    const node = await wait(label, () => [...document.querySelectorAll('button, [role=tab], summary')]
+      .find(el => (el.getAttribute('aria-label') || el.textContent).trim().startsWith(label)))
+    node.click()
+  }
+  try {
+    // WebKit freezes ::details-content transitions in a hidden window.
+    // Use the same disclosure rule as the app's reduced-motion stylesheet.
+    if (scene === 2 || scene === 13) {
+      const sheet = new CSSStyleSheet()
+      sheet.replaceSync('details::details-content { transition: none !important }')
+      document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet]
+    }
+    switch (scene) {
+      case 13:
+        await press('Last setup')
+        await wait('hook output', () => document.querySelector('details[open] pre')?.textContent.includes('Workspace ready'))
+        break
+      case 14:
+      case 1:
+        await wait('Reconnected')
+        await wait('terminal', () => document.querySelector('.xterm-rows')?.textContent.includes('Ready'))
+        if (scene === 14) break
+        document.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, metaKey: true, key: 'q' }))
+        await wait('Keep sessions running')
+        break
+      case 2:
+        await wait('Approve & Apply')
+        await press('Read file')
+        await wait('tool output', () => document.querySelector('details[open] pre')?.textContent.includes('reduce'))
+        break
+      case 3:
+        await press('Review hooks')
+        await wait('Trust Repo Hooks')
+        break
+      case 4:
+        await wait('Send open comments to Agent Chat')
+        await wait('total.ts')
+        await press('1 open')
+        break
+      case 5:
+        await press('Items')
+        await wait('Review first')
+        break
+      case 6:
+      case 10: {
+        const select = await wait('bot skills', () => document.querySelector('option[value="bot:atlas"]')?.parentElement)
+        select.value = 'bot:atlas'
+        select.dispatchEvent(new Event('change', { bubbles: true }))
+        await wait('triage')
+        if (scene === 10) {
+          await press('triage')
+          const viewer = await wait('Skill file', () => document.querySelector('select[aria-label="Skill file"]'))
+          viewer.selectedIndex = 1
+          viewer.dispatchEvent(new Event('change', { bubbles: true }))
+          await wait('reference', () => document.querySelector('textarea')?.value.includes('Release checklist'))
+        }
+        break
+      }
+      case 7:
+        await press('MCP servers')
+        await wait('Trust Project MCP')
+        await press('Test / Inspect Tools')
+        await wait('connected')
+        break
+      case 8:
+        await press('Computer Use')
+        await wait('permissions', () => /Granted|Not granted/.test(document.body.innerText))
+        break
+      case 9:
+        await press('Orchestration')
+        await wait('Approve release')
+        break
+      case 11:
+        await press('Automations')
+        await wait('Daily review')
+        break
+      case 12:
+        await wait('Send open comments to Agent Chat')
+        await press('1 open')
+        await press('open ·')
+        await wait('Resolve')
+        break
+    }
+    // Hidden WebKit can suspend CSS at the first transparent frame.
+    // Complete only finite entrance animations and check the mounted dialog.
+    await delay(300)
+    for (let i = 0; i < 3; i++) {
+      document.body.getBoundingClientRect()
+      for (const animation of document.getAnimations()) {
+        if (Number.isFinite(animation.effect?.getComputedTiming().endTime)) animation.finish()
+      }
+      await delay(40)
+    }
+    if ([1, 3, 10, 12].includes(scene)) {
+      await wait('visible dialog', () => {
+        const dialog = document.querySelector('[role=dialog]')
+        return dialog && dialog.offsetWidth && getComputedStyle(dialog).opacity === '1'
+      })
+    }
+    await delay(150)
+    if (scene === 2 || scene === 13) {
+      await wait('visible details', () => {
+        const content = document.querySelector('details[open] pre')
+        const parent = content?.closest('details')
+        return content?.offsetHeight && parent &&
+          content.getBoundingClientRect().bottom <= parent.getBoundingClientRect().bottom + 1 &&
+          getComputedStyle(parent, '::details-content').opacity !== '0'
+      })
+    }
+    await window.__TAURI_INTERNALS__.invoke('ui_ready', { painted: true })
+  } catch (error) {
+    await window.__TAURI_INTERNALS__.invoke('log_event', {
+      level: 'error', event: 'qa_missing', data: { scene, error: String(error), rows: document.querySelectorAll('.xterm-rows').length }
+    })
+  }
+}

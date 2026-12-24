@@ -150,10 +150,29 @@ fn ui_ready(app: Ctx<'_>, window: tauri::WebviewWindow, painted: bool) -> Res<()
     #[cfg(target_os = "macos")]
     if std::env::var("ORCA_BACKGROUND_LAUNCH").as_deref() == Ok("1") {
         use tauri::Manager;
+        if let Some(id @ 1..) = app.qa_scene {
+            if !painted {
+                let script = include_str!("../../scripts/qa-scenes.js");
+                return window.eval(format!("({script})({id})")).map_err(|e| e.to_string());
+            }
+        }
+        let capture = app.qa_scene.is_some_and(|id| id > 0);
         let handle = window.app_handle().clone();
         return window.with_webview(move |view| {
             let done = block2::RcBlock::new(move |image: *mut objc2_app_kit::NSImage, error: *mut objc2_foundation::NSError| {
-                record_ready(&handle.state::<App>(), error.is_null() && !image.is_null(), "wk_snapshot");
+                if capture {
+                    // SAFETY: WebKit lends this image for the duration of its completion handler.
+                    let result = unsafe { image.as_ref() }.filter(|_| error.is_null())
+                        .ok_or_else(|| "Snapshot failed".to_string()).and_then(crate::qa::picture);
+                    if let Err(e) = result {
+                        diagnostics::log("error", "qa_snapshot_failed", json!({"error":e}));
+                        handle.exit(1);
+                    } else {
+                        handle.exit(0);
+                    }
+                } else {
+                    record_ready(&handle.state::<App>(), error.is_null() && !image.is_null(), "wk_snapshot");
+                }
             });
             // SAFETY: Tauri supplies a live WKWebView on the main thread. WebKit
             // copies the completion block and owns the image for the callback.
@@ -162,7 +181,9 @@ fn ui_ready(app: Ctx<'_>, window: tauri::WebviewWindow, painted: bool) -> Res<()
                 // Render the entire viewport at thumbnail scale. A Retina-sized
                 // copy would charge the launch probe for extra GPU surfaces.
                 let snapshot = objc2_web_kit::WKSnapshotConfiguration::new(objc2::MainThreadMarker::new_unchecked());
-                snapshot.setSnapshotWidth(Some(&objc2_foundation::NSNumber::numberWithInt(340)));
+                if !capture {
+                    snapshot.setSnapshotWidth(Some(&objc2_foundation::NSNumber::numberWithInt(340)));
+                }
                 web.takeSnapshotWithConfiguration_completionHandler(Some(&snapshot), &done);
             }
         }).map_err(|e| e.to_string());
@@ -493,12 +514,20 @@ async fn pty_create(
 
 #[tauri::command(async)]
 fn pty_attach(app: Ctx<'_>, id: u32) -> Res<Attached> {
-    app.ptys.attach(id)
+    let attached = app.ptys.attach(id)?;
+    if app.qa_scene == Some(0) {
+        diagnostics::log("info", "qa_attach", json!({"id":id,"end":attached.end}));
+    }
+    Ok(attached)
 }
 
 #[tauri::command(async)]
 fn pty_ack(app: Ctx<'_>, id: u32, bytes: usize) -> Res<()> {
-    app.ptys.ack(id, bytes)
+    app.ptys.ack(id, bytes)?;
+    if app.qa_scene == Some(0) && bytes > 0 {
+        crate::qa::live_ack(id, bytes);
+    }
+    Ok(())
 }
 
 /// Runs on the main thread on purpose: worker threads could reorder fast keystrokes.

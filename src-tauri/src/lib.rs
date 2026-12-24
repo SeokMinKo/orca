@@ -9,6 +9,7 @@ pub mod diagnostics;
 mod fs_watch;
 use orca_lite_core::git;
 mod pty;
+mod qa;
 use orca_lite_core::skills as skills_mcp;
 
 use orca_lite_core::{child_env, config, storage};
@@ -30,6 +31,7 @@ pub(crate) struct App {
     pub watch: fs_watch::WatchManager,
     pub emit: Emit,
     pub cold_start_ms: AtomicI64,
+    qa_scene: Option<u8>,
 }
 
 impl App {
@@ -70,6 +72,15 @@ fn open_window(app: &tauri::App, dark: Option<bool>, background: bool) -> tauri:
             .title_bar_style(tauri::TitleBarStyle::Overlay)
             .hidden_title(true)
             .traffic_light_position(tauri::LogicalPosition::new(13.0, 18.0));
+        if matches!(app.state::<App>().qa_scene, Some(1 | 14)) {
+            // Hidden WebKit suspends animation frames. Let xterm draw its real
+            // scrollback using timers only in the terminal screenshot fixture.
+            window = window.initialization_script(
+                "delete window.IntersectionObserver;
+                 window.requestAnimationFrame = cb => setTimeout(() => cb(performance.now()), 16);
+                 window.cancelAnimationFrame = id => clearTimeout(id);",
+            );
+        }
         if background {
             // A covered window would otherwise stop painting while a test reads it.
             window = window
@@ -97,6 +108,8 @@ pub fn run() {
     // SAFETY: a closed terminal pipe must surface as an error, not end the app.
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
     let background = std::env::var("ORCA_BACKGROUND_LAUNCH").is_ok_and(|v| v == "1");
+    let scene = std::env::var("ORCA_LITE_QA_SCENE").ok()
+        .and_then(|s| qa::scene(background, &config.data_dir, &s));
     let dark = match db.setting("ui").ok().flatten().and_then(|s| s["theme"].as_str().map(str::to_owned)).as_deref() {
         Some("dark") => Some(true),
         Some("light") => Some(false),
@@ -113,6 +126,9 @@ pub fn run() {
             }
             let handle = app.handle().clone();
             let emit: Emit = Arc::new(move |event: &str, payload: Value| {
+                if scene == Some(0) && event == "fs://changed" {
+                    diagnostics::log("info", "qa_change", payload.clone());
+                }
                 if let Err(e) = handle.emit(event, payload) {
                     diagnostics::log("error", "emit_failed", json!({ "event": event, "error": e.to_string() }));
                 }
@@ -127,6 +143,7 @@ pub fn run() {
                 watch: fs_watch::WatchManager::default(),
                 emit,
                 cold_start_ms: AtomicI64::new(-1),
+                qa_scene: scene,
             });
             let core = app.state::<App>();
             if core.db.scheduled()?.1 > 0 {
@@ -135,6 +152,9 @@ pub fn run() {
             }
             quit_on_signal(app.handle().clone());
             open_window(app, dark, background)?;
+            if scene == Some(0) {
+                qa::watch_probe(app.handle().clone());
+            }
             Ok(())
         })
         .build(tauri::generate_context!());
@@ -180,4 +200,21 @@ fn quit_on_signal(handle: tauri::AppHandle) {
         }
         handle.exit(0);
     });
+}
+
+#[cfg(test)]
+mod isolated_qa {
+    #[test]
+    fn scenes_require_a_hidden_throwaway_profile() {
+        use super::qa::scene;
+        use std::path::Path;
+        let path = Path::new("/private/tmp/orca-lite-qa-abcdefgh/data");
+        assert_eq!(scene(true, path, "7"), Some(7));
+        assert_eq!(scene(true, path, "14"), Some(14));
+        assert_eq!(scene(true, path, "15"), None);
+        assert_eq!(scene(false, path, "7"), None);
+        assert_eq!(scene(true, Path::new("/private/tmp/data"), "7"), None);
+        assert_eq!(scene(true, path, "999"), None);
+        assert_eq!(scene(true, path, "x()"), None);
+    }
 }

@@ -302,6 +302,21 @@ fn cross_platform_watcher_parity_and_handle_release() {
         m["op"] == "overflow" && m["id"] == 3
     });
 
+    // Overflow invalidates the current batch, not the subscription. Verify the
+    // watcher can still crawl a populated move and deliver the next write.
+    let incoming = root.join("incoming");
+    fs::create_dir_all(incoming.join("nested")).unwrap();
+    fs::write(incoming.join("nested/existing.ts"), "before").unwrap();
+    let destination = burst_dir.join("recovered");
+    fs::rename(&incoming, &destination).unwrap();
+    sidecar.wait_for("moved-in-after-overflow", t, |m| {
+        has_event(m, 3, "/recovered/nested/existing.ts", None)
+    });
+    fs::write(destination.join("nested/later.ts"), "after").unwrap();
+    sidecar.wait_for("new-write-after-overflow", t, |m| {
+        has_event(m, 3, "/recovered/nested/later.ts", None)
+    });
+
     sidecar.send(json!({ "op": "unsubscribe", "id": 3 }));
     sidecar.wait_for("unsub-3", t, |m| m["op"] == "unsubscribed" && m["id"] == 3);
     // Must succeed immediately without EBUSY/EPERM on Windows.

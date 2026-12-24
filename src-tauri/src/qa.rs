@@ -1,0 +1,53 @@
+//! Opt-in release probes, confined to hidden disposable profiles. No script or
+//! output path is accepted from the caller. The parent receives the PNG on stdout.
+use std::path::Path;
+
+pub fn scene(hidden: bool, data: &Path, value: &str) -> Option<u8> {
+    let folder = data.parent()?;
+    let suffix = folder.file_name()?.to_str()?.strip_prefix("orca-lite-qa-")?;
+    if !hidden || folder.parent()? != Path::new("/private/tmp") || data.file_name()? != "data"
+        || suffix.len() < 8 || !suffix.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    {
+        return None;
+    }
+    value.parse().ok().filter(|n| *n <= 14)
+}
+
+#[cfg(target_os = "macos")]
+pub fn picture(image: &objc2_app_kit::NSImage) -> Result<(), String> {
+    use objc2_app_kit::{NSBitmapImageRep, NSBitmapImageFileType};
+    use std::io::Write;
+    let tiff = image.TIFFRepresentation().ok_or("Missing image data")?;
+    let rep = NSBitmapImageRep::imageRepWithData(&tiff).ok_or("Invalid snapshot")?;
+    let props = objc2_foundation::NSDictionary::new();
+    // SAFETY: the empty properties dictionary contains no unsupported values.
+    let bytes = unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props) }
+        .ok_or("PNG conversion failed")?;
+    std::io::stdout().lock().write_all(&bytes.to_vec()).map_err(|e| e.to_string())
+}
+
+pub fn watch_probe(handle: tauri::AppHandle) {
+    use tauri::Manager;
+    std::thread::spawn(move || {
+        let mut command = String::new();
+        if std::io::stdin().read_line(&mut command).is_ok() && command.trim() == "detach" {
+            match handle.state::<crate::App>().ptys.keep_all() {
+                Ok(()) => handle.exit(0),
+                Err(e) => {
+                    crate::diagnostics::log("error", "qa_detach_failed", serde_json::json!({"error":e}));
+                    handle.exit(1);
+                }
+            }
+        }
+    });
+}
+
+// Each stress cycle runs in a new process. Only log the first confirmed
+// xterm write per terminal, never its contents or a stream of per-byte logs.
+pub fn live_ack(id: u32, bytes: usize) {
+    use std::{collections::BTreeSet, sync::Mutex};
+    static SEEN: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+    if SEEN.lock().unwrap_or_else(|e| e.into_inner()).insert(id) {
+        crate::diagnostics::log("info", "qa_live_ack", serde_json::json!({"id":id,"bytes":bytes}));
+    }
+}
