@@ -301,12 +301,19 @@ pub(super) fn shell_args(title: &str, windows: bool) -> Vec<String> {
     vec![arg.into()]
 }
 
+/// Nothing invisible may reach the system: at a NUL, for one, Windows would stop reading.
+pub(crate) fn check_web_address(url: &str) -> Res<()> {
+    let web = url.starts_with("https://") || url.starts_with("http://");
+    if !web || url.contains(|c: char| c.is_whitespace() || c.is_control()) {
+        return Err("Only web links can be opened".into());
+    }
+    Ok(())
+}
+
 /// Opens a link the user clicked in their own browser.
 #[tauri::command(async)]
 fn open_external(url: &str) -> Res<()> {
-    if !(url.starts_with("https://") || url.starts_with("http://")) || url.contains(char::is_whitespace) {
-        return Err("Only web links can be opened".into());
-    }
+    check_web_address(url)?;
     open_address(url)
 }
 

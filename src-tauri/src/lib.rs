@@ -270,6 +270,20 @@ mod tests {
     }
 
     #[test]
+    fn only_plain_web_addresses_leave_the_app() {
+        let check = super::commands::check_web_address;
+        for url in ["https://example.com/a?b=c#d", "http://example.com/한글"] {
+            assert!(check(url).is_ok(), "{url}");
+        }
+        for url in [
+            "", "file:///etc/hosts", "javascript:alert(1)", "https://example.com/a b", "https://example.com/\n",
+            "https://example.com/\0", "https://example.com/\x1b[31m", "https://example.com/\x7f", "https://example.com/\u{85}",
+        ] {
+            assert!(check(url).is_err(), "{url:?}");
+        }
+    }
+
+    #[test]
     fn a_window_never_leaves_the_app() {
         let allowed = |url: &str| super::allow_local_navigation(&url.parse().unwrap());
         for url in ["tauri://localhost/", "about:srcdoc", "http://localhost:5183/"] {

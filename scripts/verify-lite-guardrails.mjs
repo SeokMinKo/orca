@@ -65,6 +65,7 @@ const BANNED_CODE = [
   [/^(src-tauri|crates\/[^/]+|native\/(?:orca-terminal-host|orca-sidecar))\/src\//, /"-D"|"--delete", "--force"/, 'force-deleting a branch drops unmerged commits; use -d'],
   [/^(src-tauri|crates\/[^/]+|native\/(?:orca-terminal-host|orca-sidecar))\/src\//, /dangerously|bypassPermissions|yolo|danger-full-access|--mode(?:=|["']\s*,\s*["'])auto\b/i, "never switch off an agent's own permission checks"],
   [/^(src-tauri|crates\/[^/]+|native\/(?:orca-terminal-host|orca-sidecar))\/src\//, /RegexBuilder::new\((?![\s\S]{0,200}multi_line\(true\))/, 'without multi_line, ^ and $ miss every line but the first'],
+  [/^(?!crates\/orca-lite-core\/src\/platform_(?:unix|windows)\.rs$)(?:crates|src-tauri)\/.*\.rs$/, /(?<!\bplatform::)\bcanonicalize\b/, 'on Windows the plain call gives \\\\?\\C:\\x, which matches no other path; use orca_lite_core::platform::canonicalize'],
   [/^src\/renderer\/src\/(?:App\.tsx|components\/(?!ui\/))/, /\bmetaKey\b|⌘|this Mac\b|\bFinder\b/, 'other systems have other keys and names; ask lib/keyboard/shortcut-platform'],
   [/^src\/renderer\//, /<iframe(?![^>]*\bsandbox="")/, 'a sidecar page runs nothing; keep its sandbox empty'],
   [/^src\/renderer\//, /\bMap\.groupBy|Object\.groupBy/, 'missing before Safari 17.4; macOS 13 has 16'],

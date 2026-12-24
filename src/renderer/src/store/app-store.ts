@@ -67,6 +67,8 @@ type State = {
   openTerminal: number | null
   openChat: { workspace: string; id: number } | null
   showBot: { slug: string; view: 'chat' | 'items' } | null
+  /** The bot on screen, while the page of bots shows one. */
+  activeBot: string | null
   /** A question from a sidecar, until the chat it is for sends it. */
   ask: { kind: ThreadKind; scope: string; prompt: string } | null
   reconnected: { id: number; cwd: string; pid: number }[]
@@ -85,6 +87,7 @@ export const useApp = create<State>(() => ({
   openTerminal: null,
   openChat: null,
   showBot: null,
+  activeBot: null,
   ask: null,
   reconnected: [],
   quitting: false
@@ -141,10 +144,15 @@ export const openBot = (slug: string, view: 'chat' | 'items'): void => {
   goTo({ page: 'bots' })
 }
 
-/** Brings the bot's chat, or the open worktree's, to the front; that chat then sends the question. */
-export function askInChat(bot: string | null, prompt: string): void {
-  const { repos, settings } = useApp.getState()
-  const scope = bot ?? findWorktree(repos, settings.workspace)?.tree.path
+/**
+ * Brings the chat of the wanted bot, else of the open worktree, else of the bot on screen to the
+ * front; that chat then sends the question.
+ */
+export function askInChat(wanted: string | null, prompt: string): void {
+  const { repos, settings, activeBot } = useApp.getState()
+  const worktree = findWorktree(repos, settings.workspace)?.tree.path
+  const bot = wanted ?? (worktree ? null : activeBot)
+  const scope = bot ?? worktree
   if (!scope) {
     report('Could not send this to a chat', 'Open a worktree or choose a bot first')
     return

@@ -52,7 +52,7 @@ fn imported_memory_is_private_and_cannot_escape() {
 fn item_question_and_status_are_persistent() {
     let root = tempfile::tempdir().unwrap();
     let run = |s: &str| cli(root.path(), &s.split_whitespace().collect::<Vec<_>>());
-    assert_eq!(run("bot create --name Ada --agent /bin/cat")["result"]["slug"], "ada");
+    assert_eq!(run("bot create --name Ada --agent codex")["result"]["slug"], "ada");
     assert_eq!(run("bot item add --bot ada --title test")["result"]["id"], 1);
     assert_eq!(
         run("bot item set 1 --status needs-you --ask how --option a --option b")["result"]["ask"],
@@ -97,6 +97,7 @@ fn area_help_never_opens_a_profile() {
         "automations",
         "mcp",
         "computer",
+        "sidecar",
     ] {
         for flag in ["--help", "-h"] {
             let tmp = tempfile::tempdir().unwrap();
@@ -135,7 +136,7 @@ fn forget_normalizes_one_bullet_and_refuses_ambiguous_matches() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let path = dir.join("data/bots/ada/MEMORY.md");
-    cli(dir, &["bot", "create", "--name", "Ada", "--agent", "/bin/cat"]);
+    cli(dir, &["bot", "create", "--name", "Ada", "--agent", "codex"]);
     let forget = |fact| cli(dir, &["bot", "memory", "forget", "--bot", "ada", "--fact", fact]);
     let doc = "# Memory\n- 2026-12-24 local\n- keep\n";
     for input in ["- 2026-12-24 local", "2026-12-24 local"] {

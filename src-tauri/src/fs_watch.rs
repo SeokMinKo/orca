@@ -412,7 +412,7 @@ mod tests {
 
     fn workspace() -> (tempfile::TempDir, PathBuf) {
         let tmp = tempfile::tempdir().unwrap();
-        let base = fs::canonicalize(tmp.path()).unwrap();
+        let base = orca_lite_core::platform::canonicalize(tmp.path()).unwrap();
         let root = base.join("root");
         fs::create_dir_all(root.join("src")).unwrap();
         fs::write(root.join("src/a.txt"), "Alpha\nbeta alpha\n").unwrap();

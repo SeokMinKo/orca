@@ -321,6 +321,11 @@ export function BotsPage() {
   }, [wanted])
   const list = bots.data ?? []
   const bot = selected?.startsWith(':') ? undefined : (list.find((b) => b.slug === selected) ?? list[0])
+  const shown = bot?.slug ?? null
+  useEffect(() => {
+    useApp.setState({ activeBot: shown })
+    return () => useApp.setState({ activeBot: null })
+  }, [shown])
   const { reload } = bots
   const reloadBots = useCallback(() => void reload(), [reload])
 

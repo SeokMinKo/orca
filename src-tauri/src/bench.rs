@@ -79,7 +79,7 @@ async fn bench() {
     let status = timed(|_| git::status(&root)).await;
     let diff = timed(|_| git::diff(&root, "all", None)).await;
     let remove = timed(|n| {
-        let path = target(n).canonicalize().unwrap().to_string_lossy().into_owned();
+        let path = orca_lite_core::platform::canonicalize(&target(n)).unwrap().to_string_lossy().into_owned();
         let root = root.clone();
         async move { git::remove_worktree(&root, &path, false, true).await }
     })

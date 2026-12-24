@@ -85,6 +85,7 @@ const DEFAULT_SHORTCUT = 'CmdOrCtrl+Shift+Space'
 function SidecarSettings() {
   const state = useSidecarWindow()
   const [recording, setRecording] = useState(false)
+  const current = state?.shortcut ? formatShortcut(state.shortcut) : 'Off'
   const save = (shortcut: string): void => {
     setRecording(false)
     call('sidecar_shortcut_set', { shortcut }).catch((e) => report('Could not change the shortcut', e))
@@ -100,7 +101,7 @@ function SidecarSettings() {
         <Button
           size="sm"
           variant="outline"
-          aria-label="Change shortcut"
+          aria-label={`Change shortcut (${current})`}
           aria-pressed={recording}
           onClick={() => setRecording(!recording)}
           onBlur={() => setRecording(false)}
@@ -117,7 +118,7 @@ function SidecarSettings() {
             }
           }}
         >
-          {recording ? 'Press the new keys' : state?.shortcut ? formatShortcut(state.shortcut) : 'Off'}
+          {recording ? 'Press the new keys' : current}
         </Button>
         <Button size="sm" variant="ghost" disabled={!state || state.shortcut === DEFAULT_SHORTCUT} onClick={() => save(DEFAULT_SHORTCUT)}>
           Use default

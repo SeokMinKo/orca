@@ -493,7 +493,8 @@ pub async fn visible_files(root: &Path) -> Option<Vec<String>> {
 /// The directory holding this worktree's HEAD and index, which for a linked worktree is elsewhere.
 pub async fn git_dir(root: &Path) -> Option<PathBuf> {
     let text = run(root, &["rev-parse", "--absolute-git-dir"]).await.ok()?;
-    Some(PathBuf::from(text.trim_end_matches('\n')))
+    let dir = PathBuf::from(text.trim_end_matches(['\r', '\n']));
+    Some(crate::platform::canonicalize(&dir).unwrap_or(dir))
 }
 
 #[cfg(test)]
@@ -503,7 +504,7 @@ pub(crate) mod tests {
 
     pub(crate) async fn repo() -> (tempfile::TempDir, PathBuf) {
         let tmp = tempfile::tempdir().unwrap();
-        let root = fs::canonicalize(tmp.path()).unwrap().join("demo repo");
+        let root = crate::platform::canonicalize(tmp.path()).unwrap().join("demo repo");
         fs::create_dir(&root).unwrap();
         run(&root, &["init", "--quiet", "--initial-branch=main"]).await.unwrap();
         for (key, value) in [("user.name", "Test"), ("user.email", "test@example.invalid"), ("commit.gpgsign", "false")] {
@@ -534,6 +535,16 @@ pub(crate) mod tests {
         assert_eq!(status.files[1].original_path.as_deref(), Some("old name.txt"));
         assert_eq!(change(&status, "both.txt"), ('U', 'U'));
         assert_eq!(change(&status, "un tracked.txt"), ('.', '?'));
+    }
+
+    #[tokio::test]
+    async fn the_git_folder_has_the_same_form_as_the_watched_paths() {
+        let (_tmp, root) = repo().await;
+        assert_eq!(git_dir(&root).await, Some(root.join(".git")));
+        let linked = root.with_file_name("linked");
+        add_worktree(&root, &linked, "side", "main").await.unwrap();
+        let dir = git_dir(&linked).await.unwrap();
+        assert!(dir.starts_with(root.join(".git").join("worktrees")), "{}", dir.display());
     }
 
     #[tokio::test]

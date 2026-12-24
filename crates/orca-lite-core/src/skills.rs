@@ -131,8 +131,10 @@ fn assets(root: &Path) -> Vec<String> {
             if kind.is_dir() {
                 dirs.push(path);
             } else if kind.is_file() {
-                if let Some(rel) = path.strip_prefix(root).ok().and_then(Path::to_str) {
-                    out.push(rel.to_string());
+                // With / on Windows too: these are names, and `asset` takes only names.
+                let parts = path.strip_prefix(root).ok().and_then(|rel| rel.iter().map(|part| part.to_str()).collect::<Option<Vec<_>>>());
+                if let Some(parts) = parts {
+                    out.push(parts.join("/"));
                 }
             }
             if out.len() + dirs.len() >= 1024 {
@@ -172,7 +174,7 @@ fn read_skills(dir: &Path, inside: Option<&Path>, source: &'static str, disabled
             if !valid_name(&name) || !small || (inside.is_none() && (crate::platform::is_link(&path) || crate::platform::is_link(&entry.path()))) {
                 return None;
             }
-            let real = fs::canonicalize(&path).ok()?;
+            let real = crate::platform::canonicalize(&path).ok()?;
             if inside.is_some_and(|root| !real.starts_with(root)) {
                 return None;
             }
@@ -198,7 +200,7 @@ fn read_skills(dir: &Path, inside: Option<&Path>, source: &'static str, disabled
 
 pub fn list_skills(config: &Config, workspace: Option<&Path>, disabled: &[String]) -> Vec<Skill> {
     let mut skills = read_skills(&config.skills_dir(), Some(&config.data_dir), "local", disabled);
-    if let Some(root) = workspace.and_then(|root| fs::canonicalize(root).ok()) {
+    if let Some(root) = workspace.and_then(|root| crate::platform::canonicalize(root).ok()) {
         skills.extend(read_skills(&root.join("skills"), Some(&root), "project", disabled));
         skills.extend(read_skills(
             &root.join(".agents").join("skills"),
@@ -560,6 +562,27 @@ mod tests {
         assert!(on.contains("Use for: \"release\" notes"), "{on}");
         delete_skill(&config, "release-notes").unwrap();
         assert!(list_skills(&config, None, &[]).is_empty());
+    }
+
+    /// Also on Windows, where the system's own full paths look different and use another separator.
+    #[test]
+    fn found_skills_open_their_nested_references() {
+        let (tmp, config) = config();
+        let db = Db::open(&config.database()).unwrap();
+        let project = tmp.path().join("repo");
+        let bot = config.bots_dir().join("ada");
+        for (dir, name) in [(config.skills_dir(), "mine"), (project.join("skills"), "ours"), (bot.join("skills"), "hers")] {
+            let dir = dir.join(name);
+            fs::create_dir_all(dir.join("references/deep")).unwrap();
+            fs::write(dir.join("SKILL.md"), format!("---\nname: {name}\ndescription: d\n---\n")).unwrap();
+            fs::write(dir.join("references/deep/guide.md"), name).unwrap();
+        }
+        let all = discover(&config, &db, Some(&project), Some("ada"), Some(&tmp.path().join("none"))).unwrap();
+        for (name, source) in [("mine", "local"), ("ours", "project"), ("hers", "bot")] {
+            let skill = all.iter().find(|s| s.name == name).unwrap_or_else(|| panic!("{name} is missing"));
+            assert_eq!((skill.source, &skill.assets[..]), (source, &["references/deep/guide.md".to_string()][..]));
+            assert_eq!(asset(skill, "references/deep/guide.md").unwrap(), name);
+        }
     }
 
     #[test]

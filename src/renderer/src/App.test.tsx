@@ -142,7 +142,7 @@ it('gives every button on every page something to do', async () => {
       }
     }
   }
-  for (const name of ['New worktree', 'Trust Sidecar Command', 'Ask Bot', 'Open sidecar window', 'Change shortcut']) {
+  for (const name of ['New worktree', 'Trust Sidecar Command', 'Ask Bot', 'Open sidecar window', 'Change shortcut (Ctrl+Shift+Space)']) {
     expect(seen).toContain(name)
   }
 })
@@ -467,6 +467,30 @@ it('sends a question from a sidecar through the chat of the bot it is for', asyn
   expect(calls.filter(([name]) => name === 'chat_send').at(-1)).toEqual(['chat_send', { threadId: 7, message: 'Explain this' }])
 })
 
+it('sends a question to the bot on screen when no worktree is open', async () => {
+  const ask = async (prompt: string): Promise<void> => {
+    await act(() => emit('sidecar://ask-bot', { bot: null, prompt }))
+    await settle()
+    await settle()
+  }
+  const sent = (): unknown[] => calls.filter(([name]) => name === 'chat_send').map(([, args]) => args)
+  ANSWERS.bots_list = [...(ANSWERS.bots_list as object[]), { slug: 'ada', name: 'Ada', description: '', agentId: 'claude', mode: 'read', soul: '', memory: '' }]
+  ANSWERS.threads_list = ({ scope }: { scope: string }) => [{ ...thread, id: scope === 'ada' ? 9 : 8, kind: 'bot', scope }]
+  await act(async () => updateSettings({ page: 'bots', workspace: null }))
+  await settle()
+  await press('Adaada') // its name and its slug
+  await press('Items1')
+  await ask('Explain this')
+  expect(sent()).toEqual([{ threadId: 9, message: 'Explain this' }])
+  await press('Handoffs')
+  await ask('To nobody')
+  await press('Reviewerrev') // the page remembers this for the next test
+  await act(async () => updateSettings({ page: 'settings' }))
+  await ask('To nobody either')
+  expect(sent()).toHaveLength(1)
+  expect(useApp.getState().ask).toBeNull()
+})
+
 it('keeps a question as the draft while the chat is busy', async () => {
   ANSWERS.thread_messages = [{ ...message, role: 'assistant', status: 'running' }]
   await act(async () => updateSettings({ page: 'settings' }))
@@ -515,8 +539,8 @@ it('records a new shortcut for the sidecar window and can turn it off', async ()
   await act(async () => updateSettings({ page: 'settings' }))
   await settle()
   await press('Appearance')
-  await press('Change shortcut')
-  const keys = document.querySelector('[aria-label="Change shortcut"]')!
+  await press('Change shortcut (Ctrl+Shift+Space)')
+  const keys = document.querySelector('[aria-label="Change shortcut (Ctrl+Shift+Space)"]')!
   await act(async () => void keys.dispatchEvent(new KeyboardEvent('keydown', { key: 'Shift', code: 'ShiftLeft', shiftKey: true, bubbles: true })))
   expect(calls.some(([name]) => name === 'sidecar_shortcut_set')).toBe(false)
   await act(async () => void keys.dispatchEvent(new KeyboardEvent('keydown', { key: 'B', code: 'KeyB', altKey: true, shiftKey: true, bubbles: true })))

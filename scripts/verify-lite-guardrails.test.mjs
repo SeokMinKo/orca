@@ -135,6 +135,17 @@ it('puts the same files in the Windows installer and the portable archive', () =
   expect(edited(script, "'resources/builtin-skills'", "'resources/skills'")).toContain(message)
 })
 
+it('makes every path absolute the same way', () => {
+  for (const code of ['fs::canonicalize(&path)', 'path.canonicalize()', 'p.and_then(std::fs::canonicalize)', 'dir.map(Path::canonicalize)']) {
+    for (const path of ['crates/orca-lite-core/src/x.rs', 'crates/orca-lite-cli/tests/x.rs', 'src-tauri/src/x.rs']) {
+      expect(after(path, code)).toContain('platform::canonicalize')
+    }
+  }
+  for (const code of ['crate::platform::canonicalize(&path)', 'roots.map(orca_lite_core::platform::canonicalize)']) {
+    expect(after('crates/orca-lite-core/src/x.rs', code)).toBe('')
+  }
+})
+
 it('names only tests that exist in the README', () => {
   expect(edited('README.md', '`four_layers_and_scoped_assets`', '`four_layers_of_assets`')).toContain('names the test "four_layers_of_assets"')
 })
