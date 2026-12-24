@@ -1,0 +1,275 @@
+//! How the app and the command line talk to the daemon: one JSON object per line over a Unix socket
+//! in the data directory. The first request must be `hello` with the token from the daemon's file.
+
+use crate::config::{Config, DATA_DIR_ENV};
+use crate::{log, same_user, sibling};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::{self, BufRead, BufReader, Write};
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+type Res<T> = Result<T, String>;
+
+pub const PROTOCOL: u32 = 1;
+pub const DAEMON_PROGRAM: &str = "orca-lite-daemon";
+const START_TIMEOUT: Duration = Duration::from_secs(5);
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longer than the daemon takes to stop every terminal and job.
+const CALL_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub fn socket_path(config: &Config) -> PathBuf {
+    config.run_dir().join("daemon.sock")
+}
+pub fn token_path(config: &Config) -> PathBuf {
+    config.run_dir().join("daemon.token")
+}
+pub fn pid_path(config: &Config) -> PathBuf {
+    config.run_dir().join("daemon.pid")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    /// The desktop app. Its terminals end with it unless it says `client_detach`.
+    App,
+    Cli,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Exit {
+    pub code: u32,
+    pub signal: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalInfo {
+    pub id: u32,
+    pub pid: u32,
+    pub cwd: String,
+    pub title: String,
+    pub cols: u16,
+    pub rows: u16,
+    pub exit: Option<Exit>,
+}
+
+/// Output so far. `end` counts every byte the terminal ever printed, so later events can be joined to it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Attached {
+    pub backlog: String,
+    pub end: u64,
+    pub exit: Option<Exit>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Launch {
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: String,
+    pub title: String,
+    pub env: Vec<(String, String)>,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Status {
+    pub pid: u32,
+    pub protocol: u32,
+    pub live_terminals: usize,
+    pub active_automations: usize,
+    pub running_jobs: usize,
+    pub clients: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(tag = "event", rename_all = "lowercase")]
+pub enum Event {
+    Data { id: u32, end: u64, data: String },
+    Exit { id: u32, exit: Exit },
+    /// A scheduled run ended; the database has its result.
+    Automation { automation: i64, run: i64 },
+    /// The connection is gone; nothing more will arrive.
+    #[serde(skip)]
+    Closed,
+}
+
+type Waiting = HashMap<u64, SyncSender<Res<Value>>>;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub struct Client {
+    stream: Mutex<UnixStream>,
+    /// None once the connection is gone.
+    waiting: Arc<Mutex<Option<Waiting>>>,
+    next_id: AtomicU64,
+}
+
+impl Client {
+    /// Connects to a running daemon. `Ok(None)` means none is running.
+    pub fn connect(config: &Config, role: Role, on_event: impl Fn(Event) + Send + 'static) -> Res<Option<Self>> {
+        let path = socket_path(config);
+        let stream = match UnixStream::connect(&path) {
+            Ok(stream) => stream,
+            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => return Ok(None),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        if !same_user(&stream) {
+            return Err(format!("{} belongs to another user", path.display()));
+        }
+        // The daemon writes its token before it listens.
+        let token = std::fs::read_to_string(token_path(config)).map_err(|e| format!("The daemon's token: {e}"))?;
+        let reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+        let waiting = Arc::new(Mutex::new(Some(Waiting::new())));
+        let client = Self { stream: Mutex::new(stream), waiting: Arc::clone(&waiting), next_id: AtomicU64::new(1) };
+        std::thread::spawn(move || {
+            read_replies(reader, &waiting, &on_event);
+            // Dropping the senders fails every call that is still waiting.
+            lock(&waiting).take();
+            on_event(Event::Closed);
+        });
+        let hello = client.call("hello", json!({ "token": token.trim(), "role": role, "protocol": PROTOCOL }))?;
+        if hello["protocol"] != PROTOCOL {
+            return Err("The running daemon is from another version; stop it with: orca-lite daemon stop".into());
+        }
+        Ok(Some(client))
+    }
+
+    /// Connects, starting the daemon that ships next to this program when none is running.
+    pub fn connect_or_start(config: &Config, role: Role, on_event: impl Fn(Event) + Send + Clone + 'static) -> Res<Self> {
+        if let Some(client) = Self::connect(config, role, on_event.clone())? {
+            return Ok(client);
+        }
+        Self::start(config, &sibling(DAEMON_PROGRAM)?, role, on_event)
+    }
+
+    pub fn start(
+        config: &Config, program: &Path, role: Role, on_event: impl Fn(Event) + Send + Clone + 'static,
+    ) -> Res<Self> {
+        spawn_daemon(config, program)?;
+        let deadline = Instant::now() + START_TIMEOUT;
+        loop {
+            // Two programs may start one at the same time; the loser exits and both use the winner.
+            // A daemon that is just stopping can still drop a connection, so errors count as "not yet".
+            let error = match Self::connect(config, role, on_event.clone()) {
+                Ok(Some(client)) => return Ok(client),
+                Ok(None) => "it does not answer".to_string(),
+                Err(e) => e,
+            };
+            if Instant::now() > deadline {
+                log::log("error", "daemon_start_failed", json!({ "program": program, "error": error }));
+                return Err(format!("The daemon did not start: {error}"));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    pub fn call(&self, method: &str, params: Value) -> Res<Value> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = sync_channel(1);
+        lock(&self.waiting).as_mut().ok_or("The daemon is not running any more")?.insert(id, tx);
+        let line = format!("{}\n", json!({ "id": id, "method": method, "params": params }));
+        let sent = lock(&self.stream).write_all(line.as_bytes());
+        let answer = match sent {
+            Ok(()) => rx.recv_timeout(CALL_TIMEOUT).unwrap_or_else(|_| Err(format!("The daemon did not answer {method}"))),
+            Err(e) => Err(format!("The daemon cannot be reached: {e}")),
+        };
+        if let Some(waiting) = lock(&self.waiting).as_mut() {
+            waiting.remove(&id);
+        }
+        answer
+    }
+
+    pub fn call_as<T: serde::de::DeserializeOwned>(&self, method: &str, params: Value) -> Res<T> {
+        serde_json::from_value(self.call(method, params)?).map_err(|e| format!("The daemon answered {method} oddly: {e}"))
+    }
+
+    /// Ends every terminal, every job and the daemon, and returns once its process is gone too.
+    pub fn stop_daemon(&self) -> Res<()> {
+        let pid = self.call_as::<Status>("status", json!({}))?.pid;
+        self.call("shutdown_all", json!({}))?;
+        // It answers when all its work has ended, just before its own process does.
+        let deadline = Instant::now() + STOP_TIMEOUT;
+        // SAFETY: signal 0 only checks that the process exists.
+        while unsafe { libc::kill(pid as i32, 0) } == 0 {
+            if Instant::now() > deadline {
+                return Err(format!("The daemon (PID {pid}) is still there"));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+
+    pub fn is_open(&self) -> bool {
+        lock(&self.waiting).is_some()
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        let _ = lock(&self.stream).shutdown(Shutdown::Both);
+    }
+}
+
+fn read_replies(reader: BufReader<UnixStream>, waiting: &Mutex<Option<Waiting>>, on_event: &impl Fn(Event)) {
+    for line in reader.lines() {
+        let Ok(line) = line else { return };
+        let Ok(mut message) = serde_json::from_str::<Value>(&line) else {
+            log::log("error", "daemon_sent_garbage", json!({ "bytes": line.len() }));
+            return;
+        };
+        if message.get("event").is_some() {
+            match serde_json::from_value(message) {
+                Ok(event) => on_event(event),
+                Err(e) => log::log("warn", "daemon_event_unknown", json!({ "error": e.to_string() })),
+            }
+            continue;
+        }
+        let answer = if message["ok"] == true {
+            Ok(message["result"].take())
+        } else {
+            Err(message["error"].as_str().unwrap_or("The daemon refused").to_string())
+        };
+        let sender = message["id"].as_u64().and_then(|id| lock(waiting).as_mut()?.remove(&id));
+        if let Some(sender) = sender {
+            let _ = sender.send(answer);
+        }
+    }
+}
+
+fn spawn_daemon(config: &Config, program: &Path) -> Res<()> {
+    use std::os::unix::process::CommandExt;
+    let mut command = Command::new(program);
+    command
+        .env(DATA_DIR_ENV, &config.data_dir)
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: setsid is async-signal-safe; in its own session the daemon outlives the app and its terminal.
+    unsafe {
+        command.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().map_err(|e| format!("{}: {e}", program.display()))?;
+    // It is our child until this program ends, so collect it if it stops first.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}

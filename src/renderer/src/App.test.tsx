@@ -194,6 +194,17 @@ it('overwrites a file that changed on disk once the user chooses to', async () =
   expect(calls.filter(([command]) => command.startsWith('draft_')).at(-1)?.[0]).toBe('draft_delete')
 })
 
+it.each([
+  ['Quit and keep terminals running', 'detach_daemon'],
+  ['Quit and stop all terminals', 'shutdown_daemon']
+])('offers "%s"', async (label, command) => {
+  await openPalette()
+  await type('Search worktrees, files and actions', label)
+  expect(paletteItems()).toEqual([label])
+  await press(label, '[cmdk-item]')
+  expect(calls.map(([name]) => name)).toContain(command)
+})
+
 it('removes the current worktree from the command palette and keeps an unmerged branch', async () => {
   const kept = 'The worktree was removed, but its branch was kept: not fully merged'
   ANSWERS.worktree_remove = () => {

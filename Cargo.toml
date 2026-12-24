@@ -1,5 +1,12 @@
 [workspace]
-members = ["native/orca-sidecar", "native/orca-terminal-host", "src-tauri"]
+members = [
+    "crates/orca-lite-core",
+    "crates/orca-lite-daemon",
+    "crates/orca-lite-cli",
+    "native/orca-sidecar",
+    "native/orca-terminal-host",
+    "src-tauri",
+]
 resolver = "2"
 
 [profile.release]

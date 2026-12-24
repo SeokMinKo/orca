@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const DATA_DIR_ENV: &str = "ORCA_LITE_DATA_DIR";
 const DEFAULT_DIR_NAME: &str = ".orca-lite";
 const DATABASE: &str = "orca-lite.db";
-const OWN_ENTRIES: [&str; 8] = [
+/// `run` holds the daemon's socket, which can exist before the database does.
+const OWN_ENTRIES: [&str; 10] = [
     DATABASE,
     "orca-lite.db-wal",
     "orca-lite.db-shm",
@@ -17,6 +18,8 @@ const OWN_ENTRIES: [&str; 8] = [
     "logs",
     "worktrees",
     "mcp.json",
+    "run",
+    "mcp",
 ];
 
 #[derive(Debug, Clone)]
@@ -41,10 +44,11 @@ impl Config {
             return Err(format!("{DATA_DIR_ENV} must be an absolute path: {}", dir.display()));
         }
         refuse_foreign_dir(dir)?;
-        for sub in ["", "bots", "skills", "logs", "worktrees"] {
+        for sub in ["", "bots", "skills", "logs", "worktrees", "run", "mcp"] {
             create_private_dir(&dir.join(sub))
                 .map_err(|e| format!("Could not create {}: {e}", dir.join(sub).display()))?;
         }
+        make_private(&dir.join("run"))?;
         let data_dir = fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         Ok(Self { data_dir })
     }
@@ -63,6 +67,9 @@ impl Config {
     }
     pub fn mcp_file(&self) -> PathBuf {
         self.data_dir.join("mcp.json")
+    }
+    pub fn run_dir(&self) -> PathBuf {
+        self.data_dir.join("run")
     }
     pub fn runtime_log(&self) -> PathBuf {
         self.data_dir.join("logs").join("runtime.jsonl")
@@ -90,6 +97,17 @@ fn refuse_foreign_dir(dir: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Sockets and tokens live here, so an existing folder must be ours and closed to everyone else.
+fn make_private(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let meta = fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    // SAFETY: getuid has no preconditions.
+    if !meta.is_dir() || meta.uid() != unsafe { libc::getuid() } {
+        return Err(format!("{} is not a folder of this user", dir.display()));
+    }
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|e| format!("{}: {e}", dir.display()))
 }
 
 pub fn create_private_dir(dir: &Path) -> io::Result<()> {
@@ -149,6 +167,36 @@ mod tests {
         let err = Config::at(tmp.path()).unwrap_err();
         assert!(err.contains("another app"), "{err}");
         assert!(!tmp.path().join("skills").exists(), "nothing may be written there");
+    }
+
+    #[test]
+    fn every_entry_we_ever_wrote_still_counts_as_our_own() {
+        let phase_1 = ["orca-lite.db-wal", "orca-lite.db-shm", "bots", "skills", "logs", "worktrees", "mcp.json"];
+        for name in phase_1.into_iter().chain(["run", "mcp"]) {
+            let tmp = tempfile::tempdir().unwrap();
+            // Before the database exists, as when the daemon starts first.
+            if name.contains('.') {
+                fs::write(tmp.path().join(name), "").unwrap();
+            } else {
+                fs::create_dir(tmp.path().join(name)).unwrap();
+            }
+            Config::at(tmp.path()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+        assert!(OWN_ENTRIES.contains(&"orca-lite.db"));
+    }
+
+    #[test]
+    fn the_socket_folder_is_closed_to_others_and_never_a_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let run = tmp.path().join("run");
+        fs::create_dir(&run).unwrap();
+        fs::set_permissions(&run, fs::Permissions::from_mode(0o755)).unwrap();
+        Config::at(tmp.path()).unwrap();
+        assert_eq!(fs::metadata(&run).unwrap().permissions().mode() & 0o777, 0o700);
+        fs::remove_dir(&run).unwrap();
+        std::os::unix::fs::symlink("/tmp", &run).unwrap();
+        assert!(Config::at(tmp.path()).is_err());
     }
 
     #[test]

@@ -95,6 +95,10 @@ describe('defects fixed once', () => {
     ['src/renderer/src/a.ts', 'Map.groupBy(files, key)', 'Safari'],
     ['src/renderer/src/a.ts', "fetch('/x')", 'never talks to a network'],
     ['src-tauri/src/a.rs', 'std::net::TcpStream::connect(x)', 'never talks to a network'],
+    ['crates/orca-lite-daemon/src/a.rs', 'TcpListener::bind(x)', 'never talks to a network'],
+    ['crates/orca-lite-cli/src/a.rs', '"--dangerously-skip-permissions"', 'permission checks'],
+    ['crates/orca-lite-daemon/src/a.rs', 'unsafe { libc::umask(0o177) }', 'whole process'],
+    ['native/computer-use-macos/Sources/a.swift', 'let id = "com.stablyai.orca"', 'only the programs of this app'],
     ['native/orca-sidecar/Cargo.toml', '[profile.release]\nlto = true', 'root Cargo.toml']
   ])('in %s: %s', (path, text, why) => expect(after(path, text)).toContain(why))
 })

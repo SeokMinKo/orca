@@ -4,16 +4,14 @@ mod agents;
 #[cfg(test)]
 mod bench;
 mod bots;
-mod child_env;
 mod commands;
-mod config;
 pub mod diagnostics;
 mod fs_watch;
 mod git;
 mod pty;
 mod skills_mcp;
-mod storage;
 
+use orca_lite_core::{child_env, config, storage};
 use serde_json::{json, Value};
 use std::sync::atomic::AtomicI64;
 use std::sync::Arc;
@@ -117,16 +115,21 @@ pub fn run() {
                 }
             });
             app.manage(App {
+                ptys: pty::PtyManager::new(config.clone(), Arc::clone(&emit)),
                 config,
                 db: Arc::new(db),
                 env: child_env::ChildEnv::start(),
                 workspaces: git::Workspaces::default(),
-                ptys: pty::PtyManager::default(),
                 agents: Arc::default(),
                 watch: fs_watch::WatchManager::default(),
                 emit,
                 cold_start_ms: AtomicI64::new(-1),
             });
+            let core = app.state::<App>();
+            if core.db.scheduled()?.1 > 0 {
+                let handle = app.handle().clone();
+                std::thread::spawn(move || handle.state::<App>().ptys.wake_daemon());
+            }
             quit_on_signal(app.handle().clone());
             open_window(app, dark, background)?;
             Ok(())

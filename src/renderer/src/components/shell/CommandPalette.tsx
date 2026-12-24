@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { File, GitBranch, MessageSquarePlus, Monitor, Moon, Plus, Sun, Trash2 } from 'lucide-react'
+import { File, GitBranch, LogOut, MessageSquarePlus, Monitor, Moon, Plus, Power, Sun, Trash2 } from 'lucide-react'
 import {
   CommandDialog,
   CommandEmpty,
@@ -9,7 +9,7 @@ import {
   CommandList
 } from '@/components/ui/command'
 import { baseName } from '@/lib/format'
-import { call, type Theme } from '@/lib/ipc'
+import { call, report, type Theme } from '@/lib/ipc'
 import { useLoad } from '@/lib/use-load'
 import { allWorktrees, findWorktree, goTo, openInEditor, PAGES, updateSettings, useApp } from '@/store/app-store'
 import { PAGE_LABELS } from './AppRail'
@@ -19,6 +19,10 @@ const THEMES: { theme: Theme; label: string; icon: typeof Sun }[] = [
   { theme: 'light', label: 'Light theme', icon: Sun },
   { theme: 'dark', label: 'Dark theme', icon: Moon },
   { theme: 'system', label: 'Match the system theme', icon: Monitor }
+]
+const QUITS = [
+  { label: 'Quit and keep terminals running', icon: LogOut, quit: () => call('detach_daemon') },
+  { label: 'Quit and stop all terminals', icon: Power, quit: () => call('shutdown_daemon') }
 ]
 const MAX_FILES = 50
 
@@ -54,6 +58,7 @@ function Results({ query, run }: { query: string; run: (action: () => void) => v
   const pages = PAGES.filter((page) => shows('go to', PAGE_LABELS[page].label))
   const tabs = workspace ? TAB_LABELS.filter(({ label }) => shows('go to', label)) : []
   const themes = THEMES.filter(({ label }) => shows(label))
+  const quits = QUITS.filter(({ label }) => shows(label))
   return (
     <CommandList>
       <CommandEmpty>No results</CommandEmpty>
@@ -102,7 +107,7 @@ function Results({ query, run }: { query: string; run: (action: () => void) => v
           })}
         </CommandGroup>
       ) : null}
-      {shows('add repository') || shows('new worktree') || removable || themes.length > 0 ? (
+      {shows('add repository') || shows('new worktree') || removable || themes.length + quits.length > 0 ? (
         <CommandGroup heading="Actions">
           {shows('add repository') ? (
             <CommandItem value="add-repo" onSelect={() => run(() => useApp.setState({ dialog: { kind: 'add-repo' } }))}>
@@ -136,6 +141,16 @@ function Results({ query, run }: { query: string; run: (action: () => void) => v
           ) : null}
           {themes.map(({ theme, label, icon: Icon }) => (
             <CommandItem key={theme} value={`theme:${theme}`} onSelect={() => run(() => updateSettings({ theme }))}>
+              <Icon />
+              {label}
+            </CommandItem>
+          ))}
+          {quits.map(({ label, icon: Icon, quit }) => (
+            <CommandItem
+              key={label}
+              value={label}
+              onSelect={() => run(() => void quit().catch((error) => report('Could not quit', error)))}
+            >
               <Icon />
               {label}
             </CommandItem>

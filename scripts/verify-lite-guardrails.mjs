@@ -54,11 +54,13 @@ const CAPABILITIES = [
 const BANNED_CODE = [
   [/\.css$/, /--app-layout-modal-blur/, 'an inherited custom property left the window blurred after a dialog closed; use the plain rule'],
   [/^src-tauri\/src\//, /"-D"|"--delete", "--force"/, 'force-deleting a branch drops unmerged commits; use -d'],
-  [/^src-tauri\/src\//, /dangerously|bypassPermissions|yolo|danger-full-access/i, "never switch off an agent's own permission checks"],
+  [/^(src-tauri\/src|crates)\//, /dangerously|bypassPermissions|yolo|danger-full-access/i, "never switch off an agent's own permission checks"],
   [/^src-tauri\/src\//, /RegexBuilder::new\((?![\s\S]{0,200}multi_line\(true\))/, 'without multi_line, ^ and $ miss every line but the first'],
   [/^src\/renderer\//, /\bMap\.groupBy|Object\.groupBy/, 'missing before Safari 17.4; macOS 13 has 16'],
   [/^src\/renderer\//, /\bfetch\(|XMLHttpRequest|WebSocket\(|sendBeacon|EventSource\(/, 'the page never talks to a network'],
-  [/^src-tauri\/src\//, /\breqwest|\bhyper::|TcpStream|TcpListener|UdpSocket/, 'the core never talks to a network']
+  [/^(src-tauri\/src|crates)\//, /\breqwest|\bhyper::|TcpStream|TcpListener|UdpSocket/, 'the core never talks to a network'],
+  [/^crates\/orca-lite-daemon\//, /\bumask\(/, "the mask belongs to the whole process, so two threads changing it leave it wrong; give each file its mode"],
+  [/^native\/computer-use-macos\//, /stablyai|github\.electron|isElectronSidecar|isBunSidecar/i, 'the helper trusts only the programs of this app']
 ]
 
 const importsOf = (path, text) => {

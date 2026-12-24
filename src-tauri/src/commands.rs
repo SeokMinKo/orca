@@ -1,8 +1,8 @@
 //! Everything the page can ask for. Paths and ids are checked here or in the module that owns them.
 
 use crate::storage::{BotItem, Draft, Handoff, Message, Thread};
-use crate::{agents, bots, child_env, diagnostics, fs_watch, git, pty, skills_mcp, App};
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use crate::{agents, bots, child_env, diagnostics, fs_watch, git, skills_mcp, App};
+use orca_lite_core::daemon_proto::{Attached, Launch, TerminalInfo};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -21,7 +21,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         repos_list, repo_pick, repo_add, repo_remove, worktree_add, worktree_remove, worktree_prune,
         git_status, git_diff, git_stage, git_unstage, git_commit, git_branches, git_log,
         fs_list, fs_read, fs_write, fs_files, fs_search, watch_start, drafts_list, draft_put, draft_delete,
-        pty_create, pty_attach, pty_ack, pty_write, pty_resize, pty_kill, pty_list,
+        pty_create, pty_attach, pty_ack, pty_write, pty_resize, pty_kill, pty_list, detach_daemon, shutdown_daemon,
         agents_list, custom_agent_add, custom_agent_delete,
         threads_list, thread_create, thread_update, thread_delete, thread_messages, chat_send, chat_cancel,
         bots_list, bot_create, bot_update, bot_save_doc, bot_delete,
@@ -308,7 +308,7 @@ async fn draft_delete(app: Ctx<'_>, workspace: String, path: String) -> Res<()> 
 #[tauri::command]
 async fn pty_create(
     app: Ctx<'_>, workspace: String, cols: u16, rows: u16, agent_id: Option<String>, thread_id: Option<i64>,
-) -> Res<pty::TerminalInfo> {
+) -> Res<TerminalInfo> {
     let cwd = app.workspace(&workspace).await?.to_string_lossy().into_owned();
     let (program, args, title) = match agent_id {
         Some(id) => {
@@ -329,11 +329,11 @@ async fn pty_create(
     let mut env = app.env.vars();
     env.push(("COLORTERM".into(), "truecolor".into()));
     env.push(("TERM_PROGRAM".into(), "OrcaLite".into()));
-    app.ptys.create(pty::Launch { program, args, cwd, title, env, cols, rows }, &app.emit)
+    app.ptys.create(&Launch { program, args, cwd, title, env, cols, rows })
 }
 
 #[tauri::command(async)]
-fn pty_attach(app: Ctx<'_>, id: u32) -> Res<pty::Attached> {
+fn pty_attach(app: Ctx<'_>, id: u32) -> Res<Attached> {
     app.ptys.attach(id)
 }
 
@@ -345,7 +345,7 @@ fn pty_ack(app: Ctx<'_>, id: u32, bytes: usize) -> Res<()> {
 /// Runs on the main thread on purpose: worker threads could reorder fast keystrokes.
 #[tauri::command]
 fn pty_write(app: Ctx<'_>, id: u32, data: &str) -> Res<()> {
-    app.ptys.write(id, &BASE64.decode(data).map_err(|e| e.to_string())?)
+    app.ptys.write(id, data)
 }
 
 #[tauri::command(async)]
@@ -359,8 +359,24 @@ fn pty_kill(app: Ctx<'_>, id: u32) -> Res<()> {
 }
 
 #[tauri::command(async)]
-fn pty_list(app: Ctx<'_>) -> Vec<pty::TerminalInfo> {
+fn pty_list(app: Ctx<'_>) -> Res<Vec<TerminalInfo>> {
     app.ptys.list()
+}
+
+/// Quits and leaves every terminal running for the next start.
+#[tauri::command(async)]
+fn detach_daemon(app: Ctx<'_>, handle: tauri::AppHandle) -> Res<()> {
+    app.ptys.keep_all()?;
+    handle.exit(0);
+    Ok(())
+}
+
+/// Quits and ends every terminal and the daemon with it.
+#[tauri::command(async)]
+fn shutdown_daemon(app: Ctx<'_>, handle: tauri::AppHandle) -> Res<()> {
+    app.ptys.stop_all()?;
+    handle.exit(0);
+    Ok(())
 }
 
 // --- agents and chats

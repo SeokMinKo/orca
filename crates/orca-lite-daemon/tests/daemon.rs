@@ -1,0 +1,307 @@
+//! Runs the real daemon program and talks to it like the app and the command line do.
+
+use orca_lite_core::config::Config;
+use orca_lite_core::daemon_proto::{pid_path, socket_path, token_path, Attached, Client, Event, Role, Status, TerminalInfo};
+use orca_lite_core::storage::{AutomationRun, Db};
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+struct Setup {
+    config: Config,
+    // Dropped last.
+    _dir: tempfile::TempDir,
+}
+
+impl Drop for Setup {
+    fn drop(&mut self) {
+        if let Ok(Some(client)) = Client::connect(&self.config, Role::Cli, |_| {}) {
+            let _ = client.call("shutdown_all", json!({}));
+        }
+    }
+}
+
+fn setup() -> Setup {
+    // A short path: a Unix socket's may have only about a hundred bytes.
+    let dir = tempfile::Builder::new().prefix("old").tempdir_in("/tmp").unwrap();
+    Setup { config: Config::at(&dir.path().join("d")).unwrap(), _dir: dir }
+}
+
+fn start(config: &Config, role: Role) -> (Client, Receiver<Event>) {
+    let (tx, rx) = channel();
+    let tx = Arc::new(Mutex::new(tx));
+    let program = Path::new(env!("CARGO_BIN_EXE_orca-lite-daemon"));
+    let on_event = move |event| {
+        let _ = tx.lock().unwrap().send(event);
+    };
+    let client = match Client::connect(config, role, on_event.clone()).unwrap() {
+        Some(client) => client,
+        None => Client::start(config, program, role, on_event).unwrap(),
+    };
+    (client, rx)
+}
+
+fn shell(client: &Client, script: &str) -> TerminalInfo {
+    let launch = json!({
+        "program": "/bin/sh", "args": ["-c", script], "cwd": "/", "title": "test",
+        "env": [["PATH", "/usr/bin:/bin"]], "cols": 80, "rows": 24,
+    });
+    client.call_as("pty_create", launch).unwrap()
+}
+
+fn base64(text: &str) -> String {
+    let mut child = std::process::Command::new("/usr/bin/base64")
+        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+    String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap().replace('\n', "")
+}
+
+fn decoded(text: &str) -> String {
+    use base64::Engine;
+    String::from_utf8_lossy(&base64::engine::general_purpose::STANDARD.decode(text).unwrap()).into_owned()
+}
+
+fn output(client: &Client, id: u32) -> String {
+    decoded(&client.call_as::<Attached>("pty_read", json!({ "id": id })).unwrap().backlog)
+}
+
+fn type_in(client: &Client, id: u32, text: &str) {
+    client.call("pty_write", json!({ "id": id, "data": base64(text) })).unwrap();
+}
+
+fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ready() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn alive(pid: u32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    unsafe { libc::kill(pid as i32, 0) == 0 }
+}
+
+fn status(client: &Client) -> Status {
+    client.call_as("status", json!({})).unwrap()
+}
+
+#[test]
+fn clients_share_a_terminal_without_pushing_each_other_out() {
+    let setup = setup();
+    let (app, app_events) = start(&setup.config, Role::App);
+    let (cli, cli_events) = start(&setup.config, Role::Cli);
+    let id = shell(&app, "stty -echo; while read line; do echo \"got $line\"; done").id;
+    for client in [&app, &cli] {
+        client.call("pty_attach", json!({ "id": id })).unwrap();
+    }
+    type_in(&app, id, "one\n");
+    type_in(&cli, id, "two\n");
+    for events in [&app_events, &cli_events] {
+        let mut seen = String::new();
+        while !(seen.contains("got one") && seen.contains("got two")) {
+            if let Event::Data { data, .. } = events.recv_timeout(Duration::from_secs(5)).unwrap() {
+                seen += &decoded(&data);
+            }
+        }
+    }
+    drop(cli);
+    type_in(&app, id, "three\n");
+    wait_for("the app's terminal to go on", || output(&app, id).contains("got three"));
+    assert_eq!(status(&app).clients, 1);
+}
+
+#[test]
+fn kept_terminals_wait_for_the_next_app_with_their_output() {
+    let setup = setup();
+    let (app, _events) = start(&setup.config, Role::App);
+    let terminal = shell(&app, "echo before; read line; echo \"after $line\"; sleep 60");
+    wait_for("output", || output(&app, terminal.id).contains("before"));
+    app.call("client_detach", json!({})).unwrap();
+    drop(app);
+
+    let (again, _events) = start(&setup.config, Role::App);
+    let list: Vec<TerminalInfo> = again.call_as("pty_list", json!({})).unwrap();
+    assert_eq!(list, std::slice::from_ref(&terminal));
+    let attached: Attached = again.call_as("pty_attach", json!({ "id": terminal.id })).unwrap();
+    assert!(decoded(&attached.backlog).contains("before"));
+    type_in(&again, terminal.id, "restart\n");
+    wait_for("live output", || output(&again, terminal.id).contains("after restart"));
+}
+
+#[test]
+fn only_the_apps_own_terminals_end_with_it() {
+    let setup = setup();
+    let (app, _a) = start(&setup.config, Role::App);
+    let (cli, _c) = start(&setup.config, Role::Cli);
+    let (mine, workers) = (shell(&app, "sleep 60"), shell(&cli, "sleep 60"));
+    app.call("end_app_terminals", json!({})).unwrap();
+    assert!(!alive(mine.pid) && alive(workers.pid));
+    assert_eq!(cli.call_as::<Vec<TerminalInfo>>("pty_list", json!({})).unwrap(), [workers]);
+}
+
+#[test]
+fn a_flood_waits_for_a_slow_watcher_and_goes_on_when_it_leaves() {
+    let setup = setup();
+    let (app, _a) = start(&setup.config, Role::App);
+    let (slow, _s) = start(&setup.config, Role::Cli);
+    let id = shell(&app, "yes").id;
+    let end = || app.call_as::<Attached>("pty_read", json!({ "id": id })).unwrap().end;
+    slow.call("pty_attach", json!({ "id": id })).unwrap();
+    let mut last = 0;
+    wait_for("the flood to pause", || {
+        std::thread::sleep(Duration::from_millis(150));
+        std::mem::replace(&mut last, end()) == last && last > 0
+    });
+    drop(slow);
+    wait_for("the flood to go on", || end() > last + 1024 * 1024);
+    let backlog = output(&app, id).len();
+    assert!(backlog <= 256 * 1024, "scrollback is bounded: {backlog}");
+}
+
+#[test]
+fn a_full_stop_leaves_no_process_and_no_file() {
+    let setup = setup();
+    let (app, _events) = start(&setup.config, Role::App);
+    let daemon = status(&app).pid;
+    let stubborn = shell(&app, "trap '' HUP TERM; while :; do sleep 0.1; done");
+    // Job control puts a background job into a process group of its own.
+    let jobs = shell(&app, "set -m; nohup sleep 300 >/dev/null 2>&1 & echo \"pid=$!.\"; sleep 300");
+    let mut background = 0;
+    wait_for("the background job", || {
+        let text = output(&app, jobs.id);
+        let pid = text.split_once("pid=").and_then(|(_, rest)| rest.split_once('.')).and_then(|(pid, _)| pid.parse().ok());
+        background = pid.unwrap_or(0);
+        background > 0
+    });
+    assert!(alive(background));
+    app.stop_daemon().unwrap();
+    for pid in [daemon, stubborn.pid, jobs.pid, background] {
+        assert!(!alive(pid), "{pid} survived");
+    }
+    for path in [socket_path(&setup.config), token_path(&setup.config), pid_path(&setup.config)] {
+        assert!(!path.exists(), "{}", path.display());
+    }
+    assert!(app.call("status", json!({})).is_err());
+}
+
+#[test]
+fn a_terminated_daemon_cleans_up_too() {
+    let setup = setup();
+    let (app, _events) = start(&setup.config, Role::App);
+    let (daemon, terminal) = (status(&app).pid, shell(&app, "sleep 60"));
+    // SAFETY: signals the daemon this test started.
+    unsafe { libc::kill(daemon as i32, libc::SIGTERM) };
+    wait_for("both to exit", || !alive(daemon) && !alive(terminal.pid));
+    assert!(!socket_path(&setup.config).exists());
+}
+
+fn raw(config: &Config, line: &str) -> String {
+    let mut stream = UnixStream::connect(socket_path(config)).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream.write_all(line.as_bytes()).unwrap();
+    let mut answer = String::new();
+    let _ = stream.read_to_string(&mut answer);
+    answer
+}
+
+#[test]
+fn only_the_owner_with_the_token_gets_in() {
+    let setup = setup();
+    let (client, _events) = start(&setup.config, Role::Cli);
+    let run = setup.config.run_dir();
+    assert_eq!(std::fs::metadata(&run).unwrap().permissions().mode() & 0o777, 0o700);
+    for name in ["daemon.sock", "daemon.token", "daemon.pid", "daemon.lock"] {
+        assert_eq!(std::fs::metadata(run.join(name)).unwrap().permissions().mode() & 0o777, 0o600, "{name}");
+    }
+    let token = std::fs::read_to_string(token_path(&setup.config)).unwrap();
+    assert!(token.len() >= 64);
+    let hello = |token: &str| format!("{}\n", json!({ "id": 1, "method": "hello", "params": { "token": token, "role": "cli" } }));
+    for line in [
+        hello("wrong"), hello(""), hello(&token[1..]), "{\"id\":1,\"method\":\"status\",\"params\":{}}\n".into(),
+        "nonsense\n".into(), format!("{}\n", "x".repeat(8000)),
+    ] {
+        let answer = raw(&setup.config, &(line + "{\"id\":2,\"method\":\"status\",\"params\":{}}\n"));
+        assert!(!answer.contains("\"ok\":true"), "{answer}");
+    }
+    assert_eq!(status(&client).clients, 1);
+
+    let pid = status(&client).pid.to_string();
+    let listening = std::process::Command::new("/usr/sbin/lsof").args(["-nP", "-a", "-i", "-p", &pid]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&listening.stdout), "", "the daemon has no network socket");
+}
+
+#[test]
+fn starting_many_at_once_gives_one_daemon() {
+    let setup = setup();
+    let pids: Vec<u32> = std::thread::scope(|scope| {
+        let all: Vec<_> = (0..6).map(|_| scope.spawn(|| status(&start(&setup.config, Role::Cli).0).pid)).collect();
+        all.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    assert!(pids.iter().all(|pid| *pid == pids[0]), "{pids:?}");
+}
+
+/// Runs the daemon inside this process, where its waiting times can be short.
+fn quick(config: &Config, idle_ms: u64, orphan_ms: u64) -> std::thread::JoinHandle<Result<(), String>> {
+    let options = orca_lite_daemon::Options {
+        idle_after: Duration::from_millis(idle_ms),
+        orphan_after: Duration::from_millis(orphan_ms),
+    };
+    let served = config.clone();
+    let daemon = std::thread::spawn(move || orca_lite_daemon::run(served, options));
+    wait_for("the daemon", || socket_path(config).exists());
+    daemon
+}
+
+#[test]
+fn terminals_of_a_crashed_app_end_but_kept_ones_stay() {
+    let setup = setup();
+    let daemon = quick(&setup.config, 60_000, 300);
+    let (app, _a) = start(&setup.config, Role::App);
+    let lost = shell(&app, "sleep 60").pid;
+    drop(app);
+    wait_for("the orphan to end", || !alive(lost));
+
+    let (app, _b) = start(&setup.config, Role::App);
+    let kept = shell(&app, "sleep 60").pid;
+    app.call("client_detach", json!({})).unwrap();
+    drop(app);
+    std::thread::sleep(Duration::from_millis(900));
+    assert!(alive(kept));
+
+    let (cli, _c) = start(&setup.config, Role::Cli);
+    cli.call("shutdown_all", json!({})).unwrap();
+    daemon.join().unwrap().unwrap();
+    assert!(!alive(kept));
+}
+
+#[test]
+fn the_daemon_stays_for_a_schedule_runs_it_and_only_then_leaves() {
+    let setup = setup();
+    let daemon = quick(&setup.config, 300, 300);
+    let db = Db::open(&setup.config.database()).unwrap();
+    let id = {
+        let (cli, _events) = start(&setup.config, Role::Cli);
+        let at = orca_lite_core::log::now_ms() + 1500;
+        let script = "echo \"$ORCA_LITE_PROMPT for $ORCA_LITE_BOT in $ORCA_LITE_DATA_DIR\"";
+        let new = json!({ "name": "soon", "bot": "ada", "prompt": "hello", "command": ["/bin/sh", "-c", script], "at": at });
+        let created: Value = cli.call("automation_create", new).unwrap();
+        created["id"].as_i64().unwrap()
+    };
+    // No client and no terminal for much longer than the idle limit.
+    std::thread::sleep(Duration::from_millis(900));
+    assert!(socket_path(&setup.config).exists(), "a schedule keeps the daemon");
+    let run = || -> Option<AutomationRun> { db.automation_runs(Some(id), 5).unwrap().into_iter().next().filter(|r| r.finished_at.is_some()) };
+    wait_for("the run", || run().is_some());
+    let run = run().unwrap();
+    assert_eq!((run.status.as_str(), run.exit_code), ("done", Some(0)));
+    assert_eq!(run.output, format!("hello for ada in {}\n", setup.config.data_dir.display()));
+    assert!(run.started_at >= run.scheduled_for && run.started_at - run.scheduled_for < 1000, "on time");
+    daemon.join().unwrap().unwrap();
+    assert!(!socket_path(&setup.config).exists(), "with nothing left to do it leaves");
+}

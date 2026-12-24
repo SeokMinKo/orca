@@ -11,19 +11,18 @@ name = "orca_lite_lib"
 path = "src/lib.rs"
 
 [[bin]]
-name = "orca-lite"
+name = "OrcaLite"
 path = "src/main.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-base64 = "0.22"
 libc = "0.2"
+orca-lite-core = { path = "../crates/orca-lite-core" }
 orca-sidecar = { path = "../native/orca-sidecar" }
 orca-terminal-host = { path = "../native/orca-terminal-host" }
 regex = "1"
-rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = [] }
@@ -31,6 +30,8 @@ tauri-plugin-dialog = "2"
 tokio = { version = "1", features = ["io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
 
 [dev-dependencies]
+base64 = "0.22"
+orca-lite-daemon = { path = "../crates/orca-lite-daemon" }
 tempfile = "3"
 
 [lints.clippy]

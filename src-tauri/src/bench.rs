@@ -2,6 +2,7 @@
 //! `cargo test --release -p orca-lite --lib -- --ignored --nocapture bench`
 
 use crate::{git, pty, Emit};
+use orca_lite_core::daemon_proto::Launch;
 use base64::Engine;
 use serde_json::{json, Value};
 use std::fs;
@@ -74,8 +75,8 @@ async fn bench() {
     let emit: Emit = Arc::new(move |_: &str, event: Value| {
         let _ = tx.lock().unwrap().send(event);
     });
-    let ptys = pty::PtyManager::default();
-    let launch = || pty::Launch {
+    let (ptys, _daemon) = pty::tests::manager(emit);
+    let launch = || Launch {
         program: "/bin/cat".into(),
         args: vec![],
         cwd: "/".into(),
@@ -87,17 +88,17 @@ async fn bench() {
     let mut opened = Vec::new();
     for _ in 0..ROUNDS {
         let start = Instant::now();
-        let id = ptys.create(launch(), &emit).unwrap().id;
+        let id = ptys.create(&launch()).unwrap().id;
         opened.push(ms(start));
         ptys.kill(id).unwrap();
     }
-    let id = ptys.create(launch(), &emit).unwrap().id;
+    let id = ptys.create(&launch()).unwrap().id;
     ptys.attach(id).unwrap();
     let mut echoes = Vec::new();
     for round in 0..200 {
         let key = [b'a' + (round % 26) as u8];
         let start = Instant::now();
-        ptys.write(id, &key).unwrap();
+        ptys.write(id, &base64::engine::general_purpose::STANDARD.encode(key)).unwrap();
         loop {
             let event = rx.recv_timeout(Duration::from_secs(5)).unwrap();
             if event["id"] != id {
@@ -111,7 +112,7 @@ async fn bench() {
         }
         echoes.push(ms(start));
     }
-    ptys.shutdown();
+    ptys.stop_all().unwrap();
 
     println!("{}", json!({
         "repository": { "files": FILES, "changed": CHANGED },

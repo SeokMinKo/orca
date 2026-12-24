@@ -1,80 +1,25 @@
-//! Terminal sessions on the `orca-terminal-host` PTY engine.
+//! The app's side of its terminals. They live in `orca-lite-daemon`, so they can outlive the app.
 
-use crate::Emit;
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-use orca_terminal_host::pty_session::{HostEvent, PtySession, SpawnRequest};
-use serde::Serialize;
-use serde_json::json;
-use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
-use std::time::{Duration, Instant};
+use crate::{diagnostics, Emit};
+use orca_lite_core::config::Config;
+use orca_lite_core::daemon_proto::{Attached, Client, Event, Exit, Launch, Role, TerminalInfo};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 type Res<T> = Result<T, String>;
+/// Terminals the page has heard of and still thinks are running.
+type Running = Arc<Mutex<HashSet<u32>>>;
 
-const BACKLOG_BYTES: usize = 512 * 1024;
-/// Output the page has not drawn yet; past this the reader stops, so `yes` cannot flood the page.
-const PAUSE_ABOVE: usize = 1024 * 1024;
-const RESUME_BELOW: usize = 256 * 1024;
-const SHUTDOWN_GRACE: Duration = Duration::from_millis(900);
-
-#[derive(Default)]
-struct Stream {
-    backlog: VecDeque<u8>,
-    /// Bytes produced since the session started; tells the page which events the backlog already has.
-    end: u64,
-    unacked: usize,
-    attached: bool,
-    exit: Option<Exit>,
+struct Connection {
+    client: Client,
+    running: Running,
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
-pub struct Exit {
-    pub code: u32,
-    pub signal: Option<u32>,
-}
-
-struct Terminal {
-    session: Arc<PtySession>,
-    stream: Arc<Mutex<Stream>>,
-    cwd: String,
-    title: String,
-}
-
-#[derive(Default)]
 pub struct PtyManager {
-    next_id: AtomicU32,
-    terminals: Mutex<HashMap<u32, Terminal>>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TerminalInfo {
-    pub id: u32,
-    pub pid: u32,
-    pub cwd: String,
-    pub title: String,
-    pub cols: u16,
-    pub rows: u16,
-    pub exit: Option<Exit>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Attached {
-    pub backlog: String,
-    pub end: u64,
-    pub exit: Option<Exit>,
-}
-
-pub struct Launch {
-    pub program: String,
-    pub args: Vec<String>,
-    pub cwd: String,
-    pub title: String,
-    pub env: Vec<(String, String)>,
-    pub cols: u16,
-    pub rows: u16,
+    config: Config,
+    emit: Emit,
+    connection: Mutex<Option<Arc<Connection>>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -82,167 +27,160 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl PtyManager {
-    pub fn create(&self, launch: Launch, emit: &Emit) -> Res<TerminalInfo> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-        let stream = Arc::new(Mutex::new(Stream::default()));
-        let session_ref: Arc<OnceLock<Weak<PtySession>>> = Arc::default();
-
-        let on_data = {
-            let (stream, session_ref, emit) = (Arc::clone(&stream), Arc::clone(&session_ref), Arc::clone(emit));
-            Arc::new(move |id: u32, _foreground: i32, bytes: &[u8]| {
-                let (attached, end, pause) = {
-                    let mut stream = lock(&stream);
-                    stream.backlog.extend(bytes);
-                    let excess = stream.backlog.len().saturating_sub(BACKLOG_BYTES);
-                    stream.backlog.drain(..excess);
-                    stream.end += bytes.len() as u64;
-                    if stream.attached {
-                        stream.unacked += bytes.len();
-                    }
-                    (stream.attached, stream.end, stream.unacked > PAUSE_ABOVE)
-                };
-                if attached {
-                    emit("pty://data", json!({ "id": id, "end": end, "data": BASE64.encode(bytes) }));
-                }
-                if pause {
-                    if let Some(session) = session_ref.get().and_then(Weak::upgrade) {
-                        session.set_paused(true);
-                    }
-                }
-            })
-        };
-        let on_event = {
-            let (stream, emit) = (Arc::clone(&stream), Arc::clone(emit));
-            Arc::new(move |event: HostEvent| {
-                if let HostEvent::Exit { pty_id, exit_code, signal } = event {
-                    let exit = Exit { code: exit_code, signal };
-                    lock(&stream).exit = Some(exit);
-                    emit("pty://exit", json!({ "id": pty_id, "exit": exit }));
-                }
-            })
-        };
-        let request = SpawnRequest {
-            pty_id: id,
-            file: launch.program,
-            args: launch.args,
-            cwd: Some(launch.cwd.clone()),
-            env: Some(launch.env),
-            name: Some("xterm-256color".into()),
-            cols: launch.cols,
-            rows: launch.rows,
-            pixels: None,
-            active_process_limit: None,
-            conpty_dll_path: None,
-            prefer_system_conpty: false,
-            meta: None,
-        };
-        let (session, _, pending) = PtySession::spawn(request, on_data, on_event, Arc::new(|_, _| {}))?;
-        let _ = session_ref.set(Arc::downgrade(&session));
-        let terminal = Terminal { session: Arc::clone(&session), stream, cwd: launch.cwd, title: launch.title };
-        let info = terminal.info(id);
-        lock(&self.terminals).insert(id, terminal);
-        session.start_io(pending);
-        Ok(info)
+    pub fn new(config: Config, emit: Emit) -> Self {
+        Self { config, emit, connection: Mutex::default() }
     }
 
-    fn with<T>(&self, id: u32, run: impl FnOnce(&Terminal) -> T) -> Res<T> {
-        lock(&self.terminals).get(&id).map(run).ok_or_else(|| "Terminal not found".into())
+    /// The daemon in use. Without `start`, None when none is running: then there are no terminals.
+    fn connect(&self, start: bool) -> Res<Option<Arc<Connection>>> {
+        let mut connection = lock(&self.connection);
+        if let Some(open) = connection.as_ref().filter(|c| c.client.is_open()) {
+            return Ok(Some(Arc::clone(open)));
+        }
+        let running = Running::default();
+        let on_event = {
+            let (emit, running) = (Arc::clone(&self.emit), Arc::clone(&running));
+            move |event| forward(&emit, &running, event)
+        };
+        let client = if start {
+            Some(Client::connect_or_start(&self.config, Role::App, on_event)?)
+        } else {
+            Client::connect(&self.config, Role::App, on_event)?
+        };
+        *connection = client.map(|client| Arc::new(Connection { client, running }));
+        Ok(connection.clone())
+    }
+
+    fn call(&self, method: &str, params: Value) -> Res<Value> {
+        self.connect(false)?.ok_or("Terminal not found")?.client.call(method, params)
+    }
+
+    pub fn create(&self, launch: &Launch) -> Res<TerminalInfo> {
+        let connection = self.connect(true)?.ok_or("The daemon did not start")?;
+        let info: TerminalInfo = connection.client.call_as("pty_create", json!(launch))?;
+        lock(&connection.running).insert(info.id);
+        Ok(info)
     }
 
     /// Returns what was printed so far and starts live events after it.
     pub fn attach(&self, id: u32) -> Res<Attached> {
-        self.with(id, |t| {
-            let attached = {
-                let mut stream = lock(&t.stream);
-                stream.attached = true;
-                stream.unacked = 0;
-                Attached {
-                    backlog: BASE64.encode(stream.backlog.make_contiguous()),
-                    end: stream.end,
-                    exit: stream.exit,
-                }
-            };
-            t.session.set_paused(false);
-            attached
-        })
+        serde_json::from_value(self.call("pty_attach", json!({ "id": id }))?).map_err(|e| e.to_string())
     }
 
     pub fn ack(&self, id: u32, bytes: usize) -> Res<()> {
-        self.with(id, |t| {
-            let resume = {
-                let mut stream = lock(&t.stream);
-                stream.unacked = stream.unacked.saturating_sub(bytes);
-                stream.unacked < RESUME_BELOW
-            };
-            if resume {
-                t.session.set_paused(false);
-            }
-        })
+        self.call("pty_ack", json!({ "id": id, "bytes": bytes })).map(drop)
     }
 
-    pub fn write(&self, id: u32, data: &[u8]) -> Res<()> {
-        self.with(id, |t| t.session.write_raw(data))?
+    /// `data` is Base64, as the page sends it and the daemon takes it.
+    pub fn write(&self, id: u32, data: &str) -> Res<()> {
+        self.call("pty_write", json!({ "id": id, "data": data })).map(drop)
     }
 
     pub fn resize(&self, id: u32, cols: u16, rows: u16) -> Res<()> {
-        self.with(id, |t| t.session.resize(cols, rows, None))?
+        self.call("pty_resize", json!({ "id": id, "cols": cols, "rows": rows })).map(drop)
     }
 
-    /// Ends the session and its processes; the engine escalates to SIGKILL when they ignore the hangup.
     pub fn kill(&self, id: u32) -> Res<()> {
-        let terminal = lock(&self.terminals).remove(&id).ok_or("Terminal not found")?;
-        terminal.session.set_paused(false);
-        terminal.session.dispose();
-        Ok(())
+        self.call("pty_kill", json!({ "id": id })).map(drop)
     }
 
-    pub fn list(&self) -> Vec<TerminalInfo> {
-        let mut list: Vec<_> = lock(&self.terminals).iter().map(|(id, t)| t.info(*id)).collect();
-        list.sort_by_key(|t| t.id);
-        list
+    /// Includes the terminals an earlier run of the app left open.
+    pub fn list(&self) -> Res<Vec<TerminalInfo>> {
+        let Some(connection) = self.connect(false)? else { return Ok(Vec::new()) };
+        let list: Vec<TerminalInfo> = connection.client.call_as("pty_list", json!({}))?;
+        lock(&connection.running).extend(list.iter().filter(|t| t.exit.is_none()).map(|t| t.id));
+        Ok(list)
     }
 
     pub fn kill_under(&self, cwd: &str) {
-        let ids: Vec<u32> = self.list().into_iter().filter(|t| t.cwd == cwd).map(|t| t.id).collect();
-        for id in ids {
-            let _ = self.kill(id);
+        let ended = self.list().and_then(|list| list.iter().filter(|t| t.cwd == cwd).try_for_each(|t| self.kill(t.id)));
+        if let Err(e) = ended {
+            diagnostics::log("warn", "terminals_not_ended", json!({ "cwd": cwd, "error": e }));
         }
     }
 
-    /// Blocks briefly so no shell outlives the app.
-    pub fn shutdown(&self) {
-        let terminals: Vec<Terminal> = lock(&self.terminals).drain().map(|(_, t)| t).collect();
-        for terminal in &terminals {
-            terminal.session.set_paused(false);
-            terminal.session.dispose();
+    /// Starts the daemon if none is running, for schedules that are due while the app is open.
+    pub fn wake_daemon(&self) {
+        if let Err(e) = self.connect(true) {
+            diagnostics::log("error", "daemon_not_started", json!({ "error": e }));
         }
-        let deadline = Instant::now() + SHUTDOWN_GRACE;
-        while terminals.iter().any(|t| t.session.is_alive()) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
+    }
+
+    /// A normal quit: the terminals opened here end; schedules and command-line work go on.
+    pub fn shutdown(&self) {
+        self.tell("end_app_terminals").unwrap_or_else(|e| {
+            diagnostics::log("warn", "terminals_not_ended", json!({ "error": e }));
+        });
+    }
+
+    /// Leaves every terminal running for the next start of the app.
+    pub fn keep_all(&self) -> Res<()> {
+        self.tell("client_detach")
+    }
+
+    /// Ends every terminal and job, then the daemon.
+    pub fn stop_all(&self) -> Res<()> {
+        self.tell("shutdown_all")
+    }
+
+    fn tell(&self, method: &str) -> Res<()> {
+        match self.connect(false)? {
+            Some(connection) => connection.client.call(method, json!({})).map(drop),
+            None => Ok(()),
         }
     }
 }
 
-impl Terminal {
-    fn info(&self, id: u32) -> TerminalInfo {
-        let summary = self.session.summary();
-        TerminalInfo {
-            id,
-            pid: summary.pid,
-            cwd: self.cwd.clone(),
-            title: self.title.clone(),
-            cols: summary.cols,
-            rows: summary.rows,
-            exit: lock(&self.stream).exit,
+fn forward(emit: &Emit, running: &Running, event: Event) {
+    match event {
+        Event::Data { id, end, data } => emit("pty://data", json!({ "id": id, "end": end, "data": data })),
+        Event::Exit { id, exit } => {
+            lock(running).remove(&id);
+            emit("pty://exit", json!({ "id": id, "exit": exit }));
+        }
+        Event::Automation { .. } => {}
+        Event::Closed => {
+            // Terminals end with the daemon that held them; say so instead of leaving them frozen.
+            let lost: Vec<u32> = lock(running).drain().collect();
+            if !lost.is_empty() {
+                diagnostics::log("warn", "daemon_lost", json!({ "terminals": lost.len() }));
+            }
+            for id in lost {
+                emit("pty://exit", json!({ "id": id, "exit": Exit { code: 0, signal: Some(libc::SIGHUP as u32) } }));
+            }
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use serde_json::Value;
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
     use std::sync::mpsc::{channel, Receiver};
+    use std::time::{Duration, Instant};
+
+    /// A daemon inside the test process. Stops its terminals when the test ends.
+    pub(crate) struct Daemon {
+        config: Config,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            let _ = PtyManager::new(self.config.clone(), Arc::new(|_, _| {})).stop_all();
+        }
+    }
+
+    pub(crate) fn manager(emit: Emit) -> (PtyManager, Daemon) {
+        // A short path: a Unix socket's may have only about a hundred bytes.
+        let dir = tempfile::Builder::new().prefix("olp").tempdir_in("/tmp").unwrap();
+        let config = Config::at(&dir.path().join("d")).unwrap();
+        let served = config.clone();
+        std::thread::spawn(move || orca_lite_daemon::run(served, orca_lite_daemon::Options::default()).unwrap());
+        let manager = PtyManager::new(config.clone(), emit);
+        wait_for("the daemon", || manager.connect(false).is_ok_and(|c| c.is_some()));
+        (manager, Daemon { config, _dir: dir })
+    }
 
     fn emitter() -> (Emit, Receiver<(String, Value)>) {
         let (tx, rx) = channel();
@@ -273,9 +211,17 @@ mod tests {
         }
     }
 
+    fn type_in(manager: &PtyManager, id: u32, text: &str) {
+        manager.write(id, &BASE64.encode(text)).unwrap();
+    }
+
+    /// Reads without attaching.
+    fn read(manager: &PtyManager, id: u32) -> Attached {
+        serde_json::from_value(manager.call("pty_read", json!({ "id": id })).unwrap()).unwrap()
+    }
+
     fn output(manager: &PtyManager, id: u32) -> String {
-        let bytes = BASE64.decode(manager.attach(id).unwrap().backlog).unwrap();
-        String::from_utf8_lossy(&bytes).into_owned()
+        String::from_utf8_lossy(&BASE64.decode(read(manager, id).backlog).unwrap()).into_owned()
     }
 
     fn alive(pid: u32) -> bool {
@@ -285,42 +231,38 @@ mod tests {
 
     #[test]
     fn echoes_input_and_reports_the_new_size() {
-        let (emit, _rx) = emitter();
-        let manager = PtyManager::default();
-        let id = manager.create(launch("/bin/sh", &[]), &emit).unwrap().id;
+        let (manager, _daemon) = manager(emitter().0);
+        let id = manager.create(&launch("/bin/sh", &[])).unwrap().id;
         manager.resize(id, 101, 33).unwrap();
-        manager.write(id, b"stty size; echo done-$((40+2))\n").unwrap();
+        type_in(&manager, id, "stty size; echo done-$((40+2))\n");
         wait_for("output", || output(&manager, id).contains("done-42"));
         assert!(output(&manager, id).contains("33 101"));
-        assert_eq!(manager.list()[0].cols, 101);
+        assert_eq!(manager.list().unwrap()[0].cols, 101);
         manager.kill(id).unwrap();
-        assert!(manager.write(id, b"x").is_err());
+        assert!(manager.write(id, "eA==").is_err());
     }
 
     #[test]
     fn live_events_continue_exactly_where_the_backlog_ends() {
         let (emit, rx) = emitter();
-        let manager = PtyManager::default();
-        let id = manager.create(launch("/bin/cat", &[]), &emit).unwrap().id;
-        manager.write(id, b"early\n").unwrap();
-        wait_for("early", || {
-            lock(&lock(&manager.terminals)[&id].stream).end >= 14
-        });
+        let (manager, _daemon) = manager(emit);
+        let id = manager.create(&launch("/bin/cat", &[])).unwrap().id;
+        type_in(&manager, id, "early\n");
+        wait_for("early", || read(&manager, id).end >= 14);
         assert!(rx.try_recv().is_err(), "nothing is sent before the page attaches");
         let mut seen = manager.attach(id).unwrap().end;
-        manager.write(id, b"late\n").unwrap();
+        type_in(&manager, id, "late\n");
         let (name, event) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(name, "pty://data");
         seen += BASE64.decode(event["data"].as_str().unwrap()).unwrap().len() as u64;
         assert_eq!(event["end"], seen);
-        manager.shutdown();
     }
 
     #[test]
     fn reports_the_exit_code() {
         let (emit, rx) = emitter();
-        let manager = PtyManager::default();
-        let id = manager.create(launch("/bin/sh", &["-c", "exit 7"]), &emit).unwrap().id;
+        let (manager, _daemon) = manager(emit);
+        let id = manager.create(&launch("/bin/sh", &["-c", "exit 7"])).unwrap().id;
         let (name, event) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!((name.as_str(), &event["exit"]["code"]), ("pty://exit", &json!(7)));
         assert_eq!(manager.attach(id).unwrap().exit.unwrap().code, 7);
@@ -328,33 +270,60 @@ mod tests {
 
     #[test]
     fn a_flood_pauses_until_the_page_catches_up() {
-        let (emit, rx) = emitter();
-        let manager = PtyManager::default();
-        let id = manager.create(launch("/usr/bin/yes", &[]), &emit).unwrap().id;
+        let (manager, _daemon) = manager(emitter().0);
+        let id = manager.create(&launch("/usr/bin/yes", &[])).unwrap().id;
         manager.attach(id).unwrap();
-        let end = || lock(&lock(&manager.terminals)[&id].stream).end;
-        wait_for("the first megabyte", || end() > PAUSE_ABOVE as u64);
+        let end = || read(&manager, id).end;
+        wait_for("the first megabyte", || end() > 1024 * 1024);
         std::thread::sleep(Duration::from_millis(200));
         let paused_at = end();
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(end(), paused_at);
         manager.ack(id, paused_at as usize).unwrap();
         wait_for("more output", || end() > paused_at);
-        drop(rx);
-        manager.shutdown();
     }
 
     #[test]
-    fn shutdown_leaves_no_child_behind() {
-        let (emit, _rx) = emitter();
-        let manager = PtyManager::default();
+    fn a_normal_quit_leaves_no_child_behind() {
+        let (manager, _daemon) = manager(emitter().0);
         let stubborn = launch("/bin/sh", &["-c", "trap '' HUP TERM; while :; do sleep 0.1; done"]);
-        let pids = [
-            manager.create(stubborn, &emit).unwrap().pid,
-            manager.create(launch("/bin/cat", &[]), &emit).unwrap().pid,
-        ];
+        let pids = [manager.create(&stubborn).unwrap().pid, manager.create(&launch("/bin/cat", &[])).unwrap().pid];
         std::thread::sleep(Duration::from_millis(100));
         manager.shutdown();
-        wait_for("children to exit", || !pids.iter().any(|&pid| alive(pid)));
+        assert!(!pids.iter().any(|&pid| alive(pid)));
+    }
+
+    #[test]
+    fn a_restarted_app_finds_its_kept_terminals() {
+        let (first, daemon) = manager(emitter().0);
+        let terminal = first.create(&launch("/bin/sh", &["-c", "echo before; read x; echo \"after $x\"; sleep 60"])).unwrap();
+        wait_for("output", || output(&first, terminal.id).contains("before"));
+        first.keep_all().unwrap();
+        // The app still runs its normal quit after that.
+        first.shutdown();
+        drop(first);
+
+        let (emit, rx) = emitter();
+        let again = PtyManager::new(daemon.config.clone(), emit);
+        assert_eq!(again.list().unwrap(), std::slice::from_ref(&terminal));
+        let backlog = BASE64.decode(again.attach(terminal.id).unwrap().backlog).unwrap();
+        assert!(String::from_utf8_lossy(&backlog).contains("before"));
+        type_in(&again, terminal.id, "restart\n");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap().0, "pty://data");
+        wait_for("live output", || output(&again, terminal.id).contains("after restart"));
+
+        again.stop_all().unwrap();
+        assert!(!alive(terminal.pid));
+    }
+
+    #[test]
+    fn terminals_lost_with_the_daemon_are_reported_and_none_are_listed() {
+        let (emit, rx) = emitter();
+        let (manager, daemon) = manager(emit);
+        let id = manager.create(&launch("/bin/cat", &[])).unwrap().id;
+        drop(daemon);
+        let (name, event) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!((name.as_str(), &event["id"]), ("pty://exit", &json!(id)));
+        wait_for("the connection to close", || manager.list().is_ok_and(|l| l.is_empty()));
     }
 }

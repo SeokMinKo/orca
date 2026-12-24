@@ -1,13 +1,13 @@
 //! SQLite persistence: repositories, chats, bot boards, handoffs, custom agents and settings.
 
-use crate::diagnostics::now_ms;
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use crate::log::now_ms;
+use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
-const MIGRATIONS: [&str; 1] = ["
+const MIGRATIONS: [&str; 2] = ["
 CREATE TABLE repos (
   id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL, added_at INTEGER NOT NULL
 );
@@ -51,6 +51,103 @@ CREATE TABLE drafts (
         PRIMARY KEY (workspace, path)
     );
     CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+", "
+-- SQLite cannot change a CHECK in place, so these tables are rebuilt and every row is copied.
+CREATE TABLE threads_v2 (
+  id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('worktree','bot')), scope TEXT NOT NULL,
+  title TEXT NOT NULL, agent_id TEXT NOT NULL, mode TEXT NOT NULL CHECK (mode IN ('read','ask','edit')),
+  session_ref TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+);
+INSERT INTO threads_v2 (id, kind, scope, title, agent_id, mode, session_ref, created_at, updated_at)
+  SELECT id, kind, scope, title, agent_id, mode, session_ref, created_at, updated_at FROM threads;
+DROP TABLE threads;
+ALTER TABLE threads_v2 RENAME TO threads;
+CREATE INDEX threads_scope ON threads(kind, scope, updated_at DESC);
+
+CREATE TABLE bot_items_v2 (
+  id INTEGER PRIMARY KEY, bot TEXT NOT NULL, title TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL CHECK (status IN ('planned','in_progress','waiting','needs_you','done','cancelled')),
+  ask TEXT, ask_options TEXT NOT NULL DEFAULT '[]',
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+);
+INSERT INTO bot_items_v2 (id, bot, title, detail, status, created_at, updated_at)
+  SELECT id, bot, title, detail, status, created_at, updated_at FROM bot_items;
+DROP TABLE bot_items;
+ALTER TABLE bot_items_v2 RENAME TO bot_items;
+
+-- What each reply actually ran with; a chat can change its mode and agent between replies.
+ALTER TABLE messages ADD COLUMN session_id TEXT;
+ALTER TABLE messages ADD COLUMN permission_mode TEXT CHECK (permission_mode IN ('read','ask','edit'));
+ALTER TABLE messages ADD COLUMN tool_calls_json TEXT NOT NULL DEFAULT '[]';
+
+CREATE TABLE diff_comments (
+  id INTEGER PRIMARY KEY, worktree TEXT NOT NULL, path TEXT NOT NULL,
+  side TEXT NOT NULL DEFAULT 'new' CHECK (side IN ('old','new')),
+  line_start INTEGER NOT NULL, line_end INTEGER NOT NULL CHECK (line_end >= line_start),
+  snippet TEXT NOT NULL DEFAULT '', body TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','resolved')),
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+);
+CREATE INDEX diff_comments_file ON diff_comments(worktree, path, line_start);
+
+CREATE TABLE automations (
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL, bot TEXT, prompt TEXT NOT NULL DEFAULT '',
+  command TEXT NOT NULL DEFAULT '[]', cron TEXT,
+  next_run_at INTEGER, enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX automations_due ON automations(enabled, next_run_at);
+CREATE TABLE automation_runs (
+  id INTEGER PRIMARY KEY, automation_id INTEGER NOT NULL REFERENCES automations(id) ON DELETE CASCADE,
+  scheduled_for INTEGER NOT NULL, started_at INTEGER NOT NULL, finished_at INTEGER,
+  status TEXT NOT NULL CHECK (status IN ('running','done','failed','interrupted','skipped')),
+  exit_code INTEGER, output TEXT NOT NULL DEFAULT '', error TEXT
+);
+CREATE INDEX automation_runs_of ON automation_runs(automation_id, id DESC);
+
+CREATE TABLE orch_runs (
+  id INTEGER PRIMARY KEY, title TEXT NOT NULL, coordinator TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','done','cancelled')),
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+);
+CREATE TABLE orch_tasks (
+  id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL REFERENCES orch_runs(id) ON DELETE CASCADE,
+  title TEXT NOT NULL, spec TEXT NOT NULL DEFAULT '', deps TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending','ready','dispatched','blocked','completed','failed','cancelled')),
+  note TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+);
+CREATE INDEX orch_tasks_run ON orch_tasks(run_id, id);
+CREATE TABLE orch_dispatches (
+  id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL REFERENCES orch_runs(id) ON DELETE CASCADE,
+  task_id INTEGER REFERENCES orch_tasks(id) ON DELETE SET NULL,
+  coordinator TEXT NOT NULL DEFAULT '', agent_id TEXT NOT NULL, worktree TEXT, branch TEXT, pty_id INTEGER,
+  status TEXT NOT NULL DEFAULT 'starting'
+    CHECK (status IN ('starting','running','done','failed','stopped','released')),
+  preamble TEXT NOT NULL DEFAULT '', result TEXT,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+);
+CREATE INDEX orch_dispatches_run ON orch_dispatches(run_id, id);
+CREATE TABLE orch_messages (
+  id INTEGER PRIMARY KEY, run_id INTEGER REFERENCES orch_runs(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK (kind IN
+    ('handoff','question','status','worker_done','escalation','decision_gate','reply')),
+  sender TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL DEFAULT '', body TEXT NOT NULL,
+  chat TEXT, reply_to INTEGER REFERENCES orch_messages(id) ON DELETE SET NULL,
+  read_at INTEGER, created_at INTEGER NOT NULL
+);
+CREATE INDEX orch_messages_inbox ON orch_messages(recipient, read_at, id);
+CREATE TABLE orch_gates (
+  id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL REFERENCES orch_runs(id) ON DELETE CASCADE,
+  task_id INTEGER REFERENCES orch_tasks(id) ON DELETE SET NULL, question TEXT NOT NULL,
+  options TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','resolved','cancelled')),
+  resolution TEXT, created_at INTEGER NOT NULL, resolved_at INTEGER
+);
+
+-- Approval is for exact file contents, so an edited file has to be approved again.
+CREATE TABLE repo_trust (repo TEXT PRIMARY KEY, sha256 TEXT NOT NULL, trusted_at INTEGER NOT NULL);
+CREATE TABLE mcp_trust (repo TEXT PRIMARY KEY, sha256 TEXT NOT NULL, trusted_at INTEGER NOT NULL);
 "];
 
 pub struct Db {
@@ -143,6 +240,55 @@ pub struct Draft {
     pub version: String,
 }
 
+/// Something the daemon starts by itself: at every match of `cron`, or once when there is none.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Automation {
+    pub id: i64,
+    pub name: String,
+    pub bot: Option<String>,
+    pub prompt: String,
+    /// Program and arguments; empty when the bot itself answers the prompt.
+    pub command: Vec<String>,
+    pub cron: Option<String>,
+    pub next_run_at: Option<i64>,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct NewAutomation {
+    pub name: String,
+    pub bot: Option<String>,
+    pub prompt: String,
+    pub command: Vec<String>,
+    pub cron: Option<String>,
+    /// When to run, in Unix milliseconds. Only for an automation without `cron`.
+    pub at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomationRun {
+    pub id: i64,
+    pub automation_id: i64,
+    pub scheduled_for: i64,
+    pub started_at: i64,
+    pub finished_at: Option<i64>,
+    pub status: String,
+    pub exit_code: Option<i32>,
+    pub output: String,
+    pub error: Option<String>,
+}
+
+/// How a run ended.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RunOutcome {
+    pub exit_code: Option<i32>,
+    pub output: String,
+    pub error: Option<String>,
+}
+
 pub struct FinishedMessage<'a> {
     pub content: &'a str,
     pub tools: &'a [String],
@@ -178,26 +324,61 @@ fn keep_private(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// SQLite does not wait for a lock while it switches a new file to WAL, and the app, the daemon and
+/// the command line may all open one at the same moment.
+fn use_wal(conn: &Connection) -> rusqlite::Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match conn.pragma_update(None, "journal_mode", "WAL") {
+            Err(e)
+                if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            done => return done,
+        }
+    }
+}
+
+fn migrate(conn: &mut Connection, path: &Path) -> Res<()> {
+    let version = |conn: &Connection| {
+        conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).map(|v| v as usize).map_err(db_err)
+    };
+    if version(conn)? == MIGRATIONS.len() {
+        return Ok(());
+    }
+    // Dropping a table deletes the rows that reference it unless foreign keys are off, and SQLite
+    // ignores that switch inside a transaction.
+    conn.pragma_update(None, "foreign_keys", false).map_err(db_err)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_err)?;
+    // Read again: another process may have migrated while this one waited for the lock.
+    let from = version(&tx)?;
+    if from > MIGRATIONS.len() {
+        return Err(format!("{} was written by a newer Orca Lite", path.display()));
+    }
+    for sql in &MIGRATIONS[from..] {
+        tx.execute_batch(sql).map_err(db_err)?;
+    }
+    let broken: i64 =
+        tx.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0)).map_err(db_err)?;
+    if broken > 0 {
+        return Err(format!("{} was not upgraded: {broken} broken references", path.display()));
+    }
+    tx.pragma_update(None, "user_version", MIGRATIONS.len() as i64).map_err(db_err)?;
+    tx.commit().map_err(db_err)?;
+    conn.pragma_update(None, "foreign_keys", true).map_err(db_err)
+}
+
 impl Db {
     pub fn open(path: &Path) -> Res<Self> {
         keep_private(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut conn = Connection::open(path).map_err(db_err)?;
         conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(db_err)?;
-        conn.pragma_update(None, "journal_mode", "WAL").map_err(db_err)?;
+        use_wal(&conn).map_err(db_err)?;
         conn.pragma_update(None, "synchronous", "NORMAL").map_err(db_err)?;
         conn.pragma_update(None, "foreign_keys", true).map_err(db_err)?;
-        let version: usize = conn
-            .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
-            .map_err(db_err)? as usize;
-        if version > MIGRATIONS.len() {
-            return Err(format!("{} was written by a newer Orca Lite", path.display()));
-        }
-        for (index, sql) in MIGRATIONS.iter().enumerate().skip(version) {
-            let tx = conn.transaction().map_err(db_err)?;
-            tx.execute_batch(sql).map_err(db_err)?;
-            tx.pragma_update(None, "user_version", index as i64 + 1).map_err(db_err)?;
-            tx.commit().map_err(db_err)?;
-        }
+        migrate(&mut conn, path)?;
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -562,6 +743,153 @@ impl Db {
         tx.commit().map_err(db_err)
     }
 
+    // --- automations
+
+    pub fn create_automation(&self, new: &NewAutomation) -> Res<Automation> {
+        let now = now_ms();
+        if new.name.trim().is_empty() {
+            return Err("Name the automation".into());
+        }
+        // It names the bot's folder, so it must not lead anywhere else.
+        if new.bot.as_ref().is_some_and(|b| b.is_empty() || b.starts_with('.') || b.contains('/')) {
+            return Err("Unknown bot".into());
+        }
+        if new.command.is_empty() && (new.bot.is_none() || new.prompt.trim().is_empty()) {
+            return Err("An automation needs a command, or a bot and a prompt".into());
+        }
+        let next = match (&new.cron, new.at) {
+            (Some(cron), None) => crate::cron::Cron::parse(cron)?
+                .next_after(now)
+                .ok_or_else(|| format!("\"{cron}\" never happens"))?,
+            (None, Some(at)) => at,
+            _ => return Err("Give either a cron schedule or one time".into()),
+        };
+        let command = serde_json::to_string(&new.command).map_err(|e| e.to_string())?;
+        let id = {
+            let conn = self.conn();
+            conn.execute(
+                "INSERT INTO automations (name, bot, prompt, command, cron, next_run_at, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![new.name.trim(), new.bot, new.prompt, command, new.cron, next, now],
+            )
+            .map_err(db_err)?;
+            conn.last_insert_rowid()
+        };
+        self.automations()?.into_iter().find(|a| a.id == id).ok_or_else(|| "Automation not found".into())
+    }
+
+    pub fn automations(&self) -> Res<Vec<Automation>> {
+        self.list(
+            "SELECT id, name, bot, prompt, command, cron, next_run_at, enabled FROM automations ORDER BY id",
+            [],
+            automation_from_row,
+        )
+    }
+
+    pub fn delete_automation(&self, id: i64) -> Res<()> {
+        self.change_one("DELETE FROM automations WHERE id = ?1", [id], "Automation not found")
+    }
+
+    /// When the next automation is due, and how many are still to come.
+    pub fn scheduled(&self) -> Res<(Option<i64>, usize)> {
+        self.conn()
+            .query_row(
+                "SELECT MIN(next_run_at), COUNT(*) FROM automations WHERE enabled = 1 AND next_run_at IS NOT NULL",
+                [],
+                |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as usize)),
+            )
+            .map_err(db_err)
+    }
+
+    /// Takes every due automation exactly once: its run is recorded and its next time set in one step.
+    /// A schedule missed while nothing ran happens once, not once per missed time. One that is still
+    /// running is recorded as skipped and not returned.
+    pub fn claim_due_automations(&self, now: i64) -> Res<Vec<(i64, Automation)>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_err)?;
+        let due = {
+            let mut statement = tx
+                .prepare_cached(
+                    "SELECT id, name, bot, prompt, command, cron, next_run_at, enabled FROM automations
+                     WHERE enabled = 1 AND next_run_at <= ?1 ORDER BY next_run_at, id",
+                )
+                .map_err(db_err)?;
+            let rows = statement.query_map([now], automation_from_row).map_err(db_err)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?
+        };
+        let mut claimed = Vec::new();
+        for automation in due {
+            let next = automation.cron.as_deref().and_then(|c| crate::cron::Cron::parse(c).ok()?.next_after(now));
+            tx.execute(
+                "UPDATE automations SET next_run_at = ?2, enabled = ?3 WHERE id = ?1",
+                params![automation.id, next, next.is_some()],
+            )
+            .map_err(db_err)?;
+            let busy: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM automation_runs WHERE automation_id = ?1 AND status = 'running'",
+                    [automation.id],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            tx.execute(
+                "INSERT INTO automation_runs (automation_id, scheduled_for, started_at, finished_at, status, error)
+                 VALUES (?1, ?2, ?3, CASE WHEN ?4 THEN ?3 END, CASE WHEN ?4 THEN 'skipped' ELSE 'running' END,
+                         CASE WHEN ?4 THEN 'The previous run had not finished' END)",
+                params![automation.id, automation.next_run_at, now, busy > 0],
+            )
+            .map_err(db_err)?;
+            if busy == 0 {
+                claimed.push((tx.last_insert_rowid(), automation));
+            }
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(claimed)
+    }
+
+    pub fn finish_automation_run(&self, run: i64, outcome: &RunOutcome) -> Res<()> {
+        let ok = outcome.error.is_none() && outcome.exit_code.unwrap_or(0) == 0;
+        self.change_one(
+            "UPDATE automation_runs SET status = ?2, finished_at = ?3, exit_code = ?4, output = ?5, error = ?6
+             WHERE id = ?1 AND status = 'running'",
+            params![
+                run, if ok { "done" } else { "failed" }, now_ms(), outcome.exit_code, outcome.output, outcome.error
+            ],
+            "Run not found",
+        )
+    }
+
+    /// Only the daemon runs automations, so when it starts nothing can still be running.
+    pub fn interrupt_stale_runs(&self) -> Res<usize> {
+        self.conn()
+            .execute(
+                "UPDATE automation_runs SET status = 'interrupted', finished_at = ?1 WHERE status = 'running'",
+                [now_ms()],
+            )
+            .map_err(db_err)
+    }
+
+    pub fn automation_runs(&self, automation: Option<i64>, limit: usize) -> Res<Vec<AutomationRun>> {
+        self.list(
+            "SELECT id, automation_id, scheduled_for, started_at, finished_at, status, exit_code, output, error
+             FROM automation_runs WHERE ?1 IS NULL OR automation_id = ?1 ORDER BY id DESC LIMIT ?2",
+            params![automation, limit as i64],
+            |r| {
+                Ok(AutomationRun {
+                    id: r.get(0)?,
+                    automation_id: r.get(1)?,
+                    scheduled_for: r.get(2)?,
+                    started_at: r.get(3)?,
+                    finished_at: r.get(4)?,
+                    status: r.get(5)?,
+                    exit_code: r.get(6)?,
+                    output: r.get(7)?,
+                    error: r.get(8)?,
+                })
+            },
+        )
+    }
+
     // --- agents and settings
 
     pub fn custom_agents(&self) -> Res<Vec<CustomAgent>> {
@@ -623,10 +951,191 @@ fn thread_from_row(r: &Row<'_>) -> rusqlite::Result<Thread> {
     })
 }
 
+fn automation_from_row(r: &Row<'_>) -> rusqlite::Result<Automation> {
+    Ok(Automation {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        bot: r.get(2)?,
+        prompt: r.get(3)?,
+        command: json_list(r.get(4)?),
+        cron: r.get(5)?,
+        next_run_at: r.get(6)?,
+        enabled: r.get(7)?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A database exactly as Phase 1 left it: its schema, its version and a row in every table.
+    fn phase_1_database(path: &Path) {
+        let conn = Connection::open(path).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.execute_batch(include_str!("../tests/fixtures/phase1-v1.sql")).unwrap();
+    }
+
+    fn dump(conn: &Connection, sql: &str) -> Vec<String> {
+        let mut statement = conn.prepare(sql).unwrap();
+        let columns = statement.column_count();
+        let rows = statement
+            .query_map([], |r| (0..columns).map(|i| r.get::<_, rusqlite::types::Value>(i).map(|v| format!("{v:?}"))).collect::<Result<Vec<_>, _>>())
+            .unwrap();
+        rows.map(|r| r.unwrap().join("|")).collect()
+    }
+
+    const PHASE_1_TABLES: [(&str, &str); 11] = [
+        ("repos", "id, path, name, added_at"),
+        ("worktree_meta", "path, repo_id, base_ref, created_at"),
+        ("threads", "id, kind, scope, title, agent_id, mode, session_ref, created_at, updated_at"),
+        ("messages", "id, thread_id, role, content, tools, status, error, duration_ms, created_at"),
+        ("bot_items", "id, bot, title, detail, status, created_at, updated_at"),
+        ("item_comments", "id, item_id, author, body, created_at"),
+        ("handoffs", "id, from_bot, to_bot, title, body, item_id, created_at"),
+        ("custom_agents", "id, name, command, args"),
+        ("drafts", "workspace, path, content, version"),
+        ("settings", "key, value"),
+        ("sqlite_master", "name"),
+    ];
+
+    #[test]
+    fn upgrading_a_phase_1_database_keeps_every_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("orca-lite.db");
+        phase_1_database(&path);
+        let read = |conn: &Connection, (table, columns): &(&str, &str)| dump(conn, &format!("SELECT {columns} FROM {table} ORDER BY 1"));
+        let before: Vec<_> = {
+            let conn = Connection::open(&path).unwrap();
+            PHASE_1_TABLES[..10].iter().map(|t| read(&conn, t)).collect()
+        };
+        assert!(before.iter().all(|rows| !rows.is_empty()), "the fixture has a row in every table");
+
+        let db = Db::open(&path).unwrap();
+        {
+            let conn = db.conn();
+            for (table, rows) in PHASE_1_TABLES[..10].iter().zip(&before) {
+                assert_eq!(&read(&conn, table), rows, "{}", table.0);
+            }
+            assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(2)"]);
+            assert_eq!(dump(&conn, "PRAGMA foreign_keys"), ["Integer(1)"]);
+            assert!(dump(&conn, "PRAGMA foreign_key_check").is_empty());
+            let names = read(&conn, &PHASE_1_TABLES[10]).join(" ");
+            for table in [
+                "diff_comments", "automations", "automation_runs", "orch_runs", "orch_tasks", "orch_dispatches",
+                "orch_messages", "orch_gates", "repo_trust", "mcp_trust", "threads_scope", "messages_thread",
+            ] {
+                assert!(names.contains(table), "{table}");
+            }
+            assert!(!names.contains("_v2"), "no temporary table stays");
+        }
+        // The states Phase 1 could not store.
+        let thread = db.threads("worktree", "/w/feature").unwrap().remove(0);
+        assert_eq!(db.update_thread(thread.id, "claude", "ask").unwrap().mode, "ask");
+        let item = db.items(Some("ada")).unwrap().remove(0);
+        for status in ["needs_you", "cancelled"] {
+            db.set_item_status(item.id, status).unwrap();
+        }
+        assert!(db.set_item_status(item.id, "nonsense").is_err());
+        // References still work both ways: comments follow their item, handoffs outlive it.
+        db.delete_item(item.id).unwrap();
+        assert!(dump(&db.conn(), "SELECT id FROM item_comments").is_empty());
+        assert_eq!(db.handoffs().unwrap()[0].item_id, None);
+        db.delete_thread(thread.id).unwrap();
+        assert!(dump(&db.conn(), &format!("SELECT id FROM messages WHERE thread_id = {}", thread.id)).is_empty());
+    }
+
+    #[test]
+    fn a_failed_upgrade_changes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("orca-lite.db");
+        phase_1_database(&path);
+        Connection::open(&path).unwrap().execute_batch("CREATE TABLE mcp_trust (x)").unwrap();
+        assert!(Db::open(&path).is_err());
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(1)"]);
+        assert_eq!(dump(&conn, "SELECT COUNT(*) FROM messages"), ["Integer(3)"]);
+        assert!(dump(&conn, "SELECT name FROM sqlite_master WHERE name LIKE '%_v2' OR name = 'automations'").is_empty());
+    }
+
+    #[test]
+    fn processes_that_open_it_at_the_same_time_upgrade_it_once() {
+        for old in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("orca-lite.db");
+            if old {
+                phase_1_database(&path);
+            }
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| Db::open(&path).unwrap().repos().unwrap());
+                }
+            });
+            assert_eq!(Db::open(&path).unwrap().repos().unwrap().len(), usize::from(old));
+        }
+    }
+
+    #[test]
+    fn refuses_a_database_from_a_newer_version() {
+        let (tmp, db) = open();
+        db.conn().pragma_update(None, "user_version", 99).unwrap();
+        assert!(Db::open(&tmp.path().join("t.db")).err().unwrap().contains("newer"));
+    }
+
+    fn at(name: &str, at: i64) -> NewAutomation {
+        NewAutomation { name: name.into(), command: vec!["/bin/echo".into()], at: Some(at), ..Default::default() }
+    }
+
+    #[test]
+    fn a_due_automation_is_claimed_once_even_by_two_schedulers() {
+        let (tmp, db) = open();
+        let now = now_ms();
+        let once = db.create_automation(&at("once", now - 5)).unwrap();
+        db.create_automation(&at("later", now + 60_000)).unwrap();
+        let other = Db::open(&tmp.path().join("t.db")).unwrap();
+        let claims: Vec<_> = std::thread::scope(|scope| {
+            [&db, &other].map(|db| scope.spawn(move || db.claim_due_automations(now).unwrap())).map(|t| t.join().unwrap()).into()
+        });
+        assert_eq!(claims.iter().map(Vec::len).sum::<usize>(), 1);
+        assert_eq!(db.scheduled().unwrap(), (Some(now + 60_000), 1), "a one-time automation is over");
+        let run = claims.concat()[0].0;
+        db.finish_automation_run(run, &RunOutcome { exit_code: Some(0), output: "hi".into(), error: None }).unwrap();
+        let runs = db.automation_runs(Some(once.id), 10).unwrap();
+        assert_eq!((runs[0].status.as_str(), runs[0].output.as_str(), runs[0].scheduled_for), ("done", "hi", now - 5));
+        assert!(db.finish_automation_run(run, &RunOutcome::default()).is_err(), "a finished run stays as it was");
+    }
+
+    #[test]
+    fn a_missed_schedule_runs_once_and_never_overlaps_itself() {
+        let (_tmp, db) = open();
+        let new = NewAutomation { cron: Some("* * * * *".into()), at: None, ..at("each minute", 0) };
+        let id = db.create_automation(&new).unwrap().id;
+        let later = now_ms() + 10 * 60_000;
+        let (run, _) = db.claim_due_automations(later).unwrap().remove(0);
+        assert!(db.claim_due_automations(later).unwrap().is_empty(), "ten missed minutes are one run");
+        assert!(db.claim_due_automations(later + 60_000).unwrap().is_empty(), "still running");
+        assert_eq!(db.automation_runs(Some(id), 10).unwrap()[0].status, "skipped");
+        assert_eq!(db.interrupt_stale_runs().unwrap(), 1);
+        assert_eq!(db.automation_runs(Some(id), 10).unwrap().iter().find(|r| r.id == run).unwrap().status, "interrupted");
+        assert_eq!(db.claim_due_automations(later + 120_000).unwrap().len(), 1);
+        db.delete_automation(id).unwrap();
+        assert!(db.automation_runs(None, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn refuses_an_automation_that_could_never_run() {
+        let (_tmp, db) = open();
+        for bad in [
+            NewAutomation { cron: Some("* * * * *".into()), ..at("both", 1) },
+            NewAutomation { at: None, ..at("neither", 1) },
+            NewAutomation { command: vec![], ..at("nothing to do", 1) },
+            NewAutomation { cron: Some("0 0 31 2 *".into()), at: None, ..at("never", 1) },
+            at(" ", 1),
+            NewAutomation { bot: Some("../ada".into()), ..at("another folder", 1) },
+        ] {
+            assert!(db.create_automation(&bad).is_err(), "{}", bad.name);
+        }
+    }
 
     fn open() -> (tempfile::TempDir, Db) {
         let tmp = tempfile::tempdir().unwrap();

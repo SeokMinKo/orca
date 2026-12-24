@@ -125,7 +125,7 @@ def main():
     parser.add_argument("--out", type=Path, help="write the result as JSON")
     options = parser.parse_args()
 
-    binary = options.app / "Contents/MacOS/orca-lite"
+    binary = options.app / "Contents/MacOS/OrcaLite"
     if not binary.is_file():
         raise SystemExit(f"FAILED: {binary} does not exist; build it with: npx tauri build --bundles app")
     scratch = Path(tempfile.mkdtemp(prefix="orca-lite-qa-", dir="/private/tmp"))

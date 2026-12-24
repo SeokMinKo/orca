@@ -29,14 +29,13 @@ impl ChildEnv {
         std::thread::spawn(move || {
             let probed = probe_login_path(&shell());
             if probed.is_none() {
-                crate::diagnostics::log("warn", "login_path_probe_failed", serde_json::json!({ "shell": shell() }));
+                crate::log::log("warn", "login_path_probe_failed", serde_json::json!({ "shell": shell() }));
             }
             worker.set_path(&merge_paths(probed.as_deref()));
         });
         env
     }
 
-    #[cfg(test)]
     pub fn with_path(path: &str) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
             login_path: Mutex::new(Some(path.to_string())),

@@ -2119,10 +2119,11 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "libc",
+ "orca-lite-core",
+ "orca-lite-daemon",
  "orca-sidecar",
  "orca-terminal-host",
  "regex",
- "rusqlite",
  "serde",
  "serde_json",
  "tauri",
@@ -2130,6 +2131,41 @@ dependencies = [
  "tauri-plugin-dialog",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "orca-lite-cli"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "libc",
+ "orca-lite-core",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "orca-lite-core"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "orca-lite-daemon"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "libc",
+ "orca-lite-core",
+ "orca-terminal-host",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
