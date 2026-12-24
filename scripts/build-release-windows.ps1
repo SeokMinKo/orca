@@ -40,7 +40,7 @@ foreach ($old in 'nsis', 'portable') {
   $dir = Join-Path $bundle $old
   if (Test-Path -LiteralPath $dir) { Remove-Item -Recurse -Force -LiteralPath $dir }
 }
-Invoke-Checked 'npx' @('tauri', 'build', '-c', 'src-tauri/tauri.windows.conf.json')
+Invoke-Checked 'npx.cmd' @('tauri', 'build', '-c', 'src-tauri/tauri.windows.conf.json')
 $installers = @(Get-ChildItem -Path (Join-Path $bundle 'nsis') -Filter '*.exe')
 if ($installers.Count -ne 1) { throw "Expected one installer, found $($installers.Count)" }
 

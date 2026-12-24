@@ -135,6 +135,12 @@ it('puts the same files in the Windows installer and the portable archive', () =
   expect(edited(script, "'resources/builtin-skills'", "'resources/skills'")).toContain(message)
 })
 
+it('starts npm programs from a script without their PowerShell wrapper', () => {
+  const script = 'scripts/build-release-windows.ps1'
+  expect(edited(script, "'npx.cmd'", "'npx'")).toContain('npx.cmd')
+  expect(edited(script, "'npx.cmd'", "'npm'")).toContain('npx.cmd')
+})
+
 it('makes every path absolute the same way', () => {
   for (const code of ['fs::canonicalize(&path)', 'path.canonicalize()', 'p.and_then(std::fs::canonicalize)', 'dir.map(Path::canonicalize)']) {
     for (const path of ['crates/orca-lite-core/src/x.rs', 'crates/orca-lite-cli/tests/x.rs', 'src-tauri/src/x.rs']) {

@@ -240,18 +240,22 @@ impl HostHarness {
             if current.contains(needle) {
                 return current;
             }
+            // The host sends the exit after all output, so nothing more can come.
+            if let Some((code, _)) = self.exits.get(&pty_id) {
+                panic!("pty {pty_id} exited with {code:#x} before '{needle}'; got: {current:?}");
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             assert!(
                 !remaining.is_zero(),
-                "timed out waiting for '{needle}' in pty {pty_id}; got:\n{current}"
+                "timed out waiting for '{needle}' in pty {pty_id}; got: {current:?}"
             );
             match self.rx.recv_timeout(remaining) {
                 Ok(msg) => self.record(msg),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    panic!("timed out waiting for '{needle}' in pty {pty_id}; got:\n{current}");
+                    panic!("timed out waiting for '{needle}' in pty {pty_id}; got: {current:?}");
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    panic!("channel disconnected waiting for '{needle}' in pty {pty_id}; got:\n{current}");
+                    panic!("channel disconnected waiting for '{needle}' in pty {pty_id}; got: {current:?}");
                 }
             }
         }
@@ -442,6 +446,14 @@ fn multiplexes_ten_concurrent_ptys_and_cleans_up_on_stdin_eof() {
     }
 }
 
+#[test]
+#[should_panic(expected = "pty 1 exited with 0xc000013a before 'PS '")]
+fn waiting_for_output_of_a_dead_shell_reports_its_exit_code() {
+    let mut host = HostHarness::start();
+    host.record(Incoming::Json(json!({ "event": "exit", "ptyId": 1, "exitCode": 0xC000_013A_u32 })));
+    host.wait_for_output(1, "PS ", Duration::from_secs(1));
+}
+
 #[cfg(windows)]
 #[test]
 fn ctrl_c_interrupts_conpty_child_of_host_started_in_new_process_group() {
@@ -502,7 +514,8 @@ fn early_ctrl_c_during_shell_startup_does_not_kill_powershell() {
             std::thread::sleep(Duration::from_millis(*delay_ms));
         }
         host.write_pty(pty_id, b"\x03");
-        host.wait_for_output(pty_id, "PS ", Duration::from_secs(15));
+        // Longer than the host holds Ctrl+C, so a cold start ends in a prompt or a reported exit.
+        host.wait_for_output(pty_id, "PS ", Duration::from_secs(45));
         // Allow the post-visible settle window (100ms) to flush the deferred Ctrl+C before typing
         // the liveness command so Ctrl+C neither kills the shell nor cancels the probe line.
         std::thread::sleep(Duration::from_millis(250));

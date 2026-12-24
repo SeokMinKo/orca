@@ -14,6 +14,26 @@ use std::time::{Duration, Instant};
 #[cfg_attr(not(windows), allow(dead_code))]
 pub const WINDOWS_STARTUP_CTRL_C_GRACE: Duration = Duration::from_secs(5);
 
+/// A cold PowerShell can stay silent for longer than the grace above, and ^C ends it until its
+/// handler is bound. Bounded, so a profile that hangs without printing can still be interrupted.
+#[cfg_attr(not(windows), allow(dead_code))]
+const WINDOWS_STARTUP_PROMPT_GRACE: Duration = Duration::from_secs(30);
+
+/// How long a silent program holds back an early ^C. Only a PowerShell without a command is sure to
+/// print a prompt; anything else may stay silent for good.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn startup_ctrl_c_grace(file: &str, args: &[String]) -> Duration {
+    let name = file.trim().rsplit(['\\', '/']).next().unwrap_or_default().to_ascii_lowercase();
+    let powershell = matches!(name.strip_suffix(".exe").unwrap_or(&name), "powershell" | "pwsh");
+    let shows_prompt =
+        args.iter().all(|arg| matches!(arg.to_ascii_lowercase().as_str(), "-nologo" | "-noprofile"));
+    if powershell && shows_prompt {
+        WINDOWS_STARTUP_PROMPT_GRACE
+    } else {
+        WINDOWS_STARTUP_CTRL_C_GRACE
+    }
+}
+
 /// Brief settle window after the first visible output byte so shells that print a banner
 /// immediately before binding their console Ctrl+C handler (such as `pwsh` `DisplayBanner`
 /// before `BindBreakHandler`) finish installing the handler before deferred `0x03` flushes.
@@ -743,7 +763,7 @@ struct SequencedChunk {
 /// 2. `priority_ready`: ready priority control interrupts (`signal("INT")`) — preempt bulk writes.
 /// 3. `immediate`: ready ordinary writes (and promoted `deferred` tail via one-time linear `append`).
 /// 4. `deferred` / `deferred_priority_interrupt`: held during startup grace until visible output
-///    + 100ms settle or the 5s silent ceiling.
+///    + 100ms settle or the silent ceiling (`startup_ctrl_c_grace`).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub struct WindowsStartupWriteQueue {
     query_replies: VecDeque<SequencedChunk>,
@@ -766,7 +786,12 @@ pub struct WindowsStartupWriteQueue {
 
 #[cfg_attr(not(windows), allow(dead_code))]
 impl WindowsStartupWriteQueue {
-    pub fn new(now: Instant) -> Self {
+    #[cfg(test)]
+    fn new(now: Instant) -> Self {
+        Self::with_grace(now, WINDOWS_STARTUP_CTRL_C_GRACE)
+    }
+
+    pub fn with_grace(now: Instant, grace: Duration) -> Self {
         Self {
             query_replies: VecDeque::new(),
             priority_ready: VecDeque::new(),
@@ -783,7 +808,7 @@ impl WindowsStartupWriteQueue {
             startup_ready: false,
             startup_visible_seen: false,
             startup_interrupt_seen: false,
-            startup_deadline: now + WINDOWS_STARTUP_CTRL_C_GRACE,
+            startup_deadline: now + grace,
         }
     }
 
@@ -839,7 +864,7 @@ impl WindowsStartupWriteQueue {
         }
     }
 
-    /// Records the child's first visible output byte. If the 5s silent fallback deadline already
+    /// Records the child's first visible output byte. If the silent fallback deadline already
     /// elapsed without a prior poll, promotes immediately instead of re-arming a late 100ms hold;
     /// otherwise grants the full 100ms post-visible settle window.
     pub fn on_visible_output(&mut self, now: Instant) -> bool {
@@ -1249,6 +1274,49 @@ mod tests {
             NextWriteAction::Write(b"echo after\r".to_vec())
         );
         assert_eq!(q.next_action(t_ready, cap), NextWriteAction::Idle);
+    }
+
+    #[test]
+    fn slow_interactive_powershell_keeps_ctrl_c_until_its_prompt() {
+        let cap = 16 * 1024 * 1024;
+        let reserve = 4 * 1024;
+        let t0 = Instant::now();
+        let args = ["-NoLogo".to_string()];
+        let grace = startup_ctrl_c_grace(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", &args);
+        let mut q = WindowsStartupWriteQueue::with_grace(t0, grace);
+        assert_eq!(q.enqueue(b"\x03", t0, cap, reserve, reserve, false), Ok(true));
+
+        // A cold start that is still silent after 5s has no Ctrl+C handler: ^C would end the shell.
+        let t_cold = t0 + Duration::from_secs(12);
+        assert!(matches!(q.next_action(t_cold, cap), NextWriteAction::Wait(_)));
+        assert!(q.on_visible_output(t_cold));
+        assert!(matches!(q.next_action(t_cold, cap), NextWriteAction::Wait(_)));
+        assert_eq!(
+            q.next_action(t_cold + WINDOWS_STARTUP_POST_VISIBLE_SETTLE, cap),
+            NextWriteAction::Write(vec![0x03])
+        );
+
+        // A profile that hangs without printing can still be interrupted.
+        let mut hung = WindowsStartupWriteQueue::with_grace(t0, grace);
+        assert_eq!(hung.enqueue(b"\x03", t0, cap, reserve, reserve, false), Ok(true));
+        assert_eq!(hung.next_action(t0 + Duration::from_secs(30), cap), NextWriteAction::Write(vec![0x03]));
+    }
+
+    #[test]
+    fn only_a_powershell_that_will_show_a_prompt_gets_the_longer_grace() {
+        let grace = |file: &str, args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+            startup_ctrl_c_grace(file, &args).as_secs()
+        };
+        assert_eq!(grace("powershell.exe", &["-NoProfile"]), 30);
+        assert_eq!(grace("PowerShell", &["-nologo", "-NOPROFILE"]), 30);
+        assert_eq!(grace(r"C:\Program Files\PowerShell\7\pwsh.EXE", &["-NoLogo"]), 30);
+        assert_eq!(grace("C:/tools/pwsh", &[]), 30);
+
+        assert_eq!(grace("powershell.exe", &["-NoLogo", "-NoProfile", "-Command", "Start-Sleep -Seconds 60"]), 5);
+        assert_eq!(grace("pwsh.exe", &["build.ps1"]), 5);
+        assert_eq!(grace("cmd.exe", &["/c", "ping", "-n", "60", "127.0.0.1"]), 5);
+        assert_eq!(grace(r"C:\powershell\tool.exe", &[]), 5);
     }
 
     #[test]

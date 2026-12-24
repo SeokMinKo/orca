@@ -5,7 +5,7 @@ use crate::unix_pty::{
 };
 #[cfg(windows)]
 use crate::startup_vt_filter::{
-    NextWriteAction, StartupVisibleOutputScanner, WindowsStartupWriteQueue,
+    startup_ctrl_c_grace, NextWriteAction, StartupVisibleOutputScanner, WindowsStartupWriteQueue,
 };
 #[cfg(windows)]
 use crate::windows_conpty::{
@@ -379,7 +379,10 @@ impl PtySession {
             #[cfg(unix)]
             write_queue: Mutex::new(WriteQueue::new()),
             #[cfg(windows)]
-            write_queue: Mutex::new(WindowsStartupWriteQueue::new(Instant::now())),
+            write_queue: Mutex::new(WindowsStartupWriteQueue::with_grace(
+                Instant::now(),
+                startup_ctrl_c_grace(&req.file, &req.args),
+            )),
             #[cfg(windows)]
             write_queue_condvar: Condvar::new(),
             master: Mutex::new(Some(master)),
