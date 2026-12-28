@@ -1858,6 +1858,7 @@ mod win_pipe {
             &self,
             shutdown_flag: &AtomicBool,
         ) -> Result<Option<AcceptedConnection>, io::Error> {
+            let event = OwnedEvent::new()?;
             let handle = {
                 let mut guard = self
                     .pending_first
@@ -1870,7 +1871,6 @@ mod win_pipe {
                         .map_err(|(_, msg)| io::Error::other(msg))?
                 }
             };
-            let event = OwnedEvent::new()?;
             let mut ov = Overlapped {
                 internal: 0,
                 internal_high: 0,

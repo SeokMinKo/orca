@@ -18,6 +18,7 @@ jobs:
     timeout-minutes: 90
     env:
       # The assembler for the TLS library comes with it, so the runner needs no NASM.
+      ORCA_BACKGROUND_LAUNCH: '1'
       AWS_LC_SYS_PREBUILT_NASM: '1'
       ORCA_LITE_DATA_DIR: ${{ github.workspace }}\target\ci-data
     defaults:
@@ -44,12 +45,26 @@ jobs:
         run: scripts/build-release-windows.ps1 -StageOnly
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace --no-fail-fast
+      - name: Reject incomplete signing credentials
+        run: scripts/windows-signing-test.ps1
       - name: Build the installer and the portable archive
-        run: scripts/build-release-windows.ps1
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+          WINDOWS_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
+          ORCA_REQUIRE_SIGNED: ${{ vars.ORCA_REQUIRE_SIGNED }}
+        run: |
+          scripts/build-release-windows.ps1
+          $state = if ($env:WINDOWS_TIMESTAMP_URL) { 'SIGNED and verified' } else { 'UNSIGNED. Supply WINDOWS_CERT_PFX_BASE64, WINDOWS_CERT_PASSWORD and WINDOWS_TIMESTAMP_URL.' }
+          Add-Content $env:GITHUB_STEP_SUMMARY $state
+      - name: Check NSIS and portable hashes, named pipe, ConPTY and CLI
+        run: scripts/windows-smoke.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: OrcaLite-windows-x64
           path: |
             target/release/bundle/nsis/*.exe
             target/release/bundle/portable/*.zip
+            target/release/bundle/nsis/*.sha256
+            target/release/bundle/portable/*.sha256
           if-no-files-found: error

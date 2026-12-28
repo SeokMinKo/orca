@@ -44,12 +44,17 @@ impl Jobs {
     }
 
     /// Runs a command to its end, keeping the last part of what it printed.
+    #[cfg(all(test, unix))]
     pub fn run(&self, command: &mut Command, limit: Duration) -> Res<RunOutcome> {
+        self.run_until(command, limit, || false)
+    }
+
+    pub fn run_until(&self, command: &mut Command, limit: Duration, cancelled: impl Fn() -> bool) -> Res<RunOutcome> {
         command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let (mut child, tree) = {
             // Held across the spawn: a stop then either sees this group or comes first.
             let mut state = lock(&self.0);
-            if state.stopped {
+            if state.stopped || cancelled() {
                 return Err("The daemon is stopping".into());
             }
             let (child, tree) = ProcessTree::spawn(command).map_err(|e| format!("{}: {e}", command.get_program().to_string_lossy()))?;
@@ -65,7 +70,9 @@ impl Jobs {
         let mut timed_out = false;
         // WNOWAIT leaves the leader uncollected, so its group ID cannot be reused before the kill below.
         while !has_exited(&mut child) {
-            if Instant::now() > deadline && !timed_out {
+            if cancelled() {
+                tree.kill();
+            } else if Instant::now() > deadline && !timed_out {
                 timed_out = true;
                 tree.kill();
             }
@@ -132,7 +139,10 @@ fn has_exited(child: &mut Child) -> bool {
     let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
     // SAFETY: `info` is valid for writes and `pid` is our own child.
     let result = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) };
-    result != 0 || info.si_pid == pid
+    if result != 0 {
+        return std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted;
+    }
+    info.si_pid == pid
 }
 
 fn tail(mut source: impl Read) -> Vec<u8> {

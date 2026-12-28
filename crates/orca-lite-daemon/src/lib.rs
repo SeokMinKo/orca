@@ -75,9 +75,31 @@ pub(crate) struct Daemon {
     clients: Mutex<HashMap<ClientId, Connected>>,
     next_client: AtomicU64,
     stopping: AtomicBool,
+    #[cfg(unix)]
+    signal_generation: u64,
     /// Requests to stop, answered once everything is gone.
     stop_requests: Mutex<Vec<(Outbox, Value)>>,
     wake: (Mutex<bool>, Condvar),
+}
+
+struct RuntimeFiles([std::path::PathBuf; 2]);
+
+impl RuntimeFiles {
+    fn clear(&self) {
+        for path in &self.0 {
+            if let Err(error) = std::fs::remove_file(path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    log::log("warn", "daemon_file_cleanup_failed", json!({"path":path,"error":error.to_string()}));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for RuntimeFiles {
+    fn drop(&mut self) {
+        self.clear();
+    }
 }
 
 /// Runs until it is told to stop or has had nothing to do for a while. Returns at once when
@@ -93,12 +115,15 @@ pub fn run(config: Config, options: Options) -> Res<()> {
     let interrupted = db.interrupt_stale_runs()?;
 
     let token = random_hex(32);
-    let _ = std::fs::remove_file(token_path(&config));
+    let runtime_files = RuntimeFiles([token_path(&config), pid_path(&config)]);
+    runtime_files.clear();
     write_new_secret(&token_path(&config), &token).map_err(|e| format!("Could not write the token: {e}"))?;
     // The folder is 0700, so nobody else can reach the socket before it gets its own mode.
     let listener = PlatformListener::bind(&endpoint(&config)).map_err(|(_, e)| e)?;
-    let _ = std::fs::remove_file(pid_path(&config));
-    write_new_secret(&pid_path(&config), &std::process::id().to_string()).map_err(|e| format!("Could not write the PID: {e}"))?;
+    if let Err(e) = write_new_secret(&pid_path(&config), &std::process::id().to_string()) {
+        listener.cleanup();
+        return Err(format!("Could not write the PID: {e}"));
+    }
 
     let daemon = Arc::new(Daemon::new(config, db, ChildEnv::start(), token));
     if let Err(e) = stop_on_signal(&daemon) {
@@ -112,6 +137,7 @@ pub fn run(config: Config, options: Options) -> Res<()> {
         let daemon = Arc::clone(&daemon);
         std::thread::spawn(move || {
             daemon.keep_house(&options);
+            daemon.stop();
             stop_listening();
         })
     };
@@ -132,9 +158,8 @@ pub fn run(config: Config, options: Options) -> Res<()> {
     daemon.jobs.stop_all();
     daemon.terminals.stop_all();
     daemon.status_line.stop();
-    for path in [endpoint(&daemon.config).into(), token_path(&daemon.config), pid_path(&daemon.config)] {
-        let _ = std::fs::remove_file(path);
-    }
+    listener.cleanup();
+    drop(runtime_files);
     log::log("info", "daemon_exit", json!({ "pid": std::process::id() }));
     for (outbox, id) in lock(&daemon.stop_requests).drain(..) {
         answer(&outbox, &id, Ok(Value::Null));
@@ -150,28 +175,19 @@ fn claim(config: &Config) -> Res<Option<std::fs::File>> {
 }
 
 #[cfg(unix)]
-static SIGNAL_PIPE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+static SIGNALS: AtomicU64 = AtomicU64::new(0);
 
-/// A terminated daemon still ends its terminals and removes its files.
 #[cfg(unix)]
-fn stop_on_signal(daemon: &Arc<Daemon>) -> std::io::Result<()> {
-    use std::os::fd::IntoRawFd;
+fn stop_on_signal(_: &Arc<Daemon>) -> std::io::Result<()> {
     extern "C" fn on_signal(_: libc::c_int) {
-        // SAFETY: write is async-signal-safe and the descriptor stays open for the whole process.
-        unsafe { libc::write(SIGNAL_PIPE.load(Ordering::SeqCst), [1_u8].as_ptr().cast(), 1) };
+        SIGNALS.fetch_add(1, Ordering::SeqCst);
     }
-    let (mut reader, writer) = std::io::pipe()?;
-    SIGNAL_PIPE.store(writer.into_raw_fd(), Ordering::SeqCst);
     for signal in [libc::SIGTERM, libc::SIGINT] {
-        // SAFETY: the handler only does one async-signal-safe call; exec resets it for children.
-        unsafe { libc::signal(signal, on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t) };
-    }
-    let daemon = Arc::clone(daemon);
-    std::thread::spawn(move || {
-        if reader.read_exact(&mut [0]).is_ok() {
-            daemon.stop();
+        // SAFETY: the process-wide handler only updates a lock-free atomic.
+        if unsafe { libc::signal(signal, on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t) } == libc::SIG_ERR {
+            return Err(std::io::Error::last_os_error());
         }
-    });
+    }
     Ok(())
 }
 
@@ -225,12 +241,18 @@ impl Daemon {
             clients: Mutex::default(),
             next_client: AtomicU64::new(1),
             stopping: AtomicBool::new(false),
+            #[cfg(unix)]
+            signal_generation: SIGNALS.load(Ordering::SeqCst),
             stop_requests: Mutex::default(),
             wake: Default::default(),
         }
     }
 
     pub(crate) fn is_stopping(&self) -> bool {
+        #[cfg(unix)]
+        if SIGNALS.load(Ordering::SeqCst) != self.signal_generation {
+            return true;
+        }
         self.stopping.load(Ordering::SeqCst)
     }
 
@@ -546,6 +568,23 @@ impl Daemon {
                 let created = self.db.create_automation(&new)?;
                 self.wake();
                 to_json(created)
+            }
+            "automation_run" => {
+                let (run, automation) = self.db.claim_manual(params["id"].as_i64().ok_or("id is missing")?)?;
+                scheduler::start(self, run, automation);
+                Ok(json!({"runId":run}))
+            }
+            "automation_cancel" => {
+                let run = params["runId"].as_i64().ok_or("runId is missing")?;
+                self.db.request_cancel(run)?;
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while Instant::now() < deadline {
+                    if self.db.run_status(run)? == "cancelled" {
+                        return Ok(json!({"runId":run,"status":"cancelled"}));
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err("Cancellation pending, check automations runs".into())
             }
             "automation_delete" => {
                 self.db.delete_automation(params["id"].as_i64().ok_or("id is missing")?)?;

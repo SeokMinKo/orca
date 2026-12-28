@@ -235,7 +235,8 @@ fn each_bot_runs_with_its_own_servers_and_skills_on_every_path() {
 fn a_scheduled_command_is_not_the_user() {
     let f = fixture();
     let new = json!({ "name": "n", "command": ["/bin/sh", "-c", "echo \"agent=$ORCA_LITE_AGENT\""], "at": log::now_ms() + 50 });
-    f.daemon.db.create_automation(&serde_json::from_value(new).unwrap()).unwrap();
+    let a = f.daemon.db.create_automation(&serde_json::from_value(new).unwrap()).unwrap();
+    f.daemon.db.approve_automation(a.id, a.sha256.as_ref().unwrap()).unwrap();
     f.until("the run", || {
         scheduler::run_due(&f.daemon).unwrap();
         f.daemon.db.automation_runs(None, 1).unwrap().iter().any(|r| r.finished_at.is_some())
@@ -659,4 +660,72 @@ fn phase7_agent_turns_preserve_context_and_bounds() {
     assert!(f
         .call("agent_start", json!({"thread":thread,"body":"resume","resume":1}))
         .is_err());
+}
+
+#[test]
+fn phase7_cancel_collects_stubborn_descendants() {
+    let f = fixture();
+    let db = &f.daemon.db;
+    let file = f.daemon.config.data_dir.join("child.pid");
+    let a = db
+        .create_automation(
+            &serde_json::from_value(json!({
+                "name":"cancel","at":log::now_ms()+60000,
+                "command":["/bin/sh","-c","trap '' TERM; sleep 60 & echo $! >child.pid; wait"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    db.approve_automation(a.id, a.sha256.as_ref().unwrap()).unwrap();
+    let run = f.call("automation_run", json!({"id":a.id})).unwrap()["runId"]
+        .as_i64()
+        .unwrap();
+    assert!(f.call("automation_run", json!({"id":a.id})).is_err());
+    let pid = || std::fs::read_to_string(&file).ok()?.trim().parse::<u32>().ok();
+    f.until("process", || pid().is_some());
+    let child = pid().unwrap();
+    let status = f.call("automation_cancel", json!({"runId":run})).unwrap();
+    assert_eq!(status["status"], "cancelled");
+    f.until("cancelled", || {
+        db.run_status(run).unwrap() == "cancelled" && !orca_lite_core::platform::is_process_alive(child)
+    });
+}
+
+#[test]
+fn phase7_failed_bind_leaves_no_credentials() {
+    let root = tempfile::tempdir().unwrap();
+    let config = Config::at(root.path()).unwrap();
+    std::fs::create_dir(endpoint(&config)).unwrap();
+    assert!(run(config.clone(), Options::default()).is_err());
+    assert!(!token_path(&config).exists());
+    assert!(!pid_path(&config).exists());
+}
+
+#[test]
+fn phase7_signal_registration_does_not_retain_a_stopped_daemon() {
+    let f = fixture();
+    stop_on_signal(&f.daemon).unwrap();
+    let weak = Arc::downgrade(&f.daemon);
+    f.daemon.stop();
+    drop(f);
+    assert!(weak.upgrade().is_none());
+}
+
+#[test]
+fn phase7_cancel_bot_turn_releases_the_chat() {
+    let f = fixture();
+    f.bot("job", "claude", json!({}));
+    f.hang(true);
+    let a = f
+        .call(
+            "automation_create",
+            json!({"name":"bot","at":log::now_ms()+60000,"bot":"job","prompt":"work"}),
+        )
+        .unwrap();
+    let run = f.call("automation_run", json!({"id":a["id"]})).unwrap();
+    f.until("running bot", || f.ran() > 0);
+    let cancelled = f.call("automation_cancel", run).unwrap();
+    assert_eq!(cancelled["status"], "cancelled");
+    let chat = f.daemon.db.threads("bot", "job").unwrap().remove(0);
+    assert!(!f.daemon.db.is_replying(chat.id).unwrap());
 }

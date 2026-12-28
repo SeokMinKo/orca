@@ -2285,6 +2285,7 @@ dependencies = [
  "flate2",
  "libc",
  "rusqlite",
+ "semver",
  "serde",
  "serde_json",
  "serde_yaml",

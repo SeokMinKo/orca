@@ -370,6 +370,14 @@ mod phase7 {
                 .map(|field| field.split_once(':').unwrap().0.to_string())
                 .collect::<BTreeSet<_>>()
         };
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::storage::Db::open(&dir.path().join("schema.db")).unwrap();
+        let created = db.create_automation(&crate::storage::NewAutomation {
+            name: "contract".into(), at: Some(1), command: vec!["echo".into()], ..Default::default()
+        }).unwrap();
+        assert_eq!(fields(&json!(created)), record(&methods["automation_create"]["result"]));
+        assert_eq!(methods["automation_run"]["result"], "{runId:i64}");
+        assert_eq!(methods["automation_cancel"]["result"], "{runId:i64,status:cancelled}");
         let launch = Launch {
             agent_id: None,
             program: "sh".into(),

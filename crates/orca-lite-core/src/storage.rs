@@ -8,7 +8,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
-const MIGRATIONS: [&str; 8] = ["
+const MIGRATIONS: [&str; 9] = ["
 CREATE TABLE repos (
   id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL, added_at INTEGER NOT NULL
 );
@@ -224,7 +224,10 @@ INSERT INTO messages_v7 (id, thread_id, role, content, tools, status, error, dur
 DROP TABLE messages;
 ALTER TABLE messages_v7 RENAME TO messages;
 CREATE INDEX messages_thread ON messages(thread_id, id);
-", include_str!("phase7.sql")];
+", include_str!("phase7.sql"), include_str!("automation.sql")];
+
+#[path = "automation.rs"]
+mod automation;
 
 pub struct Db {
     conn: Mutex<Connection>,
@@ -362,6 +365,14 @@ pub struct Automation {
     pub command: Vec<String>,
     pub cron: Option<String>,
     pub next_run_at: Option<i64>,
+    pub git: Option<String>,
+    pub watch: Option<String>,
+    pub debounce_ms: u32,
+    pub concurrency: u32,
+    pub sha256: Option<String>,
+    pub approved: bool,
+    #[serde(skip)]
+    revision: i64,
     pub enabled: bool,
 }
 
@@ -375,6 +386,11 @@ pub struct NewAutomation {
     pub cron: Option<String>,
     /// When to run, in Unix milliseconds. Only for an automation without `cron`.
     pub at: Option<i64>,
+    pub git: Option<String>,
+    pub watch: Option<String>,
+    pub debounce_ms: Option<u32>,
+    pub concurrency: Option<u32>,
+    pub enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -999,56 +1015,23 @@ impl Db {
 
     // --- automations
 
-    pub fn create_automation(&self, new: &NewAutomation) -> Res<Automation> {
-        let now = now_ms();
-        if new.name.trim().is_empty() {
-            return Err("Name the automation".into());
-        }
-        // It names the bot's folder, so it must not lead anywhere else.
-        if new.bot.as_ref().is_some_and(|b| !crate::bots::valid_slug(b)) {
-            return Err("Unknown bot".into());
-        }
-        if new.command.is_empty() && (new.bot.is_none() || new.prompt.trim().is_empty()) {
-            return Err("An automation needs a command, or a bot and a prompt".into());
-        }
-        let next = match (&new.cron, new.at) {
-            (Some(cron), None) => crate::cron::Cron::parse(cron)?
-                .next_after(now)
-                .ok_or_else(|| format!("\"{cron}\" never happens"))?,
-            (None, Some(at)) => at,
-            _ => return Err("Give either a cron schedule or one time".into()),
-        };
-        let command = serde_json::to_string(&new.command).map_err(|e| e.to_string())?;
-        let id = {
-            let conn = self.conn();
-            conn.execute(
-                "INSERT INTO automations (name, bot, prompt, command, cron, next_run_at, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![new.name.trim(), new.bot, new.prompt, command, new.cron, next, now],
-            )
-            .map_err(db_err)?;
-            conn.last_insert_rowid()
-        };
-        self.automations()?.into_iter().find(|a| a.id == id).ok_or_else(|| "Automation not found".into())
-    }
-
     pub fn automations(&self) -> Res<Vec<Automation>> {
         self.list(
-            "SELECT id, name, bot, prompt, command, cron, next_run_at, enabled FROM automations ORDER BY id",
+            "SELECT * FROM automation_config ORDER BY id",
             [],
             automation_from_row,
         )
     }
 
     pub fn delete_automation(&self, id: i64) -> Res<()> {
-        self.change_one("DELETE FROM automations WHERE id = ?1", [id], "Automation not found")
+        self.change_one("DELETE FROM automations WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM automation_runs WHERE automation_id=?1 AND status IN ('running','cancelling'))", [id], "Automation not found or still running")
     }
 
     /// When the next automation is due, and how many are still to come.
     pub fn scheduled(&self) -> Res<(Option<i64>, usize)> {
         self.conn()
             .query_row(
-                "SELECT MIN(next_run_at), COUNT(*) FROM automations WHERE enabled = 1 AND next_run_at IS NOT NULL",
+                "SELECT MIN(next_run_at), COUNT(*) FROM automations WHERE enabled = 1 AND (next_run_at IS NOT NULL OR git IS NOT NULL OR watch IS NOT NULL) AND (command='[]' OR approved_hash IS NOT NULL)",
                 [],
                 |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as usize)),
             )
@@ -1064,8 +1047,8 @@ impl Db {
         let due = {
             let mut statement = tx
                 .prepare_cached(
-                    "SELECT id, name, bot, prompt, command, cron, next_run_at, enabled FROM automations
-                     WHERE enabled = 1 AND next_run_at <= ?1 ORDER BY next_run_at, id",
+                    "SELECT * FROM automation_config
+                     WHERE enabled = 1 AND next_run_at <= ?1 AND (command='[]' OR approved_hash IS NOT NULL) ORDER BY next_run_at, id",
                 )
                 .map_err(db_err)?;
             let rows = statement.query_map([now], automation_from_row).map_err(db_err)?;
@@ -1073,15 +1056,19 @@ impl Db {
         };
         let mut claimed = Vec::new();
         for automation in due {
+            if !automation.approved {
+                tx.execute("UPDATE automations SET approved_hash=NULL WHERE id=?1", [automation.id]).map_err(db_err)?;
+                continue;
+            }
             let next = automation.cron.as_deref().and_then(|c| crate::cron::Cron::parse(c).ok()?.next_after(now));
             tx.execute(
                 "UPDATE automations SET next_run_at = ?2, enabled = ?3 WHERE id = ?1",
-                params![automation.id, next, next.is_some()],
+                params![automation.id, next, next.is_some() || automation.git.is_some() || automation.watch.is_some()],
             )
             .map_err(db_err)?;
             let busy: i64 = tx
                 .query_row(
-                    "SELECT COUNT(*) FROM automation_runs WHERE automation_id = ?1 AND status = 'running'",
+                    "SELECT COUNT(*) FROM automation_runs WHERE automation_id = ?1 AND status IN ('running','cancelling')",
                     [automation.id],
                     |r| r.get(0),
                 )
@@ -1090,10 +1077,10 @@ impl Db {
                 "INSERT INTO automation_runs (automation_id, scheduled_for, started_at, finished_at, status, error)
                  VALUES (?1, ?2, ?3, CASE WHEN ?4 THEN ?3 END, CASE WHEN ?4 THEN 'skipped' ELSE 'running' END,
                          CASE WHEN ?4 THEN 'The previous run had not finished' END)",
-                params![automation.id, automation.next_run_at, now, busy > 0],
+                params![automation.id, automation.next_run_at, now, busy >= i64::from(automation.concurrency)],
             )
             .map_err(db_err)?;
-            if busy == 0 {
+            if busy < i64::from(automation.concurrency) {
                 claimed.push((tx.last_insert_rowid(), automation));
             }
         }
@@ -1104,8 +1091,8 @@ impl Db {
     pub fn finish_automation_run(&self, run: i64, outcome: &RunOutcome) -> Res<()> {
         let ok = outcome.error.is_none() && outcome.exit_code.unwrap_or(0) == 0;
         self.change_one(
-            "UPDATE automation_runs SET status = ?2, finished_at = ?3, exit_code = ?4, output = ?5, error = ?6
-             WHERE id = ?1 AND status = 'running'",
+            "UPDATE automation_runs SET status = CASE WHEN status='cancelling' THEN 'cancelled' ELSE ?2 END, finished_at = ?3, exit_code = ?4, output = ?5, error = ?6
+             WHERE id = ?1 AND status IN ('running','cancelling')",
             params![
                 run, if ok { "done" } else { "failed" }, now_ms(), outcome.exit_code, outcome.output, outcome.error
             ],
@@ -1117,7 +1104,7 @@ impl Db {
     pub fn interrupt_stale_runs(&self) -> Res<usize> {
         self.conn()
             .execute(
-                "UPDATE automation_runs SET status = 'interrupted', finished_at = ?1 WHERE status = 'running'",
+                "UPDATE automation_runs SET status = 'interrupted', finished_at = ?1 WHERE status IN ('running','cancelling')",
                 [now_ms()],
             )
             .map_err(db_err)
@@ -1287,12 +1274,26 @@ fn leading_tag(text: &str) -> Option<usize> {
 }
 
 fn automation_from_row(r: &Row<'_>) -> rusqlite::Result<Automation> {
+    let command: Vec<String> = serde_json::from_str(&r.get::<_, String>(4)?)
+        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(e)))?;
+    let bot: Option<String> = r.get(2)?;
+    let prompt: String = r.get(3)?;
+    let sha256 = (!command.is_empty())
+        .then(|| crate::orca_yaml::digest(serde_json::json!([command, bot, prompt]).to_string().as_bytes()));
+    let approved = sha256.is_none() || sha256 == r.get::<_, Option<String>>(12)?;
     Ok(Automation {
         id: r.get(0)?,
         name: r.get(1)?,
-        bot: r.get(2)?,
-        prompt: r.get(3)?,
-        command: json_list(r.get(4)?),
+        bot,
+        prompt,
+        command,
+        sha256,
+        approved,
+        git: r.get(8)?,
+        watch: r.get(9)?,
+        debounce_ms: r.get(10)?,
+        concurrency: r.get(11)?,
+        revision: r.get(13)?,
         cron: r.get(5)?,
         next_run_at: r.get(6)?,
         enabled: r.get(7)?,
@@ -1371,7 +1372,7 @@ mod tests {
             for (table, rows) in PHASE_1_TABLES[..10].iter().zip(&before) {
                 assert_eq!(&read(&conn, table), rows, "{}", table.0);
             }
-            assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(8)"]);
+            assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(9)"]);
             assert_eq!(dump(&conn, "PRAGMA foreign_keys"), ["Integer(1)"]);
             assert!(dump(&conn, "PRAGMA foreign_key_check").is_empty());
             let names = read(&conn, &PHASE_1_TABLES[10]).join(" ");
@@ -1442,7 +1443,7 @@ mod tests {
             let conn = db.conn();
             assert_eq!(read(&conn), before);
             assert_eq!(columns(&conn), shape, "the same columns in the same order");
-            assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(8)"]);
+            assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(9)"]);
             assert!(dump(&conn, "PRAGMA foreign_key_check").is_empty());
             let names = dump(&conn, "SELECT name FROM sqlite_master").join(" ");
             for name in ["threads_scope", "messages_thread", "clear_message_owner", "interruptions_thread", "queued_turns_thread"] {
@@ -1512,7 +1513,9 @@ mod tests {
         let (tmp, db) = open();
         let now = now_ms();
         let once = db.create_automation(&at("once", now - 5)).unwrap();
-        db.create_automation(&at("later", now + 60_000)).unwrap();
+        db.approve_automation(once.id, once.sha256.as_ref().unwrap()).unwrap();
+        let later = db.create_automation(&at("later", now + 60_000)).unwrap();
+        db.approve_automation(later.id, later.sha256.as_ref().unwrap()).unwrap();
         let other = Db::open(&tmp.path().join("t.db")).unwrap();
         let claims: Vec<_> = std::thread::scope(|scope| {
             [&db, &other].map(|db| scope.spawn(move || db.claim_due_automations(now).unwrap())).map(|t| t.join().unwrap()).into()
@@ -1530,7 +1533,9 @@ mod tests {
     fn a_missed_schedule_runs_once_and_never_overlaps_itself() {
         let (_tmp, db) = open();
         let new = NewAutomation { cron: Some("* * * * *".into()), at: None, ..at("each minute", 0) };
-        let id = db.create_automation(&new).unwrap().id;
+        let a = db.create_automation(&new).unwrap();
+        let id = a.id;
+        db.approve_automation(id, a.sha256.as_ref().unwrap()).unwrap();
         let later = now_ms() + 10 * 60_000;
         let (run, _) = db.claim_due_automations(later).unwrap().remove(0);
         assert!(db.claim_due_automations(later).unwrap().is_empty(), "ten missed minutes are one run");
@@ -1539,6 +1544,8 @@ mod tests {
         assert_eq!(db.interrupt_stale_runs().unwrap(), 1);
         assert_eq!(db.automation_runs(Some(id), 10).unwrap().iter().find(|r| r.id == run).unwrap().status, "interrupted");
         assert_eq!(db.claim_due_automations(later + 120_000).unwrap().len(), 1);
+        assert!(db.delete_automation(id).is_err());
+        db.interrupt_stale_runs().unwrap();
         db.delete_automation(id).unwrap();
         assert!(db.automation_runs(None, 10).unwrap().is_empty());
     }
@@ -1812,4 +1819,21 @@ fn phase7_reused_chat_id_never_inherits_dispatch() {
     db.delete_thread(old.id).unwrap();
     let new = db.create_thread("bot", "ada", "claude", "read").unwrap();
     assert_eq!(db.worker_of(new.id).unwrap(), None);
+}
+
+#[cfg(test)]
+#[test]
+fn phase7_unapproved_commands_never_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("db")).unwrap();
+    let a = db
+        .create_automation(&NewAutomation {
+            name: "hold".into(),
+            command: vec!["echo".into()],
+            at: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(db.claim_due_automations(2).unwrap().is_empty());
+    assert_eq!(db.automations().unwrap()[0].next_run_at, a.next_run_at);
 }

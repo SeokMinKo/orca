@@ -301,6 +301,7 @@ fn the_daemon_stays_for_a_schedule_runs_it_and_only_then_leaves() {
         let script = "echo \"$ORCA_LITE_PROMPT for $ORCA_LITE_BOT in $ORCA_LITE_DATA_DIR\"";
         let new = json!({ "name": "soon", "bot": "ada", "prompt": "hello", "command": ["/bin/sh", "-c", script], "at": at });
         let created: Value = cli.call("automation_create", new).unwrap();
+        db.approve_automation(created["id"].as_i64().unwrap(), created["sha256"].as_str().unwrap()).unwrap();
         created["id"].as_i64().unwrap()
     };
     // No client and no terminal for much longer than the idle limit.

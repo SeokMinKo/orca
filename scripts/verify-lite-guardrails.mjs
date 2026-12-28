@@ -62,6 +62,7 @@ const UNLIMITED = /dangerously|bypassPermissions|yolo|danger-full-access|--mode(
 const BANNED_CODE = [
   [/^src\/renderer\/src\/(?:.*\.(?:test|spec)|(?:.*\/)?test-[^/]+)\.tsx?$/, /\b(?:settle|sleep|delay)\s*\(\s*\d|\bsetTimeout\s*\([^,]*,\s*\d/, 'wait for a rendered condition with until() instead of sleeping through Suspense'],
   [/^src\/renderer\/src\/(?!components\/skills\/)/, /\blocal\s*\.\s*inspect\s*\(/, 'never invoke the inspector outside the explicit tools view'],
+  [/^(?:crates\/orca-lite-(?:daemon|core)\/src\/(?!update\.rs$)|src-tauri\/src\/(?!commands\.rs$))/, /\bupdate\s*::\s*check\b|\buse\s+[^;]*\bupdate::/, 'release checks require an explicit user action'],
   [/^(crates\/orca-lite-daemon\/|crates\/orca-lite-core\/src\/(?!skills\.rs$)|src-tauri\/src\/(?!commands\.rs$)|src\/renderer\/(?!src\/lib\/local\.ts$))/, /\bmcp_http\s*::|\binspect_mcp_server\s*\(|\b(?:invoke|call)(?:<[^>]+>)?\(\s*['"]inspect_mcp_server['"]/, 'never start the MCP inspector in a background loop'],
   [/^(src-tauri|crates\/[^/]+|native\/[^/]+)\/src\//, /\bcmd(?:\.exe)?\b[\s\S]{0,60}?\/c\b[\s\S]{0,60}?\bstart\b/i, 'cmd reads an address as commands; open links with ShellExecuteW'],
   [/^scripts\/.*\.ps1$/, /['"](?:npm|npx)(?:\.ps1)?['"]/, "the PowerShell wrapper of npm parses the caller's source again to find the arguments; call npm.cmd or npx.cmd"],
@@ -80,7 +81,7 @@ const BANNED_CODE = [
   [/^(?!crates\/orca-lite-(?:daemon|cli)\/|crates\/orca-lite-core\/(?:src\/(?:lib|statusline)|tests\/stale_dirs)\.rs$|src-tauri\/src\/(?:lib|commands)\.rs$)(?:crates|src-tauri|native)\/.*\.rs$/, /status_?line/i, 'a repository must not bring a status line command; it comes only from the settings of the app'],
   [/^src\/renderer\//, /\bMap\.groupBy|Object\.groupBy/, 'missing before Safari 17.4; macOS 13 has 16'],
   [/^src\/renderer\//, /\bfetch\s*\(|XMLHttpRequest|WebSocket\s*\(|sendBeacon|EventSource\s*\(/, 'the page never talks to a network'],
-  [/^(?!crates\/orca-lite-core\/src\/mcp_http\.rs$)(src-tauri|crates\/[^/]+|native\/(?:orca-terminal-host|orca-sidecar))\/src\//, /\breqwest|\bhyper::|\bureq\b|TcpStream|TcpListener|UdpSocket/, 'the core never talks to a network'],
+  [/^(?!crates\/orca-lite-core\/src\/(?:mcp_http|update)\.rs$)(src-tauri|crates\/[^/]+|native\/(?:orca-terminal-host|orca-sidecar))\/src\//, /\breqwest|\bhyper::|\bureq\b|TcpStream|TcpListener|UdpSocket/, 'the core never talks to a network'],
   [/^crates\/orca-lite-daemon\//, /\bumask\(/, "the mask belongs to the whole process, so two threads changing it leave it wrong; give each file its mode"],
   [/^native\/computer-use-macos\//, /stablyai|github\.electron|isElectronSidecar|isBunSidecar/i, 'the helper trusts only the programs of this app']
 ]
@@ -214,6 +215,11 @@ const SEALED = 'a panel runs its scripts, so its policy keeps it off every netwo
 const FEW = 'a sidecar sees only the variables the user approved by name'
 /** Lines that once were missing. A function is looked at alone; without one the whole file counts. */
 const REQUIRED_CODE = [
+  [`${CORE}autostart.rs`, 'configure', /action != "status" \{\s*crate::require_user\(\)\?/, 'only the user changes login registration'],
+  [`${CORE}automation.rs`, 'approve_automation', /crate::require_user\(\)\?;[\s\S]*?sha256\.as_deref\(\) != Some\(hash\)/, 'approval must bind the current command to the user'],
+  ['crates/orca-lite-daemon/src/scheduler.rs', 'execute', /if !automation\.approved \|\| cancelled\(\)/, 'check trust and cancellation before launch'],
+  ['native/orca-terminal-host/src/server.rs', null, /let event = OwnedEvent::new\(\)\?;\s*let handle = \{[\s\S]*?\.pending_first/, 'acquire the event before taking the pipe'],
+  ['native/orca-terminal-host/src/windows_conpty.rs', null, /if job\.is_none\(\) \{[\s\S]*?TerminateProcess[\s\S]*?return Err[\s\S]*?ResumeThread/, 'never resume an uncontained ConPTY child'],
   [`${CORE}storage.rs`, 'forget_bot_rows', /DELETE FROM settings[^"]*'skills:bot:' \|\| \?1/, 'a new bot with the name of a deleted one would get its skill switches'],
   [`${COMPONENTS}skills/SkillsPage.tsx`, null, /\bskillContext\('bot', /, SKILL_ROOT],
   [`${COMPONENTS}chat/ChatPane.tsx`, null, /\blocal\.skills\(skillContext\(kind, scope\)\)/, SKILL_ROOT],
@@ -391,6 +397,7 @@ export function check(files) {
       }
     } else {
       for (const [, host] of text.matchAll(/\b(?:https?|wss?):\/\/([a-z0-9.-]*[a-z0-9])/gi)) {
+        if (path === 'crates/orca-lite-core/src/update.rs' && host === 'api.github.com') continue
         if (host.includes('.') && !ALLOWED_HOSTS.has(host.toLowerCase()) && !/^(example\.(com|org)|.*\.example)$/.test(host)) {
           fail(path, `names the external host ${host}`)
         }

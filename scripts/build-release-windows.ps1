@@ -1,7 +1,7 @@
 #requires -Version 5.1
 # Builds the Windows installer and a portable archive. -StageOnly stops once the programs that the
 # app bundles are in place: any build of src-tauri on Windows needs them there.
-param([switch]$StageOnly)
+param([switch]$StageOnly, [switch]$CheckSigning)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -11,12 +11,50 @@ if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = Join-Path $PWD 'target
 # A failing program does not stop a script by itself.
 function Invoke-Checked([string]$Program, [string[]]$Arguments) {
   & $Program @Arguments
-  if ($LASTEXITCODE -ne 0) { throw "$Program $($Arguments -join ' ') failed with exit code $LASTEXITCODE" }
+  if ($LASTEXITCODE -ne 0) { throw "$Program failed with exit code $LASTEXITCODE" }
 }
 
 function Assert-Program([string]$Path) {
   if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "$Path is missing" }
   if ((Get-Item -LiteralPath $Path).Length -eq 0) { throw "$Path is empty" }
+}
+
+$pfx = $env:WINDOWS_CERT_PFX_PATH
+$encoded = $env:WINDOWS_CERT_PFX_BASE64
+$password = $env:WINDOWS_CERT_PASSWORD
+$timestamp = $env:WINDOWS_TIMESTAMP_URL
+$sign = $pfx -or $encoded -or $password -or $timestamp
+$needs = 'Set WINDOWS_CERT_PFX_PATH or WINDOWS_CERT_PFX_BASE64, WINDOWS_CERT_PASSWORD and WINDOWS_TIMESTAMP_URL.'
+if (-not $sign) {
+  Write-Host "UNSIGNED. $needs"
+  if ($env:ORCA_REQUIRE_SIGNED -and $env:ORCA_REQUIRE_SIGNED -ne '0') { throw $needs }
+} elseif (([bool]$pfx -eq [bool]$encoded) -or !$password -or $timestamp -notmatch '^https?://[^ ]+$') {
+  throw $needs
+}
+if ($CheckSigning) { return }
+function Sign-Program([string]$File) {
+  Assert-Program $File
+  if (!$sign) { return }
+  Invoke-Checked $tool @('sign', '/fd', 'SHA256', '/f', $pfx, '/p', $password, '/tr', $timestamp, '/td', 'SHA256', $File)
+  Invoke-Checked $tool @('verify', '/pa', $File)
+}
+
+$temporary = $null
+try {
+if ($sign) {
+  $tool = (Get-Command signtool.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)
+  if (!$tool) {
+    $tool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
+      Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+  }
+  if (!$tool) { throw 'Missing Windows SDK signtool.exe' }
+  if ($encoded) {
+    $temporary = Join-Path ([IO.Path]::GetTempPath()) ("orca-" + [guid]::NewGuid() + ".pfx")
+    [IO.File]::WriteAllBytes($temporary, [Convert]::FromBase64String($encoded))
+    $pfx = $temporary
+  }
+  Assert-Program $pfx
+  Remove-Item Env:WINDOWS_CERT_PASSWORD, Env:WINDOWS_CERT_PFX_BASE64 -ErrorAction SilentlyContinue
 }
 
 $release = Join-Path $env:CARGO_TARGET_DIR 'release'
@@ -34,15 +72,24 @@ foreach ($name in $programs) {
   Assert-Program (Join-Path $stage $name)
 }
 if ($StageOnly) { return }
+foreach ($name in $programs) { Sign-Program (Join-Path $stage $name) }
 
 $bundle = Join-Path $release 'bundle'
 foreach ($old in 'nsis', 'portable') {
   $dir = Join-Path $bundle $old
   if (Test-Path -LiteralPath $dir) { Remove-Item -Recurse -Force -LiteralPath $dir }
 }
-Invoke-Checked 'npx.cmd' @('tauri', 'build', '-c', 'src-tauri/tauri.windows.conf.json')
+Invoke-Checked 'npx.cmd' @('tauri', 'build', '--no-bundle', '-c', 'src-tauri/tauri.windows.conf.json')
+Sign-Program (Join-Path $release 'OrcaLite.exe')
+Invoke-Checked 'npx.cmd' @('tauri', 'bundle', '--no-binary-patching', '-c', 'src-tauri/tauri.windows.conf.json')
 $installers = @(Get-ChildItem -Path (Join-Path $bundle 'nsis') -Filter '*.exe')
 if ($installers.Count -ne 1) { throw "Expected one installer, found $($installers.Count)" }
+
+Sign-Program $installers[0].FullName
+if ($sign) {
+  Invoke-Checked $tool @('verify', '/pa', (Join-Path $release 'OrcaLite.exe'))
+  foreach ($name in $programs) { Invoke-Checked $tool @('verify', '/pa', (Join-Path $stage $name)) }
+}
 
 # The same files at the same places as the installer puts them.
 $portable = Join-Path $bundle 'portable/OrcaLite'
@@ -63,5 +110,12 @@ Compress-Archive -Path (Join-Path $portable '*') -DestinationPath $archive
 Assert-Program $archive
 
 foreach ($file in @($installers.FullName) + $archive) {
+  $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash
+  Set-Content -LiteralPath "$file.sha256" -Value "$hash  $([IO.Path]::GetFileName($file))" -Encoding ascii
   '{0:N1} MB  {1}  {2}' -f ((Get-Item -LiteralPath $file).Length / 1MB), (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash, $file
+}
+
+if ($sign) { Write-Host 'SIGNED and verified with Authenticode' }
+} finally {
+  if ($temporary -and (Test-Path -LiteralPath $temporary)) { Remove-Item -Force -LiteralPath $temporary }
 }

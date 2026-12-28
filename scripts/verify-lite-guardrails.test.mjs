@@ -604,3 +604,21 @@ describe('sidecar window startup dependencies', () => {
     expect(check(files).join('\n')).toContain(note)
   })
 })
+
+it('rejects release checks from daemon or app startup', () => {
+  for (const path of ['crates/orca-lite-daemon/src/scheduler.rs', 'src-tauri/src/lib.rs']) {
+    expect(after(path, repo.get(path) + '\nfn startup() { orca_lite_core::update::check(None); }')).toContain('explicit user action')
+  }
+})
+
+it('keeps the Windows pipe and ConPTY child owned even on setup failure', () => {
+  expect(edited('native/orca-terminal-host/src/server.rs', 'let event = OwnedEvent::new()?;\n            let handle = {', 'let handle = {')).toContain('acquire the event before taking the pipe')
+  expect(edited('native/orca-terminal-host/src/windows_conpty.rs', 'if job.is_none() {', 'if false {')).toContain('never resume an uncontained ConPTY child')
+})
+
+it('keeps login registration and automation approval user-only', () => {
+  const core = 'crates/orca-lite-core/src/'
+  expect(edited(core + 'autostart.rs', 'crate::require_user()?', '')).toContain('only the user changes login')
+  expect(edited(core + 'automation.rs', 'crate::require_user()?;', '')).toContain('approval must bind')
+  expect(edited('crates/orca-lite-daemon/src/scheduler.rs', '!automation.approved || ', '')).toContain('check trust and cancellation')
+})

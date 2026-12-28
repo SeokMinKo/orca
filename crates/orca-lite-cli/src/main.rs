@@ -23,6 +23,8 @@ type Res<T> = Result<T, Failure>;
 const USAGE: &str = "\
 orca-lite <command> [flags]        Every command prints one JSON object.
   daemon schema
+  daemon autostart status|enable|disable [--dir PATH]
+  update check [--endpoint URL]
   terminal list | show ID | create [--cwd DIR] [-- PROGRAM ARGS...] | close ID
   terminal read ID [--max-bytes N] [--limit LINES] | resize ID --cols N --rows N
   terminal send ID [--text TEXT] [--enter] [--interrupt] | wait ID --for exit|idle [--timeout-ms N]
@@ -56,7 +58,10 @@ orca-lite <command> [flags]        Every command prints one JSON object.
 
   daemon status|start|stop|detach  stop ends every terminal; detach keeps the app's running.
 
-  automations list
+  automations list | show ID | run ID | cancel-run RUN_ID
+  automations approve ID --sha256 HASH
+  automations edit ID [--name NAME] [--enable|--disable] [trigger] [--prompt TEXT] [-- PROGRAM ARGS...]
+  Triggers include --watch PATH or --git REPO, with --debounce-ms N and --concurrency N.
   automations create --name <n> (--once --by <time> | --cron '<m h dom mon dow>')
               [--bot <name>] [--prompt <text>] [-- <program> <args>...]
   automations remove <id>
@@ -140,7 +145,14 @@ const COMPUTER_FLAGS: [Flag; 33] = [
     ("screenshot-scale", "screenshotScale", Number),
     ("screenshot-max-edge", "screenshotMaxEdge", Whole),
 ];
-const AUTOMATION_FLAGS: [Flag; 7] = [
+const AUTOMATION_FLAGS: [Flag; 14] = [
+    ("git", "git", Text),
+    ("watch", "watch", Text),
+    ("debounce-ms", "debounceMs", Whole),
+    ("concurrency", "concurrency", Whole),
+    ("enable", "enable", Switch),
+    ("disable", "disable", Switch),
+    ("sha256", "sha256", Text),
     ("name", "name", Text),
     ("bot", "bot", Text),
     ("prompt", "prompt", TextOrStdin),
@@ -154,7 +166,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut out = std::io::stdout().lock();
     let area_help = matches!(args.as_slice(), [area, flag]
-        if matches!(area.as_str(), "terminal" | "agent" | "search" | "daemon" | "worktree" | "bot" | "orchestration" | "orchestrate" | "automations" | "mcp" | "computer" | "sidecar" | "statusline" | "interrupted")
+        if matches!(area.as_str(), "terminal" | "agent" | "search" | "update" | "daemon" | "worktree" | "bot" | "orchestration" | "orchestrate" | "automations" | "mcp" | "computer" | "sidecar" | "statusline" | "interrupted")
         && matches!(flag.as_str(), "--help" | "-h"));
     if area_help || matches!(args.first().map(String::as_str), None | Some("help" | "--help" | "-h")) {
         let _ = out.write_all(USAGE.as_bytes());
@@ -193,6 +205,30 @@ fn run(args: &[String]) -> Res<Value> {
     if area == "daemon" && args.first().is_some_and(|cmd| cmd == "schema") && args[1..].iter().all(|a| a == "--json") {
         return Ok(orca_lite_core::daemon_proto::schema().clone());
     }
+    if area == "update" && args.first().is_some_and(|s| s == "check") {
+        let parsed = args::parse(&args[1..], &[("endpoint", "endpoint", Text)], &mut std::io::stdin()).map_err(invalid)?;
+        if !parsed.words.is_empty() || !parsed.rest.is_empty() {
+            return Err(invalid("Use update check [--endpoint URL]"));
+        }
+        return orca_lite_core::update::check(parsed.text("endpoint")).map_err(failed);
+    }
+    if area == "daemon" && args.first().is_some_and(|s| s == "autostart") {
+        let parsed = args::parse(&args[1..], &[("dir", "dir", Text)], &mut std::io::stdin()).map_err(invalid)?;
+        let action = parsed
+            .word()
+            .map_err(invalid)?
+            .ok_or_else(|| invalid("Choose status, enable or disable"))?;
+        if !parsed.rest.is_empty() {
+            return Err(invalid("Unexpected command"));
+        }
+        if action != "status" {
+            only_the_user("change daemon autostart")?
+        }
+        return orca_lite_core::autostart::configure(action, parsed.text("dir").map(std::path::Path::new)).map_err(failed);
+    }
+    if area == "automations" && args.first().is_some_and(|s| s == "approve") {
+        only_the_user("approve an automation")?
+    }
     if area == "search" {
         return search::run(args);
     }
@@ -218,7 +254,7 @@ fn run(args: &[String]) -> Res<Value> {
     };
     let (command, args) = args.split_first().ok_or_else(|| invalid(format!("{area} needs a command; see orca-lite help")))?;
     let args = args::parse(args, flags, &mut std::io::stdin()).map_err(invalid)?;
-    if !args.rest.is_empty() && (area.as_str(), command.as_str()) != ("automations", "create") {
+    if !args.rest.is_empty() && !matches!((area.as_str(), command.as_str()), ("automations", "create" | "edit")) {
         return Err(invalid("nothing may follow --"));
     }
     let config = Config::from_env().map_err(failed)?;
@@ -325,30 +361,103 @@ fn interrupted(config: &Config, command: &str, args: &Args) -> Res<Value> {
 }
 
 fn automations(config: &Config, command: &str, args: &Args) -> Res<Value> {
-    let id = args.word().map_err(invalid)?.map(|id| {
-        id.parse::<i64>()
-            .map_err(|_| invalid(format!("not an automation id: {id}")))
-    });
+    let id = args
+        .word()
+        .map_err(invalid)?
+        .map(|id| id.parse::<i64>().map_err(|_| invalid(format!("not an automation id: {id}"))));
     let id = id.transpose()?;
     let db = || Db::open(&config.database()).map_err(failed);
+    let required = || id.filter(|id| *id > 0).ok_or_else(|| invalid("A positive ID is required"));
+    if args.params.keys().any(|k| match command {
+        "runs" => k != "limit",
+        "approve" => k != "sha256",
+        "create" | "edit" => false,
+        _ => true,
+    }) {
+        return Err(invalid("Unexpected automation flag"));
+    }
+    let client = || Client::connect_or_start(config, Role::Cli, |_| {}).map_err(failed);
     match command {
-        "create" => {
-            if id.is_some() {
-                return Err(invalid("put the program to run after --"));
-            }
-            let at = match (args.params.contains_key("once"), args.text("by"), args.text("cron")) {
-                (true, Some(by), None) => Some(when::parse(by, log::now_ms()).map_err(invalid)?),
-                (false, None, Some(_)) => None,
-                _ => return Err(invalid("use either --once --by <time> or --cron '<m h dom mon dow>'")),
-            };
-            let new = json!({
-                "name": args.text("name").or(args.text("bot")).ok_or_else(|| invalid("--name is missing"))?,
-                "bot": args.text("bot"), "prompt": args.text("prompt").unwrap_or_default(),
-                "command": args.rest, "cron": args.text("cron"), "at": at,
+        "show" => {
+            let id = required()?;
+            let db = db()?;
+            let mut a = json!(db.automation(id).map_err(failed)?);
+            a["trigger"] = json!(if a["watch"].is_string() {
+                "watch"
+            } else if a["git"].is_string() {
+                "git"
+            } else if a["cron"].is_string() {
+                "cron"
+            } else {
+                "once"
             });
-            // The daemon has to be there when the time comes, so it does the saving.
-            let client = Client::connect_or_start(config, Role::Cli, |_| {}).map_err(failed)?;
-            client.call("automation_create", new).map_err(failed)
+            a["runs"] = json!(db.automation_runs(Some(id), 20).map_err(failed)?);
+            Ok(a)
+        }
+        "approve" => {
+            let id = required()?;
+            let hash = args.text("sha256").ok_or_else(|| invalid("--sha256 required"))?;
+            let _client = client()?;
+            let a = db()?.approve_automation(id, hash).map_err(failed)?;
+            Ok(json!(a))
+        }
+        "run" | "cancel-run" => {
+            let id = required()?;
+            let (method, params) = if command == "run" {
+                ("automation_run", json!({"id":id}))
+            } else {
+                ("automation_cancel", json!({"runId":id}))
+            };
+            client()?.call(method, params).map_err(failed)
+        }
+        "create" | "edit" => {
+            let mut fields = args.params.clone();
+            if fields.contains_key("sha256") || fields.contains_key("limit") {
+                return Err(invalid("Unexpected automation flag"));
+            }
+            let once = fields.remove("once").is_some();
+            if once != args.text("by").is_some() {
+                return Err(invalid("Use --once with --by"));
+            }
+            if let Some(by) = args.text("by") {
+                fields.remove("by");
+                fields.insert("at".into(), json!(when::parse(by, log::now_ms()).map_err(invalid)?));
+            }
+            let triggers = ["at", "cron", "git", "watch"]
+                .iter()
+                .filter(|key| fields.contains_key(**key))
+                .count();
+            if triggers > 1 || (command == "create" && triggers != 1) {
+                return Err(invalid("Choose one trigger"));
+            }
+            let enable = fields.remove("enable").is_some();
+            let disable = fields.remove("disable").is_some();
+            if enable && disable {
+                return Err(invalid("Choose enable or disable"));
+            }
+            if enable || disable {
+                fields.insert("enabled".into(), json!(enable));
+            }
+            if !args.rest.is_empty() {
+                fields.insert("command".into(), json!(args.rest));
+            }
+            if command == "edit" {
+                let id = required()?;
+                let _client = client()?;
+                let a = db()?.edit_automation(id, Value::Object(fields)).map_err(failed)?;
+                return Ok(json!(a));
+            }
+            if id.is_some() {
+                return Err(invalid("Put the program after --"));
+            }
+            fields.insert(
+                "name".into(),
+                json!(args
+                    .text("name")
+                    .or(args.text("bot"))
+                    .ok_or_else(|| invalid("--name is missing"))?),
+            );
+            client()?.call("automation_create", Value::Object(fields)).map_err(failed)
         }
         "list" => Ok(json!(db()?.automations().map_err(failed)?)),
         "runs" => {

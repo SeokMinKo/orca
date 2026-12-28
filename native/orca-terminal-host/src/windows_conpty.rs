@@ -983,14 +983,14 @@ mod win32 {
             cfg.active_process_limit,
             allow_breakaway,
         );
-        if cfg.active_process_limit.is_some_and(|l| l > 0) && job.is_none() {
+        if job.is_none() {
             drop(thread_handle);
-            // SAFETY: proc_handle.0 is our owned suspended process handle; never resume without its ceiling job.
+            // SAFETY: proc_handle.0 is our owned suspended process handle; never resume without a cleanup job.
             unsafe {
                 let _ = TerminateProcess(proc_handle.0, 1);
             }
             return Err(format!(
-                "Failed to apply Windows active process limit job object for '{}'",
+                "Failed to assign Windows process job for '{}'",
                 cfg.file
             ));
         }

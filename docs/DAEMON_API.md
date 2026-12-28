@@ -10,6 +10,8 @@ Events have an `event` discriminator plus the fields under that name below. `pty
 
 Controls use a dispatch ID for abandon, keep-open or deny. Abandon records uncertainty without signalling a process. Reset fences the selected workers and reopens only scoped tasks, preserving history. Supply exactly one explicit run, task, worker or bot. Broadcasts target running workers and retained completed sessions in one run. Idle selects only retained completed sessions. Queued mail waits for a free turn. Use a unique retry-request key with identical arguments and inspect request-show after transport loss. Pending after a crash requires reconciliation before using a fresh key.
 
+Custom commands require local user approval via `automations approve ID --sha256 HASH` before any claim. Review the hash in `automations show ID`. Edits to argv, prompt or bot revoke approval. Manual runs leave the schedule intact. Cancellation returns after collection. Use `--watch PATH` or `--git REPO` with absolute paths, `--debounce-ms` (default 1000) and `--concurrency` (default 1). File watches scan metadata up to 10,000 entries and depth 32. Git watches read a local .git directory, including packed branch refs. Changes during execution and the next three seconds are suppressed.
+
 ```json
 {
   "error": {
@@ -65,22 +67,39 @@ Controls use a dispatch ID for abandon, keep-open or deny. Abandon records uncer
       },
       "result": "Started"
     },
+    "automation_cancel": {
+      "params": {
+        "runId": "i64"
+      },
+      "result": "{runId:i64,status:cancelled}"
+    },
     "automation_create": {
       "params": {
         "at?": "i64?",
         "bot?": "string?",
         "command": "string[]",
+        "concurrency?": "u32",
         "cron?": "string?",
+        "debounceMs?": "u32",
+        "enabled?": "bool",
+        "git?": "string?",
         "name": "string",
-        "prompt": "string"
+        "prompt": "string",
+        "watch?": "string?"
       },
-      "result": "{id:i64,name:string,bot:string?,prompt:string,command:string[],cron:string?,nextRunAt:i64?,enabled:bool}"
+      "result": "{id:i64,name:string,bot:string?,prompt:string,command:string[],cron:string?,nextRunAt:i64?,enabled:bool,git:string?,watch:string?,debounceMs:u32,concurrency:u32,sha256:string?,approved:bool}"
     },
     "automation_delete": {
       "params": {
         "id": "i64"
       },
       "result": "null"
+    },
+    "automation_run": {
+      "params": {
+        "id": "i64"
+      },
+      "result": "{runId:i64}"
     },
     "bot_asks": {
       "params": {

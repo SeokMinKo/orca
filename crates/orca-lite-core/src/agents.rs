@@ -1306,6 +1306,13 @@ impl AgentRunner {
         }
     }
 
+    pub fn cancel_message(&self, thread_id: i64, message_id: i64) -> Res<()> {
+        let running = lock(&self.running);
+        let run = running.get(&thread_id).filter(|r| r.message_id == message_id).ok_or("Turn already ended")?;
+        run.cancel.notify_one();
+        Ok(())
+    }
+
     pub fn cancel(&self, thread_id: i64) -> Res<()> {
         let running = lock(&self.running);
         let run = running.get(&thread_id).ok_or("Nothing is running in this chat")?;

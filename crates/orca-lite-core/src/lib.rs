@@ -1,6 +1,7 @@
 //! What the Orca Lite app, its daemon and its command line share.
 
 pub mod access;
+pub mod autostart;
 pub mod agents;
 pub mod bots;
 pub mod context;
@@ -30,6 +31,7 @@ pub mod sidecars;
 pub mod platform;
 pub mod statusline;
 pub mod storage;
+pub mod update;
 pub mod usage;
 
 /// The program shipped next to the running one. Only the directory of this executable counts, so
@@ -67,4 +69,38 @@ pub fn same_user(stream: &std::os::unix::net::UnixStream) -> bool {
     let (mut uid, mut gid) = (libc::uid_t::MAX, libc::gid_t::MAX);
     // SAFETY: both pointers are valid for writes and the descriptor is open.
     unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) == 0 && uid == libc::getuid() }
+}
+
+fn require_user() -> Result<(), String> {
+    if [config::AGENT_ENV, "ORCA_LITE_SENDER"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some())
+    {
+        return Err("Only the user can change this setting".into());
+    }
+    Ok(())
+}
+
+/// Check components from the root before opening any child, including Windows reparse points.
+fn local_unlinked(path: &std::path::Path) -> bool {
+    use std::path::Component;
+    if !path.is_absolute() {
+        return false;
+    }
+    let mut prefix = std::path::PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => return false,
+            Component::Prefix(p) if !matches!(p.kind(), std::path::Prefix::Disk(_)) => return false,
+            _ => prefix.push(part),
+        }
+        #[cfg(target_os = "macos")]
+        if prefix == std::path::Path::new("/tmp") || prefix == std::path::Path::new("/var") {
+            continue;
+        }
+        if !matches!(part, Component::Prefix(_)) && platform::is_link(&prefix) {
+            return false;
+        }
+    }
+    true
 }
