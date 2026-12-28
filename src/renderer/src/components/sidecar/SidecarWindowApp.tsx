@@ -9,7 +9,7 @@ import { askBot, changeWindow, enabledSidecars, pickSidecar, useSidecars, useSid
 import { ImeTextarea } from '@/lib/text-input/ime/ime-text-field'
 import { useLoad } from '@/lib/use-load'
 import { readSettings, useApp } from '@/store/app-store'
-import { Empty, ErrorNote, IconButton } from '../shell/common'
+import { Empty, ErrorNote, IconButton } from '../shell/primitives'
 import { SidecarContent, SidecarTabs } from './SidecarContent'
 
 const CHAT = ':chat'

@@ -119,8 +119,14 @@ async function shows(text: string): Promise<void> {
   expect(document.body.textContent).toContain(text)
 }
 const dialogText = (): string => document.querySelector('[role=dialog]')?.textContent ?? ''
-const openPalette = (): Promise<void> =>
-  act(async () => void window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true })))
+const openPalette = async (): Promise<void> => {
+  await act(async () => void window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true })))
+  const selector = 'input[aria-label="Search worktrees, files and actions"]'
+  for (let attempt = 0; attempt < 50 && !document.querySelector(selector); attempt++) {
+    await settle()
+  }
+  expect(document.querySelector(selector)).not.toBeNull()
+}
 const paletteItems = (): string[] => [...document.querySelectorAll('[cmdk-item]')].map(nameOf)
 
 /** What React attached to an element. */

@@ -15,7 +15,7 @@ import {
 import { Textarea } from '@/components/ui/textarea'
 import { timeAgo } from '@/lib/format'
 import { call, errorText, report, type Bot, type BotItem, type ItemStatus } from '@/lib/ipc'
-import { Markdown } from '../chat/Markdown'
+import { DeferredMarkdown as Markdown } from '../chat/DeferredMarkdown'
 import { ErrorNote, Field, FormDialog, IconButton } from '../shell/common'
 
 export const STATUSES: { status: ItemStatus; label: string }[] = [

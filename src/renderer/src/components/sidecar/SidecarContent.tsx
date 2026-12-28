@@ -5,14 +5,18 @@ import { cn } from '@/lib/class-names'
 import { call, on, report } from '@/lib/ipc'
 import { sidecarBlocked, type Sidecar, type SidecarData } from '@/lib/sidecar'
 import { useLoad } from '@/lib/use-load'
-import { ErrorNote, IconButton, PillTab } from '../shell/common'
-import { SidecarCards } from './SidecarCards'
+import { ErrorNote, IconButton, PillTab } from '../shell/primitives'
 import { SidecarIcon } from './SidecarIcon'
-import { SidecarPanelFrame } from './SidecarPanelFrame'
-import { SidecarBlocked } from './SidecarTrustReview'
 
-// Most sidecars are cards, and the parser would weigh on the separate window.
-const Markdown = lazy(() => import('../chat/Markdown').then((module) => ({ default: module.Markdown })))
+import { DeferredMarkdown } from '../chat/DeferredMarkdown'
+
+const SidecarCards = lazy(() => import('./SidecarCards').then(({ SidecarCards }) => ({ default: SidecarCards })))
+const SidecarPanelFrame = lazy(() => import('./SidecarPanelFrame').then(({ SidecarPanelFrame }) => ({ default: SidecarPanelFrame })))
+const SidecarBlocked = lazy(() => import('./SidecarBlocked').then(({ SidecarBlocked }) => ({ default: SidecarBlocked })))
+
+function LoadingContent() {
+  return <p role="status" className="p-3 text-xs text-muted-foreground">Loading sidecar…</p>
+}
 
 export function SidecarTabs({ all, active, onSelect }: { all: Sidecar[]; active?: string; onSelect: (id: string) => void }) {
   return all.map((sidecar) => (
@@ -67,7 +71,7 @@ function StaticContent({ sidecar, onChanged }: { sidecar: Sidecar; onChanged: ()
           <RefreshCw className={cn(busy && 'motion-safe:animate-spin')} />
         </IconButton>}
     </div>
-    {blocked && <SidecarBlocked sidecar={sidecar} onChanged={onChanged} />}
+    {blocked && <Suspense fallback={<LoadingContent />}><SidecarBlocked sidecar={sidecar} onChanged={onChanged} /></Suspense>}
     {failed && <ErrorNote>{failed}</ErrorNote>}
     {content.error && <ErrorNote retry={reload}>{content.error}</ErrorNote>}
     {data?.mode === 'html' ? (
@@ -75,8 +79,10 @@ function StaticContent({ sidecar, onChanged }: { sidecar: Sidecar; onChanged: ()
         className="min-h-0 w-full flex-1 border-0 bg-white" />
     ) : data && (
       <div className="scrollbar-sleek min-h-0 flex-1 overflow-y-auto">
-        {data.mode === 'cards' ? <SidecarCards cards={data.cards} sidecar={sidecar} onChanged={() => void reload()} /> :
-          data.mode === 'markdown' ? <div className="p-3"><Suspense><Markdown text={data.markdown} /></Suspense></div> : null}
+        <Suspense fallback={<LoadingContent />}>
+          {data.mode === 'cards' ? <SidecarCards cards={data.cards} sidecar={sidecar} onChanged={() => void reload()} /> :
+            data.mode === 'markdown' ? <div className="p-3"><DeferredMarkdown text={data.markdown} /></div> : null}
+        </Suspense>
       </div>
     )}
   </>
@@ -90,7 +96,7 @@ export function SidecarContent({ sidecar, onChanged }: { sidecar: Sidecar; onCha
     {sidecar.problem ? <ErrorNote>{sidecar.problem}</ErrorNote> : sidecar.mode !== 'panel' ?
       <StaticContent sidecar={sidecar} onChanged={onChanged} /> :
       sidecarBlocked(sidecar) || !sidecar.trusted ?
-        <SidecarBlocked sidecar={sidecar} onChanged={onChanged} /> :
-        <SidecarPanelFrame sidecar={sidecar} onChanged={onChanged} />}
+        <Suspense fallback={<LoadingContent />}><SidecarBlocked sidecar={sidecar} onChanged={onChanged} /></Suspense> :
+        <Suspense fallback={<LoadingContent />}><SidecarPanelFrame sidecar={sidecar} onChanged={onChanged} /></Suspense>}
   </div>
 }

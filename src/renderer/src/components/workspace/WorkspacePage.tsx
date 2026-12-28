@@ -1,18 +1,19 @@
 import { HookHistory } from '../sidebar/HookReview'
-import { useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
 import { FolderGit2, GitBranch } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { formatShortcut } from '@/lib/keyboard/shortcut-platform'
 import { call, report } from '@/lib/ipc'
 import { findWorktree, goTo, updateSettings, useApp } from '@/store/app-store'
 import { ChatPane } from '../chat/ChatPane'
-import { FilesPane } from '../files/FilesPane'
-import { GitPane } from '../git/GitPane'
 import { ContentHeader, Empty, PillTab } from '../shell/common'
 import { Frame } from '../shell/Frame'
 import { WorkspaceSidebar } from '../sidebar/WorkspaceSidebar'
-import { TerminalPane } from '../terminal/TerminalPane'
 import { TAB_LABELS } from './tab-labels'
+
+const FilesPane = lazy(() => import('../files/FilesPane').then(({ FilesPane }) => ({ default: FilesPane })))
+const GitPane = lazy(() => import('../git/GitPane').then(({ GitPane }) => ({ default: GitPane })))
+const TerminalPane = lazy(() => import('../terminal/TerminalPane').then(({ TerminalPane }) => ({ default: TerminalPane })))
 
 function Workspace({ path, repo, branch, changes }: { path: string; repo: string; branch: string; changes: number }) {
   const tab = useApp((state) => state.settings.tab)
@@ -48,9 +49,13 @@ function Workspace({ path, repo, branch, changes }: { path: string; repo: string
       </ContentHeader>
       <HookHistory workspace={path} />
       {tab === 'chat' ? <ChatPane kind="worktree" scope={path} placeholder={`Ask about ${repo} (${branch})`} /> : null}
-      {terminalUsed || restored ? <TerminalPane workspace={path} visible={tab === 'terminal'} /> : null}
-      {tab === 'files' ? <FilesPane workspace={path} /> : null}
-      {tab === 'changes' ? <GitPane workspace={path} /> : null}
+      <Suspense fallback={tab === 'terminal' ? <p role="status" className="p-3 text-sm text-muted-foreground">Loading terminal…</p> : null}>
+        {terminalUsed || restored ? <TerminalPane workspace={path} visible={tab === 'terminal'} /> : null}
+      </Suspense>
+      <Suspense fallback={<p role="status" className="p-3 text-sm text-muted-foreground">Loading worktree view…</p>}>
+        {tab === 'files' ? <FilesPane workspace={path} /> : null}
+        {tab === 'changes' ? <GitPane workspace={path} /> : null}
+      </Suspense>
     </>
   )
 }

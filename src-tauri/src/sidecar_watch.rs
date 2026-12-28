@@ -52,16 +52,11 @@ struct Changes {
     /// Folders that came, went or were renamed, so what followed them follows nothing any more.
     renewed: BTreeSet<PathBuf>,
     all: bool,
-    request: bool,
 }
 
 impl Changes {
-    fn add(&mut self, sidecars: &Path, request: &Path, path: &Path) {
-        if path == request {
-            self.request = true;
-        } else if path.parent() == request.parent() && path.file_name().is_some_and(|name| name == sidecars::TRUST_CHANGED) {
-            self.all = true;
-        } else if let Ok(inside) = path.strip_prefix(sidecars) {
+    fn add(&mut self, sidecars: &Path, path: &Path) {
+        if let Ok(inside) = path.strip_prefix(sidecars) {
             match inside.components().next().map(|first| first.as_os_str().to_string_lossy()) {
                 // A package that is still being unpacked, or a temporary file.
                 Some(name) if name.starts_with('.') && name != sidecars::PLACES => {}
@@ -177,29 +172,60 @@ pub fn start(handle: &AppHandle) -> Res<()> {
     // The system reports real paths.
     let real = |dir: PathBuf| orca_lite_core::platform::canonicalize(&dir).map_err(|e| format!("{}: {e}", dir.display()));
     let (folder, run) = (real(app.config.sidecars_dir())?, real(app.config.run_dir())?);
-    let request = run.join(sidecars::window_request_file(&app.config).file_name().unwrap_or_default());
+    let (run_tx, run_rx) = channel();
+    let mut run_watcher = notify::recommended_watcher(move |event| {
+        let _ = run_tx.send(event);
+    })
+    .map_err(|e| format!("Could not watch sidecar window requests: {e}"))?;
+    run_watcher.watch(&run, RecursiveMode::NonRecursive).map_err(|e| format!("Could not watch {}: {e}", run.display()))?;
+
     let (tx, rx) = channel();
     let files = tx.clone();
     let mut watcher = notify::recommended_watcher(move |event| {
         let _ = files.send(Signal::Files(event));
     })
     .map_err(|e| format!("Could not watch the sidecars: {e}"))?;
-    for dir in [&folder, &run] {
-        watcher.watch(dir, RecursiveMode::NonRecursive).map_err(|e| format!("Could not watch {}: {e}", dir.display()))?;
-    }
+    watcher.watch(&folder, RecursiveMode::NonRecursive).map_err(|e| format!("Could not watch {}: {e}", folder.display()))?;
     let mut followed = BTreeSet::new();
     follow_folders(&mut watcher, &app.config, &folder, &mut followed, &BTreeSet::new());
     *app.sidecar_watch.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    let window_handle = handle.clone();
+    std::thread::spawn(move || {
+        // Keep this registration stable while the package watcher changes its directories.
+        let _watch = run_watcher;
+        let app = window_handle.state::<App>();
+        watch_run_events(&run_rx, &run, |trust_changed| {
+            answer(&window_handle, &app.config);
+            if trust_changed {
+                (app.emit)("sidecar://changed", json!({ "ids": [], "all": true }));
+            }
+        });
+    });
     let handle = handle.clone();
     std::thread::spawn(move || {
-        follow(&handle, &mut watcher, followed, &rx, &folder, &request);
+        follow(&handle, &mut watcher, followed, &rx, &folder);
     });
     sidecars::announce_app(&app.config)
 }
 
+/// The stable run watch is never debounced with package activity. An event can report
+/// only the directory after an atomic rename, so always try the request file.
+fn watch_run_events(rx: &Receiver<notify::Result<notify::Event>>, run: &Path, mut wake: impl FnMut(bool)) {
+    let trust_file = run.join(sidecars::TRUST_CHANGED);
+    for event in rx {
+        let trust_changed = match event {
+            Ok(event) => event.need_rescan() || event.paths.contains(&trust_file),
+            Err(error) => {
+                log("warn", "sidecar_run_watch_error", json!({ "error": error.to_string() }));
+                true
+            }
+        };
+        wake(trust_changed);
+    }
+}
+
 fn follow(
     handle: &AppHandle, watcher: &mut dyn Watcher, mut followed: BTreeSet<String>, rx: &Receiver<Signal>, folder: &Path,
-    request: &Path,
 ) {
     let app = handle.state::<App>();
     let running: Arc<Mutex<HashSet<String>>> = Arc::default();
@@ -228,8 +254,7 @@ fn follow(
                     Signal::Files(Ok(event)) => {
                         changes.check_all |= event.need_rescan();
                         changes.all |= event.need_rescan();
-                        changes.request |= event.need_rescan();
-                        event.paths.iter().for_each(|path| changes.add(folder, request, path));
+                        event.paths.iter().for_each(|path| changes.add(folder, path));
                         if !matches!(event.kind, EventKind::Modify(ModifyKind::Any | ModifyKind::Data(_) | ModifyKind::Metadata(_))) {
                             changes.renewed.extend(event.paths.into_iter().filter(|path| path.parent() == Some(folder)));
                         }
@@ -237,7 +262,7 @@ fn follow(
                     }
                     Signal::Files(Err(e)) => {
                         log("warn", "sidecar_watch_error", json!({ "error": e.to_string() }));
-                        (changes.all, changes.request, changes.check_all) = (true, true, true);
+                        (changes.all, changes.check_all) = (true, true);
                         true
                     }
                 };
@@ -252,13 +277,6 @@ fn follow(
         }
         if !changes.is_empty() {
             follow_folders(watcher, &app.config, folder, &mut followed, &changes.renewed);
-            // A request that came while the watcher changed its folders was not reported.
-            changes.request = true;
-        }
-        if changes.request {
-            answer(handle, &app.config);
-        }
-        if !changes.is_empty() {
             plan.update(wanted(&app.config), Instant::now());
             let invalidated = changes.invalidated(&app.config);
             (app.emit)("sidecar://changed", json!({
@@ -313,22 +331,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tells_data_from_window_requests() {
-        let (folder, request) = (Path::new("/d/sidecars"), Path::new("/d/run/sidecar-window-cmd.json"));
+    fn the_run_lane_checks_an_ambiguous_event_without_waiting_for_packages() {
+        let run = Path::new("/d/run");
+        let (tx, rx) = channel();
+        let (package_tx, package_rx) = channel();
+        package_tx.send(Signal::Sync(Some("refreshing".into()))).unwrap();
+        tx.send(Ok(notify::Event::new(EventKind::Any).add_path(run.to_owned()))).unwrap();
+        tx.send(Ok(notify::Event::new(EventKind::Any).add_path(run.join(sidecars::TRUST_CHANGED)))).unwrap();
+        drop(tx);
+        let mut wakes = Vec::new();
+        watch_run_events(&rx, run, |trust_changed| wakes.push(trust_changed));
+        assert_eq!(wakes, [false, true]);
+        assert!(matches!(package_rx.try_recv(), Ok(Signal::Sync(_))));
+    }
+
+    #[test]
+    fn package_watch_ignores_runtime_files() {
+        let folder = Path::new("/d/sidecars");
         let of = |paths: &[&str]| {
             let mut changes = Changes::default();
-            paths.iter().for_each(|p| changes.add(folder, request, Path::new(p)));
+            paths.iter().for_each(|p| changes.add(folder, Path::new(p)));
             changes
         };
         let data = of(&["/d/sidecars/a/data.json", "/d/sidecars/a/sidecar.json", "/d/sidecars/b"]);
-        assert_eq!((data.ids.len(), data.all, data.request), (2, false, false));
+        assert_eq!((data.ids.len(), data.all), (2, false));
         assert!(of(&["/d/sidecars"]).all && of(&["/d/sidecars/.state.json"]).all, "on, off and order");
         assert!(of(&["/d/sidecars/.install-1/sidecar.json", "/d/sidecars/..state.json.1.0.tmp"]).is_empty());
-        let asked = of(&["/d/run/sidecar-window-cmd.json", "/d/run/sidecar-window-ack.json", "/d/run/app.pid"]);
-        assert!(asked.request && asked.is_empty());
-        let trusted = of(&["/d/run/sidecar-trust-changed.json"]);
-        assert!(trusted.all && !trusted.request, "a CLI approval refreshes the installed list");
-        assert_eq!(of(&["/d/run/x.lock", "/elsewhere"]), Changes::default());
+        assert_eq!(of(&["/d/run/sidecar-window-cmd.json", "/d/run/sidecar-trust-changed.json", "/elsewhere"]), Changes::default());
     }
 
     #[test]
@@ -341,11 +370,10 @@ mod tests {
         let installed = sidecars::install(&config, &db, &source).unwrap();
         let id = installed["id"].as_str().unwrap();
         let folder = config.sidecars_dir();
-        let request = config.run_dir().join("request");
         let mut changes = Changes::default();
-        changes.add(&folder, &request, &folder.join(id).join("data.json"));
+        changes.add(&folder, &folder.join(id).join("data.json"));
         assert!(changes.invalidated(&config).is_empty());
-        changes.add(&folder, &request, &folder.join(id).join("panel/app.js"));
+        changes.add(&folder, &folder.join(id).join("panel/app.js"));
         assert_eq!(changes.invalidated(&config), [id.to_owned()].into());
     }
 

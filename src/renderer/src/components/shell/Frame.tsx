@@ -1,13 +1,15 @@
-import type { ReactNode } from 'react'
+import { lazy, Suspense, type ReactNode } from 'react'
 import { PanelRight, Search } from 'lucide-react'
 import { formatShortcut } from '@/lib/keyboard/shortcut-platform'
 import { goTo, updateSettings, useApp } from '@/store/app-store'
 import { AppRail, PAGE_LABELS } from './AppRail'
-import { SIDECAR_KEYS, SidecarDock } from '../sidecar/SidecarDock'
-import { IconButton } from './common'
+import { SIDECAR_KEYS } from '@/lib/sidecar'
+import { IconButton } from './primitives'
 import { InterruptedBanner } from './Interrupted'
 import { ResizeHandle } from './ResizeHandle'
 import { StatusBar } from './StatusBar'
+
+const SidecarDock = lazy(() => import('../sidecar/SidecarDock').then(({ SidecarDock }) => ({ default: SidecarDock })))
 
 /** Every page is the same three columns: rail, its own sidebar, and one content card. The sidecar is a fourth. */
 export function Frame({ sidebar, children }: { sidebar: ReactNode; children: ReactNode }) {
@@ -64,7 +66,7 @@ export function Frame({ sidebar, children }: { sidebar: ReactNode; children: Rea
           <InterruptedBanner />
           {children}
         </main>
-        {sidecarOpen ? <SidecarDock /> : null}
+        {sidecarOpen && <Suspense fallback={null}><SidecarDock /></Suspense>}
       </div>
       {statusBar ? <StatusBar /> : null}
     </div>

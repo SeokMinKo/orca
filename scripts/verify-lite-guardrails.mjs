@@ -157,6 +157,37 @@ function checkSidecarPlatform(text, fail) {
     fail(PANEL_FRAME, 'bind the sealed panel scripts to the host CSP nonce')
   }
 }
+
+/** Walk only runtime static imports, including barrel re-exports, from the small window. */
+function checkSidecarStartup(files, fail) {
+  const sidecar = COMPONENTS + 'sidecar/'
+  const root = 'src/renderer/src/'
+  const blocked = new Set([
+    sidecar + 'SidecarCards.tsx', sidecar + 'SidecarPanelFrame.tsx', sidecar + 'SidecarTrustReview.tsx',
+    COMPONENTS + 'chat/Markdown.tsx', COMPONENTS + 'ui/dialog.tsx'
+  ])
+  for (const entry of [root + 'main.tsx', sidecar + 'SidecarContent.tsx', sidecar + 'SidecarWindowApp.tsx']) {
+    const visited = new Set()
+    const scan = (path) => {
+      if (visited.has(path)) return
+      visited.add(path)
+      const source = files.get(path) ?? ''
+      for (const [, bindings, name] of source.matchAll(/^[ \t]*(?:import|export)[ \t]+(?:([^"'();]*?)\bfrom[ \t\r\n]+)?["']([^"']+)["']/gm)) {
+        if (bindings?.trimStart().startsWith('type ')) continue
+        const base = name.startsWith('@/') ? root + name.slice(2) :
+          name.startsWith('.') ? posix.normalize(posix.join(posix.dirname(path), name)) : null
+        const local = base && [base, base + '.ts', base + '.tsx', base + '/index.ts', base + '/index.tsx'].find((target) => files.has(target))
+        if (name === '@radix-ui/react-dialog' || blocked.has(local)) {
+          fail(entry, 'sidecar window eagerly loads ' + name + ' through ' + path)
+        } else if (local) {
+          scan(local)
+        }
+      }
+    }
+    scan(entry)
+  }
+}
+
 const SKILL_ROOT = "a bot's skills come from its own workspace, whatever else is open"
 const RESUME = 'a resumed session remembers the chat; tell it only what changed'
 const APPROVAL = 'a status line runs only while its hash is the approved one'
@@ -382,6 +413,7 @@ export function check(files) {
   text('package-lock.json')
   text('Cargo.lock')
   checkSidecarPlatform(text, fail)
+  checkSidecarStartup(files, fail)
 
   const permissions = [...files].filter(([path]) => /^src-tauri\/capabilities\//.test(path)).flatMap(([path]) => json(path).permissions)
   for (const permission of permissions) {

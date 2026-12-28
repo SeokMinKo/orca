@@ -86,6 +86,7 @@ export type ActionResult =
   | { kind: 'ask_bot'; bot: string | null; prompt: string }
   | { kind: 'run_action'; output?: string; durationMs?: number }
 
+export const SIDECAR_KEYS = 'CmdOrCtrl+\\'
 export const PANEL_PROTOCOL = 'orca-sidecar-panel/v1'
 export const sidecarBlocked = (sidecar: Sidecar): boolean =>
   sidecar.reason === 'unapproved' || sidecar.reason === 'changed' || (sidecar.needsTrust === true && !sidecar.trusted)

@@ -1,10 +1,8 @@
 import './assets/main.css'
-import './assets/markdown-preview.css'
 import { createRoot } from 'react-dom/client'
 import { bootstrap, useApp } from './store/app-store'
 import { call, errorText, log } from './lib/ipc'
 import { installBodyOverlayAttributes } from './lib/overlay-interaction/body-overlay-attributes'
-import { listenToTerminals } from './lib/terminal-feed'
 import { applyTheme } from './lib/theme'
 
 function installErrorLog(): void {
@@ -49,9 +47,6 @@ function reportReady(): void {
 
 installErrorLog()
 installBodyOverlayAttributes()
-if (!isSidecar) {
-  listenToTerminals()
-}
 
 const root = createRoot(document.getElementById('root')!, {
   onUncaughtError: (error) => log('error', 'render_error', { reason: errorText(error) }),
@@ -61,7 +56,10 @@ const root = createRoot(document.getElementById('root')!, {
 // Each window loads only its own page.
 const page = isSidecar
   ? import('./components/sidecar/SidecarWindowApp').then((module) => module.SidecarWindowApp)
-  : import('./App').then((module) => module.App)
+  : Promise.all([
+      import('./App'),
+      import('./lib/terminal-feed').then(({ listenToTerminals }) => listenToTerminals())
+    ]).then(([module]) => module.App)
 
 Promise.all([page, bootstrap(!isSidecar)])
   .then(([Page]) => {

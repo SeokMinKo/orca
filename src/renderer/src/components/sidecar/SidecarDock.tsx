@@ -1,13 +1,11 @@
 import { ExternalLink, PanelRightClose } from 'lucide-react'
 import { formatShortcut } from '@/lib/keyboard/shortcut-platform'
-import { changeWindow, enabledSidecars, pickSidecar, useSidecars, useSidecarWindow } from '@/lib/sidecar'
+import { changeWindow, SIDECAR_KEYS, enabledSidecars, pickSidecar, useSidecars, useSidecarWindow } from '@/lib/sidecar'
 import { updateSettings, useApp } from '@/store/app-store'
-import { ErrorNote, IconButton, PillTab } from '../shell/common'
+import { ErrorNote, IconButton, PillTab } from '../shell/primitives'
 import { ResizeHandle } from '../shell/ResizeHandle'
 import { SidecarContent, SidecarTabs } from './SidecarContent'
 import { PANELS, QuickPanel } from './SidecarPanels'
-
-export const SIDECAR_KEYS = 'CmdOrCtrl+\\'
 
 /** The column right of the page. It sits beside the page, so opening it disturbs no chat or terminal. */
 export function SidecarDock() {

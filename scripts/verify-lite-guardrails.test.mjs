@@ -558,3 +558,28 @@ describe('Tier 2 panel boundary', () => {
     expect(edited('src-tauri/src/commands.rs', '        sidecar_panel,', '')).toContain('sidecar IPC handler')
   })
 })
+
+describe('sidecar window startup dependencies', () => {
+  const root = 'src/renderer/src/components/'
+  const window = root + 'sidecar/SidecarWindowApp.tsx'
+  const content = root + 'sidecar/SidecarContent.tsx'
+  const note = 'sidecar window eagerly loads'
+  it('allows type and deferred imports', () => {
+    expect(after(content, repo.get(content) + "\nimport type { SidecarCards } from './SidecarCards'\nconst Cards = lazy(() => import('./SidecarCards'))")).not.toContain(note)
+  })
+  it.each([
+    [window, "import { FormDialog } from '../shell/common'"],
+    [content, "import { ErrorNote } from '@/components/shell/common'"],
+    [content, "import { SidecarCards } from './SidecarCards'"],
+    [window, "export { SidecarPanelFrame } from './SidecarPanelFrame'"],
+    [window, "import '@radix-ui/react-dialog'"]
+  ])('rejects eager dependencies', (path, statement) => {
+    expect(after(path, repo.get(path) + '\n' + statement)).toContain(note)
+  })
+  it('checks eager imports through another local module', () => {
+    const helper = root + 'sidecar/FakeHelper.tsx'
+    const files = new Map(repo).set(window, repo.get(window) + "\nimport './FakeHelper'")
+      .set(helper, "export { FormDialog } from '../shell/common'")
+    expect(check(files).join('\n')).toContain(note)
+  })
+})

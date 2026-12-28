@@ -34,7 +34,7 @@ import { goTo, installedAgents, preferredAgent, updateSettings, useApp, type Act
 import { ContentHeader, Empty, ErrorNote, FormDialog, IconButton } from '../shell/common'
 import { InterruptedBar } from '../shell/Interrupted'
 import { AgentPicker, FullAccessBadge, ModePicker } from './AgentPicker'
-import { Markdown } from './Markdown'
+import { DeferredMarkdown as Markdown } from './DeferredMarkdown'
 
 // Text typed but not sent, kept while the user looks at another tab.
 const unsent = new Map<string, string>()

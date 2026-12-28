@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
 import { Toaster } from '@/components/ui/sonner'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { FormDialog } from './components/shell/common'
@@ -8,13 +8,14 @@ import { useInterrupted } from '@/lib/interrupted'
 import { isPrimaryMod } from '@/lib/keyboard/shortcut-platform'
 import { useAgentReports, useStatusLine } from '@/lib/status-line'
 import { askInChat, goTo, refreshRepos, updateSettings, useApp } from '@/store/app-store'
-import { BotsPage } from './components/bots/BotsPage'
-import { CommandPalette } from './components/shell/CommandPalette'
-import { RepoDialogs } from './components/sidebar/RepoDialogs'
-import { SettingsPage } from './components/settings/SettingsPage'
-import { SkillsPage } from './components/skills/SkillsPage'
 import { TAB_LABELS } from './components/workspace/tab-labels'
 import { WorkspacePage } from './components/workspace/WorkspacePage'
+
+const BotsPage = lazy(() => import('./components/bots/BotsPage').then(({ BotsPage }) => ({ default: BotsPage })))
+const CommandPalette = lazy(() => import('./components/shell/CommandPalette').then(({ CommandPalette }) => ({ default: CommandPalette })))
+const RepoDialogs = lazy(() => import('./components/sidebar/RepoDialogs').then(({ RepoDialogs }) => ({ default: RepoDialogs })))
+const SettingsPage = lazy(() => import('./components/settings/SettingsPage').then(({ SettingsPage }) => ({ default: SettingsPage })))
+const SkillsPage = lazy(() => import('./components/skills/SkillsPage').then(({ SkillsPage }) => ({ default: SkillsPage })))
 
 function onShortcut(event: KeyboardEvent): void {
   if (!isPrimaryMod(event) || event.altKey || event.shiftKey) {
@@ -67,6 +68,8 @@ function QuitDialog() {
 export function App({ onReady }: { onReady?: () => void }) {
   const page = useApp((state) => state.settings.page)
 
+  const paletteOpen = useApp((state) => state.paletteOpen)
+  const dialogOpen = useApp((state) => state.dialog !== null)
   const quitting = useApp((state) => state.quitting)
   useEffect(() => {
     const stop = on('app://quit', () => useApp.setState({ quitting: true }))
@@ -108,12 +111,16 @@ export function App({ onReady }: { onReady?: () => void }) {
 
   return (
     <TooltipProvider>
-      {page === 'workspaces' ? <WorkspacePage /> : null}
-      {page === 'bots' ? <BotsPage /> : null}
-      {page === 'skills' ? <SkillsPage /> : null}
-      {page === 'settings' ? <SettingsPage /> : null}
-      <CommandPalette />
-      <RepoDialogs />
+      <Suspense fallback={<p role="status" className="p-3 text-sm text-muted-foreground">Loading page…</p>}>
+        {page === 'workspaces' ? <WorkspacePage /> : null}
+        {page === 'bots' ? <BotsPage /> : null}
+        {page === 'skills' ? <SkillsPage /> : null}
+        {page === 'settings' ? <SettingsPage /> : null}
+      </Suspense>
+      <Suspense fallback={null}>
+        {paletteOpen && <CommandPalette />}
+        {dialogOpen && <RepoDialogs />}
+      </Suspense>
       {quitting && <QuitDialog />}
       <Toaster />
     </TooltipProvider>

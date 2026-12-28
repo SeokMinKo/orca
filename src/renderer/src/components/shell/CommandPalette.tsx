@@ -14,7 +14,7 @@ import { formatShortcut } from '@/lib/keyboard/shortcut-platform'
 import { changeWindow } from '@/lib/sidecar'
 import { useLoad } from '@/lib/use-load'
 import { allWorktrees, findWorktree, goTo, openInEditor, PAGES, updateSettings, useApp } from '@/store/app-store'
-import { SIDECAR_KEYS } from '../sidecar/SidecarDock'
+import { SIDECAR_KEYS } from '@/lib/sidecar'
 import { PAGE_LABELS } from './AppRail'
 import { TAB_LABELS } from '../workspace/tab-labels'
 

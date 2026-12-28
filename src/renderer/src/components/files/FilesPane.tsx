@@ -20,7 +20,7 @@ import {
 } from '@/lib/ipc'
 import { useLoad } from '@/lib/use-load'
 import { useApp } from '@/store/app-store'
-import { Markdown } from '../chat/Markdown'
+import { DeferredMarkdown as Markdown } from '../chat/DeferredMarkdown'
 import { ContentHeader, Empty, ErrorNote, FormDialog, IconButton, PillTab } from '../shell/common'
 
 const CodeEditor = lazy(() => import('./CodeEditor'))
