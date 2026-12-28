@@ -310,3 +310,48 @@ describe('phase 5', () => {
     expect(edited('src-tauri/src/commands.rs', 'skill_root(&app.config, &app.db, open, bot.as_deref())?', 'open')).toContain(own)
   })
 })
+
+describe('interrupted work', () => {
+  const core = 'crates/orca-lite-core/src/'
+  const daemon = 'crates/orca-lite-daemon/src/'
+  const byItself = 'interrupted work resumes only when the user asks'
+
+  it.each([
+    [`${daemon}lib.rs`, 'let token = random_hex(32);', 'for work in db.interruptions()? { daemon.resume(work.id)?; }\n    let token = random_hex(32);'],
+    [`${daemon}lib.rs`, 'outbox::drain_due(self);', 'let _ = self.resume(1);\n            outbox::drain_due(self);'],
+    [`${daemon}scheduler.rs`, 'daemon.submit(json!({"bot"', 'daemon.submit(json!({"resume":1,"bot"'],
+    [`${daemon}outbox.rs`, 'if daemon.is_stopping() {', 'let _ = daemon\n        .resume(1);\n    if daemon.is_stopping() {'],
+    [`${daemon}agent_jobs.rs`, 'impl Daemon {', 'fn retry(db: &Db) { db.resumption(1); }\nimpl Daemon {'],
+    ['src-tauri/src/lib.rs', 'quit_on_signal(app.handle().clone());', 'core.ptys.resume_worker(1)?;\n            quit_on_signal(app.handle().clone());'],
+    ['src-tauri/src/pty.rs', '// Its replies ended with it.', 'client.call("interrupted_resume", json!({}));'],
+    [`${core}storage.rs`, 'self.begin_owned_turn(thread_id, prompt, None, Origin::New)', 'self.begin_owned_turn(thread_id, prompt, None, Origin::Resume(1))'],
+    ['src/renderer/src/App.tsx', '  useInterrupted()', '  useInterrupted()\n  useEffect(() => void resumeWork(1), [])'],
+    ['src/renderer/src/lib/interrupted.ts', '    void load()\n', '    void load().then(() => resumeWork(1))\n'],
+    ['src/renderer/src/lib/interrupted.ts', '    void load()\n', "    void call('interrupted_resume', { id: 1 })\n"],
+    ['src/renderer/src/components/shell/Interrupted.tsx', '  if (works.length === 0) {', '  works.forEach((work) => void resumeWork(work.id))\n  if (works.length === 0) {']
+  ])('never resumes by itself in %s', (path, from, to) => expect(edited(path, from, to)).toContain(`${path}: ${byItself}`))
+
+  it('lets a click, a command and a comment name it', () => {
+    expect(edited('src/renderer/src/components/shell/Interrupted.tsx', '  if (works.length === 0) {', '  const extra = <button onClick={() => void resumeWork(work.id)} />\n  if (works.length === 0) {')).toBe('')
+    expect(edited(`${daemon}scheduler.rs`, 'const RUN_LIMIT', '// Never calls daemon.resume(id).\nconst RUN_LIMIT')).toBe('')
+  })
+
+  it.each([
+    [`${core}statusline.rs`, 'if config.map(StatusLine::sha256) != state(db).ok().and_then(|before| before.sha256) {', 'if config.is_none() {', 'approved again'],
+    [`${core}statusline.rs`, '        db.set_setting(APPROVED, &Value::Null)?;\n    }\n    db.set_setting(SETTING', '    }\n    db.set_setting(SETTING', 'approved again'],
+    [`${core}interrupted.rs`, "AND thread_id=?2 AND state='interrupted'", 'AND thread_id=?2', 'at most once'],
+    [`${core}interrupted.rs`, 'if taken == 1 { Ok(()) }', 'if taken <= 1 { Ok(()) }', 'at most once'],
+    [`${core}interrupted.rs`, 'if work.state != "interrupted" {', 'if work.state == "dismissed" {', 'at most once'],
+    [`${core}storage.rs`, '        take_origin(&tx, thread_id, origin)?;\n', '', 'at most once'],
+    [`${core}interrupted.rs`, "SET state='dismissed',decided_at=?2 WHERE message_id=?1 AND state='interrupted'", "SET state='dismissed',decided_at=?2 WHERE message_id=?1", 'never offered again'],
+    [`${core}interrupted.rs`, "i.state='interrupted' AND ?1=0", "i.state!='resumed' AND ?1=0", 'never offered again'],
+    [`${core}interrupted.rs`, '(Some(instance), _) => self.instance_alive(&instance)', '(Some(_), _) => false', 'never that of a live daemon'],
+    [`${core}interrupted.rs`, 'if !alive && self.interrupt_message', 'if self.interrupt_message', 'never that of a live daemon'],
+    [`${core}interrupted.rs`, 'Ok(free) => free.is_none()', 'Ok(_) => false', 'never that of a live daemon'],
+    [`${core}interrupted.rs`, "SET status='interrupted' WHERE id=?1 AND status='running'", "SET status='interrupted' WHERE id=?1", 'never that of a live daemon'],
+    [`${daemon}lib.rs`, 'db.claim_instance("daemon")?', 'String::new()', 'never that of a live daemon'],
+    ['src-tauri/src/lib.rs', 'db.claim_instance("app")?', 'String::new()', 'never that of a live daemon'],
+    [`${core}storage.rs`, "WHERE id = ?1 AND status = 'running'", 'WHERE id = ?1', 'must not overwrite'],
+    [`${core}agents.rs`, 'run.db.interrupt_message(run.message_id, interrupted::Reason::Shutdown)', 'Ok::<_, String>(false)', 'before it kills']
+  ])('in %s', (path, from, to, why) => expect(edited(path, from, to)).toContain(why))
+})

@@ -4,6 +4,7 @@ use crate::storage::{BotItem, Draft, Handoff, Message, Thread};
 use crate::{agents, bots, child_env, diagnostics, fs_watch, git, sidecar_window, skills_mcp, App};
 use orca_lite_core::context;
 use orca_lite_core::fallback::ModelTarget;
+use orca_lite_core::interrupted::{Interruption, Origin};
 use orca_lite_core::{sidecars, statusline};
 use orca_lite_core::daemon_proto::{Attached, Launch, TerminalInfo};
 use serde::Serialize;
@@ -69,6 +70,9 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         thread_messages,
         chat_send,
         chat_cancel,
+        interrupted_list,
+        interrupted_resume,
+        interrupted_dismiss,
         bots_list,
         bot_create,
         bot_update,
@@ -691,6 +695,8 @@ impl App {
         thread: &Thread,
         message: &str,
         approved: bool,
+        // The interrupted reply this goes on with, and what an agent without its session has to know.
+        resume: Option<(i64, &str)>,
         finished: impl FnOnce(&agents::Outcome) + Send + 'static,
     ) -> Res<i64> {
         let message = message.trim();
@@ -710,10 +716,11 @@ impl App {
         let skills = skills_mcp::discover(&self.config, &self.db, Some(&cwd), slug, None)?;
         let skills = skills_mcp::skills_prompt(&skills);
         let history = self.db.messages(thread.id)?;
-        let context = match &bot {
+        let mut context = match &bot {
             Some(bot) => context::for_bot(thread, bot, &self.db.items(Some(&thread.scope))?, &history, message),
             None => context::for_workspace(&history, message),
         };
+        context.full.push_str(resume.map_or("", |(_, recap)| recap));
         let session = Arc::new(skills_mcp::session_for_bot(&self.config, &self.db, &cwd, &thread.agent_id, slug)?);
         let cleanup = Arc::clone(&session);
         let mut extra_env = vec![(
@@ -740,6 +747,7 @@ impl App {
             cwd: &cwd,
             mcp: (&session.servers, &session.path),
             approved,
+            origin: resume.map_or(Origin::New, |(id, _)| Origin::Resume(id)),
             extra_env,
         };
         self.agents.start_chain(&self.db, &self.env, &self.emit, &turn, (&chain, Some(&self.config)), move |v| {
@@ -788,12 +796,42 @@ fn thread_messages(app: Ctx<'_>, id: i64) -> Res<Vec<Message>> {
 #[tauri::command]
 async fn chat_send(app: Ctx<'_>, thread_id: i64, message: String) -> Res<i64> {
     let thread = app.db.thread(thread_id)?;
-    app.send(&thread, &message, false, |_| {}).await
+    app.send(&thread, &message, false, None, |_| {}).await
 }
 
 #[tauri::command(async)]
 fn chat_cancel(app: Ctx<'_>, thread_id: i64) -> Res<()> {
     app.agents.cancel(thread_id)
+}
+
+#[tauri::command(async)]
+fn interrupted_list(app: Ctx<'_>) -> Res<Vec<Interruption>> {
+    // Also finds what a daemon that ended since the start of the app left behind.
+    app.db.interrupt_stale_messages()?;
+    app.db.interruptions()
+}
+
+/// Goes on with interrupted work, at most once however often and from wherever it is asked.
+#[tauri::command]
+async fn interrupted_resume(app: Ctx<'_>, id: i64) -> Res<Value> {
+    let answer = match app.db.resumption(id)? {
+        None => app.db.resume_answer(id, Err("Already handled".into())),
+        // Only the daemon runs workers.
+        Some(work) if app.db.worker_of(work.thread.id)?.is_some() => app.ptys.resume_worker(id),
+        Some(work) => {
+            let started = app.send(&work.thread, &work.message, false, Some((id, &work.recap)), |_| {}).await;
+            app.db.resume_answer(id, started.map(|reply| json!({ "threadId": work.thread.id, "messageId": reply })))
+        }
+    };
+    (app.emit)("interrupted://changed", Value::Null);
+    answer
+}
+
+#[tauri::command(async)]
+fn interrupted_dismiss(app: Ctx<'_>, id: i64) -> Res<Value> {
+    let answer = app.db.dismiss_interruption(id)?;
+    (app.emit)("interrupted://changed", Value::Null);
+    Ok(answer)
 }
 
 // --- bots
@@ -900,10 +938,12 @@ async fn item_run(app: Ctx<'_>, id: i64) -> Res<ItemRun> {
     app.db.set_item_status(id, "in_progress")?;
     let (db, emit, name) = (Arc::clone(&app.db), Arc::clone(&app.emit), bot.meta.name.clone());
     let started = app
-        .send(&thread, &message, false, move |outcome| {
+        .send(&thread, &message, false, None, move |outcome| {
             let (status, note) = match outcome.status {
                 "done" if outcome.content.is_empty() => ("waiting", "Finished without a written reply.".to_string()),
                 "done" => ("waiting", outcome.content.clone()),
+                // It stays in progress until the user resumes or dismisses the chat.
+                "interrupted" => return,
                 "cancelled" => ("planned", "Stopped before it finished.".to_string()),
                 _ => ("waiting", format!("Failed: {}", outcome.error.as_deref().unwrap_or("unknown error"))),
             };
@@ -1041,7 +1081,7 @@ async fn chat_decide(app: Ctx<'_>, thread_id: i64, message_id: i64, accept: bool
     if !accept {
         return Ok(0);
     }
-    app.send(&thread, &prompt, true, |_| {}).await
+    app.send(&thread, &prompt, true, None, |_| {}).await
 }
 /// A bot has a workspace of its own, whichever one is open.
 fn skill_root(config: &crate::config::Config, db: &crate::storage::Db, open: Option<PathBuf>, bot: Option<&str>) -> Res<Option<PathBuf>> {

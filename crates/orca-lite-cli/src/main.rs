@@ -47,6 +47,9 @@ orca-lite <command> [flags]        Every command prints one JSON object.
   automations remove <id>
   automations runs [<id>] [--limit <n>]
 
+  interrupted list | resume <id> | dismiss <id>
+    Replies that were cut off when the app or the daemon ended. Nothing resumes by itself.
+
   worktree list|config|trust|create|remove [--repo path] [--branch branch] [--path dir] [--force]
   bot list | delete <slug> | update <slug>
   bot create --name name | import --from dir [--name name]
@@ -129,7 +132,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut out = std::io::stdout().lock();
     let area_help = matches!(args.as_slice(), [area, flag]
-        if matches!(area.as_str(), "daemon" | "worktree" | "bot" | "orchestration" | "orchestrate" | "automations" | "mcp" | "computer" | "sidecar" | "statusline")
+        if matches!(area.as_str(), "daemon" | "worktree" | "bot" | "orchestration" | "orchestrate" | "automations" | "mcp" | "computer" | "sidecar" | "statusline" | "interrupted")
         && matches!(flag.as_str(), "--help" | "-h"));
     if area_help || matches!(args.first().map(String::as_str), None | Some("help" | "--help" | "-h")) {
         let _ = out.write_all(USAGE.as_bytes());
@@ -163,7 +166,7 @@ fn run(args: &[String]) -> Res<Value> {
     let flags: &[Flag] = match area.as_str() {
         "computer" => &COMPUTER_FLAGS,
         "automations" => &AUTOMATION_FLAGS,
-        "daemon" => &[],
+        "daemon" | "interrupted" => &[],
         "sidecar" => &sidecar::FLAGS,
         _ => return Err(invalid(format!("unknown command: {area}; see orca-lite help"))),
     };
@@ -178,6 +181,7 @@ fn run(args: &[String]) -> Res<Value> {
         "computer" => computer(&config, command, args),
         "automations" => automations(&config, command, &args),
         "sidecar" => sidecar::run(&config, command, &args),
+        "interrupted" => interrupted(&config, command, &args),
         _ => daemon(&config, command, &args),
     }
 }
@@ -237,6 +241,41 @@ fn daemon(config: &Config, command: &str, args: &Args) -> Res<Value> {
     let mut status = json!(status);
     status["running"] = true.into();
     Ok(status)
+}
+
+fn interrupted(config: &Config, command: &str, args: &Args) -> Res<Value> {
+    let word = args.word().map_err(invalid)?;
+    let id = || {
+        let id = word.ok_or_else(|| invalid("which one? See orca-lite interrupted list"))?;
+        id.parse::<i64>().map_err(|_| invalid(format!("not an id: {id}")))
+    };
+    // Going on with cut-off work can change files, so it is up to the person at the keyboard.
+    if matches!(command, "resume" | "dismiss") && std::env::var_os("ORCA_LITE_SENDER").is_some() {
+        return Err(invalid("Only the user can resume or dismiss interrupted work, not an agent"));
+    }
+    let db = || Db::open(&config.database()).map_err(failed);
+    match command {
+        "list" if word.is_none() => {
+            let db = db()?;
+            db.interrupt_stale_messages().map_err(failed)?;
+            Ok(json!(db.interruptions().map_err(failed)?))
+        }
+        // The agent has to outlive this command, so the daemon runs it.
+        "resume" => {
+            let id = id()?;
+            let client = Client::connect_or_start(config, Role::Cli, |_| {}).map_err(failed)?;
+            client.call("interrupted_resume", json!({ "id": id })).map_err(failed)
+        }
+        "dismiss" => {
+            let id = id()?;
+            match Client::connect(config, Role::Cli, |_| {}).map_err(failed)? {
+                // It also tells the open windows.
+                Some(client) => client.call("interrupted_dismiss", json!({ "id": id })).map_err(failed),
+                None => db()?.dismiss_interruption(id).map_err(failed),
+            }
+        }
+        _ => Err(invalid("use interrupted list, resume <id> or dismiss <id>")),
+    }
 }
 
 fn automations(config: &Config, command: &str, args: &Args) -> Res<Value> {

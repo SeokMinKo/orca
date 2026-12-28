@@ -451,6 +451,7 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
                 bot: None,
                 cwd: root,
                 approved,
+                origin: Default::default(),
                 extra_env: vec![],
                 mcp: (&[], Path::new("")),
             };
@@ -551,4 +552,68 @@ fn daemon_help_has_no_side_effects() {
         assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("orca-lite-daemon"));
         assert_eq!(home.path().read_dir().unwrap().count(), 0);
     }
+}
+
+/// A chat of a bot whose agent says something and then works until it is killed; `quick` ends it soon.
+fn unfinished(setup: &Setup, client: &Client) -> (Db, i64) {
+    let root = setup._dir.path();
+    let program = root.join("agent");
+    std::fs::write(&program, format!(
+        "#!/bin/sh\ncat >/dev/null\necho run >> '{0}/runs'\necho half\n[ -e '{0}/quick' ] || exec sleep 60\n", root.display(),
+    )).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let db = Db::open(&setup.config.database()).unwrap();
+    db.set_setting("sharedSkills", &json!(false)).unwrap();
+    let agent = orca_lite_core::agents::validate_custom("Local", program.to_str().unwrap(), vec![]).unwrap();
+    db.save_custom_agent(&agent).unwrap();
+    let meta = serde_json::from_value(json!({ "name": "Test", "agentId": agent.id, "mode": "read" })).unwrap();
+    orca_lite_core::bots::create(&setup.config, &meta, None).unwrap();
+    let started = client.call("agent_start", json!({ "bot": "test", "body": "long work" })).unwrap();
+    let thread = started["threadId"].as_i64().unwrap();
+    wait_for("a checkpoint", || db.messages(thread).unwrap()[1].content.contains("half"));
+    (db, thread)
+}
+
+fn runs(setup: &Setup) -> usize {
+    std::fs::read_to_string(setup._dir.path().join("runs")).unwrap().lines().count()
+}
+
+#[test]
+fn work_cut_off_by_a_signal_waits_for_the_user_and_resumes_once() {
+    for (signal, reason) in [(libc::SIGTERM, "shutdown"), (libc::SIGKILL, "crash")] {
+        let setup = setup();
+        let (first, _events) = start(&setup.config, Role::Cli);
+        let (db, thread) = unfinished(&setup, &first);
+        let pid = status(&first).pid;
+        // SAFETY: signals the daemon this test started.
+        unsafe { libc::kill(pid as i32, signal) };
+        wait_for("the daemon to end", || !alive(pid));
+        drop(first);
+
+        std::fs::write(setup._dir.path().join("quick"), "").unwrap();
+        let (next, _events) = start(&setup.config, Role::Cli);
+        std::thread::sleep(Duration::from_millis(700));
+        assert_eq!((status(&next).running_jobs, runs(&setup)), (0, 1), "nothing starts by itself");
+        let open = next.call("interrupted_list", json!({})).unwrap();
+        assert_eq!((open.as_array().unwrap().len(), &open[0]["reason"], &open[0]["request"]), (1, &json!(reason), &json!("long work")));
+        let id = json!({ "id": open[0]["id"] });
+        let answers = [0, 1, 2].map(|_| next.call("interrupted_resume", id.clone()).unwrap()["started"] == true);
+        assert_eq!(answers, [true, false, false]);
+        wait_for("the resumed reply", || db.messages(thread).unwrap().last().unwrap().status == "done");
+        assert_eq!(runs(&setup), 2);
+        assert_eq!(next.call("interrupted_list", json!({})).unwrap(), json!([]));
+    }
+}
+
+#[test]
+fn an_app_that_comes_back_finds_the_live_reply_of_a_detached_daemon() {
+    let setup = setup();
+    let (app, _events) = start(&setup.config, Role::App);
+    let (db, thread) = unfinished(&setup, &app);
+    app.call("client_detach", json!({})).unwrap();
+    drop(app);
+    assert_eq!(db.interrupt_stale_messages().unwrap(), 0);
+    let (again, _events) = start(&setup.config, Role::App);
+    assert_eq!(again.call("interrupted_list", json!({})).unwrap(), json!([]));
+    assert_eq!((db.messages(thread).unwrap()[1].status.as_str(), status(&again).running_jobs), ("running", 1));
 }

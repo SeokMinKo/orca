@@ -22,6 +22,11 @@ printf '%s\n' "$@" > "$LOG/$sender.$me.$n.args"
 for a in "$@"; do case "$a" in --mcp-config=*) cp "${a#--mcp-config=}" "$LOG/$sender.$me.$n.mcp";; esac; done
 "#;
 const CLAUDE: &str = r#"
+if [ -e "$LOG/hang-claude" ]; then
+  echo '{"type":"system","subtype":"init","session_id":"cut-session"}'
+  [ -e "$LOG/mute-claude" ] || echo '{"type":"assistant","message":{"content":[{"type":"text","text":"half-done"}]}}'
+  sleep 60 & wait
+fi
 if [ -e "$LOG/busy-claude" ]; then echo '{"type":"result","is_error":true,"result":"5-hour limit reached"}'; exit 1; fi
 echo '{"type":"system","subtype":"init","session_id":"session-of-'$sender'","model":"opus-x"}'
 echo '{"type":"assistant","message":{"model":"opus-x","content":[{"type":"text","text":"claude-reply-'$n'"}],"usage":{"input_tokens":1000,"cache_read_input_tokens":49000,"output_tokens":5}}}'
@@ -340,4 +345,259 @@ fn a_slow_status_line_holds_up_no_other_request_and_yields_to_a_newer_one() {
     assert!(started.elapsed() < Duration::from_secs(6));
     drop(to_daemon);
     served.join().unwrap();
+}
+
+// --- interrupted work
+
+impl Fixture {
+    /// The next `claude` works until it is killed.
+    fn hang(&self, on: bool) {
+        let path = self.tmp.path().join("log/hang-claude");
+        if on { std::fs::write(path, "").unwrap() } else { std::fs::remove_file(path).unwrap() }
+    }
+
+    fn until(&self, what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn started(&self, params: Value) -> (i64, Receiver<orca_lite_core::storage::RunOutcome>) {
+        let (ack, result) = self.daemon.submit(params).unwrap();
+        (ack["threadId"].as_i64().unwrap(), result)
+    }
+
+    /// The first half of what `run` does when the daemon is told to stop.
+    fn shut_down(&self) {
+        self.daemon.stop();
+        self.daemon.runner.shutdown();
+        self.daemon.jobs.stop_all();
+    }
+
+    /// The next daemon on the same data, up to the point where it serves requests.
+    fn restart(self) -> Self {
+        let Self { tmp, daemon } = self;
+        let (config, env) = (daemon.config.clone(), Arc::clone(&daemon.env));
+        drop(daemon);
+        let db = Db::open(&config.database()).unwrap();
+        db.claim_instance("daemon").unwrap();
+        db.interrupt_stale_messages().unwrap();
+        Self { daemon: Arc::new(Daemon::new(config, db, env, String::new())), tmp }
+    }
+
+    /// Everything a daemon does on its own.
+    fn housekeeping(&self) {
+        for _ in 0..3 {
+            outbox::drain_due(&self.daemon);
+            scheduler::run_due(&self.daemon).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(self.daemon.jobs.running(), 0, "nothing starts by itself");
+    }
+
+    fn ran(&self) -> usize {
+        std::fs::read_dir(self.tmp.path().join("log")).unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".prompt")).count()
+    }
+
+    fn open_work(&self) -> Vec<Value> {
+        self.call("interrupted_list", json!({})).unwrap().as_array().unwrap().clone()
+    }
+
+    fn finished(&self, answer: &Value) -> orca_lite_core::storage::Message {
+        let (thread, id) = (answer["threadId"].as_i64().unwrap(), answer["messageId"].as_i64().unwrap());
+        self.until("the resumed reply", || !self.daemon.db.is_replying(thread).unwrap() && self.daemon.jobs.running() == 0);
+        self.daemon.db.messages(thread).unwrap().into_iter().find(|m| m.id == id).unwrap()
+    }
+}
+
+#[test]
+fn a_bot_chat_cut_off_by_a_shutdown_resumes_in_its_session_with_its_own_tools() {
+    let f = fixture();
+    f.daemon.db.claim_instance("daemon").unwrap();
+    f.servers();
+    f.bot("a", "claude", json!({ "mcp": { "inherit": false, "servers": { "files": { "enabled": true } } } }));
+    f.hang(true);
+    let (thread, result) = f.started(json!({ "bot": "a", "body": "build it" }));
+    f.until("a checkpoint", || f.daemon.db.messages(thread).unwrap()[1].content == "half-done");
+    // Mail for a chat that is still answering was acknowledged, so it may not get lost either.
+    let (_, waiting) = f.started(json!({ "bot": "a", "chat": thread.to_string(), "body": "and then this" }));
+    f.shut_down();
+    let end = Duration::from_secs(5);
+    assert!(result.recv_timeout(end).unwrap().error.unwrap().contains("Interrupted"));
+    assert!(waiting.recv_timeout(end).unwrap().error.is_some());
+    let db = Arc::clone(&f.daemon.db);
+    assert!(db.messages(thread).unwrap().iter().all(|m| m.status != "failed" && m.status != "cancelled"));
+    drop(db);
+
+    let f = f.restart();
+    f.hang(false);
+    f.housekeeping();
+    assert_eq!(f.ran(), 1, "the agent ran only when the user asked");
+    let open = f.open_work();
+    assert_eq!(open.iter().map(|w| w["request"].as_str().unwrap()).collect::<Vec<_>>(), ["and then this", "build it"]);
+    assert_eq!((&open[1]["partial"], &open[1]["reason"], &open[1]["native"]), (&json!("half-done"), &json!("shutdown"), &json!(true)));
+
+    let app = f.app();
+    let answer = f.call("interrupted_resume", json!({ "id": open[1]["id"] })).unwrap();
+    assert_eq!((&answer["started"], &answer["threadId"]), (&json!(true), &json!(thread)));
+    assert_eq!(f.finished(&answer).content, "claude-reply-1");
+    let (prompt, args) = (f.log("bot-a.claude.1.prompt"), f.log("bot-a.claude.1.args"));
+    assert!(args.contains("--resume\ncut-session\n"), "{args}");
+    assert!(prompt.contains("interrupted because the app restarted") && prompt.contains("build it") && !prompt.contains("half-done"), "{prompt}");
+    let mcp: Value = serde_json::from_str(&f.log("bot-a.claude.1.mcp")).unwrap();
+    assert!(mcp["mcpServers"]["files"].is_object() && mcp["mcpServers"]["web"].is_null(), "{mcp}");
+    let events: Vec<Event> = app.try_iter().map(|line| serde_json::from_str(&line).unwrap()).collect();
+    for wanted in ["interrupted://changed", "agent://chunk", "agent://done"] {
+        assert!(events.iter().any(|e| matches!(e, Event::Agent { name, .. } if name == wanted)), "{wanted}");
+    }
+    // The other one is left, and goes for good once dismissed.
+    let id = f.open_work()[0]["id"].clone();
+    assert_eq!(f.call("interrupted_dismiss", json!({ "id": id })).unwrap()["dismissed"], true);
+    let f = f.restart();
+    assert!(f.open_work().is_empty());
+    assert_eq!(f.call("interrupted_resume", json!({ "id": id })).unwrap(), json!({ "started": false, "state": "dismissed" }));
+    f.housekeeping();
+    assert_eq!(f.ran(), 2);
+}
+
+#[test]
+fn many_requests_to_resume_start_one_agent() {
+    let f = fixture();
+    f.bot("a", "claude", json!({}));
+    f.hang(true);
+    let (thread, _result) = f.started(json!({ "bot": "a", "body": "once" }));
+    f.until("a checkpoint", || f.daemon.db.messages(thread).unwrap()[1].content == "half-done");
+    f.shut_down();
+    let f = f.restart();
+    let id = f.open_work()[0]["id"].clone();
+    // It still works while the others ask.
+    let answers: Vec<Value> = std::thread::scope(|scope| {
+        let all: Vec<_> = (0..6).map(|_| scope.spawn(|| f.call("interrupted_resume", json!({ "id": id })).unwrap())).collect();
+        all.into_iter().map(|a| a.join().unwrap()).collect()
+    });
+    assert_eq!(answers.iter().filter(|a| a["started"] == true).count(), 1, "{answers:?}");
+    assert!(answers.iter().all(|a| a["state"] == "resumed"));
+    f.until("the agent", || f.ran() == 2);
+    assert_eq!(f.daemon.db.messages(thread).unwrap().len(), 4);
+    // Cut off again, it is offered again, under what the user first asked.
+    f.shut_down();
+    let f = f.restart();
+    let open = f.open_work();
+    assert_eq!((open.len(), &open[0]["request"]), (1, &json!("once")));
+    assert_ne!(open[0]["id"], id);
+}
+
+#[test]
+fn work_without_a_session_resumes_with_the_chat_and_what_was_saved() {
+    let f = fixture();
+    let db = &f.daemon.db;
+    f.worker("owner", json!({ "agent": "claude" }));
+    let repo = f.tmp.path().join("repo");
+    let repo = orca_lite_core::platform::canonicalize(&repo).unwrap();
+    db.add_repo(repo.to_str().unwrap(), "repo").ok();
+    let thread = db.create_thread("worktree", repo.to_str().unwrap(), "gemini", "edit").unwrap().id;
+    let cut = |status: &str| {
+        let id = db.begin_turn(thread, "sort the list").unwrap();
+        assert_eq!(status, "crash");
+        id
+    };
+    let id = cut("crash");
+    let f = f.restart();
+    let open = f.open_work();
+    assert_eq!((open.len(), &open[0]["id"], &open[0]["reason"], &open[0]["native"]), (1, &json!(id), &json!("crash"), &json!(false)));
+    f.housekeeping();
+    let answer = f.call("interrupted_resume", json!({ "id": id })).unwrap();
+    assert_eq!(f.finished(&answer).content, "gemini-reply-0");
+    let args = f.log(".gemini.0.args") + &f.log(".gemini.0.prompt");
+    assert!(args.contains("interrupted because the app restarted") && args.contains("user: sort the list"), "{args}");
+
+    // An agent that said something, but whose session is not known.
+    f.bot("a", "claude", json!({}));
+    f.hang(true);
+    let (chat, _result) = f.started(json!({ "bot": "a", "body": "write docs" }));
+    f.until("a checkpoint", || f.daemon.db.messages(chat).unwrap()[1].content == "half-done");
+    f.shut_down();
+    f.daemon.db.set_session_ref(chat, None).unwrap();
+    let f = f.restart();
+    f.hang(false);
+    let id = f.open_work()[0]["id"].clone();
+    f.finished(&f.call("interrupted_resume", json!({ "id": id })).unwrap());
+    let (prompt, args) = (f.log("bot-a.claude.1.prompt"), f.log("bot-a.claude.1.args"));
+    assert!(!args.contains("--resume"), "{args}");
+    for part in ["soul-fixture", "write docs", "<interrupted_reply>", "half-done"] {
+        assert!(prompt.contains(part), "{part} in {prompt}");
+    }
+}
+
+#[test]
+fn a_session_that_never_answered_is_not_resumed() {
+    let f = fixture();
+    f.bot("a", "claude", json!({}));
+    f.hang(true);
+    std::fs::write(f.tmp.path().join("log/mute-claude"), "").unwrap();
+    let (thread, _result) = f.started(json!({ "bot": "a", "body": "hi" }));
+    f.until("the agent", || f.ran() == 1);
+    std::thread::sleep(Duration::from_millis(200));
+    f.shut_down();
+    assert_eq!(f.daemon.db.thread(thread).unwrap().session_ref, None);
+    let f = f.restart();
+    f.hang(false);
+    let open = f.open_work();
+    assert_eq!((&open[0]["native"], &open[0]["partial"]), (&json!(false), &json!("")));
+    assert_eq!(f.finished(&f.call("interrupted_resume", json!({ "id": open[0]["id"] })).unwrap()).status, "done");
+    assert!(!f.log("bot-a.claude.1.args").contains("--resume"));
+}
+
+#[test]
+fn an_interrupted_worker_wakes_no_coordinator_and_resumes_as_the_same_worker() {
+    let f = fixture();
+    f.bot("a", "claude", json!({}));
+    let worker = f.worker("bot:a", json!({ "agent": "claude" }));
+    let mail = || f.daemon.db.has_outbox_mail().unwrap();
+    f.until("no mail of the setup", || { outbox::drain_due(&f.daemon); !mail() && f.daemon.jobs.running() == 0 });
+    let before = f.ran();
+    f.hang(true);
+    let (thread, _result) = f.started(json!({ "dispatch": worker, "body": "task" }));
+    f.until("a checkpoint", || f.daemon.db.messages(thread).unwrap().last().unwrap().content == "half-done");
+    f.shut_down();
+    let f = f.restart();
+    f.hang(false);
+    f.housekeeping();
+    assert_eq!((f.ran(), f.daemon.db.worker(worker).unwrap()["status"].as_str()), (before + 1, Some("stopped")));
+    let answer = f.call("interrupted_resume", json!({ "id": f.open_work()[0]["id"] })).unwrap();
+    assert_eq!(answer["threadId"], thread);
+    f.until("the worker", || f.daemon.db.worker(worker).unwrap()["status"] == "done");
+    f.until("everything", || f.daemon.jobs.running() == 0);
+    assert!(f.log(&format!("dispatch-{worker}.claude.1.args")).contains("cut-session"));
+}
+
+#[test]
+fn an_app_that_restarts_leaves_the_work_of_a_live_daemon_alone() {
+    let f = fixture();
+    f.daemon.db.claim_instance("daemon").unwrap();
+    f.bot("a", "claude", json!({}));
+    f.hang(true);
+    let (thread, result) = f.started(json!({ "bot": "a", "body": "long work" }));
+    f.until("a checkpoint", || f.daemon.db.messages(thread).unwrap()[1].content == "half-done");
+    f.started(json!({ "bot": "a", "chat": thread.to_string(), "body": "queued" }));
+    for _ in 0..3 {
+        let app = Db::open(&f.daemon.config.database()).unwrap();
+        app.claim_instance("app").unwrap();
+        assert_eq!(app.interrupt_stale_messages().unwrap(), 0);
+        assert!(app.interruptions().unwrap().is_empty());
+        let messages = app.messages(thread).unwrap();
+        assert_eq!((messages[1].status.as_str(), messages[1].content.as_str()), ("running", "half-done"), "it finds the live reply");
+    }
+    f.hang(false);
+    f.daemon.runner.cancel(thread).unwrap();
+    result.recv_timeout(Duration::from_secs(10)).unwrap();
+    f.until("the queued turn", || f.daemon.db.messages(thread).unwrap().last().unwrap().status == "done");
+    f.until("the end", || f.daemon.jobs.running() == 0);
+    assert_eq!(f.daemon.db.messages(thread).unwrap()[1].status, "cancelled");
+    // The queued turn began, so there is nothing left of it to interrupt.
+    let f = f.restart();
+    assert!(f.open_work().is_empty());
 }

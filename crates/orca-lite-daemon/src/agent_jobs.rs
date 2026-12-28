@@ -6,6 +6,8 @@ use orca_lite_core::{
     config::DATA_DIR_ENV,
     context,
     fallback::ModelTarget,
+    git,
+    interrupted::{Origin, Reason},
     log::log,
     skills,
     storage::RunOutcome,
@@ -20,7 +22,45 @@ use std::{
     },
 };
 
+/// How far a turn came, for whoever has to clean up after it.
+#[derive(Default)]
+struct Progress {
+    /// The worker that was set to running.
+    claimed: Option<i64>,
+    /// Where the turn is stored while it waits.
+    queued: Option<i64>,
+}
+
 impl Daemon {
+    /// Goes on with interrupted work, at most once however often it is asked. Only a request of the
+    /// user gets here; nothing in the daemon calls it by itself.
+    pub(crate) fn resume(self: &Arc<Self>, id: i64) -> Res<Value> {
+        // Until this one has started, another request for the same work cannot tell what became of it.
+        let _one_at_a_time = crate::lock(&self.resuming);
+        let started = match self.db.resumption(id)? {
+            None => Err("Already handled".to_owned()),
+            Some(work) => {
+                let mut params = json!({"resume":id,"body":work.message,"recap":work.recap});
+                if let Some(worker) = self.db.worker_of(work.thread.id)? {
+                    params["dispatch"] = json!(worker);
+                } else if work.thread.kind == "bot" {
+                    params["bot"] = json!(work.thread.scope);
+                    params["chat"] = json!(work.thread.id.to_string());
+                } else {
+                    params["thread"] = json!(work.thread.id);
+                }
+                self.submit(params).map(|(started, _)| started)
+            }
+        };
+        let answer = self.db.resume_answer(id, started)?;
+        self.tell_interrupted_changed();
+        Ok(answer)
+    }
+
+    pub(crate) fn tell_interrupted_changed(&self) {
+        self.tell_agent("interrupted://changed", Value::Null);
+    }
+
     pub fn submit(self: &Arc<Self>, params: Value) -> Res<(Value, Receiver<RunOutcome>)> {
         let (ready, ack) = channel();
         let (finished, result) = channel();
@@ -29,11 +69,20 @@ impl Daemon {
             let _ticket = daemon.jobs.ticket();
             let dispatch = params["dispatch"].as_i64();
             let item = params["item"].as_i64();
-            let mut claimed = None;
-            let response = daemon.execute_turn(&params, &ready, &mut claimed);
+            let mut progress = Progress::default();
+            let response = daemon.execute_turn(&params, &ready, &mut progress);
             let outcome = match response {
                 Ok(v) => v,
                 Err(error) => {
+                    let interrupted = match progress.queued {
+                        Some(id) if daemon.is_stopping() => daemon.db.interrupt_queued(id, Reason::Shutdown),
+                        Some(id) => daemon.db.forget_queued(id).map(|()| false),
+                        None => Ok(false),
+                    };
+                    let interrupted = interrupted.unwrap_or_else(|e| {
+                        log("error", "queued_turn_not_updated", json!({"queued":progress.queued,"error":e}));
+                        false
+                    });
                     log(
                         "error",
                         "agent_start_failed",
@@ -41,17 +90,19 @@ impl Daemon {
                     );
                     let _ = ready.send(Err(error.clone()));
                     Outcome {
-                        status: "failed",
+                        // Work that could not be resumed is as interrupted as before.
+                        status: if interrupted || params["resume"].is_i64() { "interrupted" } else { "failed" },
                         content: String::new(),
                         error: Some(error),
                     }
                 }
             };
+            let interrupted = outcome.status == "interrupted";
             let note = outcome.error.as_deref().unwrap_or(&outcome.content);
-            if let Some(id) = claimed {
+            if let Some(id) = progress.claimed {
                 let status = match outcome.status {
                     "done" => "done",
-                    "cancelled" => "stopped",
+                    "cancelled" | "interrupted" => "stopped",
                     _ => "failed",
                 };
                 // Commit the run inbox fallback with the terminal task state before notifying waiters.
@@ -59,7 +110,8 @@ impl Daemon {
                     log("error", "worker_result_failed", json!({"id":id,"error":e}));
                 }
             }
-            if let Some(id) = item {
+            // An interrupted item stays in progress.
+            if let Some(id) = item.filter(|_| !interrupted) {
                 if let Err(e) = daemon.db.record_item_result(id, note) {
                     log("error", "item_result_failed", json!({"item":id,"error":e}));
                 }
@@ -68,7 +120,7 @@ impl Daemon {
             let _ = finished.send(RunOutcome {
                 exit_code: Some(if success { 0 } else { 1 }),
                 output: outcome.content,
-                error: outcome.error,
+                error: outcome.error.or_else(|| interrupted.then(|| "Interrupted by a restart; resume it from its chat".into())),
             });
             drop(_ticket);
             crate::outbox::drain_due(&daemon);
@@ -85,9 +137,14 @@ impl Daemon {
         self: &Arc<Self>,
         p: &Value,
         ready: &std::sync::mpsc::Sender<Res<Value>>,
-        claimed: &mut Option<i64>,
+        progress: &mut Progress,
     ) -> Res<Outcome> {
         let message = p["body"].as_str().filter(|s| !s.trim().is_empty()).ok_or("Empty job")?;
+        let resume = p["resume"].as_i64();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
         let mut extra_env = vec![
             (DATA_DIR_ENV.into(), self.config.data_dir.to_string_lossy().into_owned()),
             ("ORCA_BACKGROUND_LAUNCH".into(), "1".into()),
@@ -109,7 +166,7 @@ impl Daemon {
                     .create_thread("worktree", path, agent, p["mode"].as_str().unwrap_or("edit"))?,
             };
             self.db.worker_running(id, thread.id)?;
-            *claimed = Some(id);
+            progress.claimed = Some(id);
             // Workers from before there were chains have none.
             let chain = match worker["fallback_json"].as_str() {
                 Some(text) => serde_json::from_str(text).map_err(|e| format!("The worker's agents: {e}"))?,
@@ -119,6 +176,14 @@ impl Daemon {
             let rules = worker["coordinator"].as_str().and_then(|c| c.strip_prefix("bot:"))
                 .filter(|slug| bots::dir(&self.config, slug).is_ok()).map(str::to_owned);
             (thread, cwd, None, rules, chain)
+        } else if let (Some(id), Some(_)) = (p["thread"].as_i64(), resume) {
+            // The app starts the chats of a worktree itself; only resuming one needs no app.
+            let thread = self.db.thread(id)?;
+            if thread.kind != "worktree" {
+                return Err("Chat belongs to a bot".into());
+            }
+            let cwd = runtime.block_on(git::Workspaces::default().authorize(&self.db, &thread.scope))?;
+            (thread, cwd, None, None, Vec::new())
         } else {
             let slug = p["bot"].as_str().ok_or("Missing bot")?;
             let bot = bots::context(&self.config, slug)?;
@@ -151,7 +216,6 @@ impl Daemon {
             locks.insert(thread.id, Arc::downgrade(&slot));
             slot
         };
-        let mut queued = false;
         let _guard = loop {
             if self.is_stopping() {
                 return Err("Daemon is stopping".into());
@@ -161,9 +225,13 @@ impl Daemon {
                     break guard;
                 }
             }
-            if !queued {
+            if resume.is_some() {
+                return Err("This chat is still replying".into());
+            }
+            if progress.queued.is_none() {
+                // Stored before it is acknowledged, so an end of this process cannot lose it.
+                progress.queued = Some(self.db.enqueue_turn(thread.id, message)?);
                 let _ = ready.send(Ok(json!({"threadId":thread.id,"queued":true})));
-                queued = true;
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         };
@@ -181,10 +249,11 @@ impl Daemon {
         )?;
         let skills = skills::skills_prompt(&list);
         let history = self.db.messages(thread.id)?;
-        let context = match &bot {
+        let mut context = match &bot {
             Some(bot) => context::for_bot(&thread, bot, &self.db.items(Some(&bot.slug))?, &history, message),
             None => context::for_workspace(&history, message),
         };
+        context.full.push_str(p["recap"].as_str().unwrap_or_default());
         let session = skills::session_for_bot(&self.config, &self.db, &cwd, &thread.agent_id, rules.as_deref())?;
         if !session.limits.is_empty() {
             log("warn", "agent_limits", json!({"thread":thread.id,"limits":session.limits}));
@@ -202,20 +271,21 @@ impl Daemon {
             cwd: &cwd,
             mcp: (&session.servers, &session.path),
             approved: false,
+            origin: match (resume, progress.queued) {
+                (Some(id), _) => Origin::Resume(id),
+                (None, Some(id)) => Origin::Queued(id),
+                (None, None) => Origin::New,
+            },
             extra_env,
         };
         let emit: Emit = {
             let daemon = Arc::downgrade(self);
             Arc::new(move |name: &str, payload| {
-                if let (Some(daemon), "agent://usage" | "agent://limits") = (daemon.upgrade(), name) {
+                if let Some(daemon) = daemon.upgrade() {
                     daemon.tell_agent(name, payload);
                 }
             })
         };
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| e.to_string())?;
         runtime.block_on(async {
             if self.is_stopping() {
                 return Err("Daemon is stopping".into());
@@ -224,9 +294,6 @@ impl Daemon {
             let msg = self.runner.start_chain(&self.db, &self.env, &emit, &turn, (&chain, Some(&self.config)), move |v| {
                 let _ = tx.send(v.clone());
             })?;
-            if self.is_stopping() {
-                let _ = self.runner.cancel(thread.id);
-            }
             let _ = ready.send(Ok(
                 json!({"threadId":thread.id,"messageId":msg,"limits":session.limit_messages()}),
             ));

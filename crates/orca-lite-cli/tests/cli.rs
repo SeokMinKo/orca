@@ -39,3 +39,34 @@ fn every_answer_is_one_json_object_and_failures_set_the_exit_code() {
         assert_eq!(run(line)["error"]["code"], code, "{line}");
     }
 }
+
+#[test]
+fn interrupted_work_is_listed_and_dismissed_without_a_daemon_and_only_by_the_user() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let config = orca_lite_core::config::Config::at(&data).unwrap();
+    let db = orca_lite_core::storage::Db::open(&config.database()).unwrap();
+    let thread = db.create_thread("worktree", "/w", "claude", "edit").unwrap().id;
+    // Nobody owns this reply, as after a crash.
+    let id = db.begin_turn(thread, "fix it").unwrap().to_string();
+    let run = |args: &[&str], sender: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_orca-lite"));
+        command.args(args).env("ORCA_LITE_DATA_DIR", &data).env_remove("ORCA_LITE_SENDER");
+        if let Some(sender) = sender {
+            command.env("ORCA_LITE_SENDER", sender);
+        }
+        serde_json::from_slice::<Value>(&command.output().unwrap().stdout).unwrap()
+    };
+    let list = run(&["interrupted", "list"], None);
+    assert_eq!((&list["result"][0]["request"], &list["result"][0]["reason"]), (&"fix it".into(), &"crash".into()), "{list}");
+    for command in ["resume", "dismiss"] {
+        assert_eq!(run(&["interrupted", command, &id], Some("bot:a"))["error"]["code"], "invalid_argument");
+        assert_eq!(run(&["interrupted", command], None)["error"]["code"], "invalid_argument");
+        assert_eq!(run(&["interrupted", command, "x"], None)["error"]["code"], "invalid_argument");
+    }
+    assert_eq!(run(&["interrupted", "nonsense"], None)["ok"], false);
+    assert_eq!(run(&["interrupted", "dismiss", &id], None)["result"], serde_json::json!({ "dismissed": true, "state": "dismissed" }));
+    assert_eq!(run(&["interrupted", "dismiss", &id], None)["result"]["dismissed"], false);
+    assert_eq!(run(&["interrupted", "list"], None)["result"], serde_json::json!([]));
+    assert_eq!(run(&["interrupted", "dismiss", "999"], None)["ok"], false);
+}

@@ -5,6 +5,7 @@ import { goTo, updateSettings, useApp } from '@/store/app-store'
 import { AppRail, PAGE_LABELS } from './AppRail'
 import { SIDECAR_KEYS, SidecarDock } from '../sidecar/SidecarDock'
 import { IconButton } from './common'
+import { InterruptedBanner } from './Interrupted'
 import { ResizeHandle } from './ResizeHandle'
 import { StatusBar } from './StatusBar'
 
@@ -60,6 +61,7 @@ export function Frame({ sidebar, children }: { sidebar: ReactNode; children: Rea
           <ResizeHandle label="Resize sidebar" side="right" width={width} min={200} max={420} onResize={(sidebarWidth) => updateSettings({ sidebarWidth })} />
         </div>
         <main data-workspace-shell-content className="flex min-w-0 flex-1 flex-col overflow-hidden">
+          <InterruptedBanner />
           {children}
         </main>
         {sidecarOpen ? <SidecarDock /> : null}

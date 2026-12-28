@@ -79,8 +79,8 @@ const BANNED_CODE = [
   [/^native\/computer-use-macos\//, /stablyai|github\.electron|isElectronSidecar|isBunSidecar/i, 'the helper trusts only the programs of this app']
 ]
 
-/** Rust that ships: without whole-line comments and the tests at the end. */
-const shipped = (source) => source.split(/^#\[cfg\((?:all\()?test\b/m)[0].replace(/^\s*\/\/.*\n/gm, '')
+/** Rust that ships: without whole-line comments and the tests at the end. A `mod tests;` at the top ends nothing. */
+const shipped = (source) => source.split(/^#\[cfg\((?:all\()?test\b.*\n(?:pub(?:\([^)]*\))? )?mod \w+ \{/m)[0].replace(/^\s*\/\/.*\n/gm, '')
 /** The function named `name`, up to the brace that closes it at its own indentation. */
 const rustFn = (source, name) => new RegExp(`^( *)(?:pub(?:\\([^)]*\\))? )?(?:async )?fn ${name}\\b[\\s\\S]*?\\n\\1}`, 'm').exec(shipped(source))?.[0] ?? ''
 
@@ -89,6 +89,10 @@ const COMPONENTS = 'src/renderer/src/components/'
 const SKILL_ROOT = "a bot's skills come from its own workspace, whatever else is open"
 const RESUME = 'a resumed session remembers the chat; tell it only what changed'
 const APPROVAL = 'a status line runs only while its hash is the approved one'
+const AGAIN = 'another command, or an old one that comes back, has to be approved again'
+const ONCE = 'interrupted work is resumed at most once, in the transaction that stores the new turn'
+const GONE = 'dismissed work is never offered again'
+const LIVE = 'only work of a process that ended is interrupted, never that of a live daemon'
 const KILL = 'a status line that ends, hangs or is replaced leaves no process behind'
 /** Lines that once were missing. A function is looked at alone; without one the whole file counts. */
 const REQUIRED_CODE = [
@@ -106,8 +110,33 @@ const REQUIRED_CODE = [
   [`${CORE}statusline.rs`, 'run', /\bif !state\.approved \{\s*return\b[\s\S]*\bCommand::new\(/, APPROVAL],
   [`${CORE}statusline.rs`, 'execute', /\bbefore\.kill\(\);[\s\S]*\bProcessTree::spawn\([\s\S]*\bfinish\(&mut child, &tree\)/, KILL],
   [`${CORE}statusline.rs`, 'finish', /\btree\.kill\(\);[\s\S]*\bchild\.wait\(\)/, KILL],
-  [`${CORE}statusline.rs`, 'stop', /\btree\.kill\(\);/, KILL]
+  [`${CORE}statusline.rs`, 'stop', /\btree\.kill\(\);/, KILL],
+  [`${CORE}statusline.rs`, 'save', /\bif config\.map\(StatusLine::sha256\) != state\(db\)[^{]*\{\s*db\.set_setting\(APPROVED, &Value::Null\)\?;\s*\}\s*db\.set_setting\(SETTING, /, AGAIN],
+  [`${CORE}interrupted.rs`, 'take_origin', /\bstate='resumed'[^"]*WHERE message_id=\?1 AND thread_id=\?2 AND state='interrupted'"[\s\S]*\bif taken == 1 \{ Ok\(\(\)\) \} else \{ Err\(/, ONCE],
+  [`${CORE}storage.rs`, 'begin_owned_turn', /TransactionBehavior::Immediate[\s\S]*\btake_origin\(&tx, thread_id, origin\)\?;[\s\S]*INSERT INTO messages[\s\S]*\btx\.commit\(\)/, ONCE],
+  [`${CORE}interrupted.rs`, 'resumption', /\bif work\.state != "interrupted" \{\s*return Ok\(None\);/, ONCE],
+  [`${CORE}interrupted.rs`, 'dismiss_interruption', /\bstate='dismissed'[^"]* AND state='interrupted'"/, GONE],
+  [`${CORE}interrupted.rs`, 'interruptions', /"i\.state='interrupted' /, GONE],
+  [`${CORE}interrupted.rs`, 'mark', /\bSET status='interrupted' WHERE id=\?1 AND status='running'"/, LIVE],
+  [`${CORE}interrupted.rs`, 'instance_alive', /\btry_lock\(&path\)[\s\S]*\bOk\(free\) => free\.is_none\(\)[\s\S]*\bErr\(e\) => \{[\s\S]*\btrue\b/, LIVE],
+  [`${CORE}interrupted.rs`, 'interrupt_stale_messages', /\(Some\(instance\), _\) => self\.instance_alive\(&instance\)[\s\S]*\bif !alive && self\.interrupt_message\([\s\S]*\bif !self\.instance_alive\([^\n]* && self\.interrupt_queued\(/, LIVE],
+  [`${CORE}storage.rs`, 'finish_message', / WHERE id = \?1 AND status = 'running'"/, 'a killed agent must not overwrite its interrupted reply'],
+  [`${CORE}agents.rs`, 'shutdown', /\bstopping\.store\(true[\s\S]*\.interrupt_message\([\s\S]*\btree\.kill\(\)/, 'a shutdown marks a reply as interrupted before it kills the agent'],
+  ['crates/orca-lite-daemon/src/lib.rs', 'run', /\bclaim\(&config\)[\s\S]*\bclaim_instance\("daemon"\)\?;[\s\S]*\binterrupt_stale_messages\(\)\?;/, LIVE],
+  ['src-tauri/src/lib.rs', 'open_core', /\bclaim_instance\("app"\)\?;[\s\S]*\binterrupt_stale_messages\(\)\?;/, LIVE]
 ]
+
+/** Whatever goes on with interrupted work, and the only functions that may: each is a request of the user or part of one. */
+const RESUMES = /\binterrupted_resume\b|\bresumption\s*\(|\bOrigin::Resume\b|\bresume_worker\b|\.\s*resume\s*\(\s*[^)\s]|"resume"\s*(?::|\])/
+const MAY_RESUME = {
+  [`${CORE}interrupted.rs`]: ['take_origin', 'link_resumed', 'resumption'],
+  'crates/orca-lite-daemon/src/lib.rs': ['handle'],
+  'crates/orca-lite-daemon/src/agent_jobs.rs': ['resume', 'submit', 'execute_turn'],
+  'crates/orca-lite-cli/src/main.rs': ['interrupted'],
+  'src-tauri/src/pty.rs': ['resume_worker'],
+  'src-tauri/src/commands.rs': ['handler', 'send', 'interrupted_resume']
+}
+const BY_ITSELF = 'interrupted work resumes only when the user asks, never by itself'
 
 const importsOf = (path, text) => {
   if (/\.(tsx?|mjs|js|css|html)$/.test(path)) {
@@ -261,6 +290,19 @@ export function check(files) {
 
   for (const [path, name, pattern, why] of REQUIRED_CODE) {
     if (!pattern.test(name ? rustFn(text(path), name) : text(path).replace(/^\s*\/\/.*\n/gm, ''))) fail(path, `${name ?? 'the file'} lost a check: ${why}`)
+  }
+  for (const [path, source] of files) {
+    if (typeof source !== 'string') continue
+    if (/^(?:src-tauri|(?:crates|native)\/[^/]+)\/src\/.*\.rs$/.test(path) && !/\/tests\.rs$/.test(path)) {
+      const rest = (MAY_RESUME[path] ?? []).reduce((left, name) => left.replace(rustFn(source, name), ''), shipped(source))
+      if (RESUMES.test(rest)) fail(path, BY_ITSELF)
+    }
+    if (/^src\/renderer\/.*\.tsx?$/.test(path) && !/\.test\.tsx?$/.test(path)) {
+      const home = path === 'src/renderer/src/lib/interrupted.ts'
+      // Elsewhere it is imported and put behind a click, nothing else.
+      const rest = source.replace(home ? /^export const resumeWork = [\s\S]*?(?=\n\n)/m : /^import .*$|\bonClick=\{\(\) => void resumeWork\(work\.id\)\}/gm, '')
+      if (/\bresumeWork\b|\binterrupted_resume\b/.test(rest)) fail(path, BY_ITSELF)
+    }
   }
   // Only the prompt of a new session, the last expression, may hold the conversation.
   const [resumed] = rustFn(text(`${CORE}context.rs`), 'for_bot').replace(/^[^{]*/, '').split('Context { full:')

@@ -1,4 +1,4 @@
-export const baseName = (path: string): string => path.split('/').filter(Boolean).pop() ?? path
+export const baseName = (path: string): string => path.split(/[\\/]/).filter(Boolean).pop() ?? path
 
 export const dirName = (path: string): string => path.slice(0, Math.max(0, path.lastIndexOf('/')))
 

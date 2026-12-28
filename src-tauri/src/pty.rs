@@ -113,6 +113,11 @@ impl PtyManager {
         }
     }
 
+    /// Workers run in the daemon, also when the page resumes one.
+    pub fn resume_worker(&self, id: i64) -> Res<Value> {
+        self.connect(true)?.ok_or("The daemon did not start")?.client.call("interrupted_resume", json!({ "id": id }))
+    }
+
     /// A normal quit: the terminals opened here end; schedules and command-line work go on.
     pub fn shutdown(&self) {
         self.tell("end_app_terminals").unwrap_or_else(|e| {
@@ -146,13 +151,15 @@ fn forward(emit: &Emit, running: &Running, event: Event) {
             emit("pty://exit", json!({ "id": id, "exit": exit }));
         }
         Event::Automation { .. } => {}
-        // Only these two: the page follows the replies it started itself through the app's own events.
+        // The page follows replies of the daemon like the ones it started itself.
         Event::Agent { name, payload } => {
-            if matches!(name.as_str(), "agent://usage" | "agent://limits") {
+            if name.starts_with("agent://") || name == "interrupted://changed" {
                 emit(&name, payload);
             }
         }
         Event::Closed => {
+            // Its replies ended with it.
+            emit("interrupted://changed", Value::Null);
             // Terminals end with the daemon that held them; say so instead of leaving them frozen.
             let lost: Vec<u32> = lock(running).drain().collect();
             if !lost.is_empty() {
@@ -171,6 +178,19 @@ pub(crate) mod tests {
     use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
     use std::sync::mpsc::{channel, Receiver};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn the_page_follows_the_replies_of_the_daemon_and_hears_when_they_were_cut_off() {
+        let (tx, rx) = channel();
+        let tx = Mutex::new(tx);
+        let emit: Emit = Arc::new(move |name: &str, payload| lock(&tx).send((name.to_string(), payload)).unwrap());
+        for name in ["agent://chunk", "agent://done", "interrupted://changed", "app://quit"] {
+            forward(&emit, &Running::default(), Event::Agent { name: name.into(), payload: json!({ "threadId": 1 }) });
+        }
+        forward(&emit, &Running::default(), Event::Closed);
+        let told: Vec<String> = rx.try_iter().map(|(name, _)| name).collect();
+        assert_eq!(told, ["agent://chunk", "agent://done", "interrupted://changed", "interrupted://changed"]);
+    }
 
     /// A daemon inside the test process. Stops its terminals when the test ends.
     pub(crate) struct Daemon {

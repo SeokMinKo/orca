@@ -7,6 +7,7 @@ import {
   type AccessMode,
   type Agent,
   type Bot,
+  type Interruption,
   type Limit,
   type ModelTarget,
   type Repo,
@@ -108,6 +109,10 @@ type State = {
   ask: { kind: ThreadKind; scope: string; prompt: string } | null
   reconnected: { id: number; cwd: string; pid: number }[]
   quitting: boolean
+  /** Replies an earlier run left unfinished, newest first. */
+  interrupted: Interruption[]
+  /** Of these, the ones being resumed or dismissed right now. */
+  deciding: number[]
 }
 
 export const useApp = create<State>(() => ({
@@ -133,7 +138,9 @@ export const useApp = create<State>(() => ({
   settingsSection: 'appearance',
   ask: null,
   reconnected: [],
-  quitting: false
+  quitting: false,
+  interrupted: [],
+  deciding: []
 }))
 
 const pick = <T extends string>(value: unknown, allowed: readonly T[], fallback: T): T =>

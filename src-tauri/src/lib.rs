@@ -51,10 +51,12 @@ fn open_core() -> Result<(config::Config, storage::Db), String> {
     let config = config::Config::from_env()?;
     diagnostics::init(&config.runtime_log());
     let db = storage::Db::open(&config.database())?;
+    let instance = db.claim_instance("app")?;
     let interrupted = db.interrupt_stale_messages()?;
     diagnostics::log("info", "app_start", json!({
         "version": env!("CARGO_PKG_VERSION"),
         "pid": std::process::id(),
+        "instance": instance,
         "sinceProcessStartMs": diagnostics::process_age_ms(),
         "interruptedReplies": interrupted,
     }));

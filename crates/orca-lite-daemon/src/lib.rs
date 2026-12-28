@@ -65,6 +65,7 @@ pub(crate) struct Daemon {
     pub(crate) db: Arc<Db>,
     runner: Arc<orca_lite_core::agents::AgentRunner>,
     chat_locks: Mutex<HashMap<i64, std::sync::Weak<Mutex<()>>>>,
+    resuming: Mutex<()>,
     delivery_locks: Mutex<HashMap<i64, std::sync::Weak<Mutex<()>>>>,
     pub(crate) env: Arc<ChildEnv>,
     pub(crate) jobs: jobs::Jobs,
@@ -87,7 +88,8 @@ pub fn run(config: Config, options: Options) -> Res<()> {
         return Ok(());
     };
     let db = Db::open(&config.database())?;
-    db.interrupt_stale_messages()?;
+    let instance = db.claim_instance("daemon")?;
+    let interrupted_replies = db.interrupt_stale_messages()?;
     let interrupted = db.interrupt_stale_runs()?;
 
     let token = random_hex(32);
@@ -102,7 +104,9 @@ pub fn run(config: Config, options: Options) -> Res<()> {
     if let Err(e) = stop_on_signal(&daemon) {
         log::log("warn", "signal_handler_failed", json!({ "error": e.to_string() }));
     }
-    log::log("info", "daemon_start", json!({ "pid": std::process::id(), "interruptedRuns": interrupted }));
+    log::log("info", "daemon_start", json!({
+        "pid": std::process::id(), "instance": instance, "interruptedRuns": interrupted, "interruptedReplies": interrupted_replies,
+    }));
     let stop_listening = listener.wake_handle();
     let keeper = {
         let daemon = Arc::clone(&daemon);
@@ -211,6 +215,7 @@ impl Daemon {
             db: Arc::new(db),
             runner: Arc::default(),
             chat_locks: Mutex::default(),
+            resuming: Mutex::default(),
             delivery_locks: Mutex::default(),
             env,
             jobs: jobs::Jobs::default(),
@@ -440,6 +445,16 @@ impl Daemon {
             }
             "chat_usage" => operations::bot(&self.config, &self.db, "usage", params),
             "agent_start" => self.submit(params.clone()).map(|(v, _)| v),
+            "interrupted_list" => {
+                self.db.interrupt_stale_messages()?;
+                to_json(self.db.interruptions()?)
+            }
+            "interrupted_resume" => self.resume(params["id"].as_i64().ok_or("id is missing")?),
+            "interrupted_dismiss" => {
+                let answer = self.db.dismiss_interruption(params["id"].as_i64().ok_or("id is missing")?)?;
+                self.tell_interrupted_changed();
+                Ok(answer)
+            }
             "wake_mail" => outbox::deliver(self, params["id"].as_i64().ok_or("Missing message id")?, None),
             "worker_read" => {
                 let id = params["id"].as_i64().ok_or("Missing dispatch")?;

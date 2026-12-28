@@ -30,6 +30,7 @@ import { local, skillContext } from '@/lib/local'
 import { useLoad } from '@/lib/use-load'
 import { goTo, installedAgents, preferredAgent, updateSettings, useApp, type ActiveChat } from '@/store/app-store'
 import { ContentHeader, Empty, ErrorNote, FormDialog, IconButton } from '../shell/common'
+import { InterruptedBar } from '../shell/Interrupted'
 import { AgentPicker, ModePicker } from './AgentPicker'
 import { Markdown } from './Markdown'
 
@@ -259,7 +260,7 @@ export function ChatPane({
   const settings = useApp((state) => state.settings)
   const threads = useLoad(`threads:${kind}:${scope}`, () => call<Thread[]>('threads_list', { kind, scope }))
   const requested = useApp((s) => s.openChat)
-  const resume = kind === 'worktree' && requested?.workspace === scope ? requested.id : null
+  const resume = requested?.workspace === scope ? requested.id : null
   const [chosen, setChosen] = useState<number | 'new' | null>(openThread ?? resume ?? null)
   const { reload: reloadThreads } = threads
   useEffect(() => {
@@ -315,8 +316,14 @@ export function ChatPane({
         onChanged?.()
       }
     })
+    // A resumed turn starts without this page having sent anything.
+    const stopResumed = on('interrupted://changed', () => {
+      void reloadMessages()
+      void reloadThreads()
+    })
     return () => {
       clearTimeout(timer)
+      stopResumed()
       stopChunks()
       stopFallback()
       stopDone()
@@ -497,6 +504,7 @@ export function ChatPane({
           )}
         </Empty>
       )}
+      <InterruptedBar threadId={threadId} busy={running || sending} />
       {pending && (
         <div className="mx-auto mb-3 w-full max-w-(--chat-content-max-width) px-6">
           <div className="flex flex-wrap items-center gap-2 rounded-xl border bg-card p-3 text-xs">

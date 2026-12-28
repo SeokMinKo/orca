@@ -6,6 +6,7 @@ pub mod context;
 mod diff;
 pub mod fallback;
 pub mod git;
+pub mod interrupted;
 pub mod mcp_http;
 pub mod operations;
 pub mod orca_yaml;

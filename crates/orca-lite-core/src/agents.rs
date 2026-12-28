@@ -5,6 +5,7 @@ use crate::child_env::ChildEnv;
 use crate::config::Config;
 use crate::context::Resumed;
 use crate::fallback::{self, ModelTarget, Reason};
+use crate::interrupted::{self, Origin};
 use crate::log as diagnostics;
 use crate::platform::ProcessTree;
 use crate::skills::{mcp_support, Limit, McpServer, McpSupport};
@@ -28,6 +29,9 @@ type Res<T> = Result<T, String>;
 /// How long a CLI may stay silent before the next agent of a chain is asked.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const KILL_GRACE: Duration = Duration::from_secs(2);
+const CHECKPOINT_EVERY: Duration = Duration::from_millis(500);
+/// How long an ending app waits for its killed agents to be written down.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
 const STDERR_TAIL: usize = 4 * 1024;
@@ -618,9 +622,23 @@ fn take_utf8(pending: &mut Vec<u8>) -> String {
 struct Partial {
     content: String,
     tools: Vec<String>,
+    /// Which agent reported a session, and its ID.
+    session: Option<(String, String)>,
+    /// Something here is not in the database yet.
+    unsaved: bool,
+}
+
+impl Partial {
+    fn save(&mut self, db: &Db, message: i64) {
+        match db.checkpoint_turn(message, &self.content, &self.tools, self.session.as_ref()) {
+            Ok(()) => self.unsaved = false,
+            Err(error) => diagnostics::log("error", "agent_checkpoint_failed", json!({"message":message,"error":error})),
+        }
+    }
 }
 
 struct Running {
+    db: Arc<Db>,
     message_id: i64,
     cancel: Arc<Notify>,
     /// The agent that is running now; None between two of them.
@@ -631,6 +649,8 @@ struct Running {
 #[derive(Default)]
 pub struct AgentRunner {
     running: Mutex<HashMap<i64, Running>>,
+    /// Set for good by `shutdown`; read and written while `running` is locked.
+    stopping: AtomicBool,
 }
 
 pub struct Turn<'a> {
@@ -647,6 +667,7 @@ pub struct Turn<'a> {
     pub skills_prompt: &'a str,
     pub cwd: &'a Path,
     pub approved: bool,
+    pub origin: Origin,
     pub extra_env: Vec<(String, String)>,
     pub mcp: (&'a [McpServer], &'a Path),
 }
@@ -841,19 +862,36 @@ impl Job {
                     let mut partial = lock(&self.partial);
                     if partial.content.len() + text.len() <= MAX_REPLY_BYTES {
                         partial.content.push_str(&text);
+                        partial.unsaved = true;
                         self.chunk(json!({ "text": text }));
                     }
                 }
                 Event::Tool(label) => {
-                    lock(&self.partial).tools.push(label.clone());
+                    let mut partial = lock(&self.partial);
+                    partial.tools.push(label.clone());
+                    partial.unsaved = true;
+                    drop(partial);
                     self.chunk(json!({ "tool": label }));
                 }
-                Event::Session(id) => session_seen = Some(id),
+                Event::Session(id) => {
+                    lock(&self.partial).session = Some((target.agent_id.clone(), id.clone()));
+                    session_seen = Some(id);
+                }
                 Event::Failed(reason) => failure = Some(reason),
             };
             tokio::select! {
                 () = read_reply(stdout, parser, &mut on_line, &mut on_event) => {}
                 () = self.cancel.notified() => cancelled = true,
+                // A crash leaves no time to save anything.
+                () = async {
+                    loop {
+                        tokio::time::sleep(CHECKPOINT_EVERY).await;
+                        let mut partial = lock(&self.partial);
+                        if partial.unsaved {
+                            partial.save(&self.db, self.message_id);
+                        }
+                    }
+                } => {}
                 () = async {
                     tokio::time::sleep(STARTUP_TIMEOUT).await;
                     if !timed || heard.load(Ordering::Relaxed) {
@@ -978,7 +1016,16 @@ impl Job {
             if !issues.is_empty() {
                 diagnostics::log("warn", "agent_tool_issues", json!({"thread":self.thread_id,"message":self.message_id,"agent":target.agent_id,"issues":issues}));
             }
-            *lock(&self.partial) = Partial::default();
+            let mut partial = lock(&self.partial);
+            *partial = Partial::default();
+            partial.save(&self.db, self.message_id);
+            drop(partial);
+            // No later attempt continues the session of an earlier one, not even after a crash.
+            if self.session.is_some() {
+                if let Err(error) = self.db.set_session_ref(self.thread_id, None) {
+                    diagnostics::log("warn", "agent_session_not_saved", json!({"thread":self.thread_id,"error":error}));
+                }
+            }
             (self.emit)("agent://fallback", json!({
                 "threadId": self.thread_id, "messageId": self.message_id, "from": target, "to": targets[next], "category": reason,
             }));
@@ -1011,13 +1058,29 @@ impl AgentRunner {
         Ok(())
     }
 
+    /// Refuses new turns and interrupts the running ones; the user may resume them later.
     pub fn shutdown(&self) {
-        for (_, run) in lock(&self.running).drain() {
-            // Also keeps the next agent of a chain from starting.
-            run.cancel.notify_one();
-            if let Some(tree) = lock(&run.tree).as_ref() {
-                tree.kill();
+        {
+            let running = lock(&self.running);
+            self.stopping.store(true, Ordering::SeqCst);
+            for (thread, run) in running.iter() {
+                // Stored before the kill, whose traces would look like a failure of the agent.
+                lock(&run.partial).save(&run.db, run.message_id);
+                match run.db.interrupt_message(run.message_id, interrupted::Reason::Shutdown) {
+                    Ok(changed) => diagnostics::log("info", "agent_interrupted", json!({"thread":thread,"message":run.message_id,"changed":changed})),
+                    Err(error) => diagnostics::log("error", "agent_not_interrupted", json!({"thread":thread,"message":run.message_id,"error":error})),
+                }
+                // Also keeps the next agent of a chain from starting.
+                run.cancel.notify_one();
+                if let Some(tree) = lock(&run.tree).as_ref() {
+                    tree.kill();
+                }
             }
+        }
+        // Each turn still writes down its usage and tool calls.
+        let deadline = Instant::now() + SHUTDOWN_GRACE;
+        while !lock(&self.running).is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -1061,7 +1124,11 @@ impl AgentRunner {
         }
         let edit = thread.mode == "edit" || (turn.approved && thread.mode == "ask");
         let mode = if edit { "edit" } else { thread.mode.as_str() }.to_owned();
-        let message_id = db.begin_owned_turn(turn.thread_id, turn.message, Some(std::process::id()))?;
+        let mut running = lock(&self.running);
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err("Orca Lite is stopping".into());
+        }
+        let message_id = db.begin_owned_turn(turn.thread_id, turn.message, Some(std::process::id()), turn.origin)?;
         let started = Instant::now();
         let job = Job {
             db: Arc::clone(db),
@@ -1086,15 +1153,17 @@ impl AgentRunner {
             tree: Arc::default(),
             partial: Arc::default(),
         };
-        lock(&self.running).insert(
+        running.insert(
             turn.thread_id,
             Running {
+                db: Arc::clone(db),
                 message_id,
                 cancel: Arc::clone(&job.cancel),
                 tree: Arc::clone(&job.tree),
                 partial: Arc::clone(&job.partial),
             },
         );
+        drop(running);
 
         let runner = Arc::clone(self);
         tokio::spawn(async move {
@@ -1126,11 +1195,18 @@ impl AgentRunner {
                         json!({"message":message_id,"error":e.to_string()}),
                     );
                 }
-                if let Err(e) = db.finish_message(message_id, &done) {
-                    diagnostics::log("error", "agent_result_not_saved", json!({ "message": message_id, "error": e }));
-                }
+                let saved = db.finish_message(message_id, &done);
                 attempt.usage.save(db, message_id);
-                Outcome { status: attempt.status, content: done.content.to_string(), error: attempt.error.clone() }
+                match saved {
+                    // `shutdown` was first and has stored everything a resume needs.
+                    Err(_) if db.interruption(message_id).is_ok() => Outcome { status: "interrupted", content: done.content.to_string(), error: None },
+                    saved => {
+                        if let Err(e) = saved {
+                            diagnostics::log("error", "agent_result_not_saved", json!({ "message": message_id, "error": e }));
+                        }
+                        Outcome { status: attempt.status, content: done.content.to_string(), error: attempt.error.clone() }
+                    }
+                }
             };
             let issues = crate::tool_calls::classify_issues(&attempt.calls);
             if !issues.is_empty() {
@@ -1140,10 +1216,13 @@ impl AgentRunner {
             // a session belongs to the agent that made it.
             let own = winner.as_ref().is_none_or(|w| w.agent_id == thread.agent_id);
             let had_session = thread.session_ref.is_some();
+            // A second model of the same agent never saw the session the first one was given.
+            let first = attempts.is_empty();
             let session = attempt.session.as_deref()
-                .or(job.session.as_deref().filter(|_| outcome.status == "done" && own))
+                .or(job.session.as_deref().filter(|_| outcome.status == "done" && own && first))
                 .filter(|_| own && !(outcome.status == "failed" && had_session));
-            if session.is_some() || (had_session && (outcome.status == "failed" || !own)) {
+            let interrupted = outcome.status == "interrupted";
+            if !interrupted && (session.is_some() || (had_session && (outcome.status == "failed" || !own || !first))) {
                 if let Err(error) = db.set_session_ref(thread_id, session) {
                     diagnostics::log("warn", "agent_session_not_saved", json!({"thread":thread_id,"error":error}));
                 } else if let Some(session) = session.filter(|_| outcome.status == "done") {
@@ -1273,7 +1352,7 @@ mod tests {
                 skills_hash: None,
                 skills_prompt: "",
                 cwd: self.tmp.path(),
-                approved: false,
+                approved: false, origin: Origin::New,
                 extra_env: vec![],
                 mcp: (&[], Path::new("/unused")),
             };
@@ -1328,7 +1407,7 @@ echo '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}'"
                 skills_hash: None,
                 skills_prompt: "",
                 cwd: f.tmp.path(),
-                approved: false,
+                approved: false, origin: Origin::New,
                 extra_env,
                 mcp: (&servers, Path::new("/unused")),
             };
@@ -1391,7 +1470,7 @@ echo '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}'"
                 serde_json::from_value(json!({ "name": name, "command": "echo", "allowTools": allow })).unwrap()
             }).into();
             let turn = Turn {
-                thread_id: id, message: "x", prompt: "x", resumed: None, bot: None, cwd: f.tmp.path(), approved,
+                thread_id: id, message: "x", prompt: "x", resumed: None, bot: None, cwd: f.tmp.path(), approved, origin: Origin::New,
                 extra_env: vec![], mcp: (&servers, Path::new("/unused")), skills_hash: None, skills_prompt: "",
             };
             let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1423,7 +1502,7 @@ echo '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}'
         ] {
             let turn = Turn {
                 thread_id: id, message: "Plan checkout", prompt: "Plan checkout", resumed: None, bot: None, cwd: f.tmp.path(),
-                approved: false, extra_env: vec![], mcp: (&[], Path::new("")),
+                approved: false, origin: Origin::New, extra_env: vec![], mcp: (&[], Path::new("")),
                 skills_hash: Some(hash), skills_prompt: index,
             };
             let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1737,7 +1816,7 @@ echo '{"type":"result","is_error":false}'"#,
         async fn chain_in(&self, thread: i64, targets: &[ModelTarget]) -> (Outcome, Message) {
             let (tx, rx) = tokio::sync::oneshot::channel();
             let turn = Turn {
-                thread_id: thread, message: "hi", prompt: "context and hi", resumed: None, bot: None, cwd: self.tmp.path(), approved: false,
+                thread_id: thread, message: "hi", prompt: "context and hi", resumed: None, bot: None, cwd: self.tmp.path(), approved: false, origin: Origin::New,
                 extra_env: vec![], mcp: (&[], Path::new("")), skills_hash: None, skills_prompt: "",
             };
             self.runner.start_chain(&self.db, &self.env, &self.emit, &turn, (targets, None), |o| {
@@ -1769,6 +1848,70 @@ echo '{"type":"result","is_error":false}'"#,
         assert_eq!(f.db.thread(thread).unwrap().session_ref, None, "a codex session is no claude session");
         assert_eq!(lock(&f.events).iter().filter(|(name, _)| name == "agent://fallback").count(), 1);
         assert_eq!(f.db.messages(thread).unwrap().len(), 2, "one question, one answer");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn another_model_of_the_same_agent_does_not_inherit_the_first_ones_session() {
+        let f = fixture("claude", r#"case "$*" in
+*second*) cat >/dev/null; echo '{"type":"assistant","message":{"content":[{"type":"text","text":"from second"}]}}';;
+*) cat >/dev/null; echo '{"type":"result","is_error":true,"result":"5-hour limit reached"}'; exit 1;;
+esac"#);
+        let model = |name: &str| ModelTarget { model: Some(name.into()), ..ModelTarget::agent("claude") };
+        let thread = f.thread("claude");
+        f.db.set_session_ref(thread, Some("first-session")).unwrap();
+        let (outcome, message) = f.chain_in(thread, &[model("first"), model("second")]).await;
+        assert_eq!((outcome.status, outcome.content.as_str()), ("done", "from second"));
+        assert_eq!(message.session_id, None);
+        assert_eq!(f.db.thread(thread).unwrap().session_ref, None, "the second model never had this session");
+    }
+
+    /// Says something, then works until it is killed.
+    #[cfg(unix)]
+    const HALF_DONE: &str = r#"cat >/dev/null
+echo '{"type":"system","subtype":"init","session_id":"s1"}'
+echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"1","name":"Edit","input":{"file_path":"a.rs"}}]}}'
+echo '{"type":"assistant","message":{"content":[{"type":"text","text":"half"}],"usage":{"input_tokens":7,"output_tokens":5}}}'
+sleep 60 & echo $! > child; wait"#;
+
+    #[cfg(unix)]
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{what}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shutdown_keeps_the_work_and_says_it_was_interrupted() {
+        let f = fixture("claude", HALF_DONE);
+        let thread = f.thread("claude");
+        f.db.set_session_ref(thread, Some("s0")).unwrap();
+        let (started, done) = f.start(thread, "hello");
+        let id = started.unwrap();
+        // Saved while it runs, so a crash would keep it as well.
+        until("a checkpoint", || f.db.messages(thread).unwrap()[1].content == "half").await;
+        assert_eq!(f.db.thread(thread).unwrap().session_ref.as_deref(), Some("s1"));
+        until("the helper", || f.tmp.path().join("child").exists()).await;
+        f.runner.shutdown();
+        let outcome = done.await.unwrap();
+        assert_eq!((outcome.status, outcome.error), ("interrupted", None));
+        let reply = f.db.messages(thread).unwrap().pop().unwrap();
+        assert_eq!((reply.status.as_str(), reply.content.as_str(), reply.tools.len()), ("interrupted", "half", 1));
+        assert_eq!(reply.usage.unwrap()["lastRequest"]["inputTokens"], 7);
+        assert_eq!(f.db.thread(thread).unwrap().session_ref.as_deref(), Some("s1"), "the killed agent is no failed resume");
+        let open = f.db.interruptions().unwrap();
+        assert_eq!((open.len(), open[0].id, open[0].reason.as_str(), open[0].native), (1, id, "shutdown", true));
+        assert_eq!(open[0].request, "hello");
+        let child: i32 = fs::read_to_string(f.tmp.path().join("child")).unwrap().trim().parse().unwrap();
+        until("the helper's end", || !crate::platform::is_process_alive(child as u32)).await;
+        // Nothing starts any more, and the work is still there.
+        assert!(f.start(thread, "next").0.is_err());
+        assert_eq!(f.db.messages(thread).unwrap().len(), 2);
     }
 
     #[cfg(unix)]

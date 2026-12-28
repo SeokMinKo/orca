@@ -23,7 +23,7 @@ echo '{"type":"assistant","message":{"content":[{"type":"text","text":"I could n
     let runner = Arc::new(AgentRunner::default());
     let emit: Emit = Arc::new(|_, _| {});
     let turn = Turn {
-        thread_id:id, message:"Test", prompt:"Test", resumed:None, bot:None, cwd:tmp.path(), approved:false, extra_env:vec![],
+        thread_id:id, message:"Test", prompt:"Test", resumed:None, bot:None, cwd:tmp.path(), approved:false, origin:Default::default(), extra_env:vec![],
         mcp:(&[],Path::new("")), skills_hash:None, skills_prompt:"",
     };
     let (tx, rx) = tokio::sync::oneshot::channel();

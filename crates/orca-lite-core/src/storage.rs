@@ -1,5 +1,6 @@
 //! SQLite persistence: repositories, chats, bot boards, handoffs, custom agents and settings.
 
+use crate::interrupted::{link_resumed, take_origin, Instance, Origin};
 use crate::log::now_ms;
 use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -7,7 +8,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
-const MIGRATIONS: [&str; 5] = ["
+const MIGRATIONS: [&str; 6] = ["
 CREATE TABLE repos (
   id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL, added_at INTEGER NOT NULL
 );
@@ -170,10 +171,32 @@ ALTER TABLE messages ADD COLUMN usage_json TEXT;
 ALTER TABLE threads ADD COLUMN usage_json TEXT;
 -- Which documents a provider session already has, so a resumed one gets only what changed.
 ALTER TABLE threads ADD COLUMN context_json TEXT;
+", "
+-- One run of the app or the daemon. Its lock file in `run/instances` says whether it still lives.
+CREATE TABLE process_instances (id TEXT PRIMARY KEY, role TEXT NOT NULL, pid INTEGER NOT NULL, started_at INTEGER NOT NULL);
+ALTER TABLE messages ADD COLUMN instance TEXT;
+-- Replies that were cut off, until the user resumes or dismisses each one.
+CREATE TABLE interruptions (
+  message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+  thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+  reason TEXT NOT NULL CHECK (reason IN ('shutdown','crash')),
+  state TEXT NOT NULL DEFAULT 'interrupted' CHECK (state IN ('interrupted','resumed','dismissed')),
+  request TEXT NOT NULL, resumed_message_id INTEGER, instance TEXT,
+  created_at INTEGER NOT NULL, decided_at INTEGER
+);
+CREATE INDEX interruptions_thread ON interruptions(thread_id);
+-- Turns that wait for their chat to finish answering.
+CREATE TABLE queued_turns (
+  id INTEGER PRIMARY KEY, thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+  request TEXT NOT NULL, instance TEXT NOT NULL, created_at INTEGER NOT NULL
+);
+CREATE INDEX queued_turns_thread ON queued_turns(thread_id);
 "];
 
 pub struct Db {
     conn: Mutex<Connection>,
+    pub(crate) path: std::path::PathBuf,
+    pub(crate) instance: std::sync::OnceLock<Instance>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -353,7 +376,7 @@ pub struct FinishedMessage<'a> {
 
 type Res<T> = Result<T, String>;
 
-fn db_err(e: rusqlite::Error) -> String {
+pub(crate) fn db_err(e: rusqlite::Error) -> String {
     format!("Database error: {e}")
 }
 
@@ -361,7 +384,7 @@ fn json_value(text: Option<String>) -> Option<Value> {
     serde_json::from_str(&text?).ok()
 }
 
-fn json_list(text: String) -> Vec<String> {
+pub(crate) fn json_list(text: String) -> Vec<String> {
     serde_json::from_str(&text).unwrap_or_default()
 }
 
@@ -442,7 +465,7 @@ impl Db {
             WHEN NEW.status != 'running' BEGIN DELETE FROM message_owners WHERE message_id=NEW.id; END;",
         )
         .map_err(db_err)?;
-        Ok(Self { conn: Mutex::new(conn) })
+        Ok(Self { conn: Mutex::new(conn), path: path.to_owned(), instance: Default::default() })
     }
 
     pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
@@ -463,7 +486,7 @@ impl Db {
             Ok(Value::Object(row))
         })
     }
-    fn list<T>(
+    pub(crate) fn list<T>(
         &self,
         sql: &str,
         args: impl rusqlite::Params,
@@ -702,9 +725,9 @@ impl Db {
     }
     /// Stores the user's message and the reply it starts in one step; returns the reply's id.
     pub fn begin_turn(&self, thread_id: i64, prompt: &str) -> Res<i64> {
-        self.begin_owned_turn(thread_id, prompt, None)
+        self.begin_owned_turn(thread_id, prompt, None, Origin::New)
     }
-    pub(crate) fn begin_owned_turn(&self, thread_id: i64, prompt: &str, owner: Option<u32>) -> Res<i64> {
+    pub(crate) fn begin_owned_turn(&self, thread_id: i64, prompt: &str, owner: Option<u32>, origin: Origin) -> Res<i64> {
         let mut conn = self.conn();
         let now = now_ms();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(db_err)?;
@@ -718,6 +741,7 @@ impl Db {
         if running > 0 {
             return Err("This chat is still replying".into());
         }
+        take_origin(&tx, thread_id, origin)?;
         let title = sanitize_thread_title(prompt);
         tx.execute(
             "UPDATE threads SET updated_at = ?2, title = CASE WHEN title = 'New chat' THEN ?3 ELSE title END
@@ -731,11 +755,12 @@ impl Db {
         )
         .map_err(db_err)?;
         tx.execute(
-            "INSERT INTO messages (thread_id, role, content, status, created_at) VALUES (?1, 'assistant', '', 'running', ?2)",
-            params![thread_id, now],
+            "INSERT INTO messages (thread_id, role, content, status, created_at, instance) VALUES (?1, 'assistant', '', 'running', ?2, ?3)",
+            params![thread_id, now, owner.and(self.instance_id())],
         )
         .map_err(db_err)?;
         let id = tx.last_insert_rowid();
+        link_resumed(&tx, origin, id)?;
         // SQLite can reuse the last two rowids after a chat is deleted.
         tx.execute(
             "DELETE FROM settings WHERE key IN (?1, ?2)",
@@ -749,38 +774,14 @@ impl Db {
         Ok(id)
     }
 
+    /// Fails for a reply that has ended, so nothing overwrites one that was interrupted.
     pub fn finish_message(&self, id: i64, done: &FinishedMessage<'_>) -> Res<()> {
         let tools = serde_json::to_string(done.tools).map_err(|e| e.to_string())?;
         self.change_one(
-            "UPDATE messages SET content = ?2, tools = ?3, status = ?4, error = ?5, duration_ms = ?6 WHERE id = ?1",
+            "UPDATE messages SET content = ?2, tools = ?3, status = ?4, error = ?5, duration_ms = ?6 WHERE id = ?1 AND status = 'running'",
             params![id, done.content, tools, done.status, done.error, done.duration_ms],
-            "Message not found",
+            "This reply is not running",
         )
-    }
-
-    /// The GUI and daemon may restart independently. Only reclaim replies without a live owner.
-    pub fn interrupt_stale_messages(&self) -> Res<usize> {
-        let rows = self.list(
-            "SELECT id,pid FROM messages LEFT JOIN message_owners ON message_id=id WHERE status='running'",
-            [],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<u32>>(1)?)),
-        )?;
-        let mut count = 0;
-        for (id, pid) in rows {
-            if let Some(pid) = pid {
-                if crate::platform::is_process_alive(pid) {
-                    continue;
-                }
-            }
-            count += self
-                .conn()
-                .execute(
-                    "UPDATE messages SET status='interrupted' WHERE id=?1 AND status='running'",
-                    [id],
-                )
-                .map_err(db_err)?;
-        }
-        Ok(count)
     }
 
     // --- bot boards
@@ -1225,6 +1226,19 @@ fn automation_from_row(r: &Row<'_>) -> rusqlite::Result<Automation> {
     })
 }
 
+/// An empty database as Phase 5 left it.
+#[cfg(test)]
+pub(crate) fn phase_5_database(path: &Path) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(&MIGRATIONS[..5].concat()).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE message_owners (
+         message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, pid INTEGER NOT NULL);
+         PRAGMA user_version = 5;",
+    )
+    .unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1284,14 +1298,14 @@ mod tests {
             for (table, rows) in PHASE_1_TABLES[..10].iter().zip(&before) {
                 assert_eq!(&read(&conn, table), rows, "{}", table.0);
             }
-            assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(5)"]);
+            assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(6)"]);
             assert_eq!(dump(&conn, "PRAGMA foreign_keys"), ["Integer(1)"]);
             assert!(dump(&conn, "PRAGMA foreign_key_check").is_empty());
             let names = read(&conn, &PHASE_1_TABLES[10]).join(" ");
             for table in [
                 "diff_comments", "automations", "automation_runs", "orch_runs", "orch_tasks", "orch_dispatches",
                 "orch_messages", "orch_gates", "repo_trust", "mcp_trust", "sidecar_trust", "threads_scope", "messages_thread",
-                "orch_messages_outbox",
+                "orch_messages_outbox", "interruptions", "queued_turns", "process_instances",
             ] {
                 assert!(names.contains(table), "{table}");
             }

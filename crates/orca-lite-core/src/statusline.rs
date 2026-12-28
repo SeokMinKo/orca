@@ -119,10 +119,11 @@ pub fn state(db: &Db) -> Res<State> {
 /// Saves the command; None removes it. Saving approves nothing.
 pub fn save(db: &Db, config: Option<&StatusLine>) -> Res<State> {
     config.map_or(Ok(()), StatusLine::check)?;
-    db.set_setting(SETTING, &json!(config))?;
-    if config.is_none() {
+    // Before the new command is stored, so no other one, nor the same one later, finds an old approval.
+    if config.map(StatusLine::sha256) != state(db).ok().and_then(|before| before.sha256) {
         db.set_setting(APPROVED, &Value::Null)?;
     }
+    db.set_setting(SETTING, &json!(config))?;
     let state = state(db)?;
     log("info", "status_line_saved", json!({ "sha256": state.sha256, "approved": state.approved }));
     Ok(state)
@@ -481,6 +482,21 @@ mod tests {
         save(&f.db, None).unwrap();
         assert!(!save(&f.db, Some(&line(&touch))).unwrap().approved);
         assert!(!marker.exists());
+    }
+
+    #[test]
+    fn a_command_that_comes_back_has_to_be_approved_again() {
+        let f = fixture();
+        let approved = |config: &StatusLine| save(&f.db, Some(config)).unwrap().approved;
+        f.allow(&line("echo a"));
+        assert!(approved(&StatusLine { timeout_ms: 900, ..line("echo a") }), "the same command with another limit");
+        assert!(!approved(&line("echo b")));
+        assert!(!approved(&line("echo a")), "A, B, A");
+        let direct = |arg: &str| StatusLine { shell: Shell::Direct, args: vec![arg.into()], ..line("/bin/echo") };
+        f.allow(&direct("a"));
+        assert!(!approved(&direct("b")) && !approved(&direct("a")), "other arguments");
+        f.allow(&line("/bin/echo"));
+        assert!(!approved(&StatusLine { shell: Shell::Direct, ..line("/bin/echo") }) && !approved(&line("/bin/echo")), "another shell");
     }
 
     #[test]

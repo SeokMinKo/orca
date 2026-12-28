@@ -238,7 +238,25 @@ export type Diagnostics = {
   logPath: string
 }
 
+/** A reply that was cut off when its app or daemon ended; `id` is the reply's. */
+export type Interruption = {
+  id: number
+  threadId: number
+  kind: ThreadKind
+  scope: string
+  title: string
+  agentId: string
+  reason: 'shutdown' | 'crash'
+  request: string
+  /** The end of what was saved of the reply. */
+  partial: string
+  steps: number
+  native: boolean
+  createdAt: number
+}
+
 type Events = {
+  'interrupted://changed': null
   'app://quit': null
   'app://trust': number
   /** With `fallback`, of an agent that took over during the turn. */

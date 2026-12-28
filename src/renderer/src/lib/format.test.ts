@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { joinArgs, splitArgs, timeAgo } from './format'
+import { baseName, joinArgs, splitArgs, timeAgo } from './format'
 
 it('splits quoted arguments and joins them back', () => {
   const args = ['-y', 'a b', "it's", '', '{prompt}']
@@ -16,4 +16,19 @@ it('shortens recent times', () => {
     '3h',
     '2d'
   ])
+})
+
+it('finds the last folder of a path from any system', () => {
+  for (const [path, name] of [
+    ['C:\\repo\\ws', 'ws'],
+    ['C:\\repo\\ws\\', 'ws'],
+    ['C:/repo/ws/', 'ws'],
+    ['\\\\host\\share\\a b', 'a b'],
+    ['/repo/ws', 'ws'],
+    ['/repo/ws/', 'ws'],
+    ['ws', 'ws'],
+    ['/', '/']
+  ]) {
+    expect(baseName(path)).toBe(name)
+  }
 })
