@@ -954,7 +954,9 @@ fn item_update(app: Ctx<'_>, id: i64, title: &str, detail: &str, status: &str) -
     if !bots::ITEM_STATUSES.contains(&status) {
         return Err("Unknown status".into());
     }
-    app.db.update_item(id, check_title(title)?, detail.trim(), status)
+    app.db.update_item(id, check_title(title)?, detail.trim(), status)?;
+    app.events.poll(&app.config, &app.db, &app.env);
+    Ok(())
 }
 
 #[tauri::command(async)]
