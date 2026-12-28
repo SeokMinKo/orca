@@ -30,7 +30,10 @@ pub fn run_due(daemon: &Arc<Daemon>) -> Res<Option<Duration>> {
             if let Err(e) = daemon.db.finish_automation_run(run, &outcome) {
                 log("error", "automation_not_recorded", json!({ "run": run, "error": e }));
             }
-            daemon.tell_apps(&json!({ "event": "automation", "automation": automation.id, "run": run }));
+            daemon.tell_apps(&json!(orca_lite_core::daemon_proto::Event::Automation {
+                automation: automation.id,
+                run
+            }));
             drop(ticket);
             daemon.wake();
         });

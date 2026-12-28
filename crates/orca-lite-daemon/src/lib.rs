@@ -315,7 +315,9 @@ impl Daemon {
         let hello = read_request(&mut reader, MAX_HELLO_BYTES);
         let role = hello.as_ref().and_then(|hello| {
             let given = hello["params"]["token"].as_str().unwrap_or_default();
-            let known = hello["method"] == "hello" && constant_time_eq(given.as_bytes(), self.token.as_bytes());
+            let known = hello["method"] == "hello"
+                && hello["params"].get("protocol").is_none_or(|v| v == PROTOCOL)
+                && constant_time_eq(given.as_bytes(), self.token.as_bytes());
             known.then(|| serde_json::from_value::<Role>(hello["params"]["role"].clone()).ok())?
         });
         let (Some(hello), Some(role)) = (hello, role) else {
@@ -347,6 +349,13 @@ impl Daemon {
 
         while let Some(request) = read_request(&mut reader, MAX_REQUEST_BYTES) {
             let method = request["method"].as_str().unwrap_or_default();
+            if !orca_lite_core::daemon_proto::schema()["methods"]
+                .get(method)
+                .is_some_and(Value::is_object)
+            {
+                answer(&outbox, &request["id"], Err(format!("Unknown request: {method}")));
+                continue;
+            }
             if method == "shutdown_all" {
                 lock(&self.stop_requests).push((outbox.clone(), request["id"].clone()));
                 self.stop();
@@ -436,7 +445,7 @@ impl Daemon {
                 Ok(Value::Null)
             }
             // `statusline_get`, `_save`, `_clear`, `_approve` and `_run`.
-            _ if method.starts_with("statusline_") => {
+            "statusline_get" | "statusline_save" | "statusline_clear" | "statusline_approve" | "statusline_run" => {
                 statusline::command(&self.config, &self.db, &self.env, &self.status_line, &method[11..], params)
             }
             // The same commands as `orca-lite bot skill <cmd>` and `bot mcp <cmd>`.
@@ -444,7 +453,63 @@ impl Daemon {
                 operations::bot(&self.config, &self.db, &format!("{}-{}", &method[4..], text(params, "cmd")?), params)
             }
             "chat_usage" => operations::bot(&self.config, &self.db, "usage", params),
-            "agent_start" => self.submit(params.clone()).map(|(v, _)| v),
+            "agent_start" => {
+                if params.get("resume").is_some() {
+                    return Err("Use interrupted_resume".into());
+                }
+                self.submit(params.clone()).map(|(v, _)| v)
+            }
+            "agent_read" => {
+                let id = params["id"].as_i64().ok_or("Missing thread")?;
+                self.db.thread(id)?;
+                let mut messages = self
+                    .db
+                    .recent_messages(id, params["limit"].as_i64().unwrap_or(20).clamp(1, 100))?;
+                self.runner.overlay(&mut messages);
+                let mut left = params["maxBytes"].as_u64().unwrap_or(16384).clamp(1, 262144) as usize;
+                let mut rows = Vec::new();
+                for m in messages.into_iter().rev() {
+                    let start = m.content.ceil_char_boundary(m.content.len().saturating_sub(left));
+                    let text = &m.content[start..];
+                    left -= text.len();
+                    rows.push(json!({"id":m.id,"role":m.role,"status":m.status,"content":text,"truncated":start>0}));
+                    if start > 0 || left == 0 {
+                        break;
+                    }
+                }
+                rows.reverse();
+                Ok(json!({"threadId":id,"busy":self.db.chat_busy(id)?,"messages":rows}))
+            }
+            "agent_list" => to_json(
+                self.db
+                    .live_agents(params["limit"].as_u64().unwrap_or(100).clamp(1, 500) as u32)?,
+            ),
+            "bot_chats" | "bot_asks" => operations::bot(
+                &self.config,
+                &self.db,
+                &format!("{}-{}", &method[4..], text(params, "cmd")?),
+                params,
+            ),
+            "orchestration" => {
+                let cmd = text(params, "cmd")?;
+                if !matches!(
+                    cmd,
+                    "worker-abandon" | "worker-keep-open" | "request-show" | "reset" | "deny"
+                ) {
+                    return Err("Unknown control".into());
+                }
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                let result = rt.block_on(orca_lite_core::orchestration::execute(
+                    &self.config,
+                    &self.db,
+                    cmd,
+                    params,
+                ));
+                self.wake();
+                result
+            }
             "interrupted_list" => {
                 self.db.interrupt_stale_messages()?;
                 to_json(self.db.interruptions()?)

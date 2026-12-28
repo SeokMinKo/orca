@@ -130,7 +130,10 @@ impl Daemon {
         Ok((accepted, result))
     }
     fn tell_agent(&self, name: &str, payload: Value) {
-        self.tell_apps(&json!({"event":"agent","name":name,"payload":payload}));
+        self.tell_apps(&json!(orca_lite_core::daemon_proto::Event::Agent {
+            name: name.to_owned(),
+            payload
+        }));
     }
 
     fn execute_turn(
@@ -176,13 +179,24 @@ impl Daemon {
             let rules = worker["coordinator"].as_str().and_then(|c| c.strip_prefix("bot:"))
                 .filter(|slug| bots::dir(&self.config, slug).is_ok()).map(str::to_owned);
             (thread, cwd, None, rules, chain)
-        } else if let (Some(id), Some(_)) = (p["thread"].as_i64(), resume) {
-            // The app starts the chats of a worktree itself; only resuming one needs no app.
+        } else if let Some(id) = p["thread"].as_i64() {
+            if self.db.worker_of(id)?.is_some() {
+                return Err("Use the worker dispatch to continue this session".into());
+            }
             let thread = self.db.thread(id)?;
             if thread.kind != "worktree" {
                 return Err("Chat belongs to a bot".into());
             }
             let cwd = runtime.block_on(git::Workspaces::default().authorize(&self.db, &thread.scope))?;
+            (thread, cwd, None, None, Vec::new())
+        } else if let Some(path) = p["worktree"].as_str() {
+            let cwd = runtime.block_on(git::Workspaces::default().authorize(&self.db, path))?;
+            let agent = p["agent"].as_str().unwrap_or(orca_lite_core::agents::default_agent());
+            orca_lite_core::agents::known(&self.db, agent)?;
+            let mode = orca_lite_core::access::AccessMode::parse(p["mode"].as_str().unwrap_or("edit"))?;
+            let thread = self
+                .db
+                .create_thread("worktree", &cwd.to_string_lossy(), agent, mode.as_str())?;
             (thread, cwd, None, None, Vec::new())
         } else {
             let slug = p["bot"].as_str().ok_or("Missing bot")?;

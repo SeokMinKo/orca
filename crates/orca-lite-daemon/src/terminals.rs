@@ -2,7 +2,7 @@
 
 use crate::{lock, ClientId, Daemon, Outbox, Res};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-use orca_lite_core::daemon_proto::{Attached, Exit, Launch, TerminalInfo};
+use orca_lite_core::daemon_proto::{Attached, Event, Exit, Launch, TerminalInfo};
 use orca_terminal_host::pty_session::{HostEvent, PtySession, SpawnRequest};
 use serde_json::json;
 use std::collections::{HashMap, VecDeque};
@@ -66,6 +66,10 @@ pub struct Terminals {
 
 impl Terminals {
     pub fn create(&self, mut launch: Launch, keep: Keep, daemon: &Arc<Daemon>) -> Res<TerminalInfo> {
+        if launch.cols == 0 || launch.rows == 0 {
+            return Err("Terminal dimensions must be positive".into());
+        }
+        launch.env.retain(|(k, _)| !orca_lite_core::child_env::is_stale_dir(k));
         let settings = if let Some(agent) = launch.agent_id.as_deref() {
             let session =
                 orca_lite_core::skills::session(&daemon.config, &daemon.db, std::path::Path::new(&launch.cwd), agent)?;
@@ -95,7 +99,11 @@ impl Terminals {
                 if stream.watchers.is_empty() {
                     return;
                 }
-                let event = json!({ "event": "data", "id": id, "end": stream.end, "data": BASE64.encode(bytes) });
+                let event = json!(Event::Data {
+                    id,
+                    end: stream.end,
+                    data: BASE64.encode(bytes)
+                });
                 let line = format!("{event}\n");
                 for (outbox, unread) in stream.watchers.values_mut() {
                     *unread += bytes.len();
@@ -125,7 +133,7 @@ impl Terminals {
                     };
                     lock(&stream).exit = Some(exit);
                     if let Some(daemon) = daemon.upgrade() {
-                        daemon.tell_apps(&json!({ "event": "exit", "id": pty_id, "exit": exit }));
+                        daemon.tell_apps(&json!(Event::Exit { id: pty_id, exit }));
                         daemon.wake();
                     }
                 }
@@ -212,14 +220,16 @@ impl Terminals {
     }
 
     pub fn resize(&self, id: u32, cols: u16, rows: u16) -> Res<()> {
+        if cols == 0 || rows == 0 {
+            return Err("Terminal dimensions must be positive".into());
+        }
         self.with(id, |t| t.session.resize(cols, rows, None))?
     }
 
     /// Closes one terminal; the engine escalates to SIGKILL when its programs ignore the hangup.
     pub fn kill(&self, id: u32) -> Res<()> {
         let terminal = lock(&self.all).remove(&id).ok_or("Terminal not found")?;
-        terminal.session.set_paused(false);
-        terminal.session.dispose();
+        stop(vec![terminal]);
         Ok(())
     }
 

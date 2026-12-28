@@ -1,7 +1,9 @@
 //! `orca-lite`: the command line next to the app. Every command prints one JSON object.
 
 mod args;
+mod live;
 mod local;
+mod search;
 mod sidecar;
 mod when;
 
@@ -20,6 +22,19 @@ type Res<T> = Result<T, Failure>;
 
 const USAGE: &str = "\
 orca-lite <command> [flags]        Every command prints one JSON object.
+  daemon schema
+  terminal list | show ID | create [--cwd DIR] [-- PROGRAM ARGS...] | close ID
+  terminal read ID [--max-bytes N] [--limit LINES] | resize ID --cols N --rows N
+  terminal send ID [--text TEXT] [--enter] [--interrupt] | wait ID --for exit|idle [--timeout-ms N]
+  agent installed | list | launch [AGENT --worktree PATH | --bot SLUG] --body TEXT
+  agent read ID [--limit N] [--max-bytes N] | send ID --body TEXT | wait ID [--timeout-ms N]
+  worktree ps
+  search QUERY [--scope all|messages|items|memory] [--bot SLUG] [--workspace PATH] [--since ISO|2h] [--limit N]
+  search --index-status
+  bot chats list|open|close [ID] --bot SLUG | bot asks list [--bot SLUG] [--status pending|answered|cancelled]
+  orchestration worker-abandon|deny --dispatch ID --reason TEXT | worker-keep-open --dispatch ID [--enabled true|false]
+  orchestration reset --run ID|--task ID|--worker ID|--bot SLUG
+  orchestration send --run ID --to @all|@idle|@AGENT --body TEXT [--retry-request KEY] | request-show KEY
 
   computer <command>               Use apps in the background:
     capabilities | permissions | list-apps
@@ -139,7 +154,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut out = std::io::stdout().lock();
     let area_help = matches!(args.as_slice(), [area, flag]
-        if matches!(area.as_str(), "daemon" | "worktree" | "bot" | "orchestration" | "orchestrate" | "automations" | "mcp" | "computer" | "sidecar" | "statusline" | "interrupted")
+        if matches!(area.as_str(), "terminal" | "agent" | "search" | "daemon" | "worktree" | "bot" | "orchestration" | "orchestrate" | "automations" | "mcp" | "computer" | "sidecar" | "statusline" | "interrupted")
         && matches!(flag.as_str(), "--help" | "-h"));
     if area_help || matches!(args.first().map(String::as_str), None | Some("help" | "--help" | "-h")) {
         let _ = out.write_all(USAGE.as_bytes());
@@ -172,6 +187,15 @@ fn only_the_user(what: &str) -> Res<()> {
 
 fn run(args: &[String]) -> Res<Value> {
     let (area, args) = args.split_first().ok_or_else(|| invalid("a command is missing"))?;
+    if matches!(area.as_str(), "terminal" | "agent") {
+        return live::run(area, args);
+    }
+    if area == "daemon" && args.first().is_some_and(|cmd| cmd == "schema") && args[1..].iter().all(|a| a == "--json") {
+        return Ok(orca_lite_core::daemon_proto::schema().clone());
+    }
+    if area == "search" {
+        return search::run(args);
+    }
     if area == "statusline" && args.first().is_some_and(|command| command == "approve") {
         only_the_user("approve a status line")?;
     }

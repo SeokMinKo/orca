@@ -8,7 +8,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
-const MIGRATIONS: [&str; 7] = ["
+const MIGRATIONS: [&str; 8] = ["
 CREATE TABLE repos (
   id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL, added_at INTEGER NOT NULL
 );
@@ -224,7 +224,7 @@ INSERT INTO messages_v7 (id, thread_id, role, content, tools, status, error, dur
 DROP TABLE messages;
 ALTER TABLE messages_v7 RENAME TO messages;
 CREATE INDEX messages_thread ON messages(thread_id, id);
-"];
+", include_str!("phase7.sql")];
 
 pub struct Db {
     conn: Mutex<Connection>,
@@ -624,7 +624,7 @@ impl Db {
     pub fn threads(&self, kind: &str, scope: &str) -> Res<Vec<Thread>> {
         self.list(
             "SELECT id, kind, scope, title, agent_id, mode, session_ref, updated_at, skills_hash, skills_session_ref, usage_json, context_json FROM threads
-             WHERE kind = ?1 AND scope = ?2 ORDER BY updated_at DESC, id DESC",
+             WHERE kind = ?1 AND scope = ?2 AND id NOT IN (SELECT thread_id FROM closed_chats) ORDER BY updated_at DESC, id DESC",
             [kind, scope],
             thread_from_row,
         )
@@ -724,12 +724,34 @@ impl Db {
         self.change_one("DELETE FROM threads WHERE id = ?1", [id], "Chat not found")
     }
 
+    pub fn live_agents(&self, limit: u32) -> Res<Vec<Value>> {
+        self.rows(
+            "SELECT t.id AS threadId,t.agent_id AS agentId,t.kind,t.scope,t.mode,t.updated_at AS updatedAt
+            FROM threads t WHERE EXISTS(SELECT 1 FROM messages WHERE thread_id=t.id AND status='running')
+            OR EXISTS(SELECT 1 FROM queued_turns WHERE thread_id=t.id) ORDER BY t.updated_at DESC LIMIT ?1",
+            [limit],
+        )
+    }
+    pub fn chat_busy(&self, id: i64) -> Res<bool> {
+        self.conn()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE thread_id=?1 AND status='running')
+          OR EXISTS(SELECT 1 FROM queued_turns WHERE thread_id=?1)",
+                [id],
+                |r| r.get(0),
+            )
+            .map_err(db_err)
+    }
     pub fn messages(&self, thread_id: i64) -> Res<Vec<Message>> {
+        self.recent_messages(thread_id, -1)
+    }
+
+    pub fn recent_messages(&self, thread_id: i64, limit: i64) -> Res<Vec<Message>> {
         self.list(
             "SELECT id, thread_id, role, content, tools, status, error, duration_ms, created_at,tool_calls_json,session_id,permission_mode,
              EXISTS(SELECT 1 FROM settings WHERE key='approval:' || messages.id),fallback_json,usage_json
-             FROM messages WHERE thread_id = ?1 ORDER BY id",
-            [thread_id],
+             FROM (SELECT * FROM messages WHERE thread_id=?1 ORDER BY id DESC LIMIT ?2) AS messages ORDER BY id",
+            params![thread_id,limit],
             |r| {
                 Ok(Message {
                     id: r.get(0)?,
@@ -778,6 +800,18 @@ impl Db {
             .map_err(db_err)?;
         if running > 0 {
             return Err("This chat is still replying".into());
+        }
+        if tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM closed_chats WHERE thread_id=?1)
+           OR EXISTS(SELECT 1 FROM settings s JOIN orch_dispatches d ON s.key='workerThread:'||d.id
+                     WHERE s.value=CAST(?1 AS TEXT) AND d.status IN ('abandoned','released'))",
+                [thread_id],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(db_err)?
+        {
+            return Err("Chat closed or worker fenced".into());
         }
         take_origin(&tx, thread_id, origin)?;
         let title = sanitize_thread_title(prompt);
@@ -956,6 +990,7 @@ impl Db {
     pub(crate) fn forget_bot_rows(tx: &rusqlite::Transaction<'_>, slug: &str) -> Res<()> {
         // Item ids can be used again, and a new bot can take this name.
         tx.execute("DELETE FROM settings WHERE key IN (SELECT 'itemChat:' || id FROM bot_items WHERE bot = ?1)", [slug]).map_err(db_err)?;
+        tx.execute("DELETE FROM memory_docs WHERE bot=?1",[slug]).map_err(db_err)?;
         tx.execute("DELETE FROM bot_items WHERE bot = ?1", [slug]).map_err(db_err)?;
         tx.execute("DELETE FROM threads WHERE kind = 'bot' AND scope = ?1", [slug]).map_err(db_err)?;
         tx.execute("DELETE FROM settings WHERE key IN ('botWorkspace:' || ?1, 'skills:bot:' || ?1)", [slug]).map_err(db_err)?;
@@ -970,7 +1005,7 @@ impl Db {
             return Err("Name the automation".into());
         }
         // It names the bot's folder, so it must not lead anywhere else.
-        if new.bot.as_ref().is_some_and(|b| b.is_empty() || b.starts_with('.') || b.contains('/')) {
+        if new.bot.as_ref().is_some_and(|b| !crate::bots::valid_slug(b)) {
             return Err("Unknown bot".into());
         }
         if new.command.is_empty() && (new.bot.is_none() || new.prompt.trim().is_empty()) {
@@ -1336,7 +1371,7 @@ mod tests {
             for (table, rows) in PHASE_1_TABLES[..10].iter().zip(&before) {
                 assert_eq!(&read(&conn, table), rows, "{}", table.0);
             }
-            assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(7)"]);
+            assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(8)"]);
             assert_eq!(dump(&conn, "PRAGMA foreign_keys"), ["Integer(1)"]);
             assert!(dump(&conn, "PRAGMA foreign_key_check").is_empty());
             let names = read(&conn, &PHASE_1_TABLES[10]).join(" ");
@@ -1407,7 +1442,7 @@ mod tests {
             let conn = db.conn();
             assert_eq!(read(&conn), before);
             assert_eq!(columns(&conn), shape, "the same columns in the same order");
-            assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(7)"]);
+            assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(8)"]);
             assert!(dump(&conn, "PRAGMA foreign_key_check").is_empty());
             let names = dump(&conn, "SELECT name FROM sqlite_master").join(" ");
             for name in ["threads_scope", "messages_thread", "clear_message_owner", "interruptions_thread", "queued_turns_thread"] {
@@ -1724,4 +1759,57 @@ mod tests {
         check("a database from an earlier version");
         drop(db);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn phase7_v1_backfill_and_sync() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("orca-lite.db");
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(include_str!("../tests/fixtures/phase1-v1.sql"))
+        .unwrap();
+    let db = Db::open(&path).unwrap();
+    let find = |term: &str| {
+        db.rows("SELECT kind,target FROM search_fts WHERE search_fts MATCH ?1", [term])
+            .unwrap()
+    };
+    assert_eq!(find("고쳐줘")[0]["target"], 1);
+    assert_eq!(find("cart")[0]["target"], 3);
+    db.conn()
+        .execute_batch(
+            "UPDATE messages SET content='newterm' WHERE id=1; DELETE FROM bot_items WHERE id=3;
+ INSERT INTO bot_items(id,bot,title,status,created_at,updated_at) VALUES(6,'ada','newterm','planned',1,1)",
+        )
+        .unwrap();
+    assert!(find("고쳐줘").is_empty() && find("cart").is_empty());
+    assert_eq!(find("newterm").len(), 2);
+}
+
+#[cfg(test)]
+#[test]
+fn phase7_windows_bot_paths_are_not_slugs() {
+    let root = tempfile::tempdir().unwrap();
+    let db = Db::open(&root.path().join("db")).unwrap();
+    let new = NewAutomation {
+        name: "x".into(),
+        bot: Some(r"ada\..\elsewhere".into()),
+        prompt: "go".into(),
+        at: Some(now_ms() + 60000),
+        ..Default::default()
+    };
+    assert!(db.create_automation(&new).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn phase7_reused_chat_id_never_inherits_dispatch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Db::open(&tmp.path().join("db")).unwrap();
+    let old = db.create_thread("worktree", "a", "claude", "read").unwrap();
+    db.set_setting("workerThread:42", &serde_json::json!(old.id)).unwrap();
+    db.delete_thread(old.id).unwrap();
+    let new = db.create_thread("bot", "ada", "claude", "read").unwrap();
+    assert_eq!(db.worker_of(new.id).unwrap(), None);
 }

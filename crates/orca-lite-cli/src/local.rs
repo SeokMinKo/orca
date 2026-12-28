@@ -67,6 +67,11 @@ fn parse(args: &[String]) -> Res<Value> {
                 | "task"
                 | "gate"
                 | "dispatch"
+                | "worker"
+                | "reason"
+                | "retry-request"
+                | "request-id"
+                | "enabled"
                 | "coordinator"
                 | "question"
                 | "resolution"
@@ -141,13 +146,35 @@ fn status_line(cfg: &Config, db: &Db, cmd: &str, p: &Value) -> Res<Value> {
 
 pub fn run(area: &str, args: &[String]) -> Res<Value> {
     let (cmd, tail) = args.split_first().ok_or("Missing command")?;
-    let (cmd, tail) = if area == "bot" && matches!(cmd.as_str(), "memory" | "work" | "item" | "skill" | "mcp") {
+    let (cmd, tail) = if area == "bot"
+        && matches!(
+            cmd.as_str(),
+            "chats" | "asks" | "memory" | "work" | "item" | "skill" | "mcp"
+        ) {
         let (verb, tail) = tail.split_first().ok_or("Missing action")?;
         (format!("{cmd}-{verb}"), tail)
     } else {
         (cmd.clone(), tail)
     };
     let mut p = parse(tail)?;
+    if matches!(area, "orchestration" | "orchestrate") {
+        if cmd == "reset" && !["run", "task", "worker", "bot"].iter().any(|k| p.get(k).is_some()) {
+            return Err("Specify an explicit reset scope".into());
+        }
+        if let Ok(sender) = std::env::var("ORCA_LITE_SENDER") {
+            if p.get("from").is_some_and(|v| v != &sender) {
+                return Err("Cannot change sender".into());
+            }
+            if let Ok(run) = std::env::var("ORCA_LITE_RUN") {
+                if p.get("run").is_some_and(|v| v != &run) {
+                    return Err("Cannot change run".into());
+                }
+            }
+        }
+        if matches!(cmd.as_str(), "reset" | "worker-abandon" | "worker-keep-open" | "deny") {
+            super::only_the_user(&cmd).map_err(|_| format!("Only the user can {cmd}"))?;
+        }
+    }
     let cfg = Config::from_env()?;
     orca_lite_core::log::init(&cfg.runtime_log());
     let db = Db::open(&cfg.database())?;
@@ -159,7 +186,9 @@ pub fn run(area: &str, args: &[String]) -> Res<Value> {
         ("senderChat", "ORCA_LITE_CHAT"),
         ("run", "ORCA_LITE_RUN"),
     ] {
-        if (key == "bot" || key == "senderChat" || matches!(area, "orchestrate" | "orchestration")) && p[key].is_null()
+        if !(cmd == "reset" && matches!(key, "run" | "bot"))
+            && (key == "bot" || key == "senderChat" || matches!(area, "orchestrate" | "orchestration"))
+            && p[key].is_null()
         {
             if let Ok(v) = std::env::var(var) {
                 p[key] = json!(v);
@@ -202,7 +231,14 @@ pub fn run(area: &str, args: &[String]) -> Res<Value> {
                 if area == "worktree" {
                     worktrees::command(&cfg, &db, &cmd, &p).await
                 } else {
-                    orchestration::execute(&cfg, &db, &cmd, &p).await
+                    let result = orchestration::execute(&cfg, &db, &cmd, &p).await?;
+                    if result["recipients"].is_array() && db.has_outbox_mail()? {
+                        use orca_lite_core::daemon_proto::{Client, Role};
+                        if let Err(error) = Client::connect_or_start(&cfg, Role::Cli, |_| {}) {
+                            orca_lite_core::log::log("warn", "outbox_daemon_unavailable", json!({"error":error}));
+                        }
+                    }
+                    Ok(result)
                 }
             }),
     }

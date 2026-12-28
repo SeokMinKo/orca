@@ -1,0 +1,309 @@
+{
+  "request": {
+    "id": "u64",
+    "method": "methods.key",
+    "params": "methods[method].params"
+  },
+  "success": {
+    "id": "u64",
+    "ok": true,
+    "result": "methods[method].result"
+  },
+  "error": {
+    "id": "u64",
+    "ok": false,
+    "error": "string"
+  },
+  "methods": {
+    "hello": {
+      "params": {
+        "token": "string",
+        "role": "app|cli",
+        "protocol?": "1"
+      },
+      "result": "{protocol:1,pid:u32}"
+    },
+    "status": {
+      "params": {},
+      "result": "{pid:u32,protocol:1,liveTerminals:uint,activeAutomations:uint,runningJobs:uint,clients:uint}"
+    },
+    "client_detach": {
+      "params": {},
+      "result": "null"
+    },
+    "end_app_terminals": {
+      "params": {},
+      "result": "null"
+    },
+    "shutdown_all": {
+      "params": {},
+      "result": "null"
+    },
+    "pty_create": {
+      "params": {
+        "agentId?": "string?",
+        "program": "string",
+        "args": "string[]",
+        "cwd": "string",
+        "title": "string",
+        "env": "[string,string][]",
+        "cols": "u16",
+        "rows": "u16"
+      },
+      "result": "Terminal"
+    },
+    "pty_list": {
+      "params": {},
+      "result": "Terminal[]"
+    },
+    "pty_read": {
+      "params": {
+        "id": "u32"
+      },
+      "result": "{backlog:base64,end:u64,exit:Exit?}"
+    },
+    "pty_attach": {
+      "params": {
+        "id": "u32"
+      },
+      "result": "{backlog:base64,end:u64,exit:Exit?}"
+    },
+    "pty_detach": {
+      "params": {
+        "id": "u32"
+      },
+      "result": "null"
+    },
+    "pty_kill": {
+      "params": {
+        "id": "u32"
+      },
+      "result": "null"
+    },
+    "pty_ack": {
+      "params": {
+        "id": "u32",
+        "bytes": "uint"
+      },
+      "result": "null"
+    },
+    "pty_write": {
+      "params": {
+        "id": "u32",
+        "data": "base64"
+      },
+      "result": "null"
+    },
+    "pty_resize": {
+      "params": {
+        "id": "u32",
+        "cols": "u16",
+        "rows": "u16"
+      },
+      "result": "null"
+    },
+    "agent_start": {
+      "params": {
+        "body": "string",
+        "bot?": "string",
+        "chat?": "string",
+        "item?": "i64",
+        "worktree?": "string",
+        "thread?": "i64",
+        "dispatch?": "i64",
+        "mode?": "read|ask|edit|full",
+        "agent?": "string"
+      },
+      "result": "Started"
+    },
+    "agent_read": {
+      "params": {
+        "id": "i64",
+        "limit?": "uint",
+        "maxBytes?": "uint"
+      },
+      "result": "{threadId:i64,busy:bool,messages:{id:i64,role:string,status:string,content:string,truncated:bool}[]}"
+    },
+    "agent_list": {
+      "params": {
+        "limit?": "uint"
+      },
+      "result": "{threadId:i64,agentId:string,kind:string,scope:string,mode:string,updatedAt:i64}[]"
+    },
+    "bot_chats": {
+      "params": {
+        "cmd": "list|open|close",
+        "bot?": "string",
+        "chat?": "id",
+        "id?": "id"
+      },
+      "result": "Chat|Chat[]"
+    },
+    "bot_asks": {
+      "params": {
+        "cmd": "list",
+        "bot?": "string",
+        "status?": "pending|answered|cancelled"
+      },
+      "result": "{id:i64,item_id:i64,bot:string,title:string,question:string,options:string,status:string,updated_at:i64}[]"
+    },
+    "orchestration": {
+      "params": {
+        "cmd": "worker-abandon|worker-keep-open|deny|reset|request-show",
+        "dispatch?": "id",
+        "worker?": "id",
+        "run?": "id",
+        "task?": "id",
+        "bot?": "string",
+        "reason?": "string",
+        "enabled?": "bool|string",
+        "id?": "id",
+        "request_id?": "string",
+        "request-id?": "string",
+        "retry-request?": "string"
+      },
+      "result": "Dispatch|{messages:i64[],recipients:i64[]}|{scope:string,selector:string,fenced:i64[],resetTasks:uint}|{request_id:string,status:string,result:json,created_at:i64,updated_at:i64}"
+    },
+    "bot_skill": {
+      "params": {
+        "cmd": "list|show|create|save|delete|set|policy",
+        "bot": "string",
+        "name?": "string",
+        "description?": "string",
+        "body?": "string",
+        "text?": "string",
+        "state?": "string",
+        "mode?": "string",
+        "allow?": "string[]"
+      },
+      "result": "{bot:string,policy:object,skills:Skill[]}|Skill"
+    },
+    "bot_mcp": {
+      "params": {
+        "cmd": "list|set|policy",
+        "bot": "string",
+        "name?": "string",
+        "state?": "string",
+        "allow-tools?": "string",
+        "mode?": "string"
+      },
+      "result": "{bot:string,agentId:string,policy:object,servers:object[],missing:string[],support:object}"
+    },
+    "chat_usage": {
+      "params": {
+        "chat?": "id",
+        "bot?": "string"
+      },
+      "result": "{threadId:i64,usage:object?,replies:{messageId:i64,usage:object?}[]}"
+    },
+    "interrupted_list": {
+      "params": {},
+      "result": "{id:i64,threadId:i64,kind:string,scope:string,title:string,agentId:string,reason:string,state:string,request:string,partial:string,steps:uint,native:bool,createdAt:i64}[]"
+    },
+    "interrupted_resume": {
+      "params": {
+        "id": "i64"
+      },
+      "result": "{started:bool,state:string,threadId?:i64,messageId?:i64}"
+    },
+    "interrupted_dismiss": {
+      "params": {
+        "id": "i64"
+      },
+      "result": "{dismissed:bool,state:string}"
+    },
+    "wake_mail": {
+      "params": {
+        "id": "i64"
+      },
+      "result": "Started|{alreadyDelivered:true}|null"
+    },
+    "worker_read": {
+      "params": {
+        "id": "i64"
+      },
+      "result": "Message[]"
+    },
+    "worker_stop": {
+      "params": {
+        "id": "i64"
+      },
+      "result": "null"
+    },
+    "automation_delete": {
+      "params": {
+        "id": "i64"
+      },
+      "result": "null"
+    },
+    "automation_create": {
+      "params": {
+        "name": "string",
+        "bot?": "string?",
+        "prompt": "string",
+        "command": "string[]",
+        "cron?": "string?",
+        "at?": "i64?"
+      },
+      "result": "{id:i64,name:string,bot:string?,prompt:string,command:string[],cron:string?,nextRunAt:i64?,enabled:bool}"
+    },
+    "statusline_get": {
+      "params": {},
+      "result": "StatusLineState"
+    },
+    "statusline_clear": {
+      "params": {},
+      "result": "StatusLineState"
+    },
+    "statusline_save": {
+      "params": {
+        "config": "StatusLine"
+      },
+      "result": "StatusLineState"
+    },
+    "statusline_approve": {
+      "params": {
+        "sha256": "string"
+      },
+      "result": "StatusLineState"
+    },
+    "statusline_run": {
+      "params": {
+        "thread?": "id",
+        "bot?": "string",
+        "workspace?": "string"
+      },
+      "result": "{approved:bool,stdout:string,stderr:string,exitCode:i32?,timedOut:bool,truncated:bool,superseded:bool,durationMs:u64,error:string?}"
+    }
+  },
+  "types": {
+    "Exit": "{code:u32,signal:u32?}",
+    "Terminal": "{id:u32,pid:u32,cwd:string,title:string,cols:u16,rows:u16,exit:Exit?}",
+    "Chat": "{id:i64,title:string,bot:string,agent_id:string,updated_at:i64,closed_at:i64?,closed:0|1}",
+    "Started": "{threadId:i64,messageId:i64,limits:string[]}|{threadId:i64,queued:true}",
+    "Skill": "{name:string,description:string,source:string,path:string,enabled:bool,assets?:string[],content?:string}",
+    "Dispatch": "{id:i64,run_id:i64,task_id:i64?,coordinator:string,agent_id:string,worktree:string?,branch:string?,pty_id:i64?,status:string,preamble:string,result:string?,created_at:i64,updated_at:i64,fallback_json:string?,keep_open:0|1,abandoned_at:i64?,abandon_reason:string?}",
+    "StatusLine": "{command:string,shell?:system|powershell|direct,args?:string[],timeoutMs?:u64}",
+    "StatusLineState": "{config:StatusLine?,sha256:string?,approved:bool}",
+    "Message": "{id:i64,threadId:i64,role:string,content:string,tools:string[],toolCalls:json[],sessionId:string?,permissionMode:string?,decided:bool,status:string,error:string?,durationMs:i64?,createdAt:i64,fallback:json?,usage:json?}"
+  },
+  "events": {
+    "data": {
+      "id": "u32",
+      "end": "u64",
+      "data": "base64"
+    },
+    "exit": {
+      "id": "u32",
+      "exit": "Exit"
+    },
+    "automation": {
+      "automation": "i64",
+      "run": "i64"
+    },
+    "agent": {
+      "name": "string",
+      "payload": "json"
+    }
+  }
+}

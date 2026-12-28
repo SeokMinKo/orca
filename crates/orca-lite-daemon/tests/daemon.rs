@@ -642,3 +642,26 @@ fn a_daemon_started_from_git_bash_gives_no_terminal_its_folder() {
     let seen = output(&client, terminal.id);
     assert!(seen.contains("PWD=/usr;ended") && !seen.contains("/c/") && !seen.to_uppercase().contains("OLDPWD"), "{seen}");
 }
+
+#[test]
+fn closing_one_terminal_reaps_its_background_group() {
+    let setup = setup();
+    let (client, _events) = start(&setup.config, Role::Cli);
+    let jobs = shell(
+        &client,
+        "set -m; nohup sleep 300 >/dev/null 2>&1 & echo \"pid=$!.\"; sleep 300",
+    );
+    let mut pid = 0;
+    wait_for("background session", || {
+        let text = output(&client, jobs.id);
+        pid = text
+            .split_once("pid=")
+            .and_then(|(_, s)| s.split_once('.'))
+            .and_then(|(n, _)| n.parse().ok())
+            .unwrap_or(0);
+        pid > 0
+    });
+    client.call("pty_kill", json!({"id":jobs.id})).unwrap();
+    assert!(!alive(jobs.pid) && !alive(pid));
+    assert_eq!(status(&client).live_terminals, 0);
+}

@@ -166,6 +166,52 @@ pub fn bot(config: &Config, db: &Db, cmd: &str, p: &Value) -> Res<Value> {
     let slug = p["bot"].as_str().unwrap_or_default();
     match cmd {
         "list" => Ok(json!(bots::list(config)?)),
+        "asks-list" => {
+            let status = p["status"].as_str();
+            if status.is_some_and(|s| !matches!(s, "pending" | "answered" | "cancelled")) {
+                return Err("Invalid ask status".into());
+            }
+            Ok(json!(db.rows(
+                "SELECT a.*,i.bot,i.title FROM bot_asks a JOIN bot_items i ON i.id=a.item_id
+                WHERE (?1='' OR i.bot=?1) AND (?2 IS NULL OR a.status=?2) ORDER BY a.id DESC",
+                params![slug, status]
+            )?))
+        }
+        "chats-list" | "chats-open" | "chats-close" => {
+            let mut id = None;
+            if cmd != "chats-list" {
+                let bot = bots::get(config, slug)?;
+                let thread = if cmd == "chats-open" && p["chat"].is_null() && p["id"].is_null() {
+                    db.create_thread("bot", slug, &bot.meta.agent_id, &bot.meta.mode)?
+                } else {
+                    db.thread(number(p, "chat")?)?
+                };
+                if thread.kind != "bot" || thread.scope != slug {
+                    return Err("Chat belongs to another bot".into());
+                }
+                id = Some(thread.id);
+                let sql = if cmd == "chats-open" {
+                    "DELETE FROM closed_chats WHERE thread_id=?1"
+                } else {
+                    "INSERT OR REPLACE INTO closed_chats VALUES(?1,?2)"
+                };
+                if cmd == "chats-open" {
+                    db.conn().execute(sql, [id])
+                } else {
+                    db.conn().execute(sql, params![id, now_ms()])
+                }
+                .map_err(crate::storage::db_err)?;
+                crate::log::log("info", "bot_chat_changed", json!({"action":cmd,"thread":id}));
+            }
+            let mut rows=db.rows("SELECT t.id,t.title,t.scope AS bot,t.agent_id,t.updated_at,c.closed_at,c.thread_id IS NOT NULL AS closed
+                FROM threads t LEFT JOIN closed_chats c ON t.id=c.thread_id WHERE t.kind='bot' AND (?1='' OR t.scope=?1)
+                AND (?2 IS NULL OR t.id=?2) ORDER BY t.updated_at DESC,t.id DESC",params![slug,id])?;
+            if id.is_none() {
+                Ok(json!(rows))
+            } else {
+                rows.pop().ok_or("Chat missing".into())
+            }
+        }
         "create" | "import" => {
             let src = Path::new(p["from"].as_str().unwrap_or(""));
             let name = p["name"]

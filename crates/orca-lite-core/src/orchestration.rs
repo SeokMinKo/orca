@@ -135,7 +135,10 @@ fn validate_recipient(config: &Config, db: &Db, to: &str) -> Res<()> {
             bots::dir(config, slug)?;
         }
         Some(("dispatch", id)) => {
-            one(db, "orch_dispatches", id.parse().map_err(err)?)?;
+            let n = id.parse::<i64>().map_err(err)?;
+            if n.to_string() != id || matches!(db.worker(n)?["status"].as_str(), Some("abandoned" | "released")) {
+                return Err("Invalid or fenced worker".into());
+            }
         }
         Some(("run", id)) => {
             one(db, "orch_runs", id.parse().map_err(err)?)?;
@@ -161,6 +164,9 @@ pub fn wake_request(db: &Db, to: &str, body: &str, chat: Option<&str>, item: Opt
     if let Some(id) = target.strip_prefix("dispatch:") {
         let id = id.parse::<i64>().map_err(err)?;
         let worker = db.worker(id)?;
+        if worker["status"] == "abandoned" {
+            return Err("Worker abandoned".into());
+        }
         if worker["status"] == "released" {
             return Err("Worker already released".into());
         }
@@ -216,6 +222,9 @@ impl Db {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(err)?;
         let ids = {
             let mut query = tx.prepare("SELECT id FROM orch_messages WHERE wake_pending=1
+                AND (recipient NOT LIKE 'dispatch:%' OR NOT EXISTS(SELECT 1 FROM orch_messages earlier
+                    WHERE earlier.recipient=orch_messages.recipient AND earlier.wake_pending=1 AND earlier.id<orch_messages.id))
+                AND NOT EXISTS(SELECT 1 FROM orch_dispatches WHERE 'dispatch:'||id=orch_messages.recipient AND status IN ('starting','running'))
                 AND (wake_claimed_at IS NULL OR wake_claimed_at<?1) ORDER BY id LIMIT 16").map_err(err)?;
             let ids = query.query_map([now - OUTBOX_LEASE_MS], |row| row.get::<_, i64>(0)).map_err(err)?;
             ids.collect::<Result<Vec<_>, _>>().map_err(err)?
@@ -310,6 +319,14 @@ fn message(config: &Config, db: &Db, cmd: &str, p: &Value) -> Res<Value> {
     let id = {
         let mut conn = db.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(err)?;
+        for address in [from,to,target.as_str()]{
+            if let Some(id)=address.strip_prefix("dispatch:"){
+                let valid=tx.query_row("SELECT EXISTS(SELECT 1 FROM orch_dispatches WHERE CAST(id AS TEXT)=?1 AND status NOT IN ('released','abandoned'))",[id],|r|r.get::<_,bool>(0)).map_err(err)?;
+                if !valid {
+                    return Err("Worker fenced".into());
+                }
+            }
+        }
         let dispatch = from.strip_prefix("dispatch:").filter(|_| kind == "worker_done");
         let mut run = run;
         if let Some(id) = dispatch {
@@ -535,13 +552,20 @@ async fn start(config: &Config, db: &Db, p: &Value, run: i64) -> Res<Value> {
     }
     .await;
     if let Err(e) = launch_result {
-        db.worker_finish(id, "failed", &e)?;
+        // A lost acknowledgement after the daemon claimed the worker must not mark a live turn failed.
+        db.fail_unclaimed(id, &e)?;
         return Err(e);
     }
     one(db, "orch_dispatches", id)
 }
 impl Db {
+    fn fail_unclaimed(&self, id: i64, error: &str) -> Res<()> {
+        self.finish_dispatch(id, "failed", error, true)
+    }
     pub fn worker_finish(&self, id: i64, status: &str, result: &str) -> Res<()> {
+        self.finish_dispatch(id, status, result, false)
+    }
+    fn finish_dispatch(&self, id: i64, status: &str, result: &str, unclaimed: bool) -> Res<()> {
         let context = if matches!(status, "done" | "failed") {
             let worker = self.rows(
                 "SELECT run_id FROM orch_dispatches WHERE id=?1 AND status IN ('starting','running')", [id])?.pop();
@@ -560,8 +584,8 @@ impl Db {
         let Some((run, note)) = tx
             .query_row(
                 "UPDATE orch_dispatches SET status=?2,result=COALESCE(result,?3),updated_at=?4
-                 WHERE id=?1 AND status IN ('starting','running') RETURNING run_id,result",
-                params![id, status, result, now],
+                 WHERE id=?1 AND (status='starting' OR (status='running' AND NOT ?5)) RETURNING run_id,result",
+                params![id, status, result, now, unclaimed],
                 |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
             )
             .optional()
@@ -631,7 +655,76 @@ impl Db {
         tx.commit().map_err(err)
     }
 }
+mod controls;
 pub async fn execute(config: &Config, db: &Db, cmd: &str, p: &Value) -> Res<Value> {
+    if let Some(sender) = p["from"].as_str().filter(|s| s.starts_with("dispatch:")) {
+        validate_recipient(config, db, sender)?;
+        if matches!(cmd, "check" | "inbox") && p["to"].as_str().is_some_and(|to| to != sender) {
+            return Err("Foreign inbox".into());
+        }
+    }
+    if ["request-id", "retry-request", "request_id"]
+        .iter()
+        .filter(|k| p.get(k).is_some())
+        .count()
+        > 1
+    {
+        return Err("Supply one request id".into());
+    }
+    let key = p["retry-request"]
+        .as_str()
+        .or(p["request-id"].as_str())
+        .or(p["request_id"].as_str());
+    if key.is_none()
+        && ["request-id", "retry-request", "request_id"]
+            .iter()
+            .any(|k| p.get(k).is_some())
+    {
+        return Err("Invalid request id".into());
+    }
+    if cmd == "request-show" {
+        return controls::show(db, key.or(p["id"].as_str()).ok_or("Request id required")?);
+    }
+    if key.is_some()
+        && !matches!(
+            cmd,
+            "send"
+                | "reply"
+                | "ask"
+                | "worker-start"
+                | "dispatch"
+                | "worker-abandon"
+                | "worker-keep-open"
+                | "deny"
+                | "reset"
+        )
+    {
+        return Err("This command cannot be retried by request id".into());
+    }
+    let result = if let Some(key) = key {
+        controls::execute_once(config, db, cmd, p, key).await
+    } else {
+        perform(config, db, cmd, p).await
+    };
+    crate::log::log(
+        if result.is_err() { "warn" } else { "info" },
+        "orchestration_action",
+        json!({"command":cmd,"request":key,"ok":result.is_ok()}),
+    );
+    result
+}
+
+async fn perform(config: &Config, db: &Db, cmd: &str, p: &Value) -> Res<Value> {
+    if let Some(group) = p["to"]
+        .as_str()
+        .and_then(|v| v.strip_prefix('@'))
+        .filter(|_| cmd == "send")
+    {
+        return controls::fanout(config, db, p, group);
+    }
+    if matches!(cmd, "reset" | "worker-abandon" | "worker-keep-open" | "deny") {
+        return controls::control(config, db, cmd, p);
+    }
     match cmd {
         "run-create" => {
             let coordinator = p["coordinator"].as_str().or(p["from"].as_str()).unwrap_or("owner");
@@ -663,6 +756,9 @@ pub async fn execute(config: &Config, db: &Db, cmd: &str, p: &Value) -> Res<Valu
         }
         "inbox" | "check" => {
             let recipient = p["to"].as_str().or(p["from"].as_str()).unwrap_or("");
+            if recipient.starts_with("dispatch:") {
+                validate_recipient(config, db, recipient)?;
+            }
             let rows = db.rows(
                 "SELECT *,kind AS type FROM orch_messages
                  WHERE (?1='' OR recipient=?1) AND (?2='inbox' OR read_at IS NULL) ORDER BY id",
@@ -686,8 +782,14 @@ pub async fn execute(config: &Config, db: &Db, cmd: &str, p: &Value) -> Res<Valu
             let mut w = db.worker(id)?;
             match cmd {
                 "worker-release" => {
-                    if matches!(w["status"].as_str(), Some("starting" | "running" | "released")) {
+                    if matches!(
+                        w["status"].as_str(),
+                        Some("starting" | "running" | "released" | "abandoned")
+                    ) {
                         return Err("Stop a running worker before release".into());
+                    }
+                    if w["keep_open"] == 1 {
+                        return Err("Disable keep-open before release".into());
                     }
                     let repo = db.setting(&format!("workerRepo:{id}"))?.ok_or("Missing repository")?;
                     let path = required(&w, "worktree")?;
@@ -905,5 +1007,56 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod phase7 {
+    use super::*;
+    #[tokio::test]
+    async fn abandoned_fences_pending_mail_and_late_completion() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = Config::at(tmp.path()).unwrap();
+        let db = Db::open(&cfg.database()).unwrap();
+        db.conn().execute_batch("INSERT INTO orch_runs(id,title,created_at,updated_at) VALUES(1,'run',1,1);
+ INSERT INTO orch_dispatches(id,run_id,agent_id,status,created_at,updated_at) VALUES(1,1,'codex','running',1,1),(2,1,'codex','done',1,1);
+ INSERT INTO orch_messages(run_id,kind,sender,recipient,body,created_at,wake_pending) VALUES(1,'handoff','owner','dispatch:1','msg',1,1);").unwrap();
+        db.fail_unclaimed(1, "lost acknowledgement").unwrap();
+        assert_eq!(db.worker(1).unwrap()["status"], "running");
+        let p = json!({"dispatch":1,"reason":"unknown"});
+        execute(&cfg, &db, "worker-abandon", &p).await.unwrap();
+        db.worker_finish(1, "done", "late").unwrap();
+        let w = db.worker(1).unwrap();
+        assert_eq!(w["status"], "abandoned");
+        assert_eq!(w["abandon_reason"], "unknown");
+        assert!(w["abandoned_at"].is_number());
+        assert!(db.worker_running(1, 1).is_err());
+        assert!(db.outbox_mail(1).unwrap().is_none());
+        assert!(wake_request(&db, "dispatch:1", "wake", None, None).is_err());
+        for (from, to) in [
+            ("dispatch:1", "owner"),
+            ("owner", "dispatch:1"),
+            ("owner", "dispatch:01"),
+        ] {
+            assert!(message(
+                &cfg,
+                &db,
+                "send",
+                &json!({"from":from,"to":to,"body":"late","type":"status"})
+            )
+            .is_err());
+        }
+        execute(&cfg, &db, "worker-keep-open", &json!({"dispatch":2}))
+            .await
+            .unwrap();
+        let group = json!({"run":1,"to":"@idle","body":"hi","type":"status","retry-request":"gid"});
+        for _ in 0..2 {
+            execute(&cfg, &db, "send", &group).await.unwrap();
+        }
+        assert_eq!(
+            db.rows("SELECT recipient FROM orch_messages WHERE body='hi'", [])
+                .unwrap(),
+            vec![json!({"recipient":"dispatch:2"})]
+        );
     }
 }

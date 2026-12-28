@@ -18,6 +18,15 @@ use std::time::{Duration, Instant};
 type Res<T> = Result<T, String>;
 
 pub const PROTOCOL: u32 = 1;
+
+pub fn schema() -> &'static Value {
+    static SPEC: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    SPEC.get_or_init(|| {
+        let mut spec: Value = serde_json::from_str(include_str!("daemon-v1.json")).expect("embedded daemon contract");
+        spec["protocol"] = json!(PROTOCOL);
+        spec
+    })
+}
 pub const DAEMON_PROGRAM: &str = "orca-lite-daemon";
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -100,7 +109,7 @@ pub struct Status {
     pub clients: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "lowercase")]
 pub enum Event {
     Data { id: u32, end: u64, data: String },
@@ -294,4 +303,132 @@ fn spawn_daemon(config: &Config, program: &Path) -> Res<()> {
         let _ = child.wait();
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod phase7 {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn protocol_handlers_and_wire_shapes_match_the_public_contract() {
+        let spec = schema();
+        let methods = spec["methods"].as_object().unwrap();
+        let source = include_str!("../../orca-lite-daemon/src/lib.rs");
+        let handlers = source
+            .split_once("match method {")
+            .unwrap()
+            .1
+            .split_once("_ => Err(format!(\"Unknown request")
+            .unwrap()
+            .0;
+        let mut actual = BTreeSet::from(["hello", "shutdown_all", "pty_attach"]);
+        for line in handlers.lines().filter(|line| line.starts_with("            \"")) {
+            for name in line.split("=>").next().unwrap().split('|') {
+                actual.insert(name.trim().trim_matches('"'));
+            }
+        }
+        assert_eq!(actual, methods.keys().map(String::as_str).collect());
+        for (name, method) in methods {
+            assert!(method["result"].as_str().is_some_and(|r| !r.is_empty()), "{name}");
+            let params = method["params"].as_object().unwrap();
+            assert!(
+                params.values().all(|v| v.as_str().is_some_and(|s| !s.is_empty())),
+                "{name}"
+            );
+            if let Some((_, after)) = handlers.split_once(&format!("\"{name}\"")) {
+                let block = after
+                    .split_once("=>")
+                    .unwrap()
+                    .1
+                    .split("\n            \"")
+                    .next()
+                    .unwrap();
+                for prefix in ["params[\"", "number(params, \"", "text(params, \""] {
+                    for token in block.split(prefix).skip(1) {
+                        let key = token.split('"').next().unwrap();
+                        assert!(
+                            params.contains_key(key) || params.contains_key(&format!("{key}?")),
+                            "undocumented {name}.{key}"
+                        );
+                    }
+                }
+            }
+        }
+        let fields = |v: &Value| {
+            v.as_object()
+                .unwrap()
+                .keys()
+                .map(|s| s.trim_end_matches('?').to_string())
+                .collect::<BTreeSet<_>>()
+        };
+        let record = |s: &Value| {
+            s.as_str()
+                .unwrap()
+                .trim_matches(['{', '}'])
+                .split(',')
+                .map(|field| field.split_once(':').unwrap().0.to_string())
+                .collect::<BTreeSet<_>>()
+        };
+        let launch = Launch {
+            agent_id: None,
+            program: "sh".into(),
+            args: vec![],
+            cwd: "/".into(),
+            title: "".into(),
+            env: vec![],
+            cols: 80,
+            rows: 24,
+        };
+        assert_eq!(fields(&json!(launch)), fields(&methods["pty_create"]["params"]));
+        let terminal = TerminalInfo {
+            id: 1,
+            pid: 2,
+            cwd: "/".into(),
+            title: "".into(),
+            cols: 80,
+            rows: 24,
+            exit: None,
+        };
+        assert_eq!(fields(&json!(terminal)), record(&spec["types"]["Terminal"]));
+        let exit = Exit { code: 0, signal: None };
+        assert_eq!(fields(&json!(exit)), record(&spec["types"]["Exit"]));
+        let status = Status {
+            pid: 1,
+            protocol: PROTOCOL,
+            live_terminals: 0,
+            active_automations: 0,
+            running_jobs: 0,
+            clients: 1,
+        };
+        assert_eq!(fields(&json!(status)), record(&methods["status"]["result"]));
+        let attached = Attached {
+            backlog: "".into(),
+            end: 0,
+            exit: None,
+        };
+        for method in ["pty_attach", "pty_read"] {
+            assert_eq!(fields(&json!(attached)), record(&methods[method]["result"]));
+        }
+        let events = [
+            Event::Data {
+                id: 1,
+                end: 3,
+                data: "YWJj".into(),
+            },
+            Event::Exit { id: 1, exit },
+            Event::Automation { automation: 1, run: 2 },
+            Event::Agent {
+                name: "agent://usage".into(),
+                payload: Value::Null,
+            },
+        ];
+        assert_eq!(events.len(), spec["events"].as_object().unwrap().len());
+        for e in events {
+            let mut wire = json!(e);
+            assert_eq!(serde_json::from_value::<Event>(wire.clone()).unwrap(), e);
+            let name = wire.as_object_mut().unwrap().remove("event").unwrap();
+            assert_eq!(fields(&wire), fields(&spec["events"][name.as_str().unwrap()]));
+        }
+    }
 }

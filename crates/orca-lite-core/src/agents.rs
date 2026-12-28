@@ -62,7 +62,7 @@ const BUILT_IN: [BuiltIn; 5] = [
     BuiltIn { id: "opencode", name: "OpenCode", programs: &["opencode"], kind: Kind::OpenCode },
 ];
 
-pub(crate) fn default_agent() -> &'static str {
+pub fn default_agent() -> &'static str {
     BUILT_IN.iter().find(|agent| agent.programs.iter().any(|program| crate::child_env::find_installed(program).is_some()))
         .map_or("codex", |agent| agent.id)
 }

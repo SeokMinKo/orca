@@ -12,6 +12,7 @@ pub mod mcp_http;
 pub mod operations;
 pub mod orca_yaml;
 pub mod orchestration;
+pub mod search;
 pub mod skills;
 mod tool_calls;
 pub mod worktrees;

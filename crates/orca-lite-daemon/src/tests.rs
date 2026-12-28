@@ -614,3 +614,49 @@ fn an_app_that_restarts_leaves_the_work_of_a_live_daemon_alone() {
     let f = f.restart();
     assert!(f.open_work().is_empty());
 }
+
+#[test]
+fn phase7_bad_protocol_refused_before_status() {
+    let f = fixture();
+    let input = format!(
+        "{}\n{}\n",
+        json!({"id":1,"method":"hello","params":{"token":"","protocol":42,"role":"cli"}}),
+        json!({"id":2,"method":"status","params":{}})
+    );
+    let (mut out, writer) = std::io::pipe().unwrap();
+    f.daemon.serve(AcceptedConnection {
+        reader: Box::new(std::io::Cursor::new(input)),
+        writer: Box::new(writer),
+        cancel: Arc::new(|| {}),
+        set_read_timeout: Box::new(|_| {}),
+    });
+    let mut data = String::new();
+    out.read_to_string(&mut data).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(data.lines().next().unwrap()).unwrap()["ok"],
+        false
+    );
+    assert_eq!(data.lines().count(), 1);
+}
+
+#[test]
+fn phase7_agent_turns_preserve_context_and_bounds() {
+    let f = fixture();
+    let db = &f.daemon.db;
+    let path = f.daemon.config.data_dir.to_string_lossy();
+    db.add_repo(&path, "test").unwrap();
+    let (thread, result) = f.started(json!({"agent":"claude","worktree":path,"body":"안녕","mode":"read"}));
+    assert_eq!(result.recv().unwrap().exit_code, Some(0));
+    let (next, result) = f.started(json!({"thread":thread,"body":"follow"}));
+    assert_eq!(result.recv().unwrap().exit_code, Some(0));
+    assert_eq!(next, thread);
+    let v = f.call("agent_read", json!({"id":thread,"maxBytes":3})).unwrap();
+    assert_eq!(v["busy"], false);
+    assert_eq!(v["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(v["messages"][0]["truncated"], true);
+    assert!(v["messages"][0]["content"].as_str().unwrap().len() <= 3);
+    assert_eq!(db.thread(thread).unwrap().mode, "read");
+    assert!(f
+        .call("agent_start", json!({"thread":thread,"body":"resume","resume":1}))
+        .is_err());
+}

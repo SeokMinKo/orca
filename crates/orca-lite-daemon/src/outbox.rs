@@ -51,8 +51,15 @@ pub(crate) fn deliver(daemon: &Arc<Daemon>, id: i64, lease: Option<i64>) -> Res<
             Ok(value)
         }
         Err(error) => {
+            if lease.is_some() && error == "Worker unavailable" && target.starts_with("dispatch:") {
+                daemon.db.record_mail_wake(id, lease, true, Some(&error))?;
+                return Err(error);
+            }
             let retry = lease.is_some()
-                && !matches!(error.as_str(), "Worker unavailable" | "Worker already released")
+                && !matches!(
+                    error.as_str(),
+                    "Worker unavailable" | "Worker already released" | "Worker abandoned"
+                )
                 && row["wake_attempts"].as_i64().unwrap_or_default() < OUTBOX_MAX_ATTEMPTS;
             daemon.db.record_mail_wake(id, None, retry, Some(&error))?;
             if lease.is_some() && !retry {

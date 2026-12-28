@@ -121,7 +121,7 @@ pub struct Bot {
     pub notes: Vec<(String, String)>,
 }
 
-fn valid_slug(slug: &str) -> bool {
+pub(crate) fn valid_slug(slug: &str) -> bool {
     !slug.is_empty()
         && slug.len() <= 48
         && !slug.starts_with('-')
@@ -267,9 +267,15 @@ pub fn create_with_slug(config: &Config, meta: &BotMeta, soul: Option<&str>, req
 
 pub fn get(config: &Config, slug: &str) -> Res<Bot> {
     let dir = dir(config, slug)?;
-    let read = |file: &str| match fs::read_to_string(dir.join(file)) {
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(String::new()),
-        other => other.map_err(|e| format!("{slug}/{file}: {e}")),
+    let read = |file: &str| {
+        let path = dir.join(file);
+        if crate::platform::is_link(&path) {
+            return Err(format!("Refusing linked bot file {file}"));
+        }
+        match fs::read_to_string(path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(String::new()),
+            other => other.map_err(|e| format!("{slug}/{file}: {e}")),
+        }
     };
     let meta = serde_json::from_str(&read(META)?).map_err(|e| e.to_string()).and_then(read_meta).map_err(|e| format!("{slug}/{META}: {e}"))?;
     Ok(Bot { slug: slug.into(), meta, soul: read(SOUL)?, memory: read(MEMORY)?, notes: Vec::new() })
@@ -667,4 +673,21 @@ mod tests {
         assert!(at("user: first") < at("assistant: second") && at("assistant: second") < at("latest"));
         assert!(!text.contains("closed-one") && !text.contains("dropped-one"));
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn phase7_refuses_linked_memory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = Config::at(tmp.path()).unwrap();
+    let bot = create(
+        &cfg,
+        &serde_json::from_value(serde_json::json!({"name":"Ada","agentId":"codex"})).unwrap(),
+        None,
+    )
+    .unwrap();
+    let memory = dir(&cfg, &bot.slug).unwrap().join(MEMORY);
+    fs::remove_file(&memory).unwrap();
+    std::os::unix::fs::symlink(memory.with_file_name(SOUL), memory).unwrap();
+    assert!(context(&cfg, &bot.slug).is_err());
 }
