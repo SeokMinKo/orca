@@ -142,7 +142,7 @@ function ItemDialog({
   const [status, setStatus] = useState(item.status)
   const addComment = async (): Promise<void> => {
     if (await work('Could not add the comment', () => call('item_comment', { id: item.id, body: comment }))) {
-      setComment('')
+      setComment((now) => (now === comment ? '' : now))
     }
   }
   return (

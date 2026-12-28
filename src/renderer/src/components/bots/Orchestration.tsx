@@ -82,7 +82,7 @@ function Mailbox({ bots }: { bots: Bot[] }) {
     try {
       if (reply) await request('reply', { id: reply.id, body })
       else await request('send', { type, body, to: 'bot:' + to, from })
-      setBody('')
+      setBody((now) => (now === body ? '' : now))
       setReply(undefined)
       await reload()
     } catch (e) { report('Could not deliver message', e) } finally { setBusy(false) }

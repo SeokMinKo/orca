@@ -397,6 +397,9 @@ export function ChatPane({
     }
   }
 
+  /** The text as it is now; `draft` is the one of the last render, which is old after a wait. */
+  const typed = (): string => unsent.get(draftKey) ?? ''
+
   const send = async (text = draft): Promise<void> => {
     const message = text.trim()
     if (thread?.fenced || !message || running || sending || !agentId) {
@@ -419,11 +422,11 @@ export function ChatPane({
       forgetLimits(target.id)
       await call('chat_send', { threadId: target.id, message })
       // What was typed while it was sent stays.
-      if (text === draft && (unsent.get(draftKey) ?? draft) === draft) type('')
+      if (text === draft && typed() === draft) type('')
       await Promise.all([messages.reload(), threads.reload()])
     } catch (error) {
       report('Could not send the message', error)
-      if (text !== draft) type(draft ? `${draft}\n\n${text}` : text)
+      if (text !== draft) type([typed(), text].filter(Boolean).join('\n\n'))
       await messages.reload()
     } finally {
       setSending(false)
@@ -448,7 +451,7 @@ export function ChatPane({
     try {
       forgetLimits(thread.id)
       await local.approve(thread.id, confirm ? 0 : last!.id, accept, confirm || undefined)
-      if (accept && confirm === draft.trim()) type('')
+      if (accept && confirm && confirm === typed().trim()) type('')
       setConfirm('')
     } catch (e) {
       report('Could not apply decision', e)

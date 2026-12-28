@@ -940,7 +940,17 @@ fn bot_update(app: Ctx<'_>, slug: &str, meta: Value) -> Res<bots::Bot> {
 }
 
 #[tauri::command(async)]
-fn bot_save_doc(app: Ctx<'_>, slug: &str, doc: &str, text: &str) -> Res<bots::Bot> {
+fn bot_save_doc(app: Ctx<'_>, slug: &str, doc: &str, before: &str, text: &str) -> Res<bots::Bot> {
+    save_doc(&app, slug, doc, before, text)
+}
+
+/// `before` is the text the page showed. A bot writes its memory itself, so that can be an old one.
+fn save_doc(app: &App, slug: &str, doc: &str, before: &str, text: &str) -> Res<bots::Bot> {
+    let bot = bots::get(&app.config, slug)?;
+    if before != if doc == "soul" { bot.soul } else { bot.memory } {
+        diagnostics::log("warn", "bot_doc_outdated", json!({ "bot": slug, "doc": doc }));
+        return Err("It changed since you began to edit it. Copy what you want to keep, then use Revert to see the new text.".into());
+    }
     bots::save_doc(&app.config, slug, doc, text)
 }
 
@@ -1891,6 +1901,18 @@ mod tests {
         }
         let told = orca_lite_core::events::recent(&app.db, 5).unwrap();
         assert_eq!((&told[0]["kind"], &told[0]["notice"]), (&json!("item.needs_you"), &json!("recorded")), "{told:?}");
+    }
+
+    #[test]
+    fn phase8_a_page_never_saves_over_what_the_bot_wrote() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = app(tmp.path());
+        let meta = serde_json::from_value(json!({ "name": "Ada", "agentId": "claude" })).unwrap();
+        let bot = bots::create(&app.config, &meta, None).unwrap();
+        assert_eq!(save_doc(&app, "ada", "memory", &bot.memory, "one").unwrap().memory, "one");
+        assert!(save_doc(&app, "ada", "memory", &bot.memory, "old").is_err());
+        assert_eq!(bots::get(&app.config, "ada").unwrap().memory, "one");
+        assert_eq!(save_doc(&app, "ada", "soul", &bot.soul, "new").unwrap().soul, "new");
     }
 
     #[test]

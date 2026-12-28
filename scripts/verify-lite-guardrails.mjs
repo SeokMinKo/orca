@@ -383,6 +383,7 @@ const REGRESSIONS = {
     'phase8_a_descendant_that_left_the_group_does_not_hold_up_the_run',
     'phase8_a_file_that_vanishes_during_a_scan_is_no_failure',
     'phase8_a_hook_runs_once_across_restarts_and_beside_the_app',
+    'phase8_a_page_never_saves_over_what_the_bot_wrote',
     'phase8_a_lost_account_home_is_a_problem_of_that_agent_only',
     'phase8_a_lost_account_home_keeps_the_models_of_the_others',
     'phase8_a_running_daemon_never_asks_gh',
@@ -439,7 +440,12 @@ const REGRESSIONS = {
     ],
     'components/chat/ChatPane.test.tsx': [
       'keeps what is typed while a message is being sent',
+      'keeps what is typed while a decision is on its way',
       'offers to end the cooldowns of the candidates when all of them are waiting'
+    ],
+    'components/bots/BotsPage.test.tsx': [
+      'shows what the bot has written since the page was opened',
+      'refuses to save over what the bot wrote during an edit, and shows it on Revert'
     ],
     'components/files/FilesPane.test.tsx': [
       'keeps unsaved text when the open file is asked for again',

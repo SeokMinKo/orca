@@ -234,3 +234,17 @@ it('keeps what is typed while a message is being sent', async () => {
   await act(async () => sent!())
   expect(document.querySelector<HTMLTextAreaElement>('[aria-label="Message"]')!.value).toBe('first and second')
 })
+
+it('keeps what is typed while a decision is on its way', async () => {
+  let decided: (() => void) | undefined
+  const scope = '/w/deciding'
+  await mount(<ChatPane kind="worktree" scope={scope} placeholder="Ask" />, (command) => {
+    if (command === 'threads_list') return [{ ...thread, kind: 'worktree', scope, mode: 'ask' }]
+    if (command === 'thread_messages') return [{ ...row, permissionMode: 'ask', sessionId: 's' }]
+    if (command === 'chat_decide') return new Promise<void>((resolve) => { decided = resolve })
+  })
+  await press('Approve & Apply')
+  await fill('Message', 'and then')
+  await act(async () => decided!())
+  expect(document.querySelector<HTMLTextAreaElement>('[aria-label="Message"]')!.value).toBe('and then')
+})

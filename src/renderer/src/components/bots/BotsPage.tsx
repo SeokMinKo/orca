@@ -1,7 +1,7 @@
 import { BotHistory } from './BotHistory'
 import { Orchestration, ImportBot } from './Orchestration'
 import { Schedules } from './Schedules'
-import { useCallback, useEffect, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { ArrowRight, ArrowRightLeft, Bot as BotIcon, Clock, Download, Network, Plus } from 'lucide-react'
 import { toast } from 'sonner'
 import { Badge } from '@/components/ui/badge'
@@ -74,19 +74,31 @@ function NewBot({ onClose, onCreated }: { onClose: () => void; onCreated: (bot: 
   )
 }
 
-function DocEditor({ bot, doc, onSaved }: { bot: Bot; doc: 'soul' | 'memory'; onSaved: () => void }) {
+function DocEditor({ bot, doc, onSaved }: { bot: Bot; doc: 'soul' | 'memory'; onSaved: () => Promise<void> }) {
   const [text, setText] = useState(bot[doc])
+  // What the text started from, and what the file held when it was last read.
+  const [base, setBase] = useState(text)
+  const [seen, setSeen] = useState(text)
   const [busy, setBusy] = useState(false)
-  const dirty = text !== bot[doc]
+  const dirty = text !== base
+  const show = (): void => { setBase(bot[doc]); setText(bot[doc]) }
+  // The bot writes its memory itself. Text that nobody edited follows it.
+  if (bot[doc] !== seen) {
+    setSeen(bot[doc])
+    if (!dirty) show()
+  }
+  useEffect(() => void onSaved(), [onSaved])
+  const outdated = dirty && !busy && bot[doc] !== base
   const save = async (): Promise<void> => {
     setBusy(true)
     try {
-      await call('bot_save_doc', { slug: bot.slug, doc, text })
-      onSaved()
+      await call('bot_save_doc', { slug: bot.slug, doc, before: base, text })
+      setBase(text)
       toast.success('Saved')
     } catch (error) {
       report('Could not save', error)
     } finally {
+      await onSaved()
       setBusy(false)
     }
   }
@@ -98,13 +110,18 @@ function DocEditor({ bot, doc, onSaved }: { bot: Bot; doc: 'soul' | 'memory'; on
             ? `Who ${bot.name} is and how it works. Sent with every message.`
             : `Facts ${bot.name} should keep in mind. Sent with every message.`}
         </p>
-        <Button size="sm" variant="ghost" disabled={!dirty || busy} onClick={() => setText(bot[doc])}>
+        <Button size="sm" variant="ghost" disabled={!dirty || busy} onClick={show}>
           Revert
         </Button>
-        <Button size="sm" disabled={!dirty || busy} onClick={() => void save()}>
+        <Button size="sm" disabled={!dirty || busy || outdated} onClick={() => void save()}>
           Save
         </Button>
       </div>
+      {outdated ? (
+        <p role="status" className="text-xs text-status-warning-text">
+          This changed since you began to edit it. Copy what you want to keep, then use Revert to see the new text.
+        </p>
+      ) : null}
       <Textarea
         aria-label={doc === 'soul' ? 'Soul' : 'Memory'}
         value={text}
@@ -114,7 +131,7 @@ function DocEditor({ bot, doc, onSaved }: { bot: Bot; doc: 'soul' | 'memory'; on
         onKeyDown={(event) => {
           if (isPrimaryMod(event) && event.key === 's') {
             event.preventDefault()
-            if (dirty && !busy) {
+            if (dirty && !busy && !outdated) {
               void save()
             }
           }
@@ -262,7 +279,7 @@ function BotView({
   target?: Target
   view: View
   setView: (view: View) => void
-  reloadBots: () => void
+  reloadBots: () => Promise<void>
   onDeleted: () => void
 }) {
   const [thread, setThread] = useState<number | null>(null)
@@ -360,8 +377,7 @@ export function BotsPage() {
   useEffect(() => {
     if (bot) useApp.setState({ shownBot: bot })
   }, [bot])
-  const { reload } = bots
-  const reloadBots = useCallback(() => void reload(), [reload])
+  const { reload: reloadBots } = bots
 
   return (
     <Frame
