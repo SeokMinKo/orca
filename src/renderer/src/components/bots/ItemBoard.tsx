@@ -1,6 +1,6 @@
 import { Decision } from './Decisions'
 import { local } from '@/lib/local'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { ArrowRightLeft, MessageSquare, Play, Plus, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
@@ -243,6 +243,7 @@ function ItemDialog({
 }
 
 export function ItemBoard({
+  target,
   bot,
   bots,
   items,
@@ -252,12 +253,16 @@ export function ItemBoard({
 }: {
   bot: Bot
   bots: Bot[]
+  target?: { item?: number }
   items: BotItem[]
   error: string | null
   reload: () => Promise<void>
   onRan: (threadId: number) => void
 }) {
   const [open, setOpen] = useState<number | 'new' | null>(null)
+  useEffect(() => {
+    if (target?.item) setOpen(target.item)
+  }, [target])
   const [handoff, setHandoff] = useState<BotItem | null>(null)
   const item = items.find((i) => i.id === open)
 

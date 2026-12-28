@@ -92,7 +92,7 @@ type State = {
   openTerminal: number | null
   skillsSection: 'skills' | 'mcp'
   openChat: { workspace: string; id: number } | null
-  showBot: { slug: string; view: 'chat' | 'items' } | null
+  showBot: { slug: string; view: 'chat' | 'items' | 'memory'; item?: number; document?: string } | null
   /** The bot on screen, while the page of bots shows one. */
   activeBot: string | null
   /** The bot last on screen. */

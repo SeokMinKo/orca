@@ -360,7 +360,7 @@ export function ChatPane({
 
   const send = async (text = draft): Promise<void> => {
     const message = text.trim()
-    if (!message || running || sending || !agentId) {
+    if (thread?.fenced || !message || running || sending || !agentId) {
       return
     }
     setSending(true)
@@ -424,7 +424,7 @@ export function ChatPane({
   useEffect(() => {
     if (asked === null || !ready) return
     useApp.setState({ ask: null })
-    if (running || sending || !agentId) {
+    if (thread?.fenced || running || sending || !agentId) {
       type(draft ? `${draft}\n\n${asked}` : asked)
       toast.info('Added to your message', { description: agentId ? 'Send it when this reply is done.' : 'Choose an agent first.' })
     } else {
@@ -472,7 +472,7 @@ export function ChatPane({
         <div className="flex-1" data-tauri-drag-region />
         {mode === 'full' ? <FullAccessBadge /> : null}
         {thread && kind === 'worktree' && (
-          <Button size="xs" variant="ghost" disabled={running || !native || !thread.sessionRef}
+          <Button size="xs" variant="ghost" disabled={thread.fenced || running || !native || !thread.sessionRef}
             onClick={() => void openInTerminal(scope, agentId, thread)}>
             <SquareTerminal /> Open in Terminal
           </Button>
@@ -503,7 +503,7 @@ export function ChatPane({
             useApp.setState({ skillsSection: 'mcp' })
             goTo(kind === 'worktree' ? { page: 'skills', workspace: scope } : { page: 'skills' })
           },
-          openTerminal: kind === 'worktree' && native && thread?.sessionRef && !running
+          openTerminal: kind === 'worktree' && native && thread?.sessionRef && !thread.fenced && !running
             ? () => void openInTerminal(scope, agentId, thread) : undefined
         }} />
       ) : (
@@ -521,7 +521,8 @@ export function ChatPane({
         </Empty>
       )}
       <InterruptedBar threadId={threadId} busy={running || sending} />
-      {pending && (
+      {thread?.fenced && <p className="px-5 py-2 text-xs text-muted-foreground">Worker fenced · Read-only history</p>}
+      {pending && !thread?.fenced && (
         <div className="mx-auto mb-3 w-full max-w-(--chat-content-max-width) px-6">
           <div className="flex flex-wrap items-center gap-2 rounded-xl border bg-card p-3 text-xs">
             <strong className="mr-auto">Allow this plan to edit the workspace?</strong>
@@ -532,7 +533,7 @@ export function ChatPane({
           </div>
         </div>
       )}
-      {confirm && <FormDialog title="Allow this CLI to run?" description="This agent has no native permission controls."
+      {confirm && !thread?.fenced && <FormDialog title="Allow this CLI to run?" description="This agent has no native permission controls."
         onClose={() => setConfirm('')} busy={sending} submit="Approve & Apply" onSubmit={() => void decide(true)}>
         <p className="max-h-48 overflow-auto whitespace-pre-wrap text-sm">{confirm}</p>
       </FormDialog>}
@@ -596,7 +597,7 @@ export function ChatPane({
                 size="icon-sm"
                 variant="composer-primary"
                 aria-label="Send"
-                disabled={!draft.trim() || !agentId || sending}
+                disabled={thread?.fenced || !draft.trim() || !agentId || sending}
               >
                 <ArrowUp />
               </Button>

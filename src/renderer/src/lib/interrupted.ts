@@ -3,9 +3,12 @@ import { toast } from 'sonner'
 import { goTo, openBot, useApp } from '@/store/app-store'
 import { call, errorText, log, on, report, type Interruption } from './ipc'
 
+let generation = 0
 const load = async (): Promise<void> => {
   try {
-    useApp.setState({ interrupted: (await call<Interruption[] | null>('interrupted_list')) ?? [] })
+    const current = ++generation
+    const interrupted = (await call<Interruption[] | null>('interrupted_list')) ?? []
+    if (current === generation) useApp.setState({ interrupted })
   } catch (error) {
     log('warn', 'interrupted_not_read', { reason: errorText(error) })
   }
@@ -14,8 +17,9 @@ const load = async (): Promise<void> => {
 /** Keeps the list of cut-off replies current. It only reads: going on is up to the user. */
 export function useInterrupted(): void {
   useEffect(() => {
+    const stop = on('interrupted://changed', () => void load())
     void load()
-    return on('interrupted://changed', () => void load())
+    return () => { generation++; stop() }
   }, [])
 }
 

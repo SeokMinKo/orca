@@ -623,6 +623,15 @@ impl Db {
         .map_err(err)?;
         tx.commit().map_err(err)
     }
+    pub fn fenced_threads(&self) -> Res<std::collections::HashSet<i64>> {
+        self.list(
+            "SELECT CAST(s.value AS INTEGER) FROM orch_dispatches d JOIN settings s ON s.key='workerThread:'||d.id
+             WHERE d.status IN ('abandoned','released')",
+            [],
+            |row| row.get(0),
+        ).map(|ids| ids.into_iter().collect())
+    }
+
     pub fn worker(&self, id: i64) -> Res<Value> {
         one(self, "orch_dispatches", id)
     }
@@ -1023,8 +1032,11 @@ mod phase7 {
  INSERT INTO orch_messages(run_id,kind,sender,recipient,body,created_at,wake_pending) VALUES(1,'handoff','owner','dispatch:1','msg',1,1);").unwrap();
         db.fail_unclaimed(1, "lost acknowledgement").unwrap();
         assert_eq!(db.worker(1).unwrap()["status"], "running");
+        db.conn().execute("INSERT INTO settings(key,value) VALUES('workerThread:1','42')", []).unwrap();
+        assert!(db.fenced_threads().unwrap().is_empty());
         let p = json!({"dispatch":1,"reason":"unknown"});
         execute(&cfg, &db, "worker-abandon", &p).await.unwrap();
+        assert!(db.fenced_threads().unwrap().contains(&42));
         db.worker_finish(1, "done", "late").unwrap();
         let w = db.worker(1).unwrap();
         assert_eq!(w["status"], "abandoned");

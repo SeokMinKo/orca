@@ -622,3 +622,55 @@ it('keeps login registration and automation approval user-only', () => {
   expect(edited(core + 'automation.rs', 'crate::require_user()?;', '')).toContain('approval must bind')
   expect(edited('crates/orca-lite-daemon/src/scheduler.rs', '!automation.approved || ', '')).toContain('check trust and cancellation')
 })
+
+const phaseCore = 'crates/orca-lite-core/src/'
+const renderer = 'src/renderer/src/'
+it.each([
+  [phaseCore + 'search.rs', 'term.replace', 'term.trim_matches'],
+  [phaseCore + 'storage.rs', 'fn phase7_v1_backfill_and_sync', 'fn removed'],
+  [phaseCore + 'orchestration/controls.rs', "status='abandoned',abandoned_at", "status='done',abandoned_at"],
+  [phaseCore + 'orchestration/controls.rs', 'wake_pending=0,wake_claimed_at=NULL', 'wake_pending=1'],
+  ['crates/orca-lite-daemon/src/jobs.rs', 'if cancelled() {', 'if false {'],
+  [phaseCore + 'automation.rs', 'sha256.as_deref() != Some(hash)', 'false'],
+  [phaseCore + 'autostart.rs', 'crate::require_user()?', '()'],
+  [phaseCore + 'autostart.rs', 'Some(dir) => dir.to_path_buf()', 'Some(_) => default_dir()?'],
+  [phaseCore + 'daemon_proto.rs', 'PROTOCOL: u32 = 1', 'PROTOCOL: u32 = 2'],
+  [phaseCore + 'daemon-v1.json', '"pty_attach"', '"other"'],
+  ['docs/DAEMON_API.md', '"pty_attach"', '"other"'],
+  [renderer + 'App.tsx', 'CommandPalette = lazy', 'CommandPalette = eager'],
+  [renderer + 'test-fixture.tsx', 'toast.dismiss()', 'void 0']
+])('phase7 rejects contract drift in %s', (path, from, to) => {
+  expect(edited(path, from, to)).toContain('Phase 7')
+})
+
+it.each([
+  ['src-tauri/src/lib.rs', 'fn startup() { orca_lite_core::update::check(None); }'],
+  [renderer + 'components/settings/SettingsPage.tsx', "useEffect(() => { call('update_check') }, [])"],
+  [renderer + 'App.tsx', "setInterval(() => call('update_check'), 3000)"]
+])('phase7 rejects automatic updates in %s', (path, code) => {
+  expect(after(path, repo.get(path) + '\n' + code)).toContain('Phase 7')
+})
+
+it.each([
+  [renderer + 'App.tsx', '!pending?.has(item.id)', 'true'],
+  [renderer + 'lib/interrupted.ts', 'current === generation', 'true'],
+  ['src-tauri/src/commands.rs', 'app.db.fenced_threads()?.contains(&thread)', 'false'],
+  ['src-tauri/src/commands.rs', 'orca_lite_core::update::check(None)', 'update_check()'],
+  [renderer + 'components/settings/SettingsPage.tsx', 'disabled={checking} onClick', 'disabled={checking} onLoad'],
+  [phaseCore + 'update.rs', 'SeokMinKo/orca', 'other/repo'],
+  [phaseCore + 'phase7.sql', 'CREATE TRIGGER search_items_update', 'DROP TRIGGER search_items_update'],
+  [phaseCore + 'orchestration.rs', "status='running' AND NOT ?5", "status!='released' AND NOT ?5"],
+  [phaseCore + 'automation.rs', 'crate::bots::valid_slug(s)', 'true'],
+  ['crates/orca-lite-cli/src/main.rs', 'only_the_user("change daemon autostart")?', '()']
+])('phase7 protects UI and user boundaries in %s', (path, from, to) => {
+  expect(edited(path, from, to)).toContain('Phase 7')
+})
+
+it.each([
+  ['src-tauri/src/lib.rs', 'fn startup() { commands::update_check(); }'],
+  [renderer + 'components/settings/SettingsPage.tsx', "useEffect(() => call('daemon_autostart_set', { enabled: true }), [])"],
+  [renderer + 'components/bots/Schedules.tsx', "useEffect(() => call('automation_approve', { id, sha256 }), [])"],
+  [renderer + 'components/shell/Frame.tsx', "import { CommandPalette } from './CommandPalette'"]
+])('phase7 rejects eager imports and ambient privileged calls in %s', (path, code) => {
+  expect(after(path, repo.get(path) + '\n' + code)).toContain('Phase 7')
+})

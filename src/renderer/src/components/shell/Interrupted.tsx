@@ -30,7 +30,7 @@ export function InterruptedBanner() {
             <span className="shrink-0 text-muted-foreground">{baseName(work.scope)}</span>
             <span className="min-w-0 flex-1 truncate" title={work.request}>{work.request}</span>
             <Button size="xs" variant="ghost" onClick={() => openWork(work)}>대화로 이동</Button>
-            <Button size="xs" variant="outline" disabled={deciding.includes(work.id)} onClick={() => void resumeWork(work.id)}>재개(Resume)</Button>
+            <Button size="xs" variant="outline" disabled={work.fenced || deciding.includes(work.id)} onClick={() => void resumeWork(work.id)}>재개(Resume)</Button>
             <Button size="xs" variant="ghost" disabled={deciding.includes(work.id)} onClick={() => void dismissWork(work.id)}>무시(Dismiss)</Button>
           </li>
         ))}
@@ -51,7 +51,7 @@ export function InterruptedBar({ threadId, busy }: { threadId: number | undefine
           <p className="mt-0.5 text-muted-foreground">{reason(work)} · {progress(work)}</p>
         </div>
         <Button size="sm" variant="ghost" disabled={deciding.includes(work.id)} onClick={() => void dismissWork(work.id)}>닫기/무시(Dismiss)</Button>
-        <Button size="sm" disabled={busy || deciding.includes(work.id)} onClick={() => void resumeWork(work.id)}>작업 재개(Resume)</Button>
+        <Button size="sm" disabled={work.fenced || busy || deciding.includes(work.id)} onClick={() => void resumeWork(work.id)}>작업 재개(Resume)</Button>
       </div>
     </section>
   ))

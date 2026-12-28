@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { File, GitBranch, LogOut, MessageSquarePlus, Monitor, Moon, PanelRight, Plus, Power, Sun, Trash2 } from 'lucide-react'
 import {
   CommandDialog,
@@ -9,7 +9,7 @@ import {
   CommandList
 } from '@/components/ui/command'
 import { baseName } from '@/lib/format'
-import { call, type Theme } from '@/lib/ipc'
+import { call, report, type Theme } from '@/lib/ipc'
 import { formatShortcut } from '@/lib/keyboard/shortcut-platform'
 import { changeWindow } from '@/lib/sidecar'
 import { useLoad } from '@/lib/use-load'
@@ -51,12 +51,53 @@ export function matchFiles(files: string[], query: string): string[] {
   return found.sort((a, b) => rank(a) - rank(b) || a.length - b.length).slice(0, MAX_FILES)
 }
 
-function Results({ query, run }: { query: string; run: (action: () => void) => void }) {
+type Hit = {
+  type: 'items' | 'messages' | 'memory'
+  id: number
+  threadId?: number
+  botSlug?: string
+  workspace: string
+  document?: string
+  snippet: string
+  timestamp: number
+}
+type Index = { ready: boolean; counts: { messages: number; items: number; memory: number } }
+
+async function navigate(hit: Hit) {
+  const { botSlug: slug, threadId, workspace } = hit
+  if (hit.type === 'messages' && threadId) {
+    if (slug) await call('bot_chats_open', { bot: slug, chat: threadId })
+    useApp.setState({ openChat: { workspace: slug ?? workspace, id: threadId } })
+    if (!slug) {
+      goTo({ page: 'workspaces', tab: 'chat', workspace })
+      return
+    }
+  }
+  if (slug) {
+    const view = hit.type === 'messages' ? 'chat' : hit.type
+    useApp.setState({ showBot: { slug, view, item: view === 'items' ? hit.id : undefined, document: hit.document } })
+    goTo({ page: 'bots' })
+  }
+}
+
+function Results({ query, scope, run }: { query: string; scope: string; run: (action: () => void) => void }) {
   const repos = useApp((state) => state.repos)
   const workspace = useApp((state) => state.settings.workspace)
   const files = useLoad(`files:${workspace}`, () =>
     workspace ? call<string[]>('fs_files', { workspace }) : Promise.resolve([])
   )
+  const [result, setResult] = useState<{ query: string; scope: string; hits: Hit[] }>()
+  useEffect(() => {
+    if (!query.trim()) return
+    let active = true
+    const timer = setTimeout(() => {
+      call<Hit[]>('search_query', { query, scope, limit: 30 }).then((hits) => {
+        if (active) setResult({ query, scope, hits: hits ?? [] })
+      }).catch((e) => { if (active) report('Search failed', e) })
+    }, 180)
+    return () => { active = false; clearTimeout(timer) }
+  }, [query, scope])
+  const hits = result?.query === query && result.scope === scope ? result.hits : []
   const wanted = query.trim().toLowerCase()
   const shows = (...texts: string[]): boolean =>
     wanted.split(/\s+/).every((word) => texts.join(' ').toLowerCase().includes(word))
@@ -74,6 +115,18 @@ function Results({ query, run }: { query: string; run: (action: () => void) => v
   return (
     <CommandList>
       <CommandEmpty>No results</CommandEmpty>
+      {hits.length > 0 && <CommandGroup heading="Search results">
+        {hits.map((hit) => <CommandItem key={hit.type + hit.id} value={hit.type + ':' + hit.id}
+          onSelect={() => run(() => void navigate(hit).catch((e) => report('Could not open result', e)))}>
+          <span className="grid min-w-0 gap-1">
+            <span className="truncate">{hit.snippet}</span>
+            <span className="truncate text-xs text-muted-foreground">
+              {hit.document ?? hit.type} · {hit.botSlug ?? hit.workspace} · {new Date(hit.timestamp).toLocaleString()}
+            </span>
+          </span>
+        </CommandItem>)}
+      </CommandGroup>}
+      {scope === 'all' && <>
       {trees.length > 0 ? (
         <CommandGroup heading="Worktrees">
           {trees.map(({ repo, tree }) => (
@@ -176,6 +229,7 @@ function Results({ query, run }: { query: string; run: (action: () => void) => v
           ))}
         </CommandGroup>
       ) : null}
+      </>}
     </CommandList>
   )
 }
@@ -183,6 +237,9 @@ function Results({ query, run }: { query: string; run: (action: () => void) => v
 export function CommandPalette() {
   const open = useApp((state) => state.paletteOpen)
   const [query, setQuery] = useState('')
+  const [scope, setScope] = useState('all')
+  const index = useLoad('search-index', () => call<Index>('search_index_status'))
+  const counts = index.data?.counts
   const setOpen = (paletteOpen: boolean): void => {
     useApp.setState({ paletteOpen })
     setQuery('')
@@ -190,9 +247,20 @@ export function CommandPalette() {
   return (
     <CommandDialog open={open} onOpenChange={setOpen} shouldFilter={false}>
       <CommandInput placeholder="Search worktrees, files and actions" value={query} onValueChange={setQuery} />
+      <div className="flex items-center gap-3 border-b px-3 py-2 text-xs text-muted-foreground">
+        <select aria-label="Search scope" className="rounded-md border bg-background px-2 py-1 text-foreground"
+          value={scope} onKeyDown={(e) => { if (e.key !== 'Escape') e.stopPropagation() }}
+          onChange={(e) => setScope(e.target.value)}>
+          <option value="all">All</option><option value="messages">Messages</option>
+          <option value="items">Items</option><option value="memory">Memory</option>
+        </select>
+        <span>FTS5 · {index.error ?? (counts ? (index.data?.ready ? 'Ready' : 'Incomplete') +
+          ' · ' + counts.messages + ' messages · ' + counts.items + ' items · ' + counts.memory + ' notes' : 'Checking index…')}</span>
+      </div>
       {open ? (
         <Results
           query={query}
+          scope={scope}
           run={(action) => {
             setOpen(false)
             action()

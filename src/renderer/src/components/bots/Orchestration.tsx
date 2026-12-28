@@ -3,7 +3,7 @@ import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
-import { errorText, report, type AccessMode, type Bot, type Message } from '@/lib/ipc'
+import { call, errorText, report, type AccessMode, type Bot, type Message } from '@/lib/ipc'
 import { local } from '@/lib/local'
 import { useLoad } from '@/lib/use-load'
 import { installedAgents, preferredAgent, refreshRepos, useApp } from '@/store/app-store'
@@ -13,7 +13,7 @@ import { Decision } from './Decisions'
 
 type Run = { id: number; title: string; coordinator: string }
 type Task = { id: number; title: string; spec: string; note: string; deps: string; status: string }
-type Worker = { id: number; task_id: number; status: string; agent_id: string; worktree: string; result: string; messages?: Message[] }
+type Worker = { keep_open: number; abandon_reason?: string; id: number; task_id: number; status: string; agent_id: string; worktree: string; result: string; messages?: Message[] }
 type Gate = { id: number; question: string; options: string; resolution?: string; status: string }
 type Mail = { id: number; sender: string; recipient: string; subject: string; kind: string; body: string; reply_to?: number }
 const select = 'min-w-0 max-w-full rounded-md border bg-background px-2 py-1 text-xs'
@@ -140,6 +140,13 @@ function RunDetails({ run, bots }: { run: number; bots: Bot[] }) {
   const [options, setOptions] = useState('')
   const [busy, setBusy] = useState(false)
   const [output, setOutput] = useState<number>()
+  const [decision, setDecision] = useState<{ action: 'deny' | 'worker-abandon'; id: number }>()
+  const [reason, setReason] = useState('')
+  const [reset, setReset] = useState(false)
+  const [recipient, setRecipient] = useState('@all')
+  const [message, setMessage] = useState('')
+  const [requestId, setRequestId] = useState('')
+  const [receipt, setReceipt] = useState('')
   const [release, setRelease] = useState<Worker>()
   const [issue, setIssue] = useState('')
   const { data, error, reload } = useLive('run:' + run, () => Promise.all([
@@ -149,7 +156,14 @@ function RunDetails({ run, bots }: { run: number; bots: Bot[] }) {
     setBusy(true)
     setIssue('')
     try {
-      await request(action, { run, ...input })
+      if (action === 'reset') await call('orchestration_reset', { scope: { run } })
+      else if (action === 'request-show') {
+        const result = await call<{ status: string }>('orchestration_request_show', { requestId: requestId.trim() })
+        setReceipt(result.status)
+      } else if (action === 'worker-abandon') await call('orchestration_worker_abandon', { run, ...input })
+      else if (action === 'worker-keep-open') await call('orchestration_worker_keep_open', { run, ...input })
+      else if (action === 'deny') await call('orchestration_deny', { run, ...input })
+      else await request(action, { run, ...input })
       done?.()
       if (action.startsWith('worker-')) await refreshRepos()
     } catch (e) { setIssue(errorText(e)) } finally { setBusy(false); await reload() }
@@ -205,18 +219,34 @@ function RunDetails({ run, bots }: { run: number; bots: Bot[] }) {
       </form>
     </div>
     <section className={section}>
-      <strong>Workers</strong>
+      <div className="flex items-center justify-between">
+        <strong>Workers</strong>
+        <Button size="xs" variant="outline" disabled={busy} onClick={() => { setIssue(''); setReset(true) }}>Reset run</Button>
+      </div>
       {!data?.[2].length && <p className="text-xs text-muted-foreground">Start a worker from a task to follow its output here.</p>}
       {data?.[2].map((worker) => <div key={worker.id} className="grid gap-2 border-t pt-3">
         <div className="flex flex-wrap items-center gap-2 text-xs">
-          <span className="flex-1">#{worker.id} · Task {worker.task_id} · {worker.agent_id} · {worker.status}</span>
+          <span className="flex-1">#{worker.id} · Task {worker.task_id} · {worker.agent_id} · <span className="rounded bg-muted px-1.5 py-0.5">{worker.status}</span></span>
           <Button size="xs" variant="ghost" onClick={() => setOutput(output === worker.id ? undefined : worker.id)}>Output</Button>
+          {!['abandoned', 'released'].includes(worker.status) && <>
+          <Button size="xs" variant="outline" aria-pressed={!!worker.keep_open} disabled={busy}
+            onClick={() => void act('worker-keep-open', { dispatch: worker.id, enabled: !worker.keep_open })}>
+            {worker.keep_open ? '✓ Keep open' : 'Keep open'}
+          </Button>
+          {(['deny', 'worker-abandon'] as const).map((action) =>
+            <Button size="xs" variant="ghost" key={action} disabled={busy} onClick={() => {
+              setIssue(''); setReason(''); setDecision({ action, id: worker.id })
+            }}>{action === 'deny' ? 'Deny' : 'Abandon'}</Button>)}
           {worker.status === 'running' ? <Button size="xs" disabled={busy} variant="outline"
             onClick={() => void act('worker-stop', { dispatch: worker.id })}>Stop</Button> :
-            worker.status !== 'released' && <Button size="xs" variant="outline" disabled={busy || worker.status === 'starting'}
+            <Button size="xs" variant="outline" disabled={busy || worker.status === 'starting'}
               onClick={() => { setIssue(''); setRelease(worker) }}>Release</Button>}
+          </>}
         </div>
         <code className="break-all text-xs text-muted-foreground select-text">{worker.worktree}</code>
+        {worker.status === 'abandoned' && <p className="text-xs text-muted-foreground">
+          Delivery fenced · Process exit unconfirmed · {worker.abandon_reason}
+        </p>}
         {output === worker.id && <WorkerOutput id={worker.id} />}
       </div>)}
     </section>
@@ -236,6 +266,43 @@ function RunDetails({ run, bots }: { run: number; bots: Bot[] }) {
         <Button size="sm" type="submit" disabled={busy || !question.trim()}>Create gate</Button>
       </div>
     </form>
+    <section className={section}>
+      <strong>Message workers · Run #{run}</strong>
+      <p className="text-xs text-muted-foreground">@all reaches active and retained workers. @idle reaches retained workers. Choose @agent to filter by agent.</p>
+      <div className="flex gap-2">
+        <select className={select} aria-label="Group mention" value={recipient} onChange={(e) => setRecipient(e.target.value)}>
+          {Array.from(new Set(['@all', '@idle', ...(data?.[2] ?? []).map((w) => '@' + w.agent_id)])).map((to) => <option key={to}>{to}</option>)}
+        </select>
+        <Input aria-label="Group message" placeholder="Message" value={message} onChange={(e) => setMessage(e.target.value)} />
+        <Button size="sm" disabled={busy || !message.trim() || !data?.[2].some((w) =>
+          (w.status === 'running' || (w.status === 'done' && w.keep_open)) &&
+          (recipient === '@all' || (recipient === '@idle' && w.status === 'done') || recipient === '@' + w.agent_id))}
+          onClick={() => {
+            const key = requestId.trim() || crypto.randomUUID()
+            setRequestId(key)
+            void act('send', { to: recipient, body: message, 'retry-request': key }, () => {
+              setMessage('')
+              setReceipt('Sent · ' + key)
+              setRequestId('')
+            })
+          }}>Send to group</Button>
+      </div>
+      <div className="flex gap-2">
+        <Input aria-label="Request ID" placeholder="Request ID · automatic for new messages" value={requestId}
+          onChange={(e) => { setRequestId(e.target.value); setReceipt('') }} />
+        <Button size="sm" variant="outline" disabled={busy || !requestId.trim()} onClick={() => void act('request-show', {})}>Request status</Button>
+      </div>
+      {receipt && <p role="status" className="text-xs select-text">{receipt}</p>}
+    </section>
+    {decision && <FormDialog title={(decision.action === 'deny' ? 'Deny request' : 'Abandon worker') + ' #' + decision.id}
+      description={decision.action === 'deny' ? 'Send the reason to a worker awaiting a decision.' : 'Block delivery and resume. The process may still be running.'}
+      busy={busy} error={issue} destructive disabled={!reason.trim()} submit={decision.action === 'deny' ? 'Send denial' : 'Fence worker'}
+      onClose={() => setDecision(undefined)} onSubmit={() => void act(decision.action, { dispatch: decision.id, reason: reason.trim() }, () => setDecision(undefined))}>
+      <Field label="Reason"><Textarea aria-label="Reason" value={reason} onChange={(e) => setReason(e.target.value)} /></Field>
+    </FormDialog>}
+    {reset && <FormDialog title={'Reset run #' + run + '?'} description="Fence this run’s workers, reopen its tasks and cancel open gates. Processes may still be running."
+      busy={busy} error={issue} destructive submit="Confirm reset" onClose={() => setReset(false)}
+      onSubmit={() => void act('reset', {}, () => setReset(false))} />}
     {release && <FormDialog title="Release worker?" description={'Remove this worker’s isolated checkout at ' + release.worktree}
       busy={busy} error={issue} destructive submit="Release" onClose={() => setRelease(undefined)}
       onSubmit={() => void act('worker-release', { dispatch: release.id }, () => setRelease(undefined))} />}

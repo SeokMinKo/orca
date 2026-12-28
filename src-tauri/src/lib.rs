@@ -114,6 +114,11 @@ fn open_window(app: &tauri::App, dark: Option<bool>, background: bool) -> tauri:
     window.build().map(|_| ())
 }
 
+fn allowed_command(label: &str, name: &str) -> bool {
+    label == "main" || !["automation_", "daemon_autostart_", "orchestration_", "bot_chats_", "bot_asks_", "search_", "update_check"]
+        .iter().any(|prefix| name.starts_with(prefix))
+}
+
 pub fn run() {
     let (config, db) = match open_core() {
         Ok(core) => core,
@@ -134,10 +139,19 @@ pub fn run() {
         _ => None,
     };
 
+    let handler = commands::handler();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
-        .invoke_handler(commands::handler())
+        .invoke_handler(move |invoke| {
+            let command = invoke.message.command();
+            if !allowed_command(invoke.message.webview_ref().label(), command) {
+                diagnostics::log("warn", "ipc_denied", json!({"command":command}));
+                invoke.resolver.reject("Main window required");
+                return true;
+            }
+            handler(invoke)
+        })
         .setup(move |app| {
             #[cfg(target_os = "macos")]
             if background {
@@ -269,6 +283,14 @@ mod isolated_qa {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn phase7_sensitive_commands_are_main_only() {
+        for name in ["automation_approve", "daemon_autostart_set", "update_check", "orchestration_action", "search_query", "bot_chats_open"] {
+            assert!(super::allowed_command("main", name));
+            assert!(!super::allowed_command("sidecar", name));
+        }
+    }
+
     #[test]
     fn only_unix_shells_are_login_shells() {
         let args = super::commands::shell_args;

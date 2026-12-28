@@ -111,6 +111,7 @@ export type Limit = {
 }
 export type ThreadKind = 'worktree' | 'bot'
 export type Thread = {
+  fenced?: boolean
   id: number
   kind: ThreadKind
   scope: string
@@ -240,6 +241,7 @@ export type Diagnostics = {
 
 /** A reply that was cut off when its app or daemon ended; `id` is the reply's. */
 export type Interruption = {
+  fenced?: boolean
   id: number
   threadId: number
   kind: ThreadKind

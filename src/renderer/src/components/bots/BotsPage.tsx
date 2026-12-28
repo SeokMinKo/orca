@@ -1,3 +1,4 @@
+import { BotHistory } from './BotHistory'
 import { Orchestration, ImportBot } from './Orchestration'
 import { Schedules } from './Schedules'
 import { useCallback, useEffect, useState } from 'react'
@@ -29,9 +30,10 @@ import { useBotForm } from './BotForm'
 import { BotTools, PolicyFields } from './BotTools'
 import { HandoffDialog, ItemBoard, STATUSES } from './ItemBoard'
 
-type View = 'chat' | 'items' | 'soul' | 'memory' | 'tools' | 'details'
+type View = 'history' | 'chat' | 'items' | 'soul' | 'memory' | 'tools' | 'details'
 const VIEWS: { view: View; label: string }[] = [
   { view: 'chat', label: 'Chat' },
+  { view: 'history', label: 'Chats & asks' },
   { view: 'items', label: 'Items' },
   { view: 'soul', label: 'Soul' },
   { view: 'memory', label: 'Memory' },
@@ -234,7 +236,20 @@ function HandoffLog({ bots }: { bots: Bot[] }) {
   )
 }
 
+function MemoryNote({ bot, document, close }: { bot: string; document: string; close: () => void }) {
+  const note = useLoad('note:' + bot + document, () => call<string>('search_memory_note', { bot, document }))
+  return <div className="scrollbar-sleek min-h-0 flex-1 overflow-y-auto p-4">
+    <Button size="sm" variant="outline" onClick={close}>Back to Memory</Button>
+    <h2 className="my-3 text-sm font-medium">{document}</h2>
+    {note.error && <ErrorNote retry={note.reload}>{note.error}</ErrorNote>}
+    <pre className="text-xs whitespace-pre-wrap break-all select-text">{note.data}</pre>
+  </div>
+}
+
+type Target = { slug: string; item?: number; document?: string }
+
 function BotView({
+  target,
   bot,
   bots,
   view,
@@ -244,6 +259,7 @@ function BotView({
 }: {
   bot: Bot
   bots: Bot[]
+  target?: Target
   view: View
   setView: (view: View) => void
   reloadBots: () => void
@@ -276,6 +292,7 @@ function BotView({
         {bot.mode === 'full' ? <FullAccessBadge /> : null}
         <span className="truncate px-2 text-xs text-muted-foreground">{bot.name}</span>
       </ContentHeader>
+      {view === 'history' && <BotHistory bot={bot.slug} open={(id) => { setThread(id); setView('chat') }} />}
       {view === 'chat' ? (
         <ChatPane
           key={thread}
@@ -288,6 +305,7 @@ function BotView({
       ) : null}
       {view === 'items' ? (
         <ItemBoard
+          target={target}
           bot={bot}
           bots={bots}
           items={items.data ?? []}
@@ -299,7 +317,9 @@ function BotView({
           }}
         />
       ) : null}
-      {view === 'soul' || view === 'memory' ? <DocEditor key={view} bot={bot} doc={view} onSaved={reloadBots} /> : null}
+      {view === 'memory' && target?.document?.startsWith('memory/') ?
+        <MemoryNote bot={bot.slug} document={target.document} close={() => setView('memory')} /> :
+        view === 'soul' || view === 'memory' ? <DocEditor key={view} bot={bot} doc={view} onSaved={reloadBots} /> : null}
       {view === 'tools' ? (
         <div className="scrollbar-sleek min-h-0 flex-1 overflow-y-auto"><BotTools bot={bot} /></div>
       ) : null}
@@ -319,9 +339,11 @@ export function BotsPage() {
   const [view, setView] = useState<View>(lastOpen.view)
   const [creating, setCreating] = useState(false)
   lastOpen = { bot: selected, view }
+  const [target, setTarget] = useState<Target>()
   const wanted = useApp((state) => state.showBot)
   useEffect(() => {
     if (wanted) {
+      setTarget(wanted)
       setSelected(wanted.slug)
       setView(wanted.view)
       useApp.setState({ showBot: null })
@@ -361,7 +383,7 @@ export function BotsPage() {
                 active={b.slug === bot?.slug}
                 icon={<BotAvatar slug={b.slug} />}
                 detail={b.description || b.slug}
-                onClick={() => setSelected(b.slug)}
+                onClick={() => { setTarget(undefined); setSelected(b.slug) }}
               >
                 {b.name}
               </SideRow>
@@ -398,7 +420,8 @@ export function BotsPage() {
           bot={bot}
           bots={list}
           view={view}
-          setView={setView}
+          target={target?.slug === bot.slug ? target : undefined}
+          setView={(next) => { setTarget(undefined); setView(next) }}
           reloadBots={reloadBots}
           onDeleted={() => {
             useApp.setState({ chat: null, shownBot: null })

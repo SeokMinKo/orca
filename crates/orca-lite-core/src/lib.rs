@@ -71,7 +71,7 @@ pub fn same_user(stream: &std::os::unix::net::UnixStream) -> bool {
     unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) == 0 && uid == libc::getuid() }
 }
 
-fn require_user() -> Result<(), String> {
+pub fn require_user() -> Result<(), String> {
     if [config::AGENT_ENV, "ORCA_LITE_SENDER"]
         .iter()
         .any(|key| std::env::var_os(key).is_some())

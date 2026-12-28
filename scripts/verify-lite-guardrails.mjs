@@ -62,7 +62,7 @@ const UNLIMITED = /dangerously|bypassPermissions|yolo|danger-full-access|--mode(
 const BANNED_CODE = [
   [/^src\/renderer\/src\/(?:.*\.(?:test|spec)|(?:.*\/)?test-[^/]+)\.tsx?$/, /\b(?:settle|sleep|delay)\s*\(\s*\d|\bsetTimeout\s*\([^,]*,\s*\d/, 'wait for a rendered condition with until() instead of sleeping through Suspense'],
   [/^src\/renderer\/src\/(?!components\/skills\/)/, /\blocal\s*\.\s*inspect\s*\(/, 'never invoke the inspector outside the explicit tools view'],
-  [/^(?:crates\/orca-lite-(?:daemon|core)\/src\/(?!update\.rs$)|src-tauri\/src\/(?!commands\.rs$))/, /\bupdate\s*::\s*check\b|\buse\s+[^;]*\bupdate::/, 'release checks require an explicit user action'],
+  [/^(?:crates\/orca-lite-(?:daemon|core)\/src\/(?!update\.rs$)|src-tauri\/src\/(?!commands\.rs$))/, /\bupdate\s*::\s*check\b|\buse\s+[^;]*\bupdate::|\bupdate_check\s*\(/, 'Phase 7 release checks require an explicit user action'],
   [/^(crates\/orca-lite-daemon\/|crates\/orca-lite-core\/src\/(?!skills\.rs$)|src-tauri\/src\/(?!commands\.rs$)|src\/renderer\/(?!src\/lib\/local\.ts$))/, /\bmcp_http\s*::|\binspect_mcp_server\s*\(|\b(?:invoke|call)(?:<[^>]+>)?\(\s*['"]inspect_mcp_server['"]/, 'never start the MCP inspector in a background loop'],
   [/^(src-tauri|crates\/[^/]+|native\/[^/]+)\/src\//, /\bcmd(?:\.exe)?\b[\s\S]{0,60}?\/c\b[\s\S]{0,60}?\bstart\b/i, 'cmd reads an address as commands; open links with ShellExecuteW'],
   [/^scripts\/.*\.ps1$/, /['"](?:npm|npx)(?:\.ps1)?['"]/, "the PowerShell wrapper of npm parses the caller's source again to find the arguments; call npm.cmd or npx.cmd"],
@@ -169,7 +169,7 @@ function checkSidecarStartup(files, fail) {
     COMPONENTS + 'chat/Markdown.tsx', COMPONENTS + 'ui/dialog.tsx',
     COMPONENTS + 'ui/tooltip.tsx', COMPONENTS + 'ui/sonner.tsx'
   ])
-  const blockedPackage = /^(?:@radix-ui\/react-(?:dialog|tooltip|popper)|sonner|tailwind-merge)(?:\/|$)|^@floating-ui\//
+  const blockedPackage = /^(?:radix-ui\/(?:dialog|tooltip|popper)|@radix-ui\/react-(?:dialog|tooltip|popper)|sonner|tailwind-merge)(?:\/|$)|^@floating-ui\//
   for (const entry of [root + 'main.tsx', sidecar + 'SidecarContent.tsx', sidecar + 'SidecarWindowApp.tsx']) {
     const visited = new Set()
     const scan = (path) => {
@@ -215,8 +215,8 @@ const SEALED = 'a panel runs its scripts, so its policy keeps it off every netwo
 const FEW = 'a sidecar sees only the variables the user approved by name'
 /** Lines that once were missing. A function is looked at alone; without one the whole file counts. */
 const REQUIRED_CODE = [
-  [`${CORE}autostart.rs`, 'configure', /action != "status" \{\s*crate::require_user\(\)\?/, 'only the user changes login registration'],
-  [`${CORE}automation.rs`, 'approve_automation', /crate::require_user\(\)\?;[\s\S]*?sha256\.as_deref\(\) != Some\(hash\)/, 'approval must bind the current command to the user'],
+  [`${CORE}autostart.rs`, 'configure', /action != "status" \{\s*crate::require_user\(\)\?/, 'Phase 7 only the user changes login registration'],
+  [`${CORE}automation.rs`, 'approve_automation', /crate::require_user\(\)\?;[\s\S]*?sha256\.as_deref\(\) != Some\(hash\)/, 'Phase 7 approval must bind the current command to the user'],
   ['crates/orca-lite-daemon/src/scheduler.rs', 'execute', /if !automation\.approved \|\| cancelled\(\)/, 'check trust and cancellation before launch'],
   ['native/orca-terminal-host/src/server.rs', null, /let event = OwnedEvent::new\(\)\?;\s*let handle = \{[\s\S]*?\.pending_first/, 'acquire the event before taking the pipe'],
   ['native/orca-terminal-host/src/windows_conpty.rs', null, /if job\.is_none\(\) \{[\s\S]*?TerminateProcess[\s\S]*?return Err[\s\S]*?ResumeThread/, 'never resume an uncontained ConPTY child'],
@@ -363,6 +363,71 @@ const mergePatch = (base, patch) => {
   return merged
 }
 
+function checkPhase7(files, text, fail) {
+  const ui = 'src/renderer/src/'
+  const settings = COMPONENTS + 'settings/SettingsPage.tsx'
+  const commands = 'src-tauri/src/commands.rs'
+  const requireCode = (path, pattern, reason) => {
+    if (!pattern.test(text(path))) fail(path, 'Phase 7 ' + reason)
+  }
+  const requireRust = (path, name, pattern, reason) => {
+    if (!pattern.test(rustFn(text(path), name))) fail(path, 'Phase 7 ' + reason)
+  }
+  requireRust(CORE + 'search.rs', 'search', /let literal = format!\("\\"\{\}\\"", term\.replace\('"', "\\"\\""\)\);[\s\S]*MATCH \?1[\s\S]*params!\[literal,/, 'bind a quoted FTS literal')
+  requireCode(CORE + 'storage.rs', /include_str!\("phase7\.sql"\)[\s\S]*fn phase7_v1_backfill_and_sync[\s\S]*phase1-v1\.sql[\s\S]*search_fts MATCH/, 'retain v1 migration coverage')
+  const migration = text(CORE + 'phase7.sql')
+  for (const kind of ['messages', 'items', 'memory']) {
+    if (!migration.includes("'" + kind + "',id FROM") ||
+        ['insert', 'update', 'delete'].some((op) => !migration.includes('CREATE TRIGGER search_' + kind + '_' + op))) {
+      fail(CORE + 'phase7.sql', 'Phase 7 backfill and synchronize ' + kind)
+    }
+  }
+  requireRust(CORE + 'orchestration/controls.rs', 'fence', /status='abandoned',abandoned_at=\?2,abandon_reason=\?3[\s\S]*keep_open=0[\s\S]*wake_pending=0,wake_claimed_at=NULL/, 'fence delivery without claiming exit')
+  requireRust(CORE + 'orchestration.rs', 'finish_dispatch', /status='starting' OR \(status='running' AND NOT \?5\)/, 'ignore completion after abandon')
+  requireRust(commands, 'pty_create', /if app\.db\.fenced_threads\(\)\?\.contains\(&thread\) \{\s*return Err/, 'block fenced terminal resumes')
+  requireRust('crates/orca-lite-daemon/src/jobs.rs', 'run_until', /if cancelled\(\) \{\s*tree\.kill\(\);[\s\S]*tree\.kill\(\);\s*lock[\s\S]*child\.wait\(\)/, 'cancel and reap the process tree')
+  requireRust(CORE + 'automation.rs', 'validate', /!crate::bots::valid_slug\(s\)/, 'reject Windows paths as bot names')
+  requireRust(CORE + 'automation.rs', 'edit_automation', /invalidate = a\.command != old\.command[\s\S]*approved_hash=CASE WHEN \?13 THEN NULL/, 'revoke approval after edits')
+  requireRust(CORE + 'autostart.rs', 'configure', /Some\(dir\) => dir\.to_path_buf\(\),\s*None => default_dir\(\)\?/, 'never substitute host startup for a test directory')
+  requireCode(CORE + 'lib.rs', /\[config::AGENT_ENV, "ORCA_LITE_SENDER"\][\s\S]*var_os\(key\)\.is_some\(\)/, 'deny agent settings changes')
+  requireCode('crates/orca-lite-cli/src/main.rs', /only_the_user\("change daemon autostart"\)\?[\s\S]*only_the_user\("approve an automation"\)\?/, 'retain CLI user checks')
+  requireCode(ui + 'App.tsx', /CommandPalette = lazy\(\(\) => import\('[^']+CommandPalette'\)[\s\S]*paletteOpen && <CommandPalette/, 'defer palette until opened')
+  requireCode(ui + 'App.tsx', /pending\?\.add\(id\)[\s\S]*if \(active\)[^\n]*!pending\?\.has\(item.id\)/, 'ignore late terminal snapshots')
+  requireCode(ui + 'lib/interrupted.ts', /if \(current === generation\) useApp\.setState/, 'ignore late interruption snapshots')
+  requireCode(ui + 'test-fixture.tsx', /toast\.dismiss\(\)/, 'clear notifications between fixtures')
+  requireCode(CORE + 'update.rs', /option_env!\("GITHUB_REPOSITORY"\)\.unwrap_or\("SeokMinKo\/orca"\)/, 'use the release repository')
+  requireRust(commands, 'update_check', /\{\s*orca_lite_core::update::check\(None\)\s*\}/, 'manual release check only')
+  const rest = text(commands).replace(rustFn(text(commands), 'update_check'), '')
+  if (/\bupdate\s*::|\bupdate_check\s*\(/.test(rest)) fail(commands, 'Phase 7 checks require an explicit user action')
+  requireCode(settings, /disabled=\{checking\} onClick=\{async \(\) => \{\s*setChecking\(true\)\s*setRelease\(undefined\)\s*try \{\s*setRelease\(await call<Release>\('update_check'\)\)/, 'only a button may check for updates')
+  for (const [path, source] of files) {
+    if (!path.startsWith(ui) || !/\.[jt]sx?$/.test(path) || /\.(test|spec)\./.test(path)) continue
+    if (/^\s*(?:import|export)\s+[^;()]*?from\s*['"][^'"]*\/CommandPalette['"]/m.test(source)) {
+      fail(path, 'Phase 7 palette must not be statically imported')
+    }
+    for (const [command, owner] of [['update_check', settings], ['daemon_autostart_set', settings],
+      ['automation_approve', COMPONENTS + 'bots/Schedules.tsx']]) {
+      if (source.split(command).length !== (path === owner ? 2 : 1)) {
+        fail(path, 'Phase 7 requires a single user action for ' + command)
+      }
+    }
+  }
+  requireCode(settings, /onCheckedChange=\{async \(enabled\) => \{\s*setSaving\(true\)\s*try \{\s*await call\('daemon_autostart_set', \{ enabled \}\)/, 'login changes only on toggle')
+  requireCode(COMPONENTS + 'bots/Schedules.tsx', /onClick=\{\(\) => void perform\(async \(\) => \{\s*await call\('automation_approve', \{ id: detail.id, sha256: detail.sha256 \}\)/, 'trust only the displayed hash on click')
+  const proto = text(CORE + 'daemon_proto.rs')
+  const protocol = Number(/pub const PROTOCOL: u32 = (\d+);/.exec(proto)?.[1])
+  try {
+    const schema = JSON.parse(text(CORE + 'daemon-v1.json'))
+    const manual = JSON.parse(text('docs/DAEMON_API.md').split('```json')[1].split('```')[0])
+    if (protocol !== 1 || !proto.includes('include_str!("daemon-v1.json")') ||
+        !proto.includes('spec["protocol"] = json!(PROTOCOL)') || !isDeepStrictEqual({ ...schema, protocol }, manual)) {
+      fail(CORE + 'daemon_proto.rs', 'Phase 7 public daemon contract drift')
+    }
+  } catch (e) {
+    fail('docs/DAEMON_API.md', 'Phase 7 invalid daemon contract ' + e.message)
+  }
+}
+
 /** `files` maps every tracked path to its text, or to null for a binary file. */
 export function check(files) {
   const found = []
@@ -424,6 +489,7 @@ export function check(files) {
   text('Cargo.lock')
   checkSidecarPlatform(text, fail)
   checkSidecarStartup(files, fail)
+  checkPhase7(files, text, fail)
 
   const permissions = [...files].filter(([path]) => /^src-tauri\/capabilities\//.test(path)).flatMap(([path]) => json(path).permissions)
   for (const permission of permissions) {

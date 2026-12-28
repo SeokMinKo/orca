@@ -6,7 +6,7 @@ use std::time::Duration;
 use url::Url;
 
 fn endpoint(input: Option<&str>) -> Result<Url, String> {
-    let repo = option_env!("GITHUB_REPOSITORY").unwrap_or("lov2fn/orca-rust-lite");
+    let repo = option_env!("GITHUB_REPOSITORY").unwrap_or("SeokMinKo/orca");
     let default = format!("https://api.github.com/repos/{repo}/releases/latest");
     let url = Url::parse(input.unwrap_or(&default)).map_err(|e| e.to_string())?;
     if !url.username().is_empty()
@@ -174,6 +174,13 @@ pub fn check(input: Option<&str>) -> Result<Value, String> {
 #[cfg(test)]
 mod phase7 {
     use super::*;
+    #[test]
+    fn default_release_repository() {
+        if option_env!("GITHUB_REPOSITORY").is_none() {
+            assert_eq!(endpoint(None).unwrap().path(), "/repos/SeokMinKo/orca/releases/latest");
+        }
+    }
+
     #[test]
     fn release_precedence_and_links() {
         for (tag, available) in [("v0.1.0-rc.2", false), ("0.1.0+build", false), ("v0.10.0", true)] {

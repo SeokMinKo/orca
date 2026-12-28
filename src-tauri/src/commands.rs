@@ -87,6 +87,26 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         item_run,
         handoffs_list,
         handoff_create,
+        orchestration_worker_abandon,
+        orchestration_worker_keep_open,
+        orchestration_deny,
+        orchestration_request_show,
+        orchestration_reset,
+        bot_chats_list,
+        bot_chats_open,
+        bot_chats_close,
+        bot_asks_list,
+        search_query,
+        search_memory_note,
+        search_index_status,
+        automation_show,
+        automation_edit,
+        automation_run,
+        automation_cancel_run,
+        automation_approve,
+        daemon_autostart_status,
+        daemon_autostart_set,
+        update_check,
         automation_action,
         computer_preferences,
         computer_permissions,
@@ -563,6 +583,9 @@ async fn pty_create(
         Some(id) => {
             let session = match thread_id {
                 Some(thread) => {
+                    if app.db.fenced_threads()?.contains(&thread) {
+                        return Err("Worker fenced".into());
+                    }
                     let t = app.db.thread(thread)?;
                     if t.scope != cwd || t.kind != "worktree" || t.agent_id != id || app.agents.is_running(thread) {
                         return Err("Session does not match this idle workspace".into());
@@ -772,8 +795,10 @@ impl App {
 }
 
 #[tauri::command(async)]
-fn threads_list(app: Ctx<'_>, kind: &str, scope: &str) -> Res<Vec<Thread>> {
-    app.db.threads(kind, scope)
+fn threads_list(app: Ctx<'_>, kind: &str, scope: &str) -> Res<Vec<Visible<Thread>>> {
+    let threads = app.db.threads(kind, scope)?;
+    let fenced = app.db.fenced_threads()?;
+    Ok(threads.into_iter().map(|entry| Visible { fenced: fenced.contains(&entry.id), entry }).collect())
 }
 
 #[tauri::command]
@@ -818,17 +843,28 @@ fn chat_cancel(app: Ctx<'_>, thread_id: i64) -> Res<()> {
     app.agents.cancel(thread_id)
 }
 
+#[derive(Serialize)]
+struct Visible<T> {
+    #[serde(flatten)]
+    entry: T,
+    fenced: bool,
+}
+
 #[tauri::command(async)]
-fn interrupted_list(app: Ctx<'_>) -> Res<Vec<Interruption>> {
+fn interrupted_list(app: Ctx<'_>) -> Res<Vec<Visible<Interruption>>> {
     // Also finds what a daemon that ended since the start of the app left behind.
     app.db.interrupt_stale_messages()?;
-    app.db.interruptions()
+    let works = app.db.interruptions()?;
+    let fenced = app.db.fenced_threads()?;
+    Ok(works.into_iter().map(|entry| Visible { fenced: fenced.contains(&entry.thread_id), entry }).collect())
 }
 
 /// Goes on with interrupted work, at most once however often and from wherever it is asked.
 #[tauri::command]
 async fn interrupted_resume(app: Ctx<'_>, id: i64) -> Res<Value> {
+    orca_lite_core::require_user()?;
     let answer = match app.db.resumption(id)? {
+        Some(work) if app.db.fenced_threads()?.contains(&work.thread.id) => return Err("Worker fenced".into()),
         None => app.db.resume_answer(id, Err("Already handled".into())),
         // Only the daemon runs workers.
         Some(work) if app.db.worker_of(work.thread.id)?.is_some() => app.ptys.resume_worker(id),
@@ -1081,6 +1117,9 @@ async fn terminal_to_chat(app: Ctx<'_>, id: u32) -> Res<Thread> {
 }
 #[tauri::command]
 async fn chat_decide(app: Ctx<'_>, thread_id: i64, message_id: i64, accept: bool, message: Option<String>) -> Res<i64> {
+    if app.db.fenced_threads()?.contains(&thread_id) {
+        return Err("Worker fenced".into());
+    }
     let thread = app.db.thread(thread_id)?;
     if thread.mode != "ask" || app.agents.is_running(thread.id) {
         return Err("No pending approval".into());
@@ -1197,7 +1236,17 @@ async fn orchestration_action(app: Ctx<'_>, action: String, input: Value) -> Res
         app.workspace(input["repo"].as_str().ok_or("Registered repository required")?)
             .await?;
     }
-    orca_lite_core::orchestration::execute(&app.config, &app.db, &action, &input).await
+    if matches!(action.as_str(), "worker-abandon" | "worker-keep-open" | "deny" | "reset") {
+        orca_lite_core::require_user()?;
+    }
+    let result = orca_lite_core::orchestration::execute(&app.config, &app.db, &action, &input).await?;
+    if matches!(action.as_str(), "worker-abandon" | "reset" | "worker-release") {
+        (app.emit)("interrupted://changed", Value::Null);
+    }
+    if action == "deny" || (action == "send" && input["to"].as_str().is_some_and(|s| s.starts_with('@'))) {
+        app.ptys.wake_daemon();
+    }
+    Ok(result)
 }
 #[tauri::command(async)]
 fn item_answer(app: Ctx<'_>, id: i64, answer: &str) -> Res<Value> {
@@ -1274,6 +1323,127 @@ fn shared_skills_enabled(app: Ctx<'_>) -> Res<bool> {
     Ok(app.db.setting("sharedSkills")? != Some(json!(false)))
 }
 
+#[tauri::command]
+async fn orchestration_worker_abandon(app: Ctx<'_>, run: i64, dispatch: i64, reason: String) -> Res<Value> {
+    orchestration_action(app, "worker-abandon".into(), json!({"run":run,"dispatch":dispatch,"reason":reason})).await
+}
+
+#[tauri::command]
+async fn orchestration_worker_keep_open(app: Ctx<'_>, run: i64, dispatch: i64, enabled: bool) -> Res<Value> {
+    orchestration_action(app, "worker-keep-open".into(), json!({"run":run,"dispatch":dispatch,"enabled":enabled})).await
+}
+
+#[tauri::command]
+async fn orchestration_deny(app: Ctx<'_>, run: i64, dispatch: i64, reason: String) -> Res<Value> {
+    orchestration_action(app, "deny".into(), json!({"run":run,"dispatch":dispatch,"reason":reason})).await
+}
+
+#[tauri::command]
+async fn orchestration_request_show(app: Ctx<'_>, request_id: String) -> Res<Value> {
+    orchestration_action(app, "request-show".into(), json!({"id":request_id})).await
+}
+
+#[tauri::command]
+async fn orchestration_reset(app: Ctx<'_>, scope: Value) -> Res<Value> {
+    orchestration_action(app, "reset".into(), scope).await
+}
+
+#[tauri::command(async)]
+fn bot_chats_list(app: Ctx<'_>, bot: &str) -> Res<Value> {
+    orca_lite_core::operations::bot(&app.config, &app.db, "chats-list", &json!({"bot":bot}))
+}
+
+#[tauri::command(async)]
+fn bot_chats_open(app: Ctx<'_>, bot: &str, chat: Option<i64>) -> Res<Value> {
+    orca_lite_core::operations::bot(&app.config, &app.db, "chats-open", &json!({"bot":bot,"chat":chat}))
+}
+
+#[tauri::command(async)]
+fn bot_chats_close(app: Ctx<'_>, bot: &str, chat: i64) -> Res<Value> {
+    orca_lite_core::operations::bot(&app.config, &app.db, "chats-close", &json!({"bot":bot,"chat":chat}))
+}
+
+#[tauri::command(async)]
+fn bot_asks_list(app: Ctx<'_>, bot: &str, status: Option<&str>) -> Res<Value> {
+    orca_lite_core::operations::bot(&app.config, &app.db, "asks-list", &json!({"bot":bot,"status":status}))
+}
+
+#[tauri::command(async)]
+fn search_query(app: Ctx<'_>, query: String, scope: Option<String>, bot: Option<String>,
+    workspace: Option<String>, since: Option<i64>, limit: Option<u32>) -> Res<Vec<Value>> {
+    app.db.search(&app.config, &orca_lite_core::search::Search { query, scope, bot, workspace, since, limit })
+}
+
+#[tauri::command(async)]
+fn search_memory_note(app: Ctx<'_>, bot: &str, document: &str) -> Res<String> {
+    bots::context(&app.config, bot)?.notes.into_iter()
+        .find(|(name, _)| document.strip_prefix("memory/") == Some(name.as_str()))
+        .map(|(_, body)| body)
+        .ok_or_else(|| "Note no longer available".into())
+}
+
+#[tauri::command(async)]
+fn search_index_status(app: Ctx<'_>) -> Res<Value> {
+    app.db.index_status(&app.config)
+}
+
+#[tauri::command(async)]
+fn automation_show(app: Ctx<'_>, id: i64) -> Res<Value> {
+    let mut job = json!(app.db.automation(id)?);
+    job["runs"] = json!(app.db.automation_runs(Some(id), 20)?);
+    Ok(job)
+}
+
+fn automation_client(app: &App) -> Res<orca_lite_core::daemon_proto::Client> {
+    use orca_lite_core::daemon_proto::{Client, Role};
+    Client::connect_or_start(&app.config, Role::Cli, |_| {})
+}
+
+#[tauri::command(async)]
+fn automation_edit(app: Ctx<'_>, id: i64, patch: Value) -> Res<Value> {
+    if let Some(bot) = patch["bot"].as_str() {
+        bots::dir(&app.config, bot)?;
+    }
+    let _client = automation_client(&app)?;
+    Ok(json!(app.db.edit_automation(id, patch)?))
+}
+
+#[tauri::command(async)]
+fn automation_run(app: Ctx<'_>, id: i64) -> Res<Value> {
+    automation_client(&app)?.call("automation_run", json!({"id":id}))
+}
+
+#[tauri::command(async)]
+fn automation_cancel_run(app: Ctx<'_>, run_id: i64) -> Res<Value> {
+    automation_client(&app)?.call("automation_cancel", json!({"runId":run_id}))
+}
+
+#[tauri::command(async)]
+fn automation_approve(app: Ctx<'_>, id: i64, sha256: &str) -> Res<Value> {
+    orca_lite_core::require_user()?;
+    let _client = automation_client(&app)?;
+    Ok(json!(app.db.approve_automation(id, sha256)?))
+}
+
+fn login_dir() -> Option<PathBuf> {
+    std::env::var_os("ORCA_LITE_AUTOSTART_DIR").map(PathBuf::from)
+}
+
+#[tauri::command(async)]
+fn daemon_autostart_status() -> Res<Value> {
+    orca_lite_core::autostart::configure("status", login_dir().as_deref())
+}
+
+#[tauri::command(async)]
+fn daemon_autostart_set(enabled: bool) -> Res<Value> {
+    orca_lite_core::autostart::configure(if enabled { "enable" } else { "disable" }, login_dir().as_deref())
+}
+
+#[tauri::command(async)]
+fn update_check() -> Res<Value> {
+    orca_lite_core::update::check(None)
+}
+
 #[tauri::command(async)]
 fn automation_action(app: Ctx<'_>, action: &str, input: Value) -> Res<Value> {
     use orca_lite_core::daemon_proto::{Client, Role};
@@ -1281,13 +1451,10 @@ fn automation_action(app: Ctx<'_>, action: &str, input: Value) -> Res<Value> {
         "list" => Ok(json!(app.db.automations()?)),
         "runs" => Ok(json!(app.db.automation_runs(None, 100)?)),
         "create" => {
-            let bot = input["bot"].as_str().ok_or("Choose a bot")?;
-            bots::dir(&app.config, bot)?;
-            let prompt = input["prompt"].as_str().filter(|v| !v.trim().is_empty()).ok_or("Prompt required")?;
-            Client::connect_or_start(&app.config, Role::Cli, |_| {})?.call("automation_create", json!({
-                "name":input["name"], "bot":bot, "prompt":prompt, "command":[],
-                "cron":input["cron"], "at":input["at"]
-            }))
+            if let Some(bot) = input["bot"].as_str() {
+                bots::dir(&app.config, bot)?;
+            }
+            Client::connect_or_start(&app.config, Role::Cli, |_| {})?.call("automation_create", input)
         }
         "remove" => {
             let id = input["id"].as_i64().ok_or("Missing automation")?;

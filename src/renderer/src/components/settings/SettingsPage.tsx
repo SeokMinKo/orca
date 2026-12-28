@@ -107,6 +107,52 @@ function SidecarSettings() {
   )
 }
 
+type Release = {
+  currentVersion: string
+  latestVersion: string
+  updateAvailable: boolean
+  signing: { status: string }
+  downloadUrl?: string
+  releaseUrl?: string
+}
+
+function StartupSettings() {
+  const login = useLoad('autostart', () => call<{ enabled: boolean }>('daemon_autostart_status'))
+  const [saving, setSaving] = useState(false)
+  const [checking, setChecking] = useState(false)
+  const [release, setRelease] = useState<Release>()
+  const url = release?.downloadUrl ?? release?.releaseUrl
+  const label = 'OS 로그인 시 경량 데몬 상주'
+  return <Group title="Startup and updates">
+    <Row label={label} hint={login.error ?? 'Keep the local daemon available after signing in.'}>
+      <Switch aria-label={label} disabled={saving || !login.data} checked={login.data?.enabled ?? false}
+        onCheckedChange={async (enabled) => {
+          setSaving(true)
+          try {
+            await call('daemon_autostart_set', { enabled })
+            await login.reload()
+          } catch (error) { report('Could not change login settings', error) } finally { setSaving(false) }
+        }} />
+    </Row>
+    <Row label="OrcaLite" hint={release ? <>
+      Current {release.currentVersion} · Latest {release.latestVersion} · {release.updateAvailable ? 'Update available' : 'Up to date'}
+      <br />Build · {release.signing.status}
+    </> : 'Checks GitHub Releases only when you request it.'}>
+      {url?.startsWith('https://github.com/') && <Button size="sm" variant="outline"
+        onClick={() => call('open_external', { url }).catch((e) => report('Could not open release', e))}>
+        {release?.downloadUrl ? 'Download' : 'Release notes'}
+      </Button>}
+      <Button size="sm" disabled={checking} onClick={async () => {
+        setChecking(true)
+        setRelease(undefined)
+        try {
+          setRelease(await call<Release>('update_check'))
+        } catch (error) { report('Update check failed', error) } finally { setChecking(false) }
+      }}>{checking ? 'Checking…' : '업데이트 확인'}</Button>
+    </Row>
+  </Group>
+}
+
 function Appearance() {
   const { theme, terminalFontSize } = useApp((state) => state.settings)
   return (
@@ -361,7 +407,7 @@ export function SettingsPage() {
       </ContentHeader>
       <div className="scrollbar-sleek min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto grid max-w-[720px] gap-8 px-8 py-8">
-          {section === 'appearance' ? <Appearance /> : null}
+          {section === 'appearance' ? <><Appearance /><StartupSettings /></> : null}
           {section === 'status' ? <StatusLineSettings /> : null}
           {section === 'agents' ? <Agents /> : null}
           {section === 'computer' && <ComputerSettings />}

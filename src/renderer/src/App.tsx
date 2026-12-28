@@ -73,14 +73,17 @@ export function App({ onReady }: { onReady?: () => void }) {
   const quitting = useApp((state) => state.quitting)
   useEffect(() => {
     const stop = on('app://quit', () => useApp.setState({ quitting: true }))
+    let active = true
+    let pending: Set<number> | undefined = new Set()
+    const exited = on('pty://exit', ({ id }) => {
+      pending?.add(id)
+      useApp.setState((state) => ({ reconnected: state.reconnected.filter((item) => item.id !== id) }))
+    })
     void call<TerminalInfo[]>('pty_list').then((items) => {
-      useApp.setState({ reconnected: items.filter((item) => !item.exit) })
-    }).catch((e) => report('Could not reconnect to terminals', e))
-    const exited = on('pty://exit', ({ id }) => useApp.setState((state) => ({
-      reconnected: state.reconnected.filter((item) => item.id !== id)
-    })))
+      if (active) useApp.setState({ reconnected: items.filter((item) => !item.exit && !pending?.has(item.id)) })
+    }).catch((e) => report('Could not reconnect to terminals', e)).finally(() => { pending = undefined })
     const asked = on('sidecar://ask-bot', ({ bot, prompt }) => askInChat(bot, prompt))
-    return () => { stop(); exited(); asked() }
+    return () => { active = false; stop(); exited(); asked() }
   }, [])
   useAgentReports()
   useStatusLine()
