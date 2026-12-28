@@ -514,3 +514,47 @@ describe('sidecar packages', () => {
     expect(after('src/renderer/src/a.tsx', '<iframe sandbox="allow-scripts allow-same-origin" />')).toContain('lift its own sandbox')
   })
 })
+describe('Tier 2 panel boundary', () => {
+  const root = 'src/renderer/src/components/sidecar/'
+  const frame = root + 'SidecarPanelFrame.tsx'
+  const good = '<iframe sandbox="allow-scripts" referrerPolicy="no-referrer" srcDoc={documentHtml} />'
+  it('permits exactly one local script frame', () => {
+    const context = (repo.get(frame) ?? '').split('<iframe')[0]
+    expect(after(frame, context + good)).not.toContain('panel iframe attributes')
+    for (const bad of [
+      good.replace('allow-scripts', 'allow-scripts allow-same-origin'),
+      good.replace('allow-scripts', 'allow-scripts allow-popups'),
+      good.replace('allow-scripts', 'allow-scripts allow-top-navigation'),
+      good.replace('allow-scripts', 'allow-scripts allow-forms'),
+      good.replace('allow-scripts', 'allow-scripts allow-modals'),
+      good.replace('referrerPolicy="no-referrer"', 'referrerPolicy="origin"'),
+      good.replace('srcDoc={documentHtml}', 'src="https://example.com"'),
+      good.replace('srcDoc', 'src'),
+      good.replace('srcDoc={documentHtml}', '{...props} srcDoc={documentHtml}'),
+      good + good
+    ]) expect(after(frame, context + bad)).toContain('panel iframe attributes')
+    expect(after(root + 'Other.tsx', good)).toContain('sandbox empty')
+    expect(after(root + 'Other.tsx', '<iframe sandbox="" src="https://example.com" />')).toContain('sandbox empty')
+  })
+
+  it('requires source, protocol and declared action checks in the bridge', () => {
+    for (const [from, to] of [
+      ['event.source !== iframeRef.current?.contentWindow', 'false'],
+      ['request.protocol !== PANEL_PROTOCOL', 'false'],
+      ['sidecar.permissions.actions.includes(id)', 'true'],
+      ['case \'invokeAction\':', 'case \'shell\':'],
+      ['const result = await runSidecarAction(sidecar, id)', 'const result = await call(method, params)']
+    ]) expect(edited(frame, from, to)).toContain('panel bridge boundary')
+  })
+
+  it('requires one mounted active plugin in each surface', () => {
+    for (const path of [root + 'SidecarDock.tsx', root + 'SidecarWindowApp.tsx']) {
+      expect(edited(path, 'enabledSidecars(sidecars.data ?? [])', 'sidecars.data ?? []')).toContain('one enabled sidecar')
+      expect(edited(path, '<SidecarContent key={', '<SidecarContent hidden key={')).toContain('one enabled sidecar')
+    }
+  })
+
+  it('requires the package IPC handlers', () => {
+    expect(edited('src-tauri/src/commands.rs', '        sidecar_panel,', '')).toContain('sidecar IPC handler')
+  })
+})

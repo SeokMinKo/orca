@@ -74,7 +74,6 @@ const BANNED_CODE = [
   [/^(?!crates\/orca-lite-core\/src\/platform_(?:unix|windows)\.rs$)(?:crates|src-tauri)\/.*\.rs$/, /(?<!\bplatform::)\bcanonicalize\b/, 'on Windows the plain call gives \\\\?\\C:\\x, which matches no other path; use orca_lite_core::platform::canonicalize'],
   [/^src\/renderer\/src\/(?:App\.tsx|components\/(?!ui\/))/, /\bmetaKey\b|⌘|this Mac\b|\bFinder\b/, 'other systems have other keys and names; ask lib/keyboard/shortcut-platform'],
   [/^src\/renderer\/src\/components\/git\/Review\.tsx$/, /\bmode\s*:\s*(['"])\s*read\s*\1/, 'use the selected review chat mode'],
-  [/^src\/renderer\//, /<iframe(?![^>]*\bsandbox="")/, 'a sidecar page runs nothing; keep its sandbox empty'],
   [/^src\/renderer\/(?!.*\.test\.tsx?$)/, /allow-same-origin/, 'a frame of the same origin could reach the app and lift its own sandbox'],
   [/^src\/renderer\//, /dangerouslySetInnerHTML|\b(?:inner|outer)HTML\b|\binsertAdjacentHTML\b/, 'text from a command, an agent or a file is never markup; render elements'],
   [/^(?!crates\/orca-lite-(?:daemon|cli)\/|crates\/orca-lite-core\/(?:src\/(?:lib|statusline)|tests\/stale_dirs)\.rs$|src-tauri\/src\/(?:lib|commands)\.rs$)(?:crates|src-tauri|native)\/.*\.rs$/, /status_?line/i, 'a repository must not bring a status line command; it comes only from the settings of the app'],
@@ -92,6 +91,72 @@ const rustFn = (source, name) => new RegExp(`^( *)(?:pub(?:\\([^)]*\\))? )?(?:as
 
 const CORE = 'crates/orca-lite-core/src/'
 const COMPONENTS = 'src/renderer/src/components/'
+const PANEL_FRAME = COMPONENTS + 'sidecar/SidecarPanelFrame.tsx'
+const SIDECAR_LIB = 'src/renderer/src/lib/sidecar.ts'
+const SIDECAR_IPC = [
+  'sidecar_list', 'sidecar_read', 'sidecar_trust', 'sidecar_install', 'sidecar_remove', 'sidecar_set_enabled',
+  'sidecar_reorder', 'sidecar_validate', 'sidecar_pick', 'sidecar_refresh', 'sidecar_run_action', 'sidecar_panel',
+  'sidecar_context', 'sidecar_panel_effect', 'sidecar_window_state', 'sidecar_window_set'
+]
+const PANEL_REQUESTS = ['getContext', 'getData', 'refresh', 'askBot', 'openExternal', 'invokeAction']
+
+function checkSidecarFrames(path, source, fail) {
+  const frames = [...source.matchAll(/<iframe\b([^>]*?)(?:\/>|>)/g)].map(([, attrs]) => attrs)
+  const names = (attrs, name) => [...attrs.matchAll(new RegExp('\\b' + name + '\\s*=', 'gi'))].length
+  const sealed = (attrs, sandbox) => names(attrs, 'sandbox') === 1 && attrs.includes('sandbox="' + sandbox + '"') &&
+    names(attrs, 'src') === 0 && names(attrs, 'srcDoc') <= 1 && !/\{\s*\.\.\.|allow-(same-origin|top-navigation|popups|forms|modals)/.test(attrs)
+  if (path === PANEL_FRAME) {
+    if (frames.length !== 1 || !frames.every((attrs) =>
+      sealed(attrs, 'allow-scripts') && names(attrs, 'referrerPolicy') === 1 && /referrerPolicy="no-referrer"/.test(attrs) &&
+      names(attrs, 'srcDoc') === 1 && /\bsrcDoc=\{documentHtml\}/.test(attrs))) {
+      fail(path, 'panel iframe attributes must use one script-only sandbox, no referrer and local srcDoc')
+    }
+  } else if (frames.some((attrs) => !sealed(attrs, ''))) {
+    fail(path, 'a sidecar page runs nothing; keep its sandbox empty and use local srcDoc')
+  }
+}
+
+function checkSidecarPlatform(text, fail) {
+  const frame = text(PANEL_FRAME)
+  const lib = text(SIDECAR_LIB)
+  const cases = [...frame.matchAll(/^\s*case '([^']+)':/gm)].map(([, method]) => method)
+  if (!isDeepStrictEqual(cases, PANEL_REQUESTS) ||
+      !/event\.source !== iframeRef\.current\?\.contentWindow \|\| event\.origin !== 'null'\) return/.test(frame) ||
+      !/request\.protocol !== PANEL_PROTOCOL \|\| typeof request\.method !== 'string'\) return/.test(frame) ||
+      !/if \(!sidecar\.permissions\.actions\.includes\(id\)\) throw/.test(frame) ||
+      !/const result = await runSidecarAction\(sidecar, id\)/.test(frame) ||
+      !/case 'invokeAction': \{\s*requireParams\(params, 'id'\)/.test(frame) ||
+      !/const PANEL_PROTOCOL = 'orca-sidecar-panel\/v1'/.test(lib) ||
+      !/call<ActionResult>\('sidecar_run_action', \{ id: sidecar\.id, actionId: id, sha256: sidecar\.sha256 \}\)/.test(lib) ||
+      /__TAURI__|__TAURI_INTERNALS__|(?<!\.)\bcall(?:<[^>]+>)?\((?!\s*['"])/.test(frame)) {
+    fail(PANEL_FRAME, 'panel bridge boundary requires an opaque source, fixed protocol, declared action IDs and the five allowed requests')
+  }
+
+  for (const file of ['SidecarDock.tsx', 'SidecarWindowApp.tsx']) {
+    const path = COMPONENTS + 'sidecar/' + file
+    const page = text(path)
+    const mounted = [...page.matchAll(/<SidecarContent\b([\s\S]*?)\/>/g)]
+    if (!/all\.filter\(\(sidecar\) => sidecar\.enabled === true\)/.test(lib) ||
+        !/const all = enabledSidecars\(sidecars\.data \?\? \[\]\)/.test(page) ||
+        !/sidecar(?: && !closing)? \? <SidecarContent key=\{/.test(page) ||
+        mounted.length !== 1 || /hidden|display:\s*['"]none|(?:^|["'\s])hidden(?:["'\s]|$)/.test(mounted[0]?.[1] ?? '')) {
+      fail(path, 'mount only one enabled sidecar, and unmount it when inactive')
+    }
+  }
+
+  const commands = 'src-tauri/src/commands.rs'
+  const handler = /tauri::generate_handler!\s*\[([\s\S]*?)\]/.exec(text(commands))?.[1] ?? ''
+  const registered = new Set(handler.split(',').map((name) => name.trim()))
+  for (const name of SIDECAR_IPC) {
+    if (!registered.has(name)) fail(commands, 'missing sidecar IPC handler ' + name)
+  }
+
+  const index = 'src/renderer/index.html'
+  if (!text(index).includes('id="orca-panel-nonce" type="application/json" nonce="__TAURI_SCRIPT_NONCE__"') ||
+      !frame.includes("html.replaceAll('<script data-orca-panel-script'")) {
+    fail(PANEL_FRAME, 'bind the sealed panel scripts to the host CSP nonce')
+  }
+}
 const SKILL_ROOT = "a bot's skills come from its own workspace, whatever else is open"
 const RESUME = 'a resumed session remembers the chat; tell it only what changed'
 const APPROVAL = 'a status line runs only while its hash is the approved one'
@@ -155,7 +220,7 @@ const REQUIRED_CODE = [
   [`${CORE}sidecars.rs`, 'approval', /\bread_tree\([\s\S]*\bsha256 = tree_hash\(&files\);[\s\S]*\bSome\(approved\) if approved == sha256 => Reason::Approved,/, TREE],
   [`${CORE}sidecars.rs`, 'approved', /\bif !state\.sidecar\.enabled \{\s*return Err\([\s\S]*\bReason::Approved => Ok\(state\),\s*Reason::Unapproved => Err\([\s\S]*\bReason::Changed => Err\(/, TREE],
   [`${CORE}sidecars.rs`, 'refresh_within', /\bstate = approved\(config, db, id\)[^;]*\?;[\s\S]*\brun\(/, TREE],
-  [`${CORE}sidecars.rs`, 'run_action', /\bstate = approved\(config, db, id\)[^;]*\?;\s*let action = state\.sidecar\.allowed_action\(action\)\?;[\s\S]*\brun\(/, TREE],
+  [`${CORE}sidecars.rs`, 'run_action_for', /\bstate = approved\(config, db, id\)[^;]*\?;\s*let action = state\.sidecar\.allowed_action\(action\)\?;[\s\S]*\brun\(/, TREE],
   [`${CORE}sidecars.rs`, 'panel', /\bstate = approved\(config, db, id\)\?;[\s\S]*\bsidecar_panel::build\(&state\.sidecar, &state\.files\)/, TREE],
   [`${CORE}sidecars.rs`, 'install', /\bpackage::open\(source\)\?;[\s\S]*\bforget\(config, db, id\)\?;\s*package::unpack\(/, TREE],
   [`${CORE}sidecars.rs`, 'run', /\.envs\(child_vars\(env, sidecar\)\)[\s\S]*\.env\(AGENT_ENV, "1"\);/, ALONE],
@@ -273,6 +338,7 @@ export function check(files) {
     const inPath = forbiddenModule(path)
     if (inPath) fail(path, `file named after the removed "${inPath}"`)
     if (text === null) continue
+    if (/^src\/renderer\/.*\.tsx$/.test(path)) checkSidecarFrames(path, text, fail)
 
     for (const [kind, names] of [['dependency', dependenciesOf(path, text)], ['import', importsOf(path, text)]]) {
       for (const name of names) {
@@ -315,6 +381,7 @@ export function check(files) {
   if (createHash('sha256').update(text('AGENTS.md')).digest('hex') !== AGENTS_MD_SHA256) fail('AGENTS.md', 'was changed')
   text('package-lock.json')
   text('Cargo.lock')
+  checkSidecarPlatform(text, fail)
 
   const permissions = [...files].filter(([path]) => /^src-tauri\/capabilities\//.test(path)).flatMap(([path]) => json(path).permissions)
   for (const permission of permissions) {
@@ -329,7 +396,7 @@ export function check(files) {
   const checkConfig = (path, config) => {
     if (config.identifier !== 'com.seokminko.orca-lite') fail(path, 'must keep its own identifier')
     const csp = config.app?.security?.csp ?? ''
-    if (!/default-src 'self'/.test(csp) || !/script-src 'self';/.test(csp) || !/frame-src 'none'/.test(csp) || /https:|\*|unsafe-eval/.test(csp)) {
+    if (!/default-src 'self'/.test(csp) || !/script-src 'self';/.test(csp) || !isDeepStrictEqual(csp.split(';').map((directive) => directive.trim()).filter((directive) => /^frame-src(?:\s|$)/i.test(directive)), ["frame-src 'none'"]) || /https:|\*|unsafe-eval/.test(csp)) {
       fail(path, 'the content security policy allows more than the app itself')
     }
     if (config.plugins?.updater || config.bundle?.createUpdaterArtifacts) fail(path, 'has an updater')

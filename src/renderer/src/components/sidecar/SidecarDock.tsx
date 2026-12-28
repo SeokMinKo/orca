@@ -1,6 +1,6 @@
 import { ExternalLink, PanelRightClose } from 'lucide-react'
 import { formatShortcut } from '@/lib/keyboard/shortcut-platform'
-import { changeWindow, pickSidecar, useSidecars, useSidecarWindow } from '@/lib/sidecar'
+import { changeWindow, enabledSidecars, pickSidecar, useSidecars, useSidecarWindow } from '@/lib/sidecar'
 import { updateSettings, useApp } from '@/store/app-store'
 import { ErrorNote, IconButton, PillTab } from '../shell/common'
 import { ResizeHandle } from '../shell/ResizeHandle'
@@ -15,7 +15,7 @@ export function SidecarDock() {
   const wanted = useApp((state) => state.settings.sidecarTab)
   const sidecars = useSidecars()
   const floating = useSidecarWindow()
-  const all = sidecars.data ?? []
+  const all = enabledSidecars(sidecars.data ?? [])
   const panel = PANELS.find(({ tab }) => tab === wanted) ?? (sidecars.data && all.length === 0 ? PANELS[0] : undefined)
   const sidecar = panel ? undefined : pickSidecar(all, wanted)
   const select = (sidecarTab: string): void => updateSettings({ sidecarTab })
@@ -39,7 +39,7 @@ export function SidecarDock() {
       </div>
       {sidecars.error ? <ErrorNote retry={sidecars.reload}>{sidecars.error}</ErrorNote> : null}
       {panel ? <QuickPanel tab={panel.tab} /> : null}
-      {sidecar ? <SidecarContent key={sidecar.id} sidecar={sidecar} onChanged={() => void sidecars.reload()} /> : null}
+      {sidecar ? <SidecarContent key={`${sidecar.id}:${sidecar.sha256}`} sidecar={sidecar} onChanged={() => void sidecars.reload()} /> : null}
     </aside>
   )
 }

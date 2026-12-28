@@ -24,6 +24,7 @@ pub(crate) const META: &str = "sidecar.json";
 /// What the user chose for each sidecar. Kept beside the packages, so switching one off or moving it
 /// changes none of the files that were approved.
 pub const PLACES: &str = ".state.json";
+pub const TRUST_CHANGED: &str = "sidecar-trust-changed.json";
 const MAX_DATA_BYTES: u64 = 2 * 1024 * 1024;
 pub(crate) const MAX_META_BYTES: u64 = 64 * 1024;
 const MAX_COMMAND_BYTES: usize = 16 * 1024;
@@ -258,6 +259,7 @@ pub struct Cards {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Metric {
+    #[serde(alias = "key")]
     pub label: String,
     /// Text, a number or a truth value, like the cells of a table.
     pub value: Value,
@@ -265,6 +267,8 @@ pub struct Metric {
     pub unit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trend: Option<Trend>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -326,7 +330,7 @@ pub struct Card {
 }
 
 /// Fields that version 1 knew nothing of, so an old file may hold anything there.
-const NEW_IN_CARDS: [&str; 9] = ["search", "filters", "metrics", "actions", "collapsed", "table", "tags", "fields", "trend"];
+const NEW_IN_CARDS: [&str; 10] = ["search", "filters", "metrics", "actions", "collapsed", "table", "tags", "fields", "trend", "tone"];
 const NEW_IN_META: [&str; 11] =
     ["version", "minAppVersion", "description", "author", "enabled", "order", "permissions", "actions", "panel", "refresh", "schemaVersion"];
 const OLD_IN_META: [&str; 10] =
@@ -712,33 +716,53 @@ fn ids(config: &Config) -> Res<Vec<String>> {
     Ok(entries.filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|id| check_id(id).is_ok()).collect())
 }
 
-/// Skips a folder that does not load, and says so in the log, so one broken sidecar hides no others.
-fn loaded(config: &Config) -> Res<Vec<Sidecar>> {
+/// Loads each package independently, so a broken manifest cannot hide other packages.
+fn loaded(config: &Config) -> Res<(Vec<Sidecar>, BTreeMap<String, String>)> {
     let mut all = Vec::new();
+    let mut problems = BTreeMap::new();
     for id in ids(config)? {
         match get(config, &id) {
             Ok(sidecar) => all.push(sidecar),
-            Err(e) => log("warn", "sidecar_not_loaded", json!({ "sidecar": id, "error": e })),
+            Err(e) => {
+                log("warn", "sidecar_not_loaded", json!({ "sidecar": id, "error": e }));
+                problems.insert(id, e);
+            }
         }
     }
-    // Without an order, by title as ever.
     all.sort_by_key(|s| (s.order.unwrap_or(i32::MAX), s.title.to_lowercase(), s.id.clone()));
-    Ok(all)
+    Ok((all, problems))
+}
+
+fn installed(config: &Config, db: &Db) -> Res<(Vec<Value>, BTreeMap<String, String>)> {
+    seed_sample(config, db)?;
+    let (valid, problems) = loaded(config)?;
+    Ok((valid.iter().map(|s| describe(config, db, s)).collect(), problems))
 }
 
 pub fn list(config: &Config, db: &Db) -> Res<Vec<Value>> {
-    seed_sample(config, db)?;
-    Ok(loaded(config)?.iter().map(|s| describe(config, db, s)).collect())
+    Ok(installed(config, db)?.0)
+}
+
+/// The Settings inventory also includes malformed manifests so they can be diagnosed and removed.
+pub fn list_with_problems(config: &Config, db: &Db) -> Res<Vec<Value>> {
+    let (mut list, problems) = installed(config, db)?;
+    list.extend(problems.into_iter().map(|(id, problem)| json!({
+        "id": id, "title": id, "enabled": false, "trusted": false, "reason": "invalid", "problem": problem
+    })));
+    Ok(list)
 }
 
 /// The sidecars that are switched on: all that is ever refreshed by itself.
 pub fn enabled(config: &Config) -> Res<Vec<Sidecar>> {
-    Ok(loaded(config)?.into_iter().filter(|s| s.enabled).collect())
+    Ok(loaded(config)?.0.into_iter().filter(|s| s.enabled).collect())
 }
 
 /// The folders to follow. One that does not load is among them, because its author may be repairing it.
 pub fn watched(config: &Config) -> Res<Vec<String>> {
-    Ok(ids(config)?.into_iter().filter(|id| get(config, id).map_or(true, |s| s.enabled)).collect())
+    let user = places(config);
+    Ok(ids(config)?.into_iter().filter(|id| {
+        user.get(id).and_then(|place| place.enabled).unwrap_or_else(|| load(config, id).map_or(true, |s| s.enabled))
+    }).collect())
 }
 
 fn describe(config: &Config, db: &Db, sidecar: &Sidecar) -> Value {
@@ -750,6 +774,7 @@ fn describe(config: &Config, db: &Db, sidecar: &Sidecar) -> Value {
     value["sha256"] = json!(state.as_ref().ok().map(|s| &s.sha256));
     value["trusted"] = json!(state.as_ref().is_ok_and(|s| s.reason == Reason::Approved));
     match state {
+        Ok(state) if state.reason == Reason::Unapproved && !sidecar.needs_trust() => value["reason"] = json!("not_required"),
         Ok(state) => value["reason"] = json!(state.reason),
         Err(e) => {
             value["reason"] = json!("invalid");
@@ -811,7 +836,7 @@ pub fn set_enabled(config: &Config, id: &str, enabled: bool) -> Res<Value> {
 /// Puts these first, in this order; the others follow as they were.
 pub fn reorder(config: &Config, wanted: &[String]) -> Res<Value> {
     let _turn = change_lock(config)?;
-    let known: Vec<String> = loaded(config)?.into_iter().map(|s| s.id).collect();
+    let known: Vec<String> = loaded(config)?.0.into_iter().map(|s| s.id).collect();
     for (at, id) in wanted.iter().enumerate() {
         if !known.contains(id) {
             return Err(format!("Sidecar \"{id}\" was not found"));
@@ -962,6 +987,9 @@ pub fn trust(config: &Config, db: &Db, id: &str, approve: Option<&str>) -> Res<V
             .execute("INSERT OR REPLACE INTO sidecar_trust VALUES (?1, ?2, ?3)", rusqlite::params![id, state.sha256, now_ms()])
             .map_err(|e| e.to_string())?;
         log("info", "sidecar_trusted", json!({ "sidecar": id, "sha256": state.sha256 }));
+        if let Err(error) = write_atomic(&config.run_dir().join(TRUST_CHANGED), json!({ "id": id }).to_string().as_bytes()) {
+            log("warn", "sidecar_trust_notify_failed", json!({ "sidecar": id, "error": error.to_string() }));
+        }
         state.reason = Reason::Approved;
     }
     let Approval { sidecar, files, sha256, reason } = state;
@@ -985,6 +1013,23 @@ pub fn panel(config: &Config, db: &Db, id: &str) -> Result<Value, Failure> {
     Ok(json!({ "id": id, "sha256": state.sha256, "protocol": crate::sidecar_panel::PANEL_PROTOCOL, "html": html }))
 }
 
+/// Revalidates the exact panel instance before it can reach host data or act on the user's account.
+pub fn panel_manifest(config: &Config, db: &Db, id: &str, sha256: &str) -> Result<Sidecar, Failure> {
+    let state = approved(config, db, id)?;
+    if state.sidecar.mode != Mode::Panel {
+        return Err(Failure::new("not_a_panel", "The package has no panel"));
+    }
+    same_approval(&state, Some(sha256)).map_err(|e| Failure::new("changed", e))?;
+    Ok(state.sidecar)
+}
+
+fn same_approval(state: &Approval, expected: Option<&str>) -> Res<()> {
+    if expected.is_some_and(|hash| hash != state.sha256) {
+        return Err("The approved package changed. Open it again.".into());
+    }
+    Ok(())
+}
+
 // --- refresh
 
 /// How often the app may refresh this sidecar by itself, if it should at all.
@@ -998,13 +1043,18 @@ pub fn interval(sidecar: &Sidecar) -> Option<Duration> {
 
 /// Runs the approved command once. All files are hashed again every time, so an edited one stops it.
 pub fn refresh(config: &Config, db: &Db, env: &ChildEnv, id: &str) -> Res<Value> {
-    refresh_within(config, db, env, id, REFRESH_TIMEOUT)
+    refresh_for(config, db, env, id, None)
 }
 
-fn refresh_within(config: &Config, db: &Db, env: &ChildEnv, id: &str, timeout: Duration) -> Res<Value> {
+pub fn refresh_for(config: &Config, db: &Db, env: &ChildEnv, id: &str, sha256: Option<&str>) -> Res<Value> {
+    refresh_within(config, db, env, id, REFRESH_TIMEOUT, sha256)
+}
+
+fn refresh_within(config: &Config, db: &Db, env: &ChildEnv, id: &str, timeout: Duration, sha256: Option<&str>) -> Res<Value> {
     // Before the files are read: a command that is still running may be writing some.
     let _only_one = run_lock(config, id)?;
     let state = approved(config, db, id).map_err(|e| e.message)?;
+    same_approval(&state, sha256)?;
     let exec = state.sidecar.refresh_exec().ok_or("This sidecar has no refresh command")??;
     run(config, env, &state.sidecar, &exec, timeout, "The refresh command")
 }
@@ -1012,8 +1062,13 @@ fn refresh_within(config: &Config, db: &Db, env: &ChildEnv, id: &str, timeout: D
 /// Does what the action says, if the sidecar declares it and is approved. Opening an address and asking
 /// a bot are left to the caller, who gets what was approved: `url`, or `prompt` with `bot`.
 pub fn run_action(config: &Config, db: &Db, env: &ChildEnv, id: &str, action: &str) -> Res<Value> {
+    run_action_for(config, db, env, id, action, None)
+}
+
+pub fn run_action_for(config: &Config, db: &Db, env: &ChildEnv, id: &str, action: &str, sha256: Option<&str>) -> Res<Value> {
     let state = approved(config, db, id).map_err(|e| e.message)?;
     let action = state.sidecar.allowed_action(action)?;
+    same_approval(&state, sha256)?;
     let mut result = match &action.run {
         Some(runner) => {
             let timeout = action.timeout_sec.map_or(REFRESH_TIMEOUT, |s| Duration::from_secs(s.into()));
@@ -1278,6 +1333,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cards_accept_field_keys_and_metric_tones() {
+        let manifest = br#"{"schemaVersion":2,"id":"services","title":"Services","mode":"cards"}"#;
+        let sidecar = Sidecar::parse(manifest).unwrap();
+        let data = r#"{"metrics":[{"label":"Status","value":"Degraded","tone":"warning"}],"sections":[{"title":"API","items":[{"title":"Requests","fields":[{"key":"p95","value":12}]}]}]}"#;
+        let cards = serde_json::to_value(Cards::parse(data, &sidecar).unwrap()).unwrap();
+        assert_eq!(cards["metrics"][0]["tone"], "warning");
+        assert_eq!(cards["sections"][0]["items"][0]["fields"][0]["label"], "p95");
+    }
+
+    #[test]
     fn the_app_reads_a_window_request_once_and_answers_it() {
         let tmp = tempfile::tempdir().unwrap();
         let config = Config::at(&tmp.path().join("data")).unwrap();
@@ -1427,7 +1492,7 @@ mod tests {
 
         start("slow", "sleep 60 & echo $! > pid; wait");
         std::thread::scope(|scope| {
-            let first = scope.spawn(|| refresh_within(&f.config, &f.db, &f.env, "slow", Duration::from_millis(700)));
+            let first = scope.spawn(|| refresh_within(&f.config, &f.db, &f.env, "slow", Duration::from_millis(700), None));
             std::thread::sleep(Duration::from_millis(250));
             assert!(refresh(&f.config, &f.db, &f.env, "slow").unwrap_err().contains("already"));
             assert!(first.join().unwrap().unwrap_err().contains("longer"));
@@ -1469,6 +1534,11 @@ mod tests {
         fs::write(f.config.sidecars_dir().join("bad").join(META), "{").unwrap();
         let ids: Vec<_> = list(&f.config, &f.db).unwrap().iter().map(|s| s["id"].clone()).collect();
         assert!(ids.contains(&json!("good")) && !ids.contains(&json!("bad")));
+        let listed = list_with_problems(&f.config, &f.db).unwrap();
+        assert!(listed.iter().any(|s| s["id"] == "good" && s["enabled"] == true));
+        let bad = listed.iter().find(|s| s["id"] == "bad").unwrap();
+        assert_eq!((&bad["reason"], &bad["enabled"]), (&json!("invalid"), &json!(false)));
+        assert!(bad["problem"].as_str().unwrap().contains("sidecar.json"));
     }
 
     #[test]

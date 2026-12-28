@@ -271,7 +271,7 @@ type Events = {
   'agent://done': { threadId: number; messageId: number; status: string; error: string | null }
   'agent://fallback': { threadId: number; messageId: number; from: ModelTarget; to: ModelTarget; category: string }
   'bots://changed': { item: number }
-  'sidecar://changed': { ids: string[]; all: boolean; error?: string }
+  'sidecar://changed': { ids: string[]; all: boolean; error?: string; disabled?: string | null; invalidated?: string[]; checkAll?: boolean }
   'sidecar://window': unknown
   'sidecar://ask-bot': { bot: string | null; prompt: string }
   'ui://changed': Record<string, unknown>
@@ -281,7 +281,8 @@ export const call = <T = void>(command: string, args?: Record<string, unknown>):
   invoke<T>(command, args)
 
 export const errorText = (error: unknown): string =>
-  error instanceof Error ? error.message : String(error)
+  error && typeof error === 'object' && 'message' in error && typeof error.message === 'string'
+    ? error.message : String(error)
 
 export function log(
   level: 'info' | 'warn' | 'error',

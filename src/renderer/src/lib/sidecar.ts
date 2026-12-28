@@ -1,22 +1,55 @@
-import { useEffect } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { call, on, report } from './ipc'
 import { useLoad } from './use-load'
 
-export type SidecarMode = 'cards' | 'markdown' | 'html'
+export type SidecarMode = 'cards' | 'markdown' | 'html' | 'panel'
+export type SidecarPermissions = {
+  exec: boolean
+  network: boolean
+  envAllow: string[]
+  askBot: boolean
+  openUrl: boolean
+  actions: string[]
+}
+export type ActionKind = 'open_url' | 'ask_bot' | 'run_action'
+export type SidecarAction = { id: string; label: string; icon?: string; kind: ActionKind }
 export type Sidecar = {
   id: string
   title: string
   icon?: string
-  mode: SidecarMode
-  dataFile: string
+  mode?: SidecarMode
+  dataFile?: string
+  schemaVersion?: number
+  version?: string
+  author?: string
+  description?: string
+  enabled: boolean
+  order?: number
+  needsTrust?: boolean
+  permissions?: SidecarPermissions
+  actions?: SidecarAction[]
+  reason?: string
+  problem?: string
+  checking?: boolean
   refreshCommand?: string
+  refresh?: object
   botSlug?: string
-  refreshIntervalSec?: number
   defaultVisible?: boolean
   sample?: boolean
   sha256: string | null
   trusted: boolean
 }
+export type TrustDetails = {
+  sha256: string
+  filesCount: number
+  files: string[]
+  totalBytes: number
+  command?: string
+  permissions: SidecarPermissions
+  reason: string
+}
+export type Cell = string | number | boolean | null
+export type Metric = { label: string; value: Cell; unit?: string; trend?: 'up' | 'down' | 'flat'; tone?: string }
 export type Card = {
   id?: string
   title: string
@@ -25,17 +58,70 @@ export type Card = {
   time?: string
   url?: string
   promptForBot?: string
+  fields?: Metric[]
+  tags?: string[]
+  actions?: string[]
+}
+export type CardSection = {
+  id?: string; title: string; icon?: string; items: Card[]; collapsed?: boolean
+  metrics?: Metric[]; table?: { columns: string[]; rows: Cell[][] }
 }
 export type Cards = {
   updatedAt?: string | number
   summary?: string
   isSample?: boolean
-  sections: { id?: string; title: string; icon?: string; items: Card[] }[]
+  search?: boolean
+  filters?: boolean
+  metrics?: Metric[]
+  actions?: string[]
+  sections: CardSection[]
 }
 export type SidecarData =
   | { mode: 'cards'; cards: Cards }
   | { mode: 'markdown'; markdown: string }
   | { mode: 'html'; html: string }
+  | { mode: 'panel'; data: unknown }
+export type ActionResult =
+  | { kind: 'open_url'; url: string }
+  | { kind: 'ask_bot'; bot: string | null; prompt: string }
+  | { kind: 'run_action'; output?: string; durationMs?: number }
+
+export const PANEL_PROTOCOL = 'orca-sidecar-panel/v1'
+export const sidecarBlocked = (sidecar: Sidecar): boolean =>
+  sidecar.reason === 'unapproved' || sidecar.reason === 'changed' || (sidecar.needsTrust === true && !sidecar.trusted)
+
+export function httpAddress(value: unknown): value is string {
+  if (typeof value !== 'string' || !/^https?:\/\/[^/\\\s]/.test(value) || /[\s\\]/.test(value)) return false
+  try {
+    return Boolean(new URL(value).hostname)
+  } catch {
+    return false
+  }
+}
+
+export function botPrompt(value: unknown): value is string {
+  return typeof value === 'string' && Boolean(value.trim()) && new TextEncoder().encode(value).byteLength <= 8192
+}
+
+export const enabledSidecars = (all: Sidecar[]): Sidecar[] =>
+  all.filter((sidecar) => sidecar.enabled === true).sort((a, b) => (a.order ?? Infinity) - (b.order ?? Infinity))
+
+export function allowedAction(sidecar: Sidecar, id: string): SidecarAction | undefined {
+  if (sidecar.enabled !== true || !sidecar.trusted || sidecarBlocked(sidecar) || !sidecar.permissions?.actions.includes(id)) return
+  const action = sidecar.actions?.find((action) => action.id === id)
+  if (action?.kind === 'open_url' && sidecar.permissions.openUrl ||
+      action?.kind === 'ask_bot' && sidecar.permissions.askBot ||
+      action?.kind === 'run_action' && sidecar.permissions.exec) return action
+}
+
+export async function runSidecarAction(sidecar: Sidecar, id: string): Promise<ActionResult> {
+  const allowed = allowedAction(sidecar, id)
+  if (!allowed || !sidecar.sha256) throw new Error('The package has no permission for this action')
+  const result = await call<ActionResult>('sidecar_run_action', { id: sidecar.id, actionId: id, sha256: sidecar.sha256 })
+  if (result.kind !== allowed.kind) throw new Error('The action changed. Review the package again.')
+  return result
+}
+
 export type WindowState = {
   visible: boolean
   edge: 'left' | 'right'
@@ -48,10 +134,41 @@ export type WindowState = {
 export type WindowChange = Partial<Pick<WindowState, 'visible' | 'edge' | 'alwaysOnTop' | 'tab'>>
 
 export function useSidecars() {
-  const list = useLoad('sidecars', () => call<Sidecar[]>('sidecars_list'))
+  const revision = useRef(0)
+  const list = useLoad('sidecars', async () => {
+    const readAt = revision.current
+    return { readAt, plugins: await call<Sidecar[]>('sidecar_list') }
+  })
   const { reload } = list
-  useEffect(() => on('sidecar://changed', () => void reload()), [reload])
-  return list
+  const [pending, setPending] = useState({ at: 0, disabled: new Set<string>(), invalidated: new Set<string>(), checkAll: false })
+  useEffect(() => on('sidecar://changed', (change) => {
+    const at = ++revision.current
+    if (change.disabled || change.invalidated?.length || change.checkAll) {
+      setPending((old) => ({
+        at,
+        disabled: new Set([...old.disabled, ...(change.disabled ? [change.disabled] : [])]),
+        invalidated: new Set([...old.invalidated, ...(change.invalidated ?? [])]),
+        checkAll: old.checkAll || change.checkAll === true
+      }))
+    }
+    void reload()
+  }), [reload])
+  const readAt = list.data?.readAt ?? 0
+  useEffect(() => {
+    if (pending.at && readAt >= pending.at) {
+      setPending((latest) => latest.at <= readAt
+        ? { at: 0, disabled: new Set(), invalidated: new Set(), checkAll: false }
+        : latest)
+    }
+  }, [readAt, pending.at])
+  return {
+    ...list,
+    data: list.data?.plugins?.map((sidecar) => readAt < pending.at ? {
+      ...sidecar,
+      enabled: sidecar.enabled && !pending.disabled.has(sidecar.id),
+      checking: pending.checkAll || pending.invalidated.has(sidecar.id)
+    } : sidecar) ?? null
+  }
 }
 
 /** The sidecar to show: the chosen one, else one that asks to be seen first. */

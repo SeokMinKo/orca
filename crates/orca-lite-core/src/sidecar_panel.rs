@@ -14,7 +14,7 @@ pub const PANEL_METHODS: [&str; 5] = ["getContext", "refresh", "askBot", "openEx
 
 pub const PANEL_POLICY: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'";
 /// No policy covers these, and they reach the network too.
-const PRELUDE: &str = "<script>for(const k of['RTCPeerConnection','webkitRTCPeerConnection','WebTransport'])delete globalThis[k]</script>";
+const PRELUDE: &str = "<script data-orca-panel-script>for(const k of['RTCPeerConnection','webkitRTCPeerConnection','WebTransport'])delete globalThis[k]</script>";
 
 /// They would show another page, or change what an address in this one means.
 const REFUSED: [&str; 9] = ["iframe", "frame", "frameset", "object", "embed", "applet", "portal", "fencedframe", "base"];
@@ -67,12 +67,12 @@ pub(crate) fn build(sidecar: &Sidecar, files: &Files) -> Res<String> {
                 let (inline, after) = skip_past_end(rest, name);
                 rest = after;
                 match attribute(&tag, "src") {
-                    None => out.push_str(&format!("{source}{inline}</script>")),
+                    None => out.push_str(&format!("<script data-orca-panel-script{}>{inline}</script>", kept(&tag, &["nonce", "data-orca-panel-script"]))),
                     Some(address) => {
                         let script = text(files, &local(folder, &address, "js")?)?;
                         let script = without_end(script);
                         let page = if attribute(&tag, "defer").is_some() { &mut deferred } else { &mut out };
-                        page.push_str(&format!("<script{}>{script}\n</script>", kept(&tag, &["src", "defer", "async", "integrity", "crossorigin"])));
+                        page.push_str(&format!("<script data-orca-panel-script{}>{script}\n</script>", kept(&tag, &["src", "defer", "async", "integrity", "crossorigin", "nonce", "data-orca-panel-script"])));
                     }
                 }
             }
@@ -172,10 +172,10 @@ mod tests {
             ("panel/now.js", "let now = 1"),
         ])
         .unwrap();
-        assert!(html.starts_with(&format!("<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"{PANEL_POLICY}\"><script>")), "{html}");
+        assert!(html.starts_with(&format!("<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"{PANEL_POLICY}\"><script data-orca-panel-script>")), "{html}");
         assert!(html.contains("<style>p{color:red}<\\/style><b>\n</style>"), "{html}");
-        assert!(html.contains("a &lt; b<script type=\"module\">let now = 1\n</script></body>"), "{html}");
-        assert!(html.ends_with("</html><script>let late = '<\\/ScRipt><\\!--'\n</script>"), "{html}");
+        assert!(html.contains("a &lt; b<script data-orca-panel-script type=\"module\">let now = 1\n</script></body>"), "{html}");
+        assert!(html.ends_with("</html><script data-orca-panel-script>let late = '<\\/ScRipt><\\!--'\n</script>"), "{html}");
         assert!(!html.contains(" src=") && !html.contains(" href="), "{html}");
     }
 

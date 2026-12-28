@@ -12,7 +12,7 @@ use orca_sidecar::notify::{self, event::ModifyKind, EventKind, RecursiveMode, Wa
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
@@ -22,10 +22,33 @@ type Res<T> = Result<T, String>;
 const SETTLE: Duration = Duration::from_millis(120);
 const MAX_DELAY: Duration = Duration::from_millis(1000);
 
+enum Signal {
+    Files(notify::Result<notify::Event>),
+    Sync(Option<String>),
+}
+
+#[derive(Default)]
+pub(crate) struct Control(Mutex<Option<Sender<Signal>>>);
+
+/// IPC mutations wake the watcher even when the system coalesces directory events.
+pub(crate) fn changed(app: &App, action: &str, id: Option<&str>, renew: bool) {
+    let control = app.sidecar_watch.0.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(tx) = control.as_ref() {
+        if tx.send(Signal::Sync(id.filter(|_| renew).map(str::to_owned))).is_err() {
+            log("warn", "sidecar_watcher_disconnected", json!({ "action": action, "sidecar": id }));
+        }
+    }
+    log("info", "sidecar_package_changed", json!({ "action": action, "sidecar": id }));
+    let disabled = id.filter(|_| matches!(action, "disable" | "remove"));
+    (app.emit)("sidecar://changed", json!({ "ids": [], "all": true, "disabled": disabled }));
+}
+
 /// What happened under the watched folders. After a lost event, everything may have changed.
 #[derive(Debug, Default, PartialEq)]
 struct Changes {
     ids: BTreeSet<String>,
+    touched: BTreeSet<PathBuf>,
+    check_all: bool,
     /// Folders that came, went or were renamed, so what followed them follows nothing any more.
     renewed: BTreeSet<PathBuf>,
     all: bool,
@@ -36,14 +59,38 @@ impl Changes {
     fn add(&mut self, sidecars: &Path, request: &Path, path: &Path) {
         if path == request {
             self.request = true;
+        } else if path.parent() == request.parent() && path.file_name().is_some_and(|name| name == sidecars::TRUST_CHANGED) {
+            self.all = true;
         } else if let Ok(inside) = path.strip_prefix(sidecars) {
             match inside.components().next().map(|first| first.as_os_str().to_string_lossy()) {
                 // A package that is still being unpacked, or a temporary file.
                 Some(name) if name.starts_with('.') && name != sidecars::PLACES => {}
-                Some(name) if name != sidecars::PLACES => drop(self.ids.insert(name.into_owned())),
+                Some(name) if name != sidecars::PLACES => {
+                    self.ids.insert(name.into_owned());
+                    self.touched.insert(inside.to_owned());
+                }
                 _ => self.all = true,
             }
         }
+    }
+
+    fn invalidated(&self, config: &Config) -> BTreeSet<String> {
+        let mut data = HashMap::new();
+        let mut packages = BTreeSet::new();
+        for path in &self.touched {
+            let mut parts = path.iter();
+            let Some(id) = parts.next().and_then(|id| id.to_str()) else { continue };
+            if parts.any(|part| part.to_string_lossy().starts_with('.')) {
+                continue;
+            }
+            let output = data.entry(id).or_insert_with(|| {
+                sidecars::get(config, id).ok().map(|sidecar| Path::new(id).join(sidecar.data_file))
+            });
+            if output.as_ref() != Some(path) {
+                packages.insert(id.to_owned());
+            }
+        }
+        packages
     }
 
     fn is_empty(&self) -> bool {
@@ -132,8 +179,9 @@ pub fn start(handle: &AppHandle) -> Res<()> {
     let (folder, run) = (real(app.config.sidecars_dir())?, real(app.config.run_dir())?);
     let request = run.join(sidecars::window_request_file(&app.config).file_name().unwrap_or_default());
     let (tx, rx) = channel();
+    let files = tx.clone();
     let mut watcher = notify::recommended_watcher(move |event| {
-        let _ = tx.send(event);
+        let _ = files.send(Signal::Files(event));
     })
     .map_err(|e| format!("Could not watch the sidecars: {e}"))?;
     for dir in [&folder, &run] {
@@ -141,6 +189,7 @@ pub fn start(handle: &AppHandle) -> Res<()> {
     }
     let mut followed = BTreeSet::new();
     follow_folders(&mut watcher, &app.config, &folder, &mut followed, &BTreeSet::new());
+    *app.sidecar_watch.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
     let handle = handle.clone();
     std::thread::spawn(move || {
         follow(&handle, &mut watcher, followed, &rx, &folder, &request);
@@ -149,7 +198,7 @@ pub fn start(handle: &AppHandle) -> Res<()> {
 }
 
 fn follow(
-    handle: &AppHandle, watcher: &mut dyn Watcher, mut followed: BTreeSet<String>, rx: &Receiver<notify::Result<notify::Event>>, folder: &Path,
+    handle: &AppHandle, watcher: &mut dyn Watcher, mut followed: BTreeSet<String>, rx: &Receiver<Signal>, folder: &Path,
     request: &Path,
 ) {
     let app = handle.state::<App>();
@@ -165,25 +214,39 @@ fn follow(
         match first {
             Err(RecvTimeoutError::Disconnected) => return,
             Err(RecvTimeoutError::Timeout) => {}
+            Ok(Signal::Sync(renewed)) => {
+                changes.all = true;
+                changes.renewed.extend(renewed.map(|id| folder.join(id)));
+            }
             Ok(event) => {
-                let mut take = |event: notify::Result<notify::Event>| match event {
-                    Ok(event) => {
+                let mut take = |signal| match signal {
+                    Signal::Sync(renewed) => {
+                        changes.all = true;
+                        changes.renewed.extend(renewed.map(|id| folder.join(id)));
+                        false
+                    }
+                    Signal::Files(Ok(event)) => {
+                        changes.check_all |= event.need_rescan();
                         changes.all |= event.need_rescan();
                         changes.request |= event.need_rescan();
                         event.paths.iter().for_each(|path| changes.add(folder, request, path));
                         if !matches!(event.kind, EventKind::Modify(ModifyKind::Any | ModifyKind::Data(_) | ModifyKind::Metadata(_))) {
                             changes.renewed.extend(event.paths.into_iter().filter(|path| path.parent() == Some(folder)));
                         }
+                        true
                     }
-                    Err(e) => {
+                    Signal::Files(Err(e)) => {
                         log("warn", "sidecar_watch_error", json!({ "error": e.to_string() }));
-                        (changes.all, changes.request) = (true, true);
+                        (changes.all, changes.request, changes.check_all) = (true, true, true);
+                        true
                     }
                 };
                 take(event);
                 let deadline = Instant::now() + MAX_DELAY;
                 while let Ok(event) = rx.recv_timeout(SETTLE.min(deadline.saturating_duration_since(Instant::now()))) {
-                    take(event);
+                    if !take(event) {
+                        break;
+                    }
                 }
             }
         }
@@ -197,7 +260,10 @@ fn follow(
         }
         if !changes.is_empty() {
             plan.update(wanted(&app.config), Instant::now());
-            (app.emit)("sidecar://changed", json!({ "ids": changes.ids, "all": changes.all }));
+            let invalidated = changes.invalidated(&app.config);
+            (app.emit)("sidecar://changed", json!({
+                "ids": changes.ids, "all": changes.all, "invalidated": invalidated, "checkAll": changes.check_all
+            }));
         }
         for id in plan.take_due(Instant::now()) {
             refresh_behind(&app, &running, id);
@@ -260,7 +326,27 @@ mod tests {
         assert!(of(&["/d/sidecars/.install-1/sidecar.json", "/d/sidecars/..state.json.1.0.tmp"]).is_empty());
         let asked = of(&["/d/run/sidecar-window-cmd.json", "/d/run/sidecar-window-ack.json", "/d/run/app.pid"]);
         assert!(asked.request && asked.is_empty());
+        let trusted = of(&["/d/run/sidecar-trust-changed.json"]);
+        assert!(trusted.all && !trusted.request, "a CLI approval refreshes the installed list");
         assert_eq!(of(&["/d/run/x.lock", "/elsewhere"]), Changes::default());
+    }
+
+    #[test]
+    fn only_asset_changes_withdraw_the_loaded_panel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = Config::at(&tmp.path().join("data")).unwrap();
+        let source = tmp.path().join("clock");
+        orca_lite_core::sidecar_package::init(&source, "panel").unwrap();
+        let db = Db::open(&config.database()).unwrap();
+        let installed = sidecars::install(&config, &db, &source).unwrap();
+        let id = installed["id"].as_str().unwrap();
+        let folder = config.sidecars_dir();
+        let request = config.run_dir().join("request");
+        let mut changes = Changes::default();
+        changes.add(&folder, &request, &folder.join(id).join("data.json"));
+        assert!(changes.invalidated(&config).is_empty());
+        changes.add(&folder, &request, &folder.join(id).join("panel/app.js"));
+        assert_eq!(changes.invalidated(&config), [id.to_owned()].into());
     }
 
     #[test]
@@ -321,6 +407,11 @@ mod tests {
         sidecars::set_enabled(&config, "b", false).unwrap();
         assert_eq!((told(&[]), wanted(&config).len()), (vec!["-b".to_string()], 1));
         assert!(told(&["b"]).is_empty());
+        let manifest = folder.join("b/sidecar.json");
+        let before = std::fs::read(&manifest).unwrap();
+        std::fs::write(&manifest, "{").unwrap();
+        assert!(told(&["b"]).is_empty(), "a damaged disabled package still costs no watch");
+        std::fs::write(&manifest, before).unwrap();
         sidecars::set_enabled(&config, "b", true).unwrap();
         assert_eq!((told(&[]), wanted(&config).len()), (vec!["+b".to_string()], 2));
         assert_eq!(told(&["a"]), ["-a", "+a"], "a folder that came back under its old name");

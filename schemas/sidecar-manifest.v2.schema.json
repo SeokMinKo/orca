@@ -438,12 +438,23 @@
     "metric": {
       "type": "object",
       "required": [
-        "label",
         "value"
+      ],
+      "oneOf": [
+        { "required": ["label"] },
+        { "required": ["key"] }
       ],
       "properties": {
         "label": {
           "type": "string"
+        },
+        "key": {
+          "type": "string",
+          "description": "Alias for the label of a key/value field."
+        },
+        "tone": {
+          "type": "string",
+          "description": "Optional status tone such as warning or error."
         },
         "value": {
           "$ref": "#/$defs/plain"

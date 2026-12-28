@@ -3,9 +3,9 @@ import { PanelLeft, PanelRight, Pin, PinOff, SendHorizontal, X } from 'lucide-re
 import { Button } from '@/components/ui/button'
 import { Toaster } from '@/components/ui/sonner'
 import { TooltipProvider } from '@/components/ui/tooltip'
-import { call, on, type Bot } from '@/lib/ipc'
+import { call, on, report, type Bot } from '@/lib/ipc'
 import { formatShortcut } from '@/lib/keyboard/shortcut-platform'
-import { askBot, changeWindow, pickSidecar, useSidecars, useSidecarWindow } from '@/lib/sidecar'
+import { askBot, changeWindow, enabledSidecars, pickSidecar, useSidecars, useSidecarWindow } from '@/lib/sidecar'
 import { ImeTextarea } from '@/lib/text-input/ime/ime-text-field'
 import { useLoad } from '@/lib/use-load'
 import { readSettings, useApp } from '@/store/app-store'
@@ -62,10 +62,11 @@ export function SidecarWindowApp({ onReady }: { onReady?: () => void }) {
   const sidecars = useSidecars()
   const state = useSidecarWindow()
   const [tab, setTab] = useState<string | null>(null)
+  const [closing, setClosing] = useState(false)
   useEffect(() => onReady?.(), [onReady])
   // The main window owns the settings; this one only follows them.
   useEffect(() => on('ui://changed', (settings) => useApp.setState({ settings: readSettings(settings) })), [])
-  const all = sidecars.data ?? []
+  const all = enabledSidecars(sidecars.data ?? [])
   const sidecar = pickSidecar(all, tab ?? state?.tab ?? null)
   const left = state?.edge === 'left'
   const pinned = state?.alwaysOnTop ?? false
@@ -85,7 +86,13 @@ export function SidecarWindowApp({ onReady }: { onReady?: () => void }) {
           <IconButton label="Always on top" side="bottom" aria-pressed={pinned} onClick={() => void changeWindow({ alwaysOnTop: !pinned })}>
             {pinned ? <PinOff /> : <Pin />}
           </IconButton>
-          <IconButton label="Close sidecar window" side="bottom" onClick={() => void changeWindow({ visible: false })}>
+          <IconButton label="Close sidecar window" side="bottom" onClick={() => {
+            setClosing(true)
+            void call('sidecar_window_set', { change: { visible: false } }).catch((error) => {
+              setClosing(false)
+              report('Could not close the sidecar window', error)
+            })
+          }}>
             <X />
           </IconButton>
         </header>
@@ -98,8 +105,8 @@ export function SidecarWindowApp({ onReady }: { onReady?: () => void }) {
           </div>
         ) : null}
         {sidecars.error ? <ErrorNote retry={sidecars.reload}>{sidecars.error}</ErrorNote> : null}
-        {sidecar ? <SidecarContent key={sidecar.id} sidecar={sidecar} onChanged={() => void sidecars.reload()} /> :
-          sidecars.data ? <Empty title="No sidecars">Add one with orca-lite sidecar add.</Empty> : <div className="flex-1" />}
+        {closing ? <div className="flex-1" /> : sidecar ? <SidecarContent key={`${sidecar.id}:${sidecar.sha256}`} sidecar={sidecar} onChanged={() => void sidecars.reload()} /> :
+          sidecars.data ? <Empty title="No sidecars">Import a package in Settings.</Empty> : <div className="flex-1" />}
         <AskBar preferred={sidecar?.botSlug ?? null} />
       </div>
       <Toaster />

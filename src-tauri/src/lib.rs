@@ -32,6 +32,7 @@ pub(crate) struct App {
     pub agents: Arc<agents::AgentRunner>,
     pub watch: fs_watch::WatchManager,
     pub sidecar: sidecar_window::SidecarWindow,
+    pub sidecar_watch: sidecar_watch::Control,
     /// One for the whole app, so a new run ends the one before.
     pub status_line: Arc<statusline::Runner>,
     pub emit: Emit,
@@ -160,6 +161,7 @@ pub fn run() {
                 agents: Arc::default(),
                 watch: fs_watch::WatchManager::default(),
                 sidecar: sidecar_window::SidecarWindow::default(),
+                sidecar_watch: sidecar_watch::Control::default(),
                 status_line: Arc::default(),
                 emit,
                 cold_start_ms: AtomicI64::new(-1),

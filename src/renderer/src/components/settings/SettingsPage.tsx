@@ -18,6 +18,7 @@ import { ContentHeader, ErrorNote, Field, FormDialog, IconButton, SideHeading, S
 import { Frame } from '../shell/Frame'
 import { Group, Row } from './rows'
 import { StatusLineSettings } from './StatusLineSettings'
+import { SidecarPluginSettings } from './SidecarPluginSettings'
 
 const SECTIONS: { section: SettingsSection; label: string; icon: typeof Bot }[] = [
   { section: 'appearance', label: 'Appearance', icon: Palette },
@@ -149,6 +150,7 @@ function Appearance() {
         </Row>
       </Group>
       <SidecarSettings />
+      <SidecarPluginSettings />
     </>
   )
 }

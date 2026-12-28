@@ -1,6 +1,7 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it } from 'vitest'
+import { toast } from 'sonner'
 import { emit } from '@tauri-apps/api/event'
 import { mockIPC } from '@tauri-apps/api/mocks'
 import { App } from './App'
@@ -19,7 +20,7 @@ const message = { id: 1, threadId: 7, role: 'user', content: 'Hi', tools: [], st
 
 const sidecar = {
   id: 'news', title: 'News', mode: 'cards', dataFile: 'data.json', botSlug: 'rev', refreshCommand: './collect', sample: true,
-  sha256: 'command-hash', trusted: false
+  sha256: 'command-hash', enabled: true, needsTrust: true, reason: 'unapproved', trusted: false
 }
 const cards = { mode: 'cards', cards: { summary: 'Two things', sections: [
   { title: 'Mail', items: [{ title: 'Review the draft', badge: 'Today', url: 'https://example.com/1', promptForBot: 'Draft a reply' }] }
@@ -44,8 +45,10 @@ const ANSWERS: Record<string, unknown> = {
   skill_catalog: [{ name: 's', description: 'd', path: '/s', content: '', source: 'local', enabled: true }],
   skills_list: [{ name: 's', description: 'd', path: '/s', content: '', source: 'local', enabled: true }],
   mcp_list: [{ name: 'files', command: 'npx', args: [], env: {}, enabled: true, path: null }],
-  sidecars_list: [sidecar],
+  sidecar_list: [sidecar],
   sidecar_read: cards,
+  sidecar_trust: { sha256: 'command-hash', command: './collect', reason: 'unapproved', files: ['sidecar.json'],
+    filesCount: 1, permissions: { exec: true, network: false, askBot: false, openUrl: false, actions: [], envAllow: [] } },
   sidecar_window_state: { visible: false, edge: 'right', alwaysOnTop: false, width: 380, tab: null, shortcut: 'CmdOrCtrl+Shift+Space', shortcutError: null },
   diagnostics_read: { coldStartMs: 1, processes: [], log: [], logPath: '/data/runtime.jsonl' }
 }
@@ -75,6 +78,7 @@ beforeEach(async () => {
 afterEach(async () => {
   act(() => root.unmount())
   document.body.replaceChildren()
+  toast.dismiss()
   useApp.setState({ dialog: null, repos: null, agents: null, paletteOpen: false, ask: null, showBot: null })
   for (const key of Object.keys(ANSWERS)) if (!(key in before)) delete ANSWERS[key]
   Object.assign(ANSWERS, before)
@@ -142,7 +146,7 @@ it('gives every button on every page something to do', async () => {
       }
     }
   }
-  for (const name of ['New worktree', 'Trust Sidecar Command', 'Ask Bot', 'Open sidecar window', 'Change shortcut (Ctrl+Shift+Space)']) {
+  for (const name of ['New worktree', 'Review Package', 'Ask Bot', 'Open sidecar window', 'Change shortcut (Ctrl+Shift+Space)']) {
     expect(seen).toContain(name)
   }
 })
@@ -432,11 +436,13 @@ it('runs a refresh command only after the shown one is trusted', async () => {
   await act(async () => updateSettings({ sidecarOpen: true }))
   await settle()
   const dock = () => document.querySelector('aside[aria-label=Sidecar]')!
-  expect(dock().textContent).toContain('./collect')
+  expect(dock().textContent).toContain('Review Package')
   expect(document.querySelector('[aria-label="Refresh sidecar"]')).toBeNull()
-  ANSWERS.sidecars_list = [{ ...sidecar, trusted: true }]
-  await press('Trust Sidecar Command')
-  expect(calls).toContainEqual(['sidecar_trust_approve', { id: 'news', sha256: 'command-hash' }])
+  await press('Review Package')
+  expect(document.body.textContent).toContain('./collect')
+  ANSWERS.sidecar_list = [{ ...sidecar, trusted: true, reason: 'approved' }]
+  await press('Approve Package')
+  expect(calls).toContainEqual(['sidecar_trust', { id: 'news', approve: 'command-hash' }])
   await press('Refresh sidecar')
   expect(calls).toContainEqual(['sidecar_refresh', { id: 'news' }])
   await press('Open')

@@ -23,7 +23,7 @@ addEventListener('message', (event) => {
   const { resolve, reject } = waiting.get(answer.id)
   waiting.delete(answer.id)
   if (answer.ok) resolve(answer.result)
-  else reject(new Error(answer.error ?? 'The app refused this'))
+  else reject(new Error(answer.error?.message ?? 'The app refused this'))
 })
 
 const $ = (id) => document.getElementById(id)

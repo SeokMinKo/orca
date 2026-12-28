@@ -1,11 +1,12 @@
 //! Everything the page can ask for. Paths and ids are checked here or in the module that owns them.
 
 use crate::storage::{BotItem, Draft, Handoff, Message, Thread};
-use crate::{agents, bots, child_env, diagnostics, fs_watch, git, sidecar_window, skills_mcp, App};
+use crate::{agents, bots, child_env, diagnostics, fs_watch, git, sidecar_watch, sidecar_window, skills_mcp, App};
 use orca_lite_core::context;
 use orca_lite_core::fallback::ModelTarget;
 use orca_lite_core::interrupted::{Interruption, Origin};
-use orca_lite_core::{sidecars, statusline};
+use orca_lite_core::computer_use::Failure;
+use orca_lite_core::{sidecar_package, sidecars, statusline};
 use orca_lite_core::daemon_proto::{Attached, Launch, TerminalInfo};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -122,9 +123,19 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         statusline_clear,
         statusline_approve,
         statusline_run,
-        sidecars_list,
+        sidecar_list,
+        sidecar_trust,
+        sidecar_install,
+        sidecar_remove,
+        sidecar_set_enabled,
+        sidecar_reorder,
+        sidecar_validate,
+        sidecar_pick,
+        sidecar_run_action,
+        sidecar_panel,
+        sidecar_context,
+        sidecar_panel_effect,
         sidecar_read,
-        sidecar_trust_approve,
         sidecar_refresh,
         sidecar_window_state,
         sidecar_window_set,
@@ -1318,8 +1329,8 @@ fn open_privacy_settings(section: &str) -> Res<()> {
 // --- sidecars
 
 #[tauri::command(async)]
-fn sidecars_list(app: Ctx<'_>) -> Res<Vec<Value>> {
-    sidecars::list(&app.config, &app.db)
+fn sidecar_list(app: Ctx<'_>) -> Res<Vec<Value>> {
+    sidecars::list_with_problems(&app.config, &app.db)
 }
 
 #[tauri::command(async)]
@@ -1327,17 +1338,129 @@ fn sidecar_read(app: Ctx<'_>, id: &str) -> Res<Value> {
     sidecars::content(&app.config, id)
 }
 
-/// `sha256` is of the command the user was shown, so one that changed meanwhile is refused.
 #[tauri::command(async)]
-fn sidecar_trust_approve(app: Ctx<'_>, id: &str, sha256: &str) -> Res<Value> {
-    sidecars::trust(&app.config, &app.db, id, Some(sha256))
+fn sidecar_trust(app: Ctx<'_>, id: &str, approve: Option<&str>) -> Res<Value> {
+    let result = sidecars::trust(&app.config, &app.db, id, approve)?;
+    if approve.is_some() {
+        sidecar_watch::changed(&app, "trust", Some(id), false);
+    }
+    Ok(result)
+}
+
+#[tauri::command(async)]
+fn sidecar_install(app: Ctx<'_>, source_path: &str) -> Res<Value> {
+    let result = sidecars::install(&app.config, &app.db, Path::new(source_path))?;
+    sidecar_watch::changed(&app, "install", result["id"].as_str(), true);
+    Ok(result)
+}
+
+#[tauri::command(async)]
+fn sidecar_remove(app: Ctx<'_>, id: &str) -> Res<()> {
+    sidecars::remove(&app.config, &app.db, id)?;
+    sidecar_watch::changed(&app, "remove", Some(id), true);
+    Ok(())
+}
+
+#[tauri::command(async)]
+fn sidecar_set_enabled(app: Ctx<'_>, id: &str, enabled: bool) -> Res<Value> {
+    let result = sidecars::set_enabled(&app.config, id, enabled)?;
+    sidecar_watch::changed(&app, if enabled { "enable" } else { "disable" }, Some(id), false);
+    Ok(result)
+}
+
+#[tauri::command(async)]
+fn sidecar_reorder(app: Ctx<'_>, ids: Vec<String>) -> Res<Value> {
+    let result = sidecars::reorder(&app.config, &ids)?;
+    sidecar_watch::changed(&app, "reorder", None, false);
+    Ok(result)
+}
+
+fn validate_sidecar(source: &Path) -> Value {
+    match sidecar_package::open(source) {
+        Ok(package) => package.describe(),
+        Err(problem) => {
+            diagnostics::log("warn", "sidecar_validate_failed", json!({ "error": problem }));
+            json!({ "valid": false, "problem": problem })
+        }
+    }
+}
+
+#[tauri::command(async)]
+fn sidecar_validate(source_path: &str) -> Value {
+    validate_sidecar(Path::new(source_path))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum PackageSource {
+    Folder,
+    Zip,
 }
 
 #[tauri::command]
-async fn sidecar_refresh(app: Ctx<'_>, id: String) -> Res<Value> {
+async fn sidecar_pick(handle: tauri::AppHandle, kind: PackageSource) -> Res<Option<String>> {
+    use tauri_plugin_dialog::DialogExt;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let reply = move |file| { let _ = tx.send(file); };
+    let dialog = handle.dialog().file().set_title("Import a Sidecar Package");
+    match kind {
+        PackageSource::Folder => dialog.pick_folder(reply),
+        PackageSource::Zip => dialog.add_filter("Sidecar ZIP", &["zip"]).pick_file(reply),
+    }
+    rx.await.map_err(|_| "The package dialog closed unexpectedly")?
+        .map(|file| file.into_path().map(|p| p.to_string_lossy().into_owned()).map_err(|e| e.to_string()))
+        .transpose()
+}
+
+#[tauri::command]
+async fn sidecar_run_action(app: Ctx<'_>, id: String, action_id: String, sha256: Option<String>) -> Res<Value> {
+    let (config, db, env) = (app.config.clone(), Arc::clone(&app.db), Arc::clone(&app.env));
+    tauri::async_runtime::spawn_blocking(move || sidecars::run_action_for(&config, &db, &env, &id, &action_id, sha256.as_deref()))
+        .await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command(async)]
+fn sidecar_panel(app: Ctx<'_>, id: &str) -> Result<Value, Failure> {
+    sidecars::panel(&app.config, &app.db, id)
+}
+
+#[tauri::command(async)]
+fn sidecar_context(app: Ctx<'_>, id: &str, sha256: &str) -> Result<Value, Failure> {
+    sidecars::panel_manifest(&app.config, &app.db, id, sha256)?;
+    sidecars::content(&app.config, id).map_err(|e| Failure::new("invalid_data", e))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum PanelEffect {
+    OpenUrl { url: String },
+    AskBot { prompt: String },
+}
+
+#[tauri::command(async)]
+fn sidecar_panel_effect(app: Ctx<'_>, handle: tauri::AppHandle, id: &str, sha256: &str, effect: PanelEffect) -> Result<(), Failure> {
+    let sidecar = sidecars::panel_manifest(&app.config, &app.db, id, sha256)?;
+    let permissions = sidecar.permissions();
+    let result = match effect {
+        PanelEffect::OpenUrl { url } if permissions.open_url => {
+            if !sidecars::is_web_address(&url) || url.contains('\\') {
+                return Err(Failure::new("invalid_url", "Use an HTTP or HTTPS URL"));
+            }
+            open_external(&url)
+        }
+        PanelEffect::AskBot { prompt } if permissions.ask_bot => {
+            sidecars::check_prompt(&prompt).and_then(|()| sidecar_ask_bot(app, handle, sidecar.bot_slug, &prompt))
+        }
+        _ => return Err(Failure::new("permission_denied", "The package has no permission for this action")),
+    };
+    result.map_err(|e| Failure::new("action_failed", e))
+}
+
+#[tauri::command]
+async fn sidecar_refresh(app: Ctx<'_>, id: String, sha256: Option<String>) -> Res<Value> {
     let (config, db, env) = (app.config.clone(), Arc::clone(&app.db), Arc::clone(&app.env));
     // The command may take a minute.
-    let run = tauri::async_runtime::spawn_blocking(move || sidecars::refresh(&config, &db, &env, &id));
+    let run = tauri::async_runtime::spawn_blocking(move || sidecars::refresh_for(&config, &db, &env, &id, sha256.as_deref()));
     run.await.map_err(|e| e.to_string())?
 }
 
@@ -1379,6 +1502,47 @@ fn sidecar_ask_bot(app: Ctx<'_>, handle: tauri::AppHandle, bot: Option<String>, 
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn validates_a_local_package_and_returns_diagnostics() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("clock");
+        orca_lite_core::sidecar_package::init(&path, "panel").unwrap();
+        assert_eq!(validate_sidecar(&path)["valid"], true);
+        assert_eq!(validate_sidecar(&path)["mode"], "panel");
+        std::fs::write(path.join("sidecar.json"), "{broken").unwrap();
+        let invalid = validate_sidecar(&path);
+        assert_eq!(invalid["valid"], false);
+        assert!(invalid["problem"].is_string());
+    }
+
+    #[test]
+    fn a_panel_request_uses_the_exact_current_approval() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = crate::config::Config::at(&tmp.path().join("data")).unwrap();
+        let db = crate::storage::Db::open(&config.database()).unwrap();
+        let path = tmp.path().join("clock");
+        sidecar_package::init(&path, "panel").unwrap();
+        let installed = sidecars::install(&config, &db, &path).unwrap();
+        let hash = installed["sha256"].as_str().unwrap();
+        let id = installed["id"].as_str().unwrap();
+        assert_eq!(sidecars::panel_manifest(&config, &db, id, hash).unwrap_err().code, "untrusted");
+        sidecars::trust(&config, &db, id, Some(hash)).unwrap();
+        assert!(config.run_dir().join(sidecars::TRUST_CHANGED).is_file());
+        let loaded = sidecars::panel(&config, &db, id).unwrap();
+        assert_eq!(loaded["sha256"], hash);
+        assert!(loaded["html"].as_str().unwrap().contains("data-orca-panel-script"));
+        assert_eq!(sidecars::panel_manifest(&config, &db, id, hash).unwrap().id, id);
+
+        let script = sidecars::dir(&config, id).unwrap().join("panel/app.js");
+        std::fs::write(script, "// revised").unwrap();
+        assert_eq!(sidecars::panel_manifest(&config, &db, id, hash).unwrap_err().code, "changed");
+        let next = sidecars::trust(&config, &db, id, None).unwrap();
+        sidecars::trust(&config, &db, id, next["sha256"].as_str()).unwrap();
+        assert_eq!(sidecars::panel_manifest(&config, &db, id, hash).unwrap_err().code, "changed");
+        sidecars::set_enabled(&config, id, false).unwrap();
+        assert_eq!(sidecars::panel(&config, &db, id).unwrap_err().code, "disabled");
+    }
 
     #[test]
     fn a_bot_gets_the_skills_of_its_own_workspace() {
