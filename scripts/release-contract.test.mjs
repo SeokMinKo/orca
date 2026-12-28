@@ -79,3 +79,18 @@ test('installer and portable CLI must match before running smoke', () => {
     assert.ok(smoke.includes("'" + op + "'"))
   }
 })
+
+test('the Windows smoke test covers every program that is shipped, after the signing check', () => {
+  const json = (path) => JSON.parse(readFileSync(path, 'utf8'))
+  const smoke = readFileSync('scripts/windows-smoke.ps1', 'utf8')
+  const release = readFileSync('scripts/build-release-windows.ps1', 'utf8')
+  const list = /foreach \(\$name in ([^)]*)\) \{\s*\$item =/.exec(smoke)[1]
+  const checked = [...list.matchAll(/'([^']+)'/g)].map(([, name]) => name)
+  const { resources } = json('src-tauri/tauri.windows.conf.json').bundle
+  const shipped = [json('src-tauri/tauri.conf.json').mainBinaryName + '.exe', ...Object.values(resources).filter((to) => !to.endsWith('/'))]
+  assert.deepEqual(checked.sort(), shipped.sort())
+  for (const name of shipped) assert.ok(release.includes(`'${name}'`), name)
+  const workflow = readFileSync('.github/workflows/build-windows.yml', 'utf8')
+  const order = ['cargo test --locked', 'windows-signing-test.ps1', 'WINDOWS_CERT_PFX_BASE64: ', 'windows-smoke.ps1', 'upload-artifact@'].map((step) => workflow.indexOf(step))
+  assert.ok(order.every((at, i) => at > (order[i - 1] ?? 0)), String(order))
+})

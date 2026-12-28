@@ -105,8 +105,11 @@ pub fn shell() -> String {
 
 /// The folder of whoever started us. No child works there, and a POSIX one from Git Bash
 /// (`/c/x/bundle/nsis`) is no folder at all to a Windows program that trusts it.
+/// The module folders of PowerShell 7 are as bad: Windows PowerShell started below it by another program
+/// finds none of its own commands there. Without the variable both read their folders from the registry.
 pub fn is_stale_dir(key: &str) -> bool {
     key.eq_ignore_ascii_case("PWD") || key.eq_ignore_ascii_case("OLDPWD")
+        || cfg!(windows) && key.eq_ignore_ascii_case("PSModulePath")
 }
 
 /// For the few programs that inherit our environment as it is instead of getting `ChildEnv::vars`.
@@ -326,6 +329,24 @@ mod tests {
             .into_iter(),
         );
         assert_eq!(cleaned.keys().collect::<Vec<_>>(), ["MYPWD", "PWD_NOTE"]);
+    }
+
+    #[test]
+    fn the_modules_of_powershell_7_never_reach_a_child_on_windows() {
+        let cleaned = clean_vars(vars(&[("PSModulePath", "x"), ("PSMODULEPATH", "x"), ("PSModulePathNote", "mine")]).into_iter());
+        assert_eq!(cleaned.len(), if cfg!(windows) { 1 } else { 3 });
+        assert!(cleaned.contains_key("PSModulePathNote"));
+    }
+
+    /// The smoke test of the release needs both: Computer Use loads types and an automation starts a program.
+    #[cfg(windows)]
+    #[test]
+    fn windows_powershell_finds_its_own_commands_below_powershell_7() {
+        let mut command = std::process::Command::new("powershell.exe");
+        command.args(["-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference='Stop'; (Get-Command Add-Type,Start-Process,Get-AuthenticodeSignature).Count"]);
+        drop_stale_dirs(&mut command);
+        let out = command.output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "3", "{out:?}");
     }
 
     #[test]

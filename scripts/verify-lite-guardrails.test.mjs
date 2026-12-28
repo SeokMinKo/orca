@@ -699,6 +699,7 @@ describe('phase 8', () => {
     'no secret, error output', 'only when the user asks', 'registered worktrees only', 'private copy of exactly', 'time limit and an output limit',
     'calls no hook', 'is a constant and its texts are data', 'watched too', 'only an entry of this app', 'waiting or running turn stays'
   ]
+  const reach = 'can reach an account home on Windows'
 
   it.each([
     [core + 'agents.rs', 'if let Some((why, ms)) = cooling {', 'if let Some((why, ms)) = None::<(String, i64)> {', waits],
@@ -709,6 +710,20 @@ describe('phase 8', () => {
     [core + 'fallback/signals.rs', 'if self.blocked || matches!(exit,', 'if matches!(exit,', veto],
     [core + 'fallback/signals.rs', '.chain(&AUTH)', '', veto],
     [core + 'accounts.rs', 'let canonical = validate(agent, path)?;', 'let canonical = path.clone();', home],
+    [core + 'accounts.rs', 'if platform::is_reparse(m.file_attributes()) {', 'if false {', reach],
+    [core + 'accounts.rs', 'platform::check_account_owner(home)', 'Ok::<(), String>(())', reach],
+    [core + 'accounts.rs', 'Account home must be private and owned by you: {e}"))?;', '{e}")).ok();', reach],
+    [core + 'platform.rs', 'attributes & 0x400 != 0', 'attributes & 0x40 != 0', reach],
+    [core + 'platform.rs', '&& !(owner == ADMINISTRATORS && default_owner == ADMINISTRATORS)', '&& owner != ADMINISTRATORS', reach],
+    [core + 'platform.rs', '[user, SYSTEM, ADMINISTRATORS].contains', '[user, SYSTEM, ADMINISTRATORS, "S-1-5-32-545"].contains', reach],
+    [core + 'platform.rs', 'ADMINISTRATORS: &str = "S-1-5-32-544"', 'ADMINISTRATORS: &str = "S-1-1-0"', reach],
+    [core + 'platform.rs', 'Ace::Allow { sid, mask } => return', 'Ace::Allow { mask: 0x1200a9, .. } => {}\n            Ace::Allow { sid, mask } => return', reach],
+    [core + 'platform.rs', 'Ace::Other(kind) => return Err(', 'Ace::Other(kind) => drop(', reach],
+    [core + 'platform.rs', 'aces.ok_or("it has no access list, so everybody has access")?', 'aces.unwrap_or_default()', reach],
+    [core + 'platform_windows.rs', 'kind => Ace::Other(kind),', '_ => Ace::Deny,', reach],
+    [core + 'platform_windows.rs', '(!acl.is_null()).then_some(aces.as_slice())', 'Some(aces.as_slice())', reach],
+    [core + 'platform_windows.rs', '&token_sid(me, TokenOwner)?', '"S-1-5-32-544"', reach],
+    [core + 'child_env.rs', ' && key.eq_ignore_ascii_case("PSModulePath")', '', 'finds its own commands'],
     [core + 'child_env.rs', '&& !k.eq_ignore_ascii_case("CLAUDE_CONFIG_DIR")', '', home],
     [core + 'agents.rs', 'crate::child_env::apply_profile(&mut vars, &target.agent_id, profile)', 'crate::child_env::skip()', home],
     ['crates/orca-lite-daemon/src/terminals.rs', 'if supplied != profile.home(agent)? {', 'if false {', home],

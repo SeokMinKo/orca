@@ -10,6 +10,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use super::{check_private, is_reparse, Ace};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING,
     ERROR_PIPE_BUSY, ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
@@ -20,12 +21,12 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
 use windows_sys::Win32::Security::{
-    GetSecurityDescriptorDacl, GetTokenInformation, TokenUser, DACL_SECURITY_INFORMATION,
-    PROTECTED_DACL_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER,
+    GetSecurityDescriptorDacl, GetTokenInformation, TokenOwner, TokenUser, DACL_SECURITY_INFORMATION,
+    PROTECTED_DACL_SECURITY_INFORMATION, TOKEN_INFORMATION_CLASS, TOKEN_QUERY,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, MoveFileExW, ReadFile, WriteFile, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_FLAG_OVERLAPPED, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, OPEN_EXISTING, SECURITY_IDENTIFICATION,
+    CreateFileW, MoveFileExW, ReadFile, WriteFile, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED,
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, OPEN_EXISTING, SECURITY_IDENTIFICATION,
     SECURITY_SQOS_PRESENT,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -132,19 +133,24 @@ pub(crate) fn random_bytes(buffer: &mut [u8]) {
 
 /// The SID of the user a process runs as, in text form.
 fn user_sid(process: HANDLE) -> io::Result<String> {
+    token_sid(process, TokenUser)
+}
+
+/// `TokenUser` or `TokenOwner`: both answers start with the pointer to their SID.
+fn token_sid(process: HANDLE, what: TOKEN_INFORMATION_CLASS) -> io::Result<String> {
     let mut token = ptr::null_mut();
     // SAFETY: `process` is open and `token` is valid for writes.
     check(unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) })?;
     let token = Owned::new(token)?;
     let mut size = 0;
     // SAFETY: a null buffer asks only for the size.
-    unsafe { GetTokenInformation(token.0, TokenUser, ptr::null_mut(), 0, &mut size) };
-    // Words, because TOKEN_USER starts with a pointer.
+    unsafe { GetTokenInformation(token.0, what, ptr::null_mut(), 0, &mut size) };
+    // Words, because the answer starts with a pointer.
     let mut buffer = vec![0_usize; (size as usize).div_ceil(size_of::<usize>()).max(1)];
     // SAFETY: the buffer is aligned and at least `size` bytes long.
-    check(unsafe { GetTokenInformation(token.0, TokenUser, buffer.as_mut_ptr().cast(), size, &mut size) })?;
-    // SAFETY: the token owns the SID for the duration of this conversion.
-    unsafe { sid_string((*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid) }
+    check(unsafe { GetTokenInformation(token.0, what, buffer.as_mut_ptr().cast(), size, &mut size) })?;
+    // SAFETY: the SID lies in the buffer, which outlives this conversion.
+    unsafe { sid_string(*buffer.as_ptr().cast::<*mut c_void>()) }
 }
 
 unsafe fn sid_string(sid: *mut c_void) -> io::Result<String> {
@@ -160,6 +166,7 @@ unsafe fn sid_string(sid: *mut c_void) -> io::Result<String> {
     }
 }
 
+/// Refuses a folder that anybody else owns or can reach; `check_private` has the rule.
 pub(crate) fn check_account_owner(path: &Path) -> io::Result<()> {
     use windows_sys::Win32::Security::{
         Authorization::GetNamedSecurityInfoW, GetAce, ACCESS_ALLOWED_ACE, ACE_HEADER, OWNER_SECURITY_INFORMATION,
@@ -184,30 +191,25 @@ pub(crate) fn check_account_owner(path: &Path) -> io::Result<()> {
     // SAFETY: the security descriptor owns the SID and ACL until LocalFree after the closure.
     let result = unsafe {
         (|| {
-            let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
-            if owner.is_null() || acl.is_null() || sid_string(owner)? != user_sid(GetCurrentProcess())? {
-                return Err(denied());
+            if owner.is_null() {
+                return Err(io::Error::other("it has no owner"));
             }
-            for i in 0..(*acl).AceCount {
+            let mut aces = Vec::new();
+            for i in 0..if acl.is_null() { 0 } else { (*acl).AceCount } {
                 let mut raw = ptr::null_mut();
                 check(GetAce(acl, i.into(), &mut raw))?;
-                match (*raw.cast::<ACE_HEADER>()).AceType {
-                    1 => continue, // ACCESS_DENIED_ACE
+                aces.push(match (*raw.cast::<ACE_HEADER>()).AceType {
                     0 => {
                         let ace = raw.cast::<ACCESS_ALLOWED_ACE>();
-                        // Generic all/write, delete, change ACL/owner and directory write rights.
-                        if (*ace).Mask & 0x500d_0156 != 0 {
-                            let sid = ptr::addr_of_mut!((*ace).SidStart).cast();
-                            if windows_sys::Win32::Security::EqualSid(owner, sid) == 0 && sid_string(sid)? != "S-1-5-18"
-                            {
-                                return Err(denied());
-                            }
-                        }
+                        Ace::Allow { sid: sid_string(ptr::addr_of_mut!((*ace).SidStart).cast())?, mask: (*ace).Mask }
                     }
-                    _ => return Err(denied()),
-                }
+                    1 => Ace::Deny,
+                    kind => Ace::Other(kind),
+                });
             }
-            Ok(())
+            let me = GetCurrentProcess();
+            let aces = (!acl.is_null()).then_some(aces.as_slice());
+            check_private(&user_sid(me)?, &token_sid(me, TokenOwner)?, &sid_string(owner)?, aces).map_err(io::Error::other)
         })()
     };
     // SAFETY: this was allocated by GetNamedSecurityInfoW.
@@ -274,7 +276,7 @@ pub fn create_private_dir(dir: &Path) -> io::Result<()> {
 }
 
 fn is_reparse_point(meta: &fs::Metadata) -> bool {
-    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    is_reparse(meta.file_attributes())
 }
 
 /// Symlinks; on Windows every reparse point, junctions included.

@@ -219,6 +219,8 @@ const WAITS = 'Phase 8 an agent that is cooling down is not started'
 const CHANNEL = 'Phase 8 only the error channel of a CLI decides about a fallback, never its answer'
 const VETO = 'Phase 8 a login problem, a refusal or a change that was made stops the fallback'
 const HOME = 'Phase 8 an account home is checked again at every launch and reaches only its own agent'
+const PRIVATE = 'Phase 8 only the user, the system and its administrators can reach an account home on Windows'
+const MODULES = 'Windows PowerShell below PowerShell 7 finds its own commands only without the PSModulePath of that one'
 const OWNER = 'Phase 8 only the user changes accounts, cooldowns, notifications and hooks'
 const QUIET = 'Phase 8 no secret, error output or answer of another program is passed on'
 const ASKED = 'Phase 8 GitHub is asked and ports are read only when the user asks'
@@ -376,6 +378,11 @@ const REQUIRED_CODE = [
   [`${CORE}fallback/signals.rs`, 'note', /\bREFUSED\s*\.iter\(\)\s*\.chain\(&AUTH\)[\s\S]*\bself\.blocked = true;/, VETO],
   [`${CORE}agents.rs`, 'reason', /\bif self\.ran && \(\(edit && \(blind \|\| self\.midway\)\) \|\| changed \|\| denied\) \{\s*return None;[\s\S]*\bself\.signals\.classify\(/, VETO],
   [`${CORE}accounts.rs`, 'home', /\bcanonical = validate\(agent, path\)\?;\s*if &canonical != path \{\s*return Err\(/, HOME],
+  [`${CORE}accounts.rs`, 'validate', /for part in home\.ancestors\(\) \{[\s\S]*\bm\.is_symlink\(\) \{\s*return Err\([\s\S]*\bif platform::is_reparse\(m\.file_attributes\(\)\) \{\s*return Err\([\s\S]*#\[cfg\(windows\)\]\s*platform::check_account_owner\(home\)\.map_err\([^;]*\)\?;/, PRIVATE],
+  [`${CORE}platform.rs`, 'is_reparse', /\{\s*attributes & 0x400 != 0\s*\}$/, PRIVATE],
+  [`${CORE}platform.rs`, 'check_private', /const SYSTEM: &str = "S-1-5-18";\s*const ADMINISTRATORS: &str = "S-1-5-32-544";[\s\S]*\bif owner != user && !\(owner == ADMINISTRATORS && default_owner == ADMINISTRATORS\) \{\s*return Err\([\s\S]*\bin aces\.ok_or\([^\n]*\)\? \{\s*match ace \{\s*Ace::Deny => \{\}\s*Ace::Allow \{ sid, \.\. \} if \[user, SYSTEM, ADMINISTRATORS\]\.contains\(&sid\.as_str\(\)\) => \{\}\s*Ace::Allow \{ sid, mask \} => return Err\([^\n]*\s*Ace::Other\(kind\) => return Err\(/, PRIVATE],
+  [`${CORE}platform_windows.rs`, 'check_account_owner', /\bif code != 0 \{\s*return Err\([\s\S]*\bif owner\.is_null\(\) \{\s*return Err\([\s\S]*\bcheck\(GetAce\([^\n]*\)\)\?;[\s\S]*\b0 => \{[\s\S]*\bAce::Allow \{[^\n]*\s*\}\s*1 => Ace::Deny,\s*kind => Ace::Other\(kind\),[\s\S]*\(!acl\.is_null\(\)\)\.then_some\([\s\S]*\bcheck_private\(&user_sid\(me\)\?, &token_sid\(me, TokenOwner\)\?, &sid_string\(owner\)\?, aces\)/, PRIVATE],
+  [`${CORE}child_env.rs`, 'is_stale_dir', /\|\| cfg!\(windows\) && key\.eq_ignore_ascii_case\("PSModulePath"\)/, MODULES],
   [`${CORE}child_env.rs`, 'apply_profile', /\bvars\.retain\(\|\(k, _\)\| !k\.eq_ignore_ascii_case\("CODEX_HOME"\) && !k\.eq_ignore_ascii_case\("CLAUDE_CONFIG_DIR"\)\);\s*if let Some\(home\) = profile\.home\(agent\)\? \{\s*let key = crate::accounts::variable\(agent\)/, HOME],
   [`${CORE}agents.rs`, 'attempt', /\bvars\.extend\(call\.env\);\s*if let Err\(error\) = crate::child_env::apply_profile\(&mut vars, &target\.agent_id, profile\) \{[\s\S]*?\breturn\b[\s\S]*\bCommand::new\(&program\)/, HOME],
   ['crates/orca-lite-daemon/src/terminals.rs', null, /\bif supplied != profile\.home\(agent\)\? \{\s*return Err\([\s\S]*?\bchild_env::apply_profile\(&mut launch\.env, agent, &profile\)\?;/, HOME],

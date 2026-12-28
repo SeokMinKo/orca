@@ -52,13 +52,13 @@ fn validate(agent: &str, home: &Path) -> Res<PathBuf> {
         #[cfg(windows)]
         {
             use std::os::windows::fs::MetadataExt;
-            if m.file_attributes() & 0x400 != 0 {
+            if platform::is_reparse(m.file_attributes()) {
                 return Err("No reparse points in an account home path".into());
             }
         }
     }
     #[cfg(windows)]
-    platform::check_account_owner(home).map_err(|_| "Account home must be private and owned by you")?;
+    platform::check_account_owner(home).map_err(|e| format!("Account home must be private and owned by you: {e}"))?;
     let path = platform::canonicalize(home).map_err(|_| "Cannot resolve account home")?;
     let other = if agent == "codex" { ".claude" } else { ".codex" };
     if platform::home_dir().is_some_and(|h| overlap(&h.join(other), &path))
@@ -222,5 +222,50 @@ mod tests {
         command(&db, "unselect", &json!({"agent":"codex"})).unwrap();
         assert_eq!(of(Some("ada")), "");
         assert_eq!(command(&db, "list", &json!({})).unwrap().as_array().unwrap().len(), 2);
+    }
+
+    /// The lists as Windows really writes them; `check_private` is tested on every system.
+    #[cfg(windows)]
+    #[test]
+    fn a_home_that_others_can_reach_or_that_leads_elsewhere_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = platform::canonicalize(tmp.path()).unwrap().join("profile");
+        fs::create_dir(&base).unwrap();
+        let folder = |name: &str| {
+            let dir = base.join(name);
+            fs::create_dir(&dir).unwrap();
+            dir
+        };
+        let icacls = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("icacls.exe").arg(dir).args(args).output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        // The list of a user profile, which every folder in it inherits.
+        let me = format!("{}:(OI)(CI)F", std::env::var("USERNAME").unwrap());
+        icacls(&base, &["/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", &me]);
+        let inherited = folder("inherited");
+        assert_eq!(validate("codex", &inherited).unwrap(), inherited);
+        let closed = folder("closed");
+        platform::make_private_dir(&closed).unwrap();
+        assert_eq!(validate("codex", &closed).unwrap(), closed);
+        // Everyone, Users, Authenticated Users and Guests; reading alone is too much already.
+        for (i, sid) in ["S-1-1-0", "S-1-5-32-545", "S-1-5-11", "S-1-5-32-546"].iter().enumerate() {
+            for right in ["(R)", "(OI)(CI)(IO)(F)", "(OI)(CI)(M)"] {
+                let open = folder(&format!("open{i}{}", right.len()));
+                icacls(&open, &["/grant", &format!("*{sid}:{right}")]);
+                let error = validate("codex", &open).unwrap_err();
+                assert!(error.contains(sid), "{right}: {error}");
+            }
+        }
+        let refusing = folder("refusing");
+        icacls(&refusing, &["/deny", "*S-1-5-32-546:(W)"]);
+        assert_eq!(validate("codex", &refusing).unwrap(), refusing);
+        let junction = base.join("junction");
+        let made = std::process::Command::new("cmd.exe").args(["/D", "/C", "mklink", "/J"]).arg(&junction).arg(&base).output().unwrap();
+        assert!(made.status.success(), "{made:?}");
+        for path in [junction.clone(), junction.join("inherited")] {
+            assert!(validate("codex", &path).unwrap_err().contains("account home path"), "{path:?}");
+        }
+        fs::remove_dir(&junction).unwrap();
     }
 }
