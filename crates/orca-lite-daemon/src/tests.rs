@@ -286,8 +286,8 @@ fn a_fallback_that_loses_tools_says_so() {
         _ => None,
     }).expect("a warning");
     let codes: Vec<_> = limits["details"].as_array().unwrap().iter().map(|l| (l["server"].as_str().unwrap(), l["code"].as_str().unwrap())).collect();
-    assert_eq!(codes, [("files", "allow_tools_unsupported"), ("stream", "transport_unsupported"), ("web", "allow_tools_unsupported")]);
-    assert_eq!((&limits["fallback"], limits["limits"].as_array().unwrap().len()), (&json!(true), 3));
+    assert_eq!(codes, [("stream", "transport_unsupported")]);
+    assert_eq!((&limits["fallback"], limits["limits"].as_array().unwrap().len()), (&json!(true), 1));
     // It stays with the reply, for whoever was not watching.
     let thread = f.daemon.db.threads("bot", "a").unwrap()[0].id;
     let reply = f.daemon.db.messages(thread).unwrap().pop().unwrap();

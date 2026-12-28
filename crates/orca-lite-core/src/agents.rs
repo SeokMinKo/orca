@@ -9,7 +9,7 @@ use crate::fallback::{self, ModelTarget, Reason};
 use crate::interrupted::{self, Origin};
 use crate::log as diagnostics;
 use crate::platform::ProcessTree;
-use crate::skills::{mcp_support, Limit, McpServer, McpSupport};
+use crate::skills::{codex_tools, mcp_support, CodexTools, Limit, McpServer, McpSupport};
 use crate::storage::{CustomAgent, Db, FinishedMessage, Message};
 use crate::usage::Usage;
 use crate::Emit;
@@ -239,10 +239,18 @@ pub fn configure_mcp(agent: &str, args: &mut Vec<String>, env: &mut Vec<(String,
             }
         }
         "codex" => {
+            let chat = args.first().is_some_and(|a| a == "exec");
+            let access = if full_access(Kind::Codex).iter().all(|flag| args.contains(flag)) {
+                AccessMode::Full
+            } else if args.windows(2).any(|w| matches!(w[0].as_str(), "-s" | "--sandbox") && w[1] == "read-only") {
+                AccessMode::Read
+            } else {
+                AccessMode::Edit
+            };
             for server in mcp.0.iter().filter(|s| mcp_support("codex").takes(&s.transport)) {
                 let key = format!("mcp_servers.{}", server.name);
-                if !server.enabled || !server.allow_tools || server.codex_enabled_tools.as_ref().is_some_and(Vec::is_empty)
-                    || args.windows(2).any(|w| matches!(w[0].as_str(), "-s" | "--sandbox") && w[1] == "read-only") {
+                let tools = codex_tools(chat, access, server);
+                if !server.enabled || tools == CodexTools::Off {
                     // Codex requires a valid transport even for a disabled entry.
                     let transport = if server.transport == "http" {
                         format!("{key}.url={}", json!(server.url))
@@ -251,6 +259,9 @@ pub fn configure_mcp(agent: &str, args: &mut Vec<String>, env: &mut Vec<(String,
                     };
                     args.extend(["-c".into(), transport, "-c".into(), format!("{key}.enabled=false")]);
                     continue;
+                }
+                if let Some(approval) = tools.approval() {
+                    args.extend(["-c".into(), format!("{key}.default_tools_approval_mode={}", json!(approval))]);
                 }
                 if let Some(tools) = &server.codex_enabled_tools {
                     args.extend(["-c".into(), format!("{key}.enabled_tools={}", json!(tools))]);
@@ -1024,7 +1035,7 @@ impl Job {
         let mut limits = self.limits.clone();
         let mcp = match (&self.config, first) {
             (Some(config), false) => {
-                own = match crate::skills::session_for_bot(config, &self.db, &self.cwd, &target.agent_id, self.bot.as_deref()) {
+                own = match crate::skills::session_for_bot(config, &self.db, &self.cwd, &target.agent_id, self.bot.as_deref(), Some(self.access)) {
                     Ok(session) => session,
                     Err(e) => return Attempt { unavailable: false, ..Attempt::unavailable(e) },
                 };
@@ -2346,11 +2357,50 @@ echo '{"type":"result","is_error":false}'"#,
     }
 
     #[test]
-    fn phase8_codex_terminal_plan_cannot_enable_tools() {
-        let server: McpServer = serde_json::from_value(json!({"name":"x","command":"echo","allowTools":true})).unwrap();
-        let mut args = resume_args("codex", "sid", "ask").unwrap();
-        configure_mcp("codex", &mut args, &mut vec![], (&[server], Path::new("")));
-        assert!(args.contains(&"mcp_servers.x.enabled=false".into()));
+    fn phase8_codex_gives_its_servers_the_meaning_they_have_for_claude() {
+        let run = |allow: bool, mode: &str, chat: bool| {
+            let servers: Vec<McpServer> = serde_json::from_value(json!([
+                {"name":"files","command":"echo","allowTools":allow}, {"name":"web","type":"http","url":"http://localhost:1/","allowTools":allow},
+            ])).unwrap();
+            let mcp = (servers.as_slice(), Path::new(""));
+            if chat {
+                return invocation(Kind::Codex, &[], "hi", AccessMode::parse(mode).unwrap(), None, mcp).args;
+            }
+            // A new terminal has no arguments, a resumed one has those of its chat.
+            let mut args = if mode.is_empty() { Vec::new() } else { resume_args("codex", "sid", mode).unwrap() };
+            configure_mcp("codex", &mut args, &mut vec![], mcp);
+            args
+        };
+        // Whether the server starts, and which approval its tools need. No approval: full access asks nothing.
+        for (chat, mode, allow, starts, approval) in [
+            (true, "read", false, false, None),
+            (true, "read", true, false, None),
+            (true, "ask", false, false, None),
+            (true, "ask", true, false, None),
+            (true, "edit", false, false, None),
+            (true, "edit", true, true, Some("approve")),
+            (true, "full", false, true, None),
+            (true, "full", true, true, None),
+            (false, "", false, true, Some("prompt")),
+            (false, "", true, true, Some("prompt")),
+            (false, "read", false, true, Some("prompt")),
+            (false, "read", true, true, Some("prompt")),
+            (false, "ask", false, true, Some("prompt")),
+            (false, "ask", true, true, Some("prompt")),
+            (false, "edit", false, true, Some("prompt")),
+            (false, "edit", true, true, Some("prompt")),
+            (false, "full", false, true, None),
+            (false, "full", true, true, None),
+        ] {
+            let args = run(allow, mode, chat);
+            for name in ["files", "web"] {
+                let case = format!("chat={chat} mode={mode} allow={allow} {name}: {args:?}");
+                assert_eq!(!args.contains(&format!("mcp_servers.{name}.enabled=false")), starts, "{case}");
+                let prefix = format!("mcp_servers.{name}.default_tools_approval_mode=");
+                let found = args.iter().find_map(|a| a.strip_prefix(&prefix));
+                assert_eq!(found.map(|v| v.trim_matches('"')), approval, "{case}");
+            }
+        }
     }
 
     #[cfg(unix)]
@@ -2463,7 +2513,7 @@ echo '{"type":"result","is_error":false}'"#,
             let args = invocation(Kind::Codex, &[], "hi", mode, None, (&servers, Path::new(""))).args;
             assert!(!args.iter().any(|a| a.contains("mcp_servers.stream")));
             assert!(args.contains(&"mcp_servers.off.enabled=false".into()));
-            assert_eq!(args.contains(&"mcp_servers.on.enabled=false".into()), mode == AccessMode::Read);
+            assert_eq!(args.contains(&"mcp_servers.on.enabled=false".into()), mode == AccessMode::Read, "{args:?}");
             assert_eq!(args.contains(&r#"mcp_servers.on.enabled_tools=["search"]"#.into()), mode == AccessMode::Edit);
         }
     }

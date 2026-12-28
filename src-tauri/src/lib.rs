@@ -117,8 +117,12 @@ fn open_window(app: &tauri::App, dark: Option<bool>, background: bool) -> tauri:
 }
 
 fn allowed_command(label: &str, name: &str) -> bool {
-    label == "main" || !["automation_", "daemon_autostart_", "orchestration_", "bot_chats_", "bot_asks_", "search_", "update_check"]
-        .iter().any(|prefix| name.starts_with(prefix))
+    // The sidecar window shows data of other programs, so it gets what its page needs and nothing else.
+    label == "main" || label == "sidecar" && [
+        "bootstrap", "bots_list", "log_event", "open_external", "ui_ready",
+        "sidecar_ask_bot", "sidecar_context", "sidecar_list", "sidecar_panel", "sidecar_panel_effect", "sidecar_read",
+        "sidecar_refresh", "sidecar_run_action", "sidecar_trust", "sidecar_window_set", "sidecar_window_state",
+    ].contains(&name)
 }
 
 pub fn run() {
@@ -292,6 +296,20 @@ mod tests {
             assert!(super::allowed_command("main", name));
             assert!(!super::allowed_command("sidecar", name));
         }
+    }
+
+    #[test]
+    fn phase8_the_sidecar_window_gets_only_what_its_page_calls() {
+        for name in [
+            "account_change", "cooldown_reset", "event_hook_trust", "event_hook_test", "notifications_set", "reference_refresh",
+            "ports_list", "models_list", "settings_save", "statusline_approve", "fs_write", "pty_write", "mcp_put",
+            "chat_send", "custom_agent_add", "sidecar_install", "sidecar_remove", "a_command_nobody_thought_of",
+        ] {
+            assert!(super::allowed_command("main", name));
+            assert!(!super::allowed_command("sidecar", name), "{name}");
+        }
+        assert!(super::allowed_command("sidecar", "sidecar_read") && super::allowed_command("sidecar", "ui_ready"));
+        assert!(!super::allowed_command("other", "sidecar_read"));
     }
 
     #[test]

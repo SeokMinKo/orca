@@ -648,9 +648,13 @@ fn load(config: &Config, id: &str) -> Res<Sidecar> {
 /// The sidecar as the user has set it up.
 pub fn get(config: &Config, id: &str) -> Res<Sidecar> {
     let mut sidecar = load(config, id)?;
-    if let Some(place) = places(config).remove(id) {
-        sidecar.enabled = place.enabled.unwrap_or(sidecar.enabled);
-        sidecar.order = place.order.or(sidecar.order);
+    match places(config) {
+        Ok(mut places) => if let Some(place) = places.remove(id) {
+            sidecar.enabled = place.enabled.unwrap_or(sidecar.enabled);
+            sidecar.order = place.order.or(sidecar.order);
+        },
+        // Nobody knows which ones the user had switched off.
+        Err(_) => sidecar.enabled = false,
     }
     Ok(sidecar)
 }
@@ -703,7 +707,7 @@ pub fn remove(config: &Config, db: &Db, id: &str) -> Res<()> {
 
 fn forget(config: &Config, db: &Db, id: &str) -> Res<()> {
     db.conn().execute("DELETE FROM sidecar_trust WHERE sidecar_id = ?1", [id]).map_err(|e| e.to_string())?;
-    let mut all = places(config);
+    let mut all = places_to_change(config)?;
     if all.remove(id).is_some() {
         save_places(config, &all)?;
     }
@@ -759,7 +763,7 @@ pub fn enabled(config: &Config) -> Res<Vec<Sidecar>> {
 
 /// The folders to follow. One that does not load is among them, because its author may be repairing it.
 pub fn watched(config: &Config) -> Res<Vec<String>> {
-    let user = places(config);
+    let Ok(user) = places(config) else { return Ok(Vec::new()) };
     Ok(ids(config)?.into_iter().filter(|id| {
         user.get(id).and_then(|place| place.enabled).unwrap_or_else(|| load(config, id).map_or(true, |s| s.enabled))
     }).collect())
@@ -772,6 +776,9 @@ fn describe(config: &Config, db: &Db, sidecar: &Sidecar) -> Value {
     value["permissions"] = json!(sidecar.permissions());
     let state = approval(config, db, &sidecar.id);
     value["sha256"] = json!(state.as_ref().ok().map(|s| &s.sha256));
+    if let Err(problem) = places(config) {
+        value["problem"] = json!(problem);
+    }
     value["trusted"] = json!(state.as_ref().is_ok_and(|s| s.reason == Reason::Approved));
     match state {
         Ok(state) if state.reason == Reason::Unapproved && !sidecar.needs_trust() => value["reason"] = json!("not_required"),
@@ -795,15 +802,26 @@ struct Place {
     order: Option<i32>,
 }
 
-fn places(config: &Config) -> BTreeMap<String, Place> {
+fn places(config: &Config) -> Res<BTreeMap<String, Place>> {
     if fs::symlink_metadata(config.sidecars_dir().join(PLACES)).is_err() {
-        return BTreeMap::new();
+        return Ok(BTreeMap::new());
     }
     let read = read_confined(&config.sidecars_dir(), PLACES, MAX_DATA_BYTES);
-    read.and_then(|bytes| serde_json::from_slice(&bytes).map_err(|e| e.to_string())).unwrap_or_else(|e| {
+    read.and_then(|bytes| serde_json::from_slice(&bytes).map_err(|e| e.to_string())).map_err(|e| {
         log("warn", "sidecar_places_unread", json!({ "error": e }));
-        BTreeMap::new()
+        format!("The list of switched off sidecars is damaged, so all are off. Switch one on to start a new list. ({e})")
     })
+}
+
+/// A damaged list is kept beside the new one, which starts with every sidecar off.
+fn places_to_change(config: &Config) -> Res<BTreeMap<String, Place>> {
+    if let Ok(all) = places(config) {
+        return Ok(all);
+    }
+    let dir = config.sidecars_dir();
+    fs::rename(dir.join(PLACES), dir.join(format!("{PLACES}.damaged"))).map_err(|e| format!("{PLACES}: {e}"))?;
+    let off = Place { enabled: Some(false), order: None };
+    Ok(ids(config)?.into_iter().map(|id| (id, off.clone())).collect())
 }
 
 fn save_places(config: &Config, all: &BTreeMap<String, Place>) -> Res<()> {
@@ -826,7 +844,7 @@ fn change_lock(config: &Config) -> Res<fs::File> {
 pub fn set_enabled(config: &Config, id: &str, enabled: bool) -> Res<Value> {
     let _turn = change_lock(config)?;
     load(config, id)?;
-    let mut all = places(config);
+    let mut all = places_to_change(config)?;
     all.entry(id.into()).or_default().enabled = Some(enabled);
     save_places(config, &all)?;
     log("info", "sidecar_switched", json!({ "sidecar": id, "enabled": enabled }));
@@ -849,7 +867,7 @@ pub fn reorder(config: &Config, wanted: &[String]) -> Res<Value> {
         return Err("Name the sidecars in their new order".into());
     }
     let order: Vec<&String> = wanted.iter().chain(known.iter().filter(|id| !wanted.contains(id))).collect();
-    let mut all = places(config);
+    let mut all = places_to_change(config)?;
     for (at, id) in (0..).zip(&order) {
         all.entry((*id).clone()).or_default().order = Some(at);
     }
@@ -1687,7 +1705,27 @@ mod tests {
         }
         assert!(set_enabled(&f.config, "x", true).is_err());
         remove(&f.config, &f.db, "b").unwrap();
-        assert!(!places(&f.config).contains_key("b"));
+        assert!(!places(&f.config).unwrap().contains_key("b"));
+    }
+
+    #[test]
+    fn phase8_a_damaged_list_switches_nothing_back_on() {
+        let f = fixture();
+        for id in ["a", "b", "c"] {
+            add(&f.config, &Sidecar { data_file: "x.md".into(), ..blank(id, Mode::Markdown) }).unwrap();
+        }
+        set_enabled(&f.config, "b", false).unwrap();
+        let path = f.config.sidecars_dir().join(PLACES);
+        fs::write(&path, r#"{"b":{"enab"#).unwrap();
+        let on = || enabled(&f.config).unwrap().into_iter().map(|s| s.id).filter(|id| id != SAMPLE).collect::<Vec<_>>();
+        assert_eq!((on(), watched(&f.config).unwrap().len()), (vec![], 0));
+        assert!(list(&f.config, &f.db).unwrap().iter().all(|s| s["problem"].as_str().unwrap().contains("damaged")));
+        set_enabled(&f.config, "a", true).unwrap();
+        assert_eq!(on(), ["a"]);
+        assert!(fs::read_to_string(f.config.sidecars_dir().join(".state.json.damaged")).unwrap().contains("enab"));
+        fs::write(&path, "[]").unwrap();
+        remove(&f.config, &f.db, "a").unwrap();
+        assert_eq!(on(), Vec::<String>::new());
     }
 
     #[test]

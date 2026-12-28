@@ -1,5 +1,6 @@
 //! Scoped skill catalogs, project trust and per-agent MCP settings.
 
+use crate::access::AccessMode;
 use crate::child_env::ChildEnv;
 use crate::bots::{McpPolicy, SkillMode};
 use crate::config::{create_private_dir, write_atomic, Config};
@@ -719,7 +720,7 @@ pub struct McpSupport {
     pub stdio: bool,
     pub http: bool,
     pub sse: bool,
-    /// Whether `allowTools` can be passed on. Claude and OpenCode get it only in turns that may edit.
+    /// Whether `allowTools` can be passed on. It only counts in chat turns that may edit.
     pub allow_tools: bool,
 }
 
@@ -737,7 +738,7 @@ impl McpSupport {
 pub fn mcp_support(agent: &str) -> McpSupport {
     match agent {
         "claude" => McpSupport { stdio: true, http: true, sse: true, allow_tools: true },
-        "codex" => McpSupport { stdio: true, http: true, ..McpSupport::default() },
+        "codex" => McpSupport { stdio: true, http: true, sse: false, allow_tools: true },
         // Its own settings stay loaded beside these, but outside full access their tools are refused.
         "opencode" => McpSupport { stdio: true, http: true, sse: true, allow_tools: true },
         // These and custom programs only read settings files of their own.
@@ -746,11 +747,44 @@ pub fn mcp_support(agent: &str) -> McpSupport {
     }
 }
 
+/// What Codex does with the tools of a server. The meaning is that of Claude: nobody can be asked during a
+/// chat turn, so there a tool runs only where it needs no question, and a terminal asks for each one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CodexTools {
+    Off,
+    Ask,
+    Run,
+    /// Full access asks nothing by itself.
+    Unasked,
+}
+
+impl CodexTools {
+    /// The value for `default_tools_approval_mode`.
+    pub fn approval(self) -> Option<&'static str> {
+        match self {
+            Self::Ask => Some("prompt"),
+            Self::Run => Some("approve"),
+            Self::Off | Self::Unasked => None,
+        }
+    }
+}
+
+pub fn codex_tools(chat: bool, access: AccessMode, server: &McpServer) -> CodexTools {
+    match access {
+        _ if server.codex_enabled_tools.as_ref().is_some_and(Vec::is_empty) => CodexTools::Off,
+        AccessMode::Full => CodexTools::Unasked,
+        _ if !chat => CodexTools::Ask,
+        AccessMode::Edit if server.allow_tools => CodexTools::Run,
+        _ => CodexTools::Off,
+    }
+}
+
 /// Something the agent of this turn does without. `code` is for programs, `message` for people.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Limit {
-    /// `mcp_config_invalid`, `no_sandbox`, `transport_unsupported`, `allow_tools_unsupported` or `server_missing`.
+    /// `mcp_config_invalid`, `no_sandbox`, `session_mcp_unsupported`, `transport_unsupported`,
+    /// `tools_disabled`, `allow_tools_unsupported` or `server_missing`.
     pub code: &'static str,
     pub agent_id: String,
     pub server: Option<String>,
@@ -780,20 +814,25 @@ impl Drop for Session {
     }
 }
 pub fn session(config: &Config, db: &Db, root: &Path, agent: &str) -> Res<Session> {
-    session_for_bot(config, db, root, agent, None)
+    session_for_bot(config, db, root, agent, None, None)
 }
 
-/// The servers for one turn of `agent`, by the rules of `bot` when one is given.
-pub fn session_for_bot(config: &Config, db: &Db, root: &Path, agent: &str, bot: Option<&str>) -> Res<Session> {
-    prepare(config, db, root, agent, bot, true)
+/// The servers for one turn of `agent`, by the rules of `bot` when one is given. A terminal has no `turn`.
+pub fn session_for_bot(config: &Config, db: &Db, root: &Path, agent: &str, bot: Option<&str>, turn: Option<AccessMode>) -> Res<Session> {
+    prepare(config, db, root, agent, bot, turn, true)
 }
 
 pub fn capabilities(config: &Config, db: &Db, root: &Path, agent: &str, bot: Option<&str>) -> Res<Value> {
-    let session = prepare(config, db, root, agent, bot, false)?;
+    // The answer is about chat turns: those of the bot, or one that may edit.
+    let turn = match bot {
+        Some(slug) => AccessMode::parse(&crate::bots::get(config, slug)?.meta.mode)?,
+        None => AccessMode::Edit,
+    };
+    let session = prepare(config, db, root, agent, bot, Some(turn), false)?;
     Ok(json!({"agentId":agent,"mcp":mcp_support(agent),"codexEnabledTools":agent=="codex","limits":session.limits}))
 }
 
-fn prepare(config:&Config,db:&Db,root:&Path,agent:&str,bot:Option<&str>,launch:bool)->Res<Session> {
+fn prepare(config:&Config,db:&Db,root:&Path,agent:&str,bot:Option<&str>,turn:Option<AccessMode>,launch:bool)->Res<Session> {
     let policy = bot.map(|slug| crate::bots::policies(config, slug)).transpose()?.unwrap_or_default().1;
     let (mut servers, broken) = match available(config, db, root) {
         Ok(servers) => (servers, None),
@@ -833,10 +872,17 @@ fn prepare(config:&Config,db:&Db,root:&Path,agent:&str,bot:Option<&str>,launch:b
         let ok = support.takes(&s.transport);
         if !ok {
             limit("transport_unsupported", server, format!("{agent}: no session override for {} ({})", s.name, s.transport));
-        } else if agent == "codex" && (!s.allow_tools || s.codex_enabled_tools.as_ref().is_some_and(Vec::is_empty)) {
-            limit("tools_disabled", server, format!("{agent}: {} disabled by its tool policy.", s.name));
+        } else if agent == "codex" && codex_tools(turn.is_some(), turn.unwrap_or(AccessMode::Edit), s) == CodexTools::Off {
+            let unlock = if s.codex_enabled_tools.as_ref().is_some_and(Vec::is_empty) {
+                "Its codexEnabledTools list is empty: name a tool there or remove the list"
+            } else if s.allow_tools {
+                "This chat may not change anything: use Workspace Edit, or continue in a terminal, where Codex asks"
+            } else {
+                "Allow its tools without asking and use Workspace Edit, or continue in a terminal, where Codex asks"
+            };
+            limit("tools_disabled", server, format!("{agent}: {} is off, because a chat turn cannot ask. {unlock}.", s.name));
         } else if s.allow_tools && !support.allow_tools {
-            limit("allow_tools_unsupported", server, format!("{agent}: {} remains subject to CLI tool approval. Read and plan turns disable the server.", s.name));
+            limit("allow_tools_unsupported", server, format!("{agent}: {} remains subject to CLI tool approval.", s.name));
         }
         ok
     });
@@ -913,13 +959,13 @@ mod tests {
         };
         assert_eq!((skills(Some(&a)), skills(Some(&b)), skills(None)), (vec!["lint".into(), "own".into()], vec!["lint".into()], vec!["docs".into(), "lint".into()]));
         let names = |slug: Option<&str>| -> Vec<(String, bool)> {
-            session_for_bot(&config, &db, tmp.path(), "claude", slug).unwrap().servers.iter().map(|s| (s.name.clone(), s.allow_tools)).collect()
+            session_for_bot(&config, &db, tmp.path(), "claude", slug, Some(AccessMode::Edit)).unwrap().servers.iter().map(|s| (s.name.clone(), s.allow_tools)).collect()
         };
         assert_eq!(names(Some(&a)), [("off".to_string(), true)]);
         assert_eq!(names(Some(&b)), [("files".to_string(), false)]);
         assert_eq!(names(None), [("files".to_string(), true), ("web".to_string(), false)]);
         // What a session file tells a CLI is the bot's set too.
-        let session = session_for_bot(&config, &db, tmp.path(), "claude", Some(&a)).unwrap();
+        let session = session_for_bot(&config, &db, tmp.path(), "claude", Some(&a), None).unwrap();
         let file = fs::read_to_string(&session.path).unwrap();
         assert!(file.contains("off") && !file.contains("files") && !file.contains("web"), "{file}");
     }
@@ -1022,16 +1068,51 @@ mod tests {
         crate::bots::patch_meta(&config, &slug, &json!({ "mcp": { "servers": { "gone": { "enabled": true } } } })).unwrap();
         for (agent, kept, codes) in [
             ("claude", 3, vec!["server_missing"]),
-            ("codex", 2, vec!["server_missing", "allow_tools_unsupported", "transport_unsupported", "tools_disabled"]),
+            ("codex", 2, vec!["server_missing", "transport_unsupported", "tools_disabled"]),
             ("opencode", 3, vec!["server_missing"]),
             ("antigravity", 0, vec!["server_missing", "session_mcp_unsupported", "transport_unsupported", "transport_unsupported", "transport_unsupported"]),
             ("gemini", 0, vec!["no_sandbox", "server_missing", "session_mcp_unsupported", "transport_unsupported", "transport_unsupported", "transport_unsupported"]),
             ("custom-x", 0, vec!["no_sandbox", "server_missing", "session_mcp_unsupported", "transport_unsupported", "transport_unsupported", "transport_unsupported"]),
         ] {
-            let session = session_for_bot(&config, &db, tmp.path(), agent, Some(&slug)).unwrap();
+            let session = session_for_bot(&config, &db, tmp.path(), agent, Some(&slug), Some(AccessMode::Edit)).unwrap();
             assert_eq!(session.servers.len(), kept, "{agent}");
             assert_eq!(session.limits.iter().map(|l| l.code).collect::<Vec<_>>(), codes, "{agent}");
             assert!(session.limits.iter().all(|l| l.agent_id == agent && l.message.starts_with(agent)));
+        }
+    }
+
+    #[test]
+    fn phase8_codex_says_how_to_get_a_server_back() {
+        let (tmp, config) = config();
+        let db = Db::open(&config.database()).unwrap();
+        servers(&config, json!([
+            {"name":"on","command":"echo","allowTools":true}, {"name":"off","command":"echo"},
+            {"name":"none","command":"echo","allowTools":true,"codexEnabledTools":[]},
+        ]));
+        for (turn, expected) in [
+            (None, vec!["none"]),
+            (Some(AccessMode::Full), vec!["none"]),
+            (Some(AccessMode::Edit), vec!["none", "off"]),
+            (Some(AccessMode::Ask), vec!["none", "off", "on"]),
+            (Some(AccessMode::Read), vec!["none", "off", "on"]),
+        ] {
+            let limits = session_for_bot(&config, &db, tmp.path(), "codex", None, turn).unwrap().limits.clone();
+            assert!(limits.iter().all(|l| l.code == "tools_disabled"), "{limits:?}");
+            assert_eq!(limits.iter().filter_map(|l| l.server.as_deref()).collect::<Vec<_>>(), expected, "{turn:?}");
+            for limit in limits {
+                let unlock = match limit.server.as_deref() {
+                    Some("none") => "codexEnabledTools",
+                    Some("on") => "use Workspace Edit",
+                    _ => "Allow its tools without asking and use Workspace Edit",
+                };
+                assert!(limit.message.contains(unlock), "{}", limit.message);
+            }
+        }
+        let slug = bot(&config, "a", "codex");
+        for (mode, count) in [("read", 3), ("edit", 2), ("full", 1)] {
+            crate::bots::patch_meta(&config, &slug, &json!({ "mode": mode })).unwrap();
+            let seen = capabilities(&config, &db, tmp.path(), "codex", Some(&slug)).unwrap();
+            assert_eq!(seen["limits"].as_array().unwrap().len(), count, "{mode}");
         }
     }
 

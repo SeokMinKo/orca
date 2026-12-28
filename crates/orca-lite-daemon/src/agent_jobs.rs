@@ -1,6 +1,7 @@
 //! Acknowledge child startup, or report queued delivery when the recipient is still answering.
 use crate::{Daemon, Res};
 use orca_lite_core::{
+    access::AccessMode,
     agents::{Outcome, Turn},
     bots,
     config::DATA_DIR_ENV,
@@ -268,7 +269,7 @@ impl Daemon {
             None => context::for_workspace(&history, message),
         };
         context.full.push_str(p["recap"].as_str().unwrap_or_default());
-        let session = skills::session_for_bot(&self.config, &self.db, &cwd, &thread.agent_id, rules.as_deref())?;
+        let session = skills::session_for_bot(&self.config, &self.db, &cwd, &thread.agent_id, rules.as_deref(), Some(AccessMode::parse(&thread.mode)?))?;
         if !session.limits.is_empty() {
             log("warn", "agent_limits", json!({"thread":thread.id,"limits":session.limits}));
             self.tell_agent("agent://limits", json!({"thread":thread.id,"limits":session.limit_messages(),"details":session.limits}));

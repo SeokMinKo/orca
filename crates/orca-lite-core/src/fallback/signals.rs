@@ -62,50 +62,97 @@ fn delay(raw: &str, now: i64, absolute: bool) -> Option<i64> {
     (ms > 0).then(|| ms.clamp(1000, MAX_MS))
 }
 
-fn reset_text(text: &str, now: i64) -> Option<i64> {
-    let lower = text.to_ascii_lowercase();
-    for prefix in ["retry after ", "try again in ", "resets in ", "reset in ", "retry in "] {
-        if let Some((_, rest)) = lower.split_once(prefix) {
-            let n = rest.split(|c: char| !c.is_ascii_digit() && c != '.').next()?;
-            let factor = match rest[n.len()..].trim_start().chars().next() {
-                Some('h') => 3600.0,
-                Some('m') => 60.0,
-                Some('d') => 86400.0,
-                _ => 1.0,
-            };
-            return delay(&(n.parse::<f64>().ok()? * factor).to_string(), now, false);
-        }
+const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+
+/// "322ms", "6m0s", "3 days, 2 hours and 5 minutes" or bare seconds. An unknown unit makes all of it unknown.
+fn span(text: &str) -> Option<f64> {
+    let (mut rest, mut total, mut parts) = (text.trim_start(), 0.0, 0);
+    loop {
+        let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.').len();
+        // A full stop may end the sentence right after the number.
+        let Ok(n) = rest[..digits].trim_end_matches('.').parse::<f64>() else { break };
+        rest = rest[digits..].trim_start();
+        let word = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_alphabetic()).len();
+        total += n * match &rest[..word] {
+            "" if parts == 0 => return Some(n),
+            "ms" | "msec" | "msecs" | "millisecond" | "milliseconds" => 0.001,
+            "s" | "sec" | "secs" | "second" | "seconds" => 1.0,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60.0,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3600.0,
+            "d" | "day" | "days" => 86400.0,
+            "w" | "week" | "weeks" => 604_800.0,
+            _ => return None,
+        };
+        parts += 1;
+        rest = rest[word..].trim_start_matches([',', ' ']);
+        rest = rest.strip_prefix("and ").unwrap_or(rest).trim_start();
     }
-    let (_, rest) = lower.split_once("resets ").or_else(|| lower.split_once("reset at "))?;
-    let rest = rest.strip_prefix("at ").unwrap_or(rest);
-    let clock = rest.split_whitespace().next()?;
-    if clock.bytes().all(|b| b.is_ascii_digit()) {
-        return delay(clock, now, true);
+    (parts > 0).then_some(total)
+}
+
+/// "3:30pm", "1:12 AM", "15:00" or one of them after a date such as "Dec 30th, 2026", in local time.
+fn moment(text: &str, now: i64) -> Option<i64> {
+    let mut words = text.split_whitespace().map(|w| w.trim_end_matches(['.', ',', ';', ')'])).filter(|w| *w != "at" && *w != "on").peekable();
+    let mut tm = platform::local_time(now / 1000);
+    let mut year = None;
+    let month = words.peek().and_then(|w| MONTHS.iter().position(|m| w.starts_with(m)));
+    if let Some(month) = month {
+        words.next();
+        tm.tm_mon = month as i32;
+        tm.tm_mday = words.next()?.trim_end_matches(|c: char| c.is_ascii_alphabetic()).parse().ok().filter(|d| (1..=31).contains(d))?;
+        year = words.next_if(|w| w.len() == 4 && w.bytes().all(|b| b.is_ascii_digit())).and_then(|w| w.parse::<i32>().ok());
+        tm.tm_year = year.map_or(tm.tm_year, |y| y - 1900);
     }
-    let mut parts = clock.strip_suffix("am").or_else(|| clock.strip_suffix("pm")).unwrap_or(clock).split(':');
-    let mut h: i32 = parts.next()?.parse().ok()?;
+    let word = words.next()?;
+    let half = |w: &&str| matches!(*w, "am" | "pm");
+    let (clock, noon) = match word.strip_suffix("am").map(|c| (c, 0)).or_else(|| word.strip_suffix("pm").map(|c| (c, 12))) {
+        Some((clock, noon)) => (clock, Some(noon)),
+        None => (word, words.next_if(half).map(|w| if w == "pm" { 12 } else { 0 })),
+    };
+    let mut parts = clock.split(':');
+    let mut hour: i32 = parts.next()?.parse().ok()?;
     let minute: i32 = parts.next().unwrap_or("0").parse().ok()?;
-    if clock.ends_with("am") || clock.ends_with("pm") {
-        if !(1..=12).contains(&h) {
+    if let Some(noon) = noon {
+        if !(1..=12).contains(&hour) {
             return None;
         }
-        h = h % 12 + if clock.ends_with("pm") { 12 } else { 0 };
+        hour = hour % 12 + noon;
     }
-    if !(0..24).contains(&h) || !(0..60).contains(&minute) {
+    if !(0..24).contains(&hour) || !(0..60).contains(&minute) {
         return None;
     }
-    let mut tm = platform::local_time(now / 1000);
-    tm.tm_hour = h;
-    tm.tm_min = minute;
-    tm.tm_sec = 0;
-    tm.tm_isdst = -1;
+    (tm.tm_hour, tm.tm_min, tm.tm_sec, tm.tm_isdst) = (hour, minute, 0, -1);
     let mut at = platform::mktime(&mut tm) * 1000;
     if at <= now {
-        tm.tm_mday += 1;
-        tm.tm_isdst = -1;
-        at = platform::mktime(&mut tm) * 1000
+        match (month, year) {
+            (None, _) => tm.tm_mday += 1,
+            // Without a year it is the next one of that name.
+            (Some(_), None) => tm.tm_year += 1,
+            (Some(_), Some(_)) => return None,
+        }
+        (tm.tm_hour, tm.tm_min, tm.tm_isdst) = (hour, minute, -1);
+        at = platform::mktime(&mut tm) * 1000;
     }
-    Some((at - now).clamp(1000, MAX_MS))
+    (at > now).then(|| (at - now).clamp(1000, MAX_MS))
+}
+
+/// When a limit ends, from the words of the provider. None leaves the default cooldown.
+fn reset_text(text: &str, now: i64) -> Option<i64> {
+    let lower = text.to_ascii_lowercase();
+    let after = |prefix: &str| lower.split_once(prefix).map(|(_, rest)| rest);
+    for prefix in ["resets_in_seconds", "retry after ", "try again in ", "resets in ", "reset in ", "retry in "] {
+        let seconds = after(prefix).and_then(|rest| span(rest.trim_start_matches(['"', ':', '=', ' '])));
+        if let Some(ms) = seconds.and_then(|n| delay(&n.to_string(), now, false)) {
+            return Some(ms);
+        }
+    }
+    ["try again at ", "resets at ", "reset at ", "resets "].into_iter().filter_map(after).find_map(|rest| {
+        let first = rest.split_whitespace().next()?;
+        if first.len() > 4 && first.bytes().all(|b| b.is_ascii_digit()) {
+            return delay(first, now, true);
+        }
+        moment(rest, now)
+    })
 }
 
 impl Signals {
@@ -162,6 +209,7 @@ impl Signals {
             for key in [
                 "retry_after",
                 "retryAfter",
+                "resets_in_seconds",
                 "reset",
                 "reset_at",
                 "resets_at",
@@ -172,7 +220,7 @@ impl Signals {
                     self.delay = delay(
                         value.as_str().unwrap_or(&value.to_string()),
                         now,
-                        key.starts_with("reset"),
+                        key.starts_with("reset") && key != "resets_in_seconds",
                     )
                     .or(self.delay);
                 }
@@ -243,6 +291,46 @@ mod tests {
         assert_eq!(delay("1e99", now, false), Some(MAX_MS));
         assert_eq!(reset_text("5-hour limit resets in 5 minutes", now), Some(300000));
         assert!(reset_text("usage limit · resets 3:30pm", now).is_some());
+    }
+    #[test]
+    fn phase8_provider_wordings_give_the_right_wait() {
+        let mut tm = platform::local_time(1_798_000_000);
+        // 21:00 local time on December 28th, 2026, whatever the time zone of this computer.
+        (tm.tm_year, tm.tm_mon, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec, tm.tm_isdst) = (126, 11, 28, 21, 0, 0, -1);
+        let now = platform::mktime(&mut tm) * 1000;
+        const M: i64 = 60;
+        const H: i64 = 60 * M;
+        for (text, seconds) in [
+            ("Please try again in 322ms.", Some(1)),
+            ("Please try again in 6m0s.", Some(6 * M)),
+            ("try again in 3 days 2 hours 5 minutes.", Some(74 * H + 5 * M)),
+            ("try again in 1 day, 2 hours and 5 minutes", Some(26 * H + 5 * M)),
+            ("resets in 45", Some(45)),
+            ("Retry after 30.", Some(30)),
+            ("Retry after 30 seconds, code 7", Some(30)),
+            ("try again in 5 fortnights", None),
+            ("try again in 2 hours 5 blips", None),
+            ("try again in a while", None),
+            (r#"{"type":"usage_limit_reached","resets_in_seconds":7200}"#, Some(2 * H)),
+            ("You've hit your usage limit. Upgrade to Pro or try again at 1:12 AM.", Some(4 * H + 12 * M)),
+            ("Try again at 9:32 PM.", Some(32 * M)),
+            ("Try again at 9:00 PM.", Some(24 * H)),
+            ("or try again at Dec 30th, 2026 9:32 PM.", Some(48 * H + 32 * M)),
+            ("Try again at Dec 29th, 2026 12:05 AM.", Some(3 * H + 5 * M)),
+            ("resets Dec 30 at 9pm (Asia/Seoul)", Some(48 * H)),
+            ("resets Jan 1, 1am", Some(76 * H)),
+            ("usage limit · resets 11:30pm", Some(2 * H + 30 * M)),
+            ("Try again at 13:12 PM", None),
+            ("Try again at Dec 27th, 2026 9:32 PM", None),
+            ("Try again at Dec 45th, 2026 9:32 PM", None),
+            ("Try again at noon", None),
+        ] {
+            assert_eq!(reset_text(text, now), seconds.map(|s| s * 1000), "{text}");
+        }
+        assert_eq!(reset_text("Please try again in 1.5s.", now), Some(1500));
+        let mut signals = Signals::default();
+        signals.error(&json!({"error":{"type":"usage_limit_reached","resets_in_seconds":7200}}), now);
+        assert_eq!(signals.delay, Some(7_200_000));
     }
     #[test]
     fn phase8_error_type_veto_beats_status_or_text() {

@@ -161,6 +161,24 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         sidecar_window_set,
         sidecar_shortcut_set,
         sidecar_ask_bot,
+        account_list,
+        account_change,
+        cooldown_list,
+        cooldown_reset,
+        models_list,
+        capabilities_show,
+        ports_list,
+        reference_list,
+        reference_add,
+        reference_remove,
+        reference_refresh,
+        notifications_get,
+        notifications_set,
+        event_hook_list,
+        event_hook_add,
+        event_hook_remove,
+        event_hook_trust,
+        event_hook_test,
     ]
 }
 
@@ -763,7 +781,8 @@ impl App {
             None => context::for_workspace(&history, message),
         };
         context.full.push_str(resume.map_or("", |(_, recap)| recap));
-        let session = Arc::new(skills_mcp::session_for_bot(&self.config, &self.db, &cwd, &thread.agent_id, slug)?);
+        let access = orca_lite_core::access::AccessMode::parse(&thread.mode)?.approved(approved);
+        let session = Arc::new(skills_mcp::session_for_bot(&self.config, &self.db, &cwd, &thread.agent_id, slug, Some(access))?);
         let cleanup = Arc::clone(&session);
         let mut extra_env = vec![(
             crate::config::DATA_DIR_ENV.into(),
@@ -951,6 +970,10 @@ fn item_create(app: Ctx<'_>, bot: &str, title: &str, detail: &str) -> Res<i64> {
 
 #[tauri::command(async)]
 fn item_update(app: Ctx<'_>, id: i64, title: &str, detail: &str, status: &str) -> Res<()> {
+    change_item(&app, id, title, detail, status)
+}
+
+fn change_item(app: &App, id: i64, title: &str, detail: &str, status: &str) -> Res<()> {
     if !bots::ITEM_STATUSES.contains(&status) {
         return Err("Unknown status".into());
     }
@@ -1278,6 +1301,125 @@ fn bot_skill(app: Ctx<'_>, cmd: &str, input: Value) -> Res<Value> {
 #[tauri::command(async)]
 fn bot_mcp(app: Ctx<'_>, cmd: &str, input: Value) -> Res<Value> {
     orca_lite_core::operations::bot(&app.config, &app.db, &format!("mcp-{cmd}"), &input)
+}
+
+/// What the agent of this bot does without in its chats, before one starts.
+#[tauri::command]
+async fn capabilities_show(app: Ctx<'_>, agent: &str, bot: &str) -> Res<Value> {
+    app.known_agent(agent)?;
+    let cwd = app.thread_cwd("bot", bot).await?;
+    skills_mcp::capabilities(&app.config, &app.db, &cwd, agent, Some(bot))
+}
+
+// --- accounts, cooldowns and model names
+
+#[tauri::command(async)]
+fn account_list(app: Ctx<'_>, bot: Option<&str>) -> Res<Value> {
+    orca_lite_core::accounts::command(&app.db, "list", &json!({ "bot": bot }))
+}
+
+/// `add`, `select`, `unselect` and `remove` of `orca-lite account`.
+#[tauri::command(async)]
+fn account_change(app: Ctx<'_>, action: &str, input: Value) -> Res<Value> {
+    orca_lite_core::require_user()?;
+    if let Some(bot) = input["bot"].as_str() {
+        bots::dir(&app.config, bot)?;
+    }
+    orca_lite_core::accounts::command(&app.db, action, &input)
+}
+
+#[tauri::command(async)]
+fn cooldown_list(app: Ctx<'_>) -> Res<Vec<Value>> {
+    orca_lite_core::cooldown::list(&app.db)
+}
+
+/// One circuit, or all of them without an agent.
+#[tauri::command(async)]
+fn cooldown_reset(app: Ctx<'_>, agent: Option<&str>, model: &str, account: &str) -> Res<usize> {
+    orca_lite_core::require_user()?;
+    orca_lite_core::cooldown::reset(&app.db, agent.map(|agent| (agent, model, account)))
+}
+
+#[tauri::command(async)]
+fn models_list(app: Ctx<'_>, agent: &str, bot: Option<&str>) -> Res<Value> {
+    app.known_agent(agent)?;
+    orca_lite_core::models::list(&app.db, Some(agent), bot)
+}
+
+// --- ports and references of a worktree
+
+#[tauri::command]
+async fn ports_list(app: Ctx<'_>, workspace: &str) -> Res<Value> {
+    orca_lite_core::ports::list(&app.config, &app.db, Some(workspace)).await
+}
+
+#[tauri::command]
+async fn reference_list(app: Ctx<'_>, workspace: &str) -> Res<Value> {
+    let worktree = app.workspace(workspace).await?;
+    Ok(json!(orca_lite_core::references::list(&app.db, worktree.to_str())?))
+}
+
+#[tauri::command]
+async fn reference_add(app: Ctx<'_>, workspace: &str, url: &str) -> Res<Value> {
+    orca_lite_core::references::add(&app.db, workspace, url).await
+}
+
+#[tauri::command(async)]
+fn reference_remove(app: Ctx<'_>, id: i64) -> Res<Value> {
+    orca_lite_core::references::remove(&app.db, id)
+}
+
+/// Asks GitHub, so only a button gets here.
+#[tauri::command(async)]
+fn reference_refresh(app: Ctx<'_>, id: i64) -> Res<Vec<Value>> {
+    orca_lite_core::references::refresh(&app.config, &app.db, &app.env, None, Some(id))
+}
+
+// --- notifications and the programs that run on events
+
+#[tauri::command(async)]
+fn notifications_get(app: Ctx<'_>) -> Res<Value> {
+    use orca_lite_core::events;
+    Ok(json!({ "enabled": events::enabled(&app.db)?, "recent": events::recent(&app.db, 30)? }))
+}
+
+#[tauri::command(async)]
+fn notifications_set(app: Ctx<'_>, enabled: bool) -> Res<()> {
+    orca_lite_core::events::set_enabled(&app.db, enabled)
+}
+
+fn event_hook(app: &App, name: &str, input: Value) -> Res<Value> {
+    orca_lite_core::hooks::command(&app.config, &app.db, || Arc::clone(&app.env), name, &input)
+}
+
+#[tauri::command(async)]
+fn event_hook_list(app: Ctx<'_>) -> Res<Value> {
+    Ok(json!({
+        "events": orca_lite_core::events::KINDS,
+        "hooks": event_hook(&app, "list", Value::Null)?,
+        "runs": event_hook(&app, "runs", Value::Null)?,
+    }))
+}
+
+#[tauri::command(async)]
+fn event_hook_add(app: Ctx<'_>, event: &str, command: Vec<String>) -> Res<Value> {
+    event_hook(&app, "add", json!({ "event": event, "command": command }))
+}
+
+#[tauri::command(async)]
+fn event_hook_remove(app: Ctx<'_>, id: i64) -> Res<Value> {
+    event_hook(&app, "remove", json!({ "id": id }))
+}
+
+/// `sha256` is the one the user was shown.
+#[tauri::command(async)]
+fn event_hook_trust(app: Ctx<'_>, id: i64, sha256: &str) -> Res<Value> {
+    event_hook(&app, "trust", json!({ "id": id, "sha256": sha256 }))
+}
+
+#[tauri::command(async)]
+fn event_hook_test(app: Ctx<'_>, id: i64) -> Res<Value> {
+    event_hook(&app, "test", json!({ "id": id }))
 }
 
 #[tauri::command(async)]
@@ -1714,6 +1856,41 @@ mod tests {
         assert_eq!(sidecars::panel_manifest(&config, &db, id, hash).unwrap_err().code, "changed");
         sidecars::set_enabled(&config, id, false).unwrap();
         assert_eq!(sidecars::panel(&config, &db, id).unwrap_err().code, "disabled");
+    }
+
+    fn app(root: &Path) -> App {
+        let config = crate::config::Config::at(&root.join("data")).unwrap();
+        let emit: crate::Emit = Arc::new(|_: &str, _: Value| {});
+        App {
+            db: Arc::new(crate::storage::Db::open(&config.database()).unwrap()),
+            ptys: crate::pty::PtyManager::new(config.clone(), Arc::clone(&emit)),
+            config,
+            env: child_env::ChildEnv::with_path("/usr/bin:/bin"),
+            workspaces: Default::default(),
+            agents: Arc::default(),
+            watch: Default::default(),
+            sidecar: Default::default(),
+            sidecar_watch: Default::default(),
+            status_line: Arc::default(),
+            events: Arc::default(),
+            emit,
+            cold_start_ms: std::sync::atomic::AtomicI64::new(-1),
+            qa_scene: None,
+        }
+    }
+
+    #[test]
+    fn phase8_an_item_changed_in_the_app_is_told_at_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = app(tmp.path());
+        let id = app.db.create_item("ada", "Look", "").unwrap();
+        change_item(&app, id, "Look", "", "needs_you").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.events.is_busy() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let told = orca_lite_core::events::recent(&app.db, 5).unwrap();
+        assert_eq!((&told[0]["kind"], &told[0]["notice"]), (&json!("item.needs_you"), &json!("recorded")), "{told:?}");
     }
 
     #[test]

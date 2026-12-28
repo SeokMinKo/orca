@@ -30,7 +30,8 @@ orca-lite <command> [flags]        Every command prints one JSON object.
   terminal read ID [--max-bytes N] [--limit LINES] | resize ID --cols N --rows N
   terminal send ID [--text TEXT] [--enter] [--interrupt] | wait ID --for exit|idle [--timeout-ms N]
   account list [--agent ID] [--bot SLUG] | add --agent ID --name NAME --home PATH
-  account select --agent ID --name NAME [--bot SLUG] | remove --agent ID --name NAME
+  account select --agent ID --name NAME [--bot SLUG] | unselect --agent ID [--bot SLUG]
+  account remove --agent ID --name NAME
   cooldown list | reset (--all | --agent ID [--model MODEL] [--account NAME])
   agent models [--agent ID] [--bot SLUG] | capabilities --agent ID [--repo PATH] [--bot SLUG]
   agent installed | list | launch [AGENT --worktree PATH | --bot SLUG] --body TEXT
@@ -507,7 +508,7 @@ fn agent_settings(area: &str, args: &[String]) -> Res<Value> {
     let bot = ("bot", "bot", Text);
     let name = ("name", "name", Text);
     let flags = match (area, action.as_str()) {
-        ("account", "list") | ("agent", "models") => vec![agent, bot],
+        ("account", "list" | "unselect") | ("agent", "models") => vec![agent, bot],
         ("account", "select") => vec![agent, name, bot],
         ("account", "add") => vec![agent, name, ("home", "home", Text)],
         ("account", "remove") => vec![agent, name],
@@ -529,7 +530,7 @@ fn agent_settings(area: &str, args: &[String]) -> Res<Value> {
         return Err(invalid("Unexpected trailing arguments"));
     }
     if let Some(word) = p.word().map_err(invalid)? {
-        if area != "account" || action == "list" || p.text("name").is_some() {
+        if area != "account" || matches!(action.as_str(), "list" | "unselect") || p.text("name").is_some() {
             return Err(invalid("Unexpected argument"));
         }
         p.params.insert("name".into(), json!(word));

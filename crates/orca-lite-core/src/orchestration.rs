@@ -805,6 +805,7 @@ async fn perform(config: &Config, db: &Db, cmd: &str, p: &Value) -> Res<Value> {
                     let repo = db.setting(&format!("workerRepo:{id}"))?.ok_or("Missing repository")?;
                     let path = required(&w, "worktree")?;
                     if Path::new(path).exists() {
+                        worktrees::no_terminals(config, path)?;
                         worktrees::remove(
                             db,
                             Path::new(repo.as_str().ok_or("Invalid repository")?),

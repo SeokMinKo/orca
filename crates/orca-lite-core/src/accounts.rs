@@ -126,6 +126,14 @@ pub fn command(db: &Db, action: &str, p: &Value) -> Res<Value> {
     }
     let agent = required(p, "agent")?;
     variable(agent).ok_or("Profiles are supported for claude and codex")?;
+    if action == "unselect" {
+        // Back to the global choice for a bot, or else to the login the CLI uses by itself.
+        let count = db.conn()
+            .execute("DELETE FROM account_choices WHERE agent=?1 AND bot=?2", params![agent, bot])
+            .map_err(|e| e.to_string())?;
+        crate::log::log("info", "account_unselected", json!({"agent":agent,"bot":bot,"count":count}));
+        return Ok(json!({"unselected":count}));
+    }
     let name = p["id"].as_str().map(Ok).unwrap_or_else(|| required(p, "name"))?;
     if name.is_empty() || name.len() > 64 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
         return Err("Use letters, digits, dots, - or _ for the account name".into());
@@ -180,7 +188,7 @@ pub fn command(db: &Db, action: &str, p: &Value) -> Res<Value> {
             tx.execute("DELETE FROM model_cooldowns WHERE agent=?1 AND account=?2", key)
                 .map_err(|e| e.to_string())?;
         }
-        _ => return Err("Use account list, add, select or remove".into()),
+        _ => return Err("Use account list, add, select, unselect or remove".into()),
     }
     tx.commit().map_err(|e| e.to_string())?;
     log(
@@ -189,4 +197,30 @@ pub fn command(db: &Db, action: &str, p: &Value) -> Res<Value> {
         json!({"action":action,"agent":agent,"bot":bot}),
     );
     Ok(json!({"agentId":agent,"name":name,"action":action,"bot":bot}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phase8_a_choice_can_be_taken_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = crate::platform::canonicalize(tmp.path()).unwrap();
+        let db = Db::open(&base.join("db")).unwrap();
+        for name in ["work", "own"] {
+            let home = base.join(name);
+            std::fs::create_dir(&home).unwrap();
+            command(&db, "add", &json!({"agent":"codex","name":name,"home":home})).unwrap();
+        }
+        command(&db, "select", &json!({"agent":"codex","name":"work"})).unwrap();
+        command(&db, "select", &json!({"agent":"codex","name":"own","bot":"ada"})).unwrap();
+        let of = |bot| selected(&db, "codex", bot).unwrap().name;
+        assert_eq!((of(None), of(Some("ada"))), ("work".into(), "own".into()));
+        command(&db, "unselect", &json!({"agent":"codex","bot":"ada"})).unwrap();
+        assert_eq!((of(None), of(Some("ada"))), ("work".into(), "work".into()));
+        command(&db, "unselect", &json!({"agent":"codex"})).unwrap();
+        assert_eq!(of(Some("ada")), "");
+        assert_eq!(command(&db, "list", &json!({})).unwrap().as_array().unwrap().len(), 2);
+    }
 }
