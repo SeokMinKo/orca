@@ -1,6 +1,7 @@
 import { emit } from '@tauri-apps/api/event'
 import { act } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { shows, until } from '@/test-setup'
 import { updateSettings } from '@/store/app-store'
 import { fill, mount, press } from '@/test-fixture'
 import { SidecarContent } from './SidecarContent'
@@ -30,6 +31,7 @@ const content = { mode: 'cards', cards: { search: true, filters: true, metrics: 
     table: { columns: ['Service'], rows: [['Past deploy']] }, items: [] }] } }
 const windowState = { visible: true, edge: 'right', tab: 'clock' }
 const frame = () => document.querySelector('iframe')
+const panelReady = () => until('sidecar panel', frame)
 const tabs = () => [...document.querySelectorAll('[role=tablist][aria-label=Sidecars] [role=tab]')].map((tab) => tab.textContent)
 const body = () => document.body.textContent
 const result = (id: string) => id === 'docs' ? { kind: 'open_url', url: 'https://example.com/' }
@@ -85,12 +87,15 @@ it('manages installed packages, reviews the tree and reports malformed packages'
 it('sorts enabled Dock tabs and destroys the panel after switching or closing', async () => {
   await mount(<Frame sidebar={null}>Workspace</Frame>, backend())
   await act(async () => updateSettings({ sidecarOpen: true, statusBar: false }))
+  await panelReady()
   expect(tabs().slice(0, 2)).toEqual(['Clock', 'Services'])
   expect(tabs()).not.toContain('Hidden plugin')
   expect(document.querySelectorAll('iframe')).toHaveLength(1)
   await press('Services')
   expect(frame()).toBeNull()
+  await shows('Uptime')
   await press('Clock')
+  await panelReady()
   expect(document.querySelectorAll('iframe')).toHaveLength(1)
   const hide = document.querySelector<HTMLButtonElement>('button[aria-label^="Hide sidecar"]')!
   await act(async () => hide.click())
@@ -101,6 +106,7 @@ it('sorts enabled Dock tabs and destroys the panel after switching or closing', 
 it('uses a native label and reports a failed window action inline', async () => {
   const ipc = backend([panel], (name) => name === 'sidecar_window_set' ? Promise.reject('Window service unavailable') : undefined)
   await mount(<SidecarWindowApp />, ipc)
+  await panelReady()
   const close = document.querySelector('button[aria-label="Close sidecar window"]')
   expect(close?.getAttribute('title')).toBe('Close sidecar window')
   await press('Close sidecar window')
@@ -114,6 +120,7 @@ it('uses a native label and reports a failed window action inline', async () => 
 it('destroys the panel when the independent window closes', async () => {
   const remove = vi.spyOn(window, 'removeEventListener')
   await mount(<SidecarWindowApp />, backend())
+  await panelReady()
   expect(tabs()).toEqual(['Clock', 'Services'])
   expect(frame()).not.toBeNull()
   await press('Close sidecar window')
@@ -126,27 +133,27 @@ it('unmounts the previous panel on a disable event and removes its listener', as
   const remove = vi.spyOn(window, 'removeEventListener')
   const ipc = backend([], (name) => name === 'sidecar_list' ? list : undefined)
   await mount(<SidecarDock />, ipc)
-  expect(frame()).not.toBeNull()
+  await panelReady()
   list = [{ ...panel, enabled: false }, cards]
   await act(() => emit('sidecar://changed', { ids: [], all: true, disabled: 'clock' }))
   expect(tabs()).not.toContain('Clock')
   expect(frame()).toBeNull()
   expect(remove).toHaveBeenCalledWith('message', expect.any(Function))
-  expect(body()).toContain('Uptime')
+  await shows('Uptime')
 })
 
 it('withdraws an interactive frame on an asset event while the updated hash loads', async () => {
   let list: unknown = [panel, cards]
   const ipc = backend([], (name) => name === 'sidecar_list' ? list : undefined)
   await mount(<SidecarDock />, ipc)
-  expect(frame()).not.toBeNull()
+  await panelReady()
   let finish!: (value: unknown) => void
   list = new Promise((resolve) => { finish = resolve })
   await act(() => emit('sidecar://changed', { ids: ['clock'], all: false, invalidated: ['clock'] }))
   expect(frame()).toBeNull()
   await act(async () => finish([changed, cards]))
   expect(frame()).toBeNull()
-  expect(body()).toContain('Review Package')
+  await shows('Review Package')
 })
 
 it('binds only loader-produced script markers to the Tauri asset nonce', () => {
@@ -159,14 +166,14 @@ it.each(['unapproved', 'changed'])('never mounts a %s panel', async (reason) => 
   const ipc = backend()
   await mount(<SidecarContent sidecar={{ ...changed, reason }} onChanged={() => {}} />, ipc)
   expect(frame()).toBeNull()
-  expect(body()).toContain('Review Package')
+  await shows('Review Package')
   expect(ipc).not.toHaveBeenCalledWith('sidecar_panel', expect.anything())
 })
 
 it('renders cards v2, filters the visible data and dispatches declared actions', async () => {
   const ipc = backend()
   await mount(<SidecarContent sidecar={cards} onChanged={() => {}} />, ipc)
-  expect(body()).toContain('Uptime')
+  await shows('Uptime')
   expect(body()).toContain('P95')
   expect(body()).not.toContain('Past deploy')
   await press('History')
@@ -190,7 +197,7 @@ describe('panel protocol', () => {
   async function setup(sidecar = panel) {
     const ipc = backend()
     await mount(<SidecarContent sidecar={sidecar} onChanged={() => {}} />, ipc)
-    const node = frame()!
+    const node = await panelReady()
     expect(node.getAttribute('sandbox')).toBe('allow-scripts')
     expect(node.getAttribute('src')).toBeNull()
     expect(node.getAttribute('srcdoc')).toContain(html)

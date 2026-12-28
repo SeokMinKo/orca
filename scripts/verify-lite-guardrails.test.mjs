@@ -32,6 +32,21 @@ it('passes on this repository', () => {
 })
 
 it.each([
+  ['components/shell/View.test.tsx', 'await settle(20)'],
+  ['Page.test.ts', 'await new Promise(r => setTimeout(r, 20))'],
+  ['test-fixture.tsx', 'const settle = () => act(() => new Promise((resolve) => window.setTimeout(resolve, 20)))'],
+  ['test-setup.ts', 'await sleep(50)']
+])('rejects fixed renderer waits in %s', (file, code) => {
+  const path = 'src/renderer/src/' + file
+  expect(after(path, (repo.get(path) ?? '') + '\n' + code)).toContain(path + ': wait for a rendered condition')
+})
+
+it('allows condition polling, fake clocks and application timers', () => {
+  expect(after('src/renderer/src/View.test.tsx', "await until('dialog', () => document.querySelector('[role=dialog]')); await vi.advanceTimersByTimeAsync(20)")).toBe('')
+  expect(after('src/renderer/src/View.tsx', 'setTimeout(refresh, 20)')).toBe('')
+})
+
+it.each([
   'mobile/app.ts', 'cloud/index.ts', 'src/main/index.ts', 'src/preload/index.ts', 'src/cli/run.ts', 'src/packages/a/b.ts',
   'src/wsl-guest/a.ts', 'src/renderer/src/components/emulator-pane/a.tsx', 'skills/orca-emulator/x.md', 'config/patches/a.patch',
   'src/renderer/src/components/browser-pane/a.tsx', 'docs/connectors/a.md', 'docs/mobile-terminal-shortcut-bar.md', 'Casks/orca.rb',

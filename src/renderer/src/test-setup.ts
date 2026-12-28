@@ -1,7 +1,23 @@
 import { afterEach, expect, vi } from 'vitest'
+import { act } from 'react'
 import { clearMocks } from '@tauri-apps/api/mocks'
 
 afterEach(() => clearMocks())
+
+/** Wait for observable state. End each act so React can commit a resolved Suspense boundary. */
+export async function until<T>(description: string, read: () => T): Promise<NonNullable<T>> {
+  const deadline = performance.now() + 4000
+  const pollInterval = 10
+  for (;;) {
+    const value = read()
+    if (value) return value
+    if (performance.now() >= deadline) throw new Error(`Timed out waiting for ${description}`)
+    await act(() => new Promise<void>((resolve) => setTimeout(resolve, pollInterval)))
+  }
+}
+
+export const shows = (text: string, within: HTMLElement = document.body) =>
+  until(text, () => within.textContent?.includes(text))
 
 window.matchMedia ??= vi.fn((query: string) => ({
   matches: false,

@@ -1,12 +1,13 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { afterEach, beforeEach, expect, it } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { toast } from 'sonner'
 import { emit } from '@tauri-apps/api/event'
 import { mockIPC } from '@tauri-apps/api/mocks'
 import { App } from './App'
 import { SidecarWindowApp } from './components/sidecar/SidecarWindowApp'
 import { bootstrap, PAGES, TABS, updateSettings, useApp } from './store/app-store'
+import { shows, until } from './test-setup'
 
 const tree = (name: string, isMain: boolean, changes: number) => ({
   path: `/w/${name}`, head: 'abc12345', branch: name, isMain, locked: false, prunable: false,
@@ -57,7 +58,15 @@ const before = { ...ANSWERS, repo_hooks: null, diff_comments: null, worktree_rem
 
 let root: Root
 let calls: [string, unknown][]
-const settle = () => act(() => new Promise((resolve) => setTimeout(resolve, 20)))
+const element = (selector: string) => until(selector, () => document.querySelector<HTMLElement>(selector))
+const sent = () => calls.filter(([name]) => name === 'chat_send').map(([, args]) => args)
+
+async function reopenChat() {
+  await act(async () => updateSettings({ page: 'settings' }))
+  await element('aside[aria-label="Settings & Diagnostics"]')
+  await act(async () => updateSettings({ page: 'workspaces' }))
+  await element('[role=log] article')
+}
 
 beforeEach(async () => {
   ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -72,8 +81,8 @@ beforeEach(async () => {
   }, { shouldMockEvents: true })
   root = createRoot(document.body.appendChild(document.createElement('div')))
   await act(() => bootstrap())
-  act(() => root.render(<App />))
-  await settle()
+  await act(async () => root.render(<App />))
+  await element('[role=log] article')
 })
 afterEach(async () => {
   act(() => root.unmount())
@@ -88,10 +97,8 @@ const nameOf = (element: Element): string =>
   (element.getAttribute('aria-label') ?? element.textContent ?? '').trim()
 
 async function press(name: string, selector = 'button, [role=menuitem], [role=checkbox]'): Promise<void> {
-  const target = [...document.querySelectorAll<HTMLElement>(selector)].filter((e) => nameOf(e) === name).at(-1)
-  if (!target) {
-    throw new Error(`Nothing named "${name}"`)
-  }
+  const target = await until(name, () =>
+    [...document.querySelectorAll<HTMLElement>(selector)].filter((e) => nameOf(e) === name).at(-1))
   await act(async () => {
     target.focus()
     if (target.getAttribute('aria-haspopup') === 'menu') {
@@ -100,7 +107,6 @@ async function press(name: string, selector = 'button, [role=menuitem], [role=ch
       target.click()
     }
   })
-  await settle()
 }
 
 async function type(label: string, text: string): Promise<void> {
@@ -110,22 +116,11 @@ async function type(label: string, text: string): Promise<void> {
     input.dispatchEvent(new Event('input', { bubbles: true }))
   })
 }
-/** Waits for text that a delay or a debounce brings. */
-async function shows(text: string): Promise<void> {
-  // One long act() would hold back every render until it ended.
-  for (let i = 0; i < 100 && !document.body.textContent!.includes(text); i++) {
-    await settle()
-  }
-  expect(document.body.textContent).toContain(text)
-}
 const dialogText = (): string => document.querySelector('[role=dialog]')?.textContent ?? ''
 const openPalette = async (): Promise<void> => {
   await act(async () => void window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true })))
   const selector = 'input[aria-label="Search worktrees, files and actions"]'
-  for (let attempt = 0; attempt < 50 && !document.querySelector(selector); attempt++) {
-    await settle()
-  }
-  expect(document.querySelector(selector)).not.toBeNull()
+  await element(selector)
 }
 const paletteItems = (): string[] => [...document.querySelectorAll('[cmdk-item]')].map(nameOf)
 
@@ -135,12 +130,20 @@ const handlers = (element: Element): Record<string, unknown> => {
   return key ? (element as unknown as Record<string, Record<string, unknown>>)[key] : {}
 }
 
-it('gives every button on every page something to do', async () => {
+it('gives every button on every page something to do', { timeout: 15000 }, async () => {
   const seen = new Set<string>()
+  const views = { chat: '[role=log]', terminal: '[aria-label=Terminals]', files: '[role=tablist][aria-label=Files]', changes: '[aria-label=Git]' }
+  const pages = {
+    bots: '[role=tablist][aria-label=Reviewer]',
+    skills: '[aria-label="Apply skill changes to"]',
+    settings: '[aria-label="Change shortcut (Ctrl+Shift+Space)"]'
+  }
   for (const page of PAGES) {
     for (const tab of page === 'workspaces' ? TABS : ['chat' as const]) {
       await act(async () => updateSettings({ page, tab, sidecarOpen: true }))
-      await settle()
+      await element(page === 'workspaces' ? views[tab] : pages[page])
+      await shows('Review Package')
+      await shows('Review the draft')
       const buttons = [...document.querySelectorAll('button, [role=button]')]
       expect(buttons.length, `${page}/${tab}`).toBeGreaterThan(5)
       for (const button of buttons) {
@@ -160,13 +163,13 @@ it('gives every button on every page something to do', async () => {
 it('removes a worktree with changes only after the user agrees to discard them', async () => {
   await press('Actions for feature')
   await press('Remove worktree…')
-  const submit = () => document.querySelector<HTMLButtonElement>('[role=dialog] button[type=submit]')!
-  expect(submit().disabled).toBe(true)
+  const submit = await until('remove worktree button', () => document.querySelector<HTMLButtonElement>('[role=dialog] button[type=submit]'))
+  expect(submit.disabled).toBe(true)
   const [discard] = document.querySelectorAll<HTMLElement>('[role=dialog] [role=checkbox]')
   await act(async () => discard.click())
-  expect(submit().disabled).toBe(false)
-  await act(async () => submit().click())
-  await settle()
+  expect(submit.disabled).toBe(false)
+  await act(async () => submit.click())
+  await until('worktree dialog to close', () => !document.querySelector('[role=dialog]'))
   expect(calls).toContainEqual(['worktree_remove', { repoId: 1, path: '/w/feature', force: true, deleteBranch: false }])
   expect(document.querySelector('[role=dialog]')).toBeNull()
 })
@@ -180,7 +183,6 @@ it('forgets a repository from its menu', async () => {
 
 it('starts the chosen agent in a terminal', async () => {
   await act(async () => updateSettings({ tab: 'terminal' }))
-  await settle()
   ANSWERS.pty_create = { id: 9, pid: 1, cwd: '/w/other', title: 'claude', cols: 80, rows: 24, exit: null }
   await press('New agent terminal')
   await press('Claude Code')
@@ -194,7 +196,7 @@ it('shows tool paths relative to the worktree', () => {
 
 it('names a field by its label alone', async () => {
   await press('Add repository')
-  const input = document.querySelector<HTMLInputElement>('[role=dialog] input')!
+  const input = await until('repository folder', () => document.querySelector<HTMLInputElement>('[role=dialog] input'))
   expect(input.labels![0].textContent).toBe('Folder')
 })
 
@@ -208,7 +210,6 @@ it('overwrites a file that changed on disk once the user chooses to', async () =
     return 'v3'
   }
   await act(async () => updateSettings({ tab: 'files' }))
-  await settle()
   await press('a.ts')
   await press('Save')
   expect(calls).toContainEqual(['fs_write', { workspace: '/w/feature', path: 'a.ts', content: 'mine', version: 'v1', overwrite: false }])
@@ -243,7 +244,7 @@ it('removes the current worktree from the command palette and keeps an unmerged 
   await type('Search worktrees, files and actions', 'remove work')
   expect(paletteItems()).toEqual(['Remove worktreefeature'])
   await press('Remove worktreefeature', '[cmdk-item]')
-  expect(dialogText()).toContain('Remove feature?')
+  await until('remove dialog', () => dialogText().includes('Remove feature?'))
   const submit = document.querySelector<HTMLButtonElement>('[role=dialog] button[type=submit]')!
   const [discard, deleteBranch] = document.querySelectorAll<HTMLElement>('[role=dialog] [role=checkbox]')
   await act(async () => deleteBranch.click())
@@ -251,14 +252,13 @@ it('removes the current worktree from the command palette and keeps an unmerged 
   await act(async () => discard.click())
   expect(submit.disabled).toBe(false)
   await act(async () => submit.click())
-  await settle()
+  await until('kept branch notice', () => dialogText().includes(kept))
   expect(calls).toContainEqual(['worktree_remove', { repoId: 1, path: '/w/feature', force: true, deleteBranch: true }])
   expect(dialogText()).toContain(kept)
 })
 
 it('does not offer to remove the main checkout', async () => {
   await act(async () => updateSettings({ workspace: '/w/main' }))
-  await settle()
   await openPalette()
   expect(paletteItems()).toContain('Add repository')
   expect(paletteItems().join()).not.toContain('Remove worktree')
@@ -268,7 +268,6 @@ it('counts one match as one match', async () => {
   const match = { path: 'a.ts', line: 1, before: '', hit: 'a', after: '' }
   ANSWERS.fs_search = { matches: [match], truncated: false, filesSearched: 1, elapsedMs: 2 }
   await act(async () => updateSettings({ tab: 'files' }))
-  await settle()
   await press('Search')
   await type('Search in files', 'a')
   await shows('1 match, 1 file in 2 ms')
@@ -279,7 +278,7 @@ it('counts one match as one match', async () => {
 
 it('greys out Commit until something is staged and described', async () => {
   await act(async () => updateSettings({ tab: 'changes' }))
-  await settle()
+  await element('[aria-label="Commit message"]')
   const commit = [...document.querySelectorAll('button')].find((button) => nameOf(button) === 'Commit')!
   expect(commit.disabled).toBe(true)
   expect(commit.className).toContain('disabled:bg-foreground/12')
@@ -289,14 +288,10 @@ it('only offers approval for the current undecided session', async () => {
   const plan = { ...message, id: 32, role: 'assistant', status: 'done', sessionId: 'plan1', permissionMode: 'ask' }
   ANSWERS.threads_list = [{ ...thread, mode: 'ask', sessionRef: 'plan1' }]
   ANSWERS.thread_messages = [plan]
-  await act(async () => updateSettings({ page: 'settings' }))
-  await act(async () => updateSettings({ page: 'workspaces' }))
-  await settle()
+  await reopenChat()
   expect(document.body.textContent).toContain('Approve & Apply')
   ANSWERS.thread_messages = [{ ...plan, decided: true }]
-  await act(async () => updateSettings({ page: 'settings' }))
-  await act(async () => updateSettings({ page: 'workspaces' }))
-  await settle()
+  await reopenChat()
   expect(document.body.textContent).not.toContain('Approve & Apply')
 })
 
@@ -304,9 +299,7 @@ it('passes the reviewed message id only on explicit interactive approval', async
   ANSWERS.threads_list = [{ ...thread, mode: 'ask', sessionRef: 'plan2' }]
   ANSWERS.thread_messages = [{ ...message, id: 33, role: 'assistant', sessionId: 'plan2', permissionMode: 'ask' }]
   ANSWERS.chat_to_terminal = { id: 17, cwd: thread.scope }
-  await act(async () => updateSettings({ page: 'settings' }))
-  await act(async () => updateSettings({ page: 'workspaces' }))
-  await settle()
+  await reopenChat()
   expect(calls.some(([name]) => name === 'chat_to_terminal')).toBe(false)
   await press('Open Interactive PTY')
   expect(calls).toContainEqual(['chat_to_terminal', { threadId: 7, cols: 100, rows: 30, decisionId: 33 }])
@@ -318,7 +311,7 @@ it('binds hook approval to the previewed hash before creating a worktree', async
     sha256: 'reviewed', trusted: approve === 'reviewed', setup: 'echo setup', archive: '', shared: [], copy: []
   })
   await press('New worktree')
-  expect(dialogText()).toContain('echo setup')
+  await until('hook preview', () => dialogText().includes('echo setup'))
   await press('Trust Repo Hooks')
   expect(calls).toContainEqual(['repo_hooks', { repoId: 1, approve: 'reviewed' }])
 })
@@ -327,7 +320,6 @@ it('retains old-side coordinates and the exact snippet on a deletion', async () 
   ANSWERS.git_diff = { patch: 'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -5 +5 @@\n-before\n+after\n', truncated: false }
   ANSWERS.diff_comments = []
   await act(async () => updateSettings({ tab: 'changes' }))
-  await settle()
   await press('Comment on old line 5')
   await type('Review comment', 'Keep this')
   await press('Add comment')
@@ -338,7 +330,6 @@ it('retains old-side coordinates and the exact snippet on a deletion', async () 
 it('requires explicit inspection and current project trust', async () => {
   ANSWERS.project_mcp = { names: ['untrusted'], trusted: false, sha256: 'project-hash' }
   await act(async () => updateSettings({ page: 'skills' }))
-  await settle()
   await press('MCP servers')
   expect(document.body.textContent).toContain('project-hash')
   expect(calls.some(([name]) => name === 'inspect_mcp_server')).toBe(false)
@@ -354,7 +345,6 @@ it('requires explicit inspection and current project trust', async () => {
 it('answers a needs-you item with the exact selected option', async () => {
   ANSWERS.items_list = [{ id: 55, bot: 'rev', title: 'Review', detail: '', status: 'needs_you', ask: 'Which change?', askOptions: ['First', 'Second'], updatedAt: 0, comments: [] }]
   await act(async () => updateSettings({ page: 'bots' }))
-  await settle()
   await press('Items1', '[role=tab]')
   await press('Second')
   expect(calls).toContainEqual(['item_answer', { id: 55, answer: 'Second' }])
@@ -367,7 +357,6 @@ it('routes a gate choice to its run and id, even with another run present', asyn
     return []
   }
   await act(async () => updateSettings({page: 'bots'}))
-  await settle()
   await press('Orchestration')
   await press('Hold')
   expect(calls).toContainEqual(['orchestration_action', {action: 'gate-resolve', input: {run: 40, gate: 2, answer: 'Hold'}}])
@@ -377,7 +366,7 @@ it('reads computer permissions on demand without opening System Settings', async
   ANSWERS.computer_preferences = true
   ANSWERS.computer_permissions = { accessibility: 'granted', screenshots: 'not-granted' }
   await act(async () => updateSettings({ page: 'settings' }))
-  await settle()
+  await element('aside[aria-label="Settings & Diagnostics"]')
   expect(calls.some(([name]) => name === 'computer_permissions')).toBe(false)
   await press('Computer Use')
   expect(document.body.textContent).toContain('Granted')
@@ -391,9 +380,7 @@ it('renders structured tool results in a collapsed card with elapsed time', asyn
   ANSWERS.thread_messages = [{ ...message, role: 'assistant', toolCalls: [
     { id: 'a', name: 'Read file', target: 'lib.ts', output: 'first line', durationMs: 13, status: 'completed' }
   ] }]
-  await act(async () => updateSettings({ page: 'settings' }))
-  await act(async () => updateSettings({ page: 'workspaces' }))
-  await settle()
+  await reopenChat()
   const tool = document.querySelector('article details') as HTMLDetailsElement
   expect(tool.open).toBe(false)
   expect(tool.querySelector('summary')?.textContent).toContain('13 ms')
@@ -403,7 +390,6 @@ it('renders structured tool results in a collapsed card with elapsed time', asyn
 it('creates a one-shot automation for the selected bot in Unix milliseconds', async () => {
   ANSWERS.automation_action = []
   await act(async () => updateSettings({ page: 'bots' }))
-  await settle()
   await press('Automations')
   const prompt = document.querySelector('form textarea')!
   await act(async () => {
@@ -422,30 +408,28 @@ it('creates a one-shot automation for the selected bot in Unix milliseconds', as
 it('opens the sidecar beside the chat without disturbing it, and remembers it', async () => {
   const chat = document.querySelector('[role=log]')
   await act(async () => void window.dispatchEvent(new KeyboardEvent('keydown', { key: '\\', code: 'Backslash', ctrlKey: true })))
-  await settle()
-  const dock = document.querySelector('aside[aria-label=Sidecar]')!
+  const dock = await element('aside[aria-label=Sidecar]')
+  await shows('Review the draft', dock)
   expect(dock.textContent).toContain('Sample Data')
-  expect(dock.textContent).toContain('Review the draft')
   expect(document.querySelector('[role=log]')).toBe(chat)
   await press('Files', '[role=tab]')
-  expect(dock.textContent).toContain('a.ts')
+  await shows('a.ts', dock)
   await press('Diff', '[role=tab]')
-  expect(dock.textContent).toContain('No uncommitted changes')
+  await shows('No uncommitted changes', dock)
   await press('Bot Items', '[role=tab]')
-  expect(dock.textContent).toContain('Look')
+  await shows('Look', dock)
   expect(document.querySelector('[role=log]')).toBe(chat)
-  await new Promise((resolve) => setTimeout(resolve, 200))
-  expect(calls.findLast(([name]) => name === 'settings_save')?.[1]).toMatchObject({ settings: { sidecarOpen: true, sidecarTab: ':items' } })
+  const saved = () => calls.findLast(([name]) => name === 'settings_save')?.[1] as { settings: { sidecarTab: string } } | undefined
+  await until('saved sidecar tab', () => saved()?.settings.sidecarTab === ':items')
+  expect(saved()).toMatchObject({ settings: { sidecarOpen: true, sidecarTab: ':items' } })
 })
 
 it('runs a refresh command only after the shown one is trusted', async () => {
   await act(async () => updateSettings({ sidecarOpen: true }))
-  await settle()
-  const dock = () => document.querySelector('aside[aria-label=Sidecar]')!
-  expect(dock().textContent).toContain('Review Package')
+  await shows('Review Package', await element('aside[aria-label=Sidecar]'))
   expect(document.querySelector('[aria-label="Refresh sidecar"]')).toBeNull()
   await press('Review Package')
-  expect(document.body.textContent).toContain('./collect')
+  await shows('./collect')
   ANSWERS.sidecar_list = [{ ...sidecar, trusted: true, reason: 'approved' }]
   await press('Approve Package')
   expect(calls).toContainEqual(['sidecar_trust', { id: 'news', approve: 'command-hash' }])
@@ -457,11 +441,10 @@ it('runs a refresh command only after the shown one is trusted', async () => {
 
 it('shows new data when the core says it changed, and why a refresh failed', async () => {
   await act(async () => updateSettings({ sidecarOpen: true }))
-  await settle()
+  await shows('Review the draft')
   ANSWERS.sidecar_read = { mode: 'html', html: '<p>Table</p>' }
   await act(() => emit('sidecar://changed', { ids: ['news'], all: false, error: 'exit 3' }))
-  await settle()
-  const frame = document.querySelector('iframe')!
+  const frame = await element('iframe')
   expect([frame.getAttribute('sandbox'), frame.getAttribute('srcdoc'), frame.getAttribute('referrerpolicy')]).toEqual(['', '<p>Table</p>', 'no-referrer'])
   expect(document.body.textContent).toContain('exit 3')
 })
@@ -469,35 +452,31 @@ it('shows new data when the core says it changed, and why a refresh failed', asy
 it('sends a question from a sidecar through the chat of the bot it is for', async () => {
   ANSWERS.threads_list = ({ kind }: { kind: string }) => [{ ...thread, id: kind === 'bot' ? 8 : 7, kind, scope: kind === 'bot' ? 'rev' : '/w/feature' }]
   await act(() => emit('sidecar://ask-bot', { bot: 'rev', prompt: 'Draft a reply' }))
-  await settle()
-  await settle()
+  await until('bot reply request', () => sent().length > 0)
   expect(useApp.getState().settings.page).toBe('bots')
-  expect(calls.filter(([name]) => name === 'chat_send')).toEqual([['chat_send', { threadId: 8, message: 'Draft a reply' }]])
+  expect(sent()).toEqual([{ threadId: 8, message: 'Draft a reply' }])
   await act(() => emit('sidecar://ask-bot', { bot: null, prompt: 'Explain this' }))
-  await settle()
-  await settle()
-  expect(calls.filter(([name]) => name === 'chat_send').at(-1)).toEqual(['chat_send', { threadId: 7, message: 'Explain this' }])
+  await until('worktree reply request', () => sent().length > 1)
+  expect(sent().at(-1)).toEqual({ threadId: 7, message: 'Explain this' })
 })
 
 it('sends a question to the bot on screen when no worktree is open', async () => {
   const ask = async (prompt: string): Promise<void> => {
     await act(() => emit('sidecar://ask-bot', { bot: null, prompt }))
-    await settle()
-    await settle()
   }
-  const sent = (): unknown[] => calls.filter(([name]) => name === 'chat_send').map(([, args]) => args)
   ANSWERS.bots_list = [...(ANSWERS.bots_list as object[]), { slug: 'ada', name: 'Ada', description: '', agentId: 'claude', mode: 'read', soul: '', memory: '' }]
   ANSWERS.threads_list = ({ scope }: { scope: string }) => [{ ...thread, id: scope === 'ada' ? 9 : 8, kind: 'bot', scope }]
   await act(async () => updateSettings({ page: 'bots', workspace: null }))
-  await settle()
   await press('Adaada') // its name and its slug
   await press('Items1')
   await ask('Explain this')
+  await until('question for Ada', () => sent().length > 0)
   expect(sent()).toEqual([{ threadId: 9, message: 'Explain this' }])
   await press('Handoffs')
   await ask('To nobody')
   await press('Reviewerrev') // the page remembers this for the next test
   await act(async () => updateSettings({ page: 'settings' }))
+  await element('aside[aria-label="Settings & Diagnostics"]')
   await ask('To nobody either')
   expect(sent()).toHaveLength(1)
   expect(useApp.getState().ask).toBeNull()
@@ -505,11 +484,9 @@ it('sends a question to the bot on screen when no worktree is open', async () =>
 
 it('keeps a question as the draft while the chat is busy', async () => {
   ANSWERS.thread_messages = [{ ...message, role: 'assistant', status: 'running' }]
-  await act(async () => updateSettings({ page: 'settings' }))
-  await act(async () => updateSettings({ page: 'workspaces' }))
-  await settle()
+  await reopenChat()
   await act(() => emit('sidecar://ask-bot', { bot: null, prompt: 'Later' }))
-  await settle()
+  await until('busy chat draft', () => document.querySelector<HTMLTextAreaElement>('textarea[aria-label=Message]')?.value === 'Later')
   expect(calls.some(([name]) => name === 'chat_send')).toBe(false)
   expect(document.querySelector<HTMLTextAreaElement>('textarea[aria-label=Message]')!.value).toBe('Later')
   await act(async () => {
@@ -520,14 +497,16 @@ it('keeps a question as the draft while the chat is busy', async () => {
 })
 
 it('gives the sidecar window its own controls and never saves settings from it', async () => {
-  act(() => root.unmount())
-  root = createRoot(document.body.appendChild(document.createElement('div')))
-  act(() => root.render(<SidecarWindowApp />))
-  await new Promise((resolve) => setTimeout(resolve, 200))
-  await settle()
+  // Flush any pending save from the main window before observing the independent one.
   calls.length = 0
-  expect(document.body.textContent).toContain('Ctrl+Shift+Space')
-  expect(document.body.textContent).toContain('Review the draft')
+  await act(async () => updateSettings({}))
+  await until('main window save', () => calls.some(([name]) => name === 'settings_save'))
+  act(() => root.unmount())
+  calls.length = 0
+  root = createRoot(document.body.appendChild(document.createElement('div')))
+  await act(async () => root.render(<SidecarWindowApp />))
+  await shows('Review the draft')
+  await shows('Ctrl+Shift+Space')
   await press('Move to the left edge')
   await press('Always on top')
   await press('Close sidecar window')
@@ -541,15 +520,19 @@ it('gives the sidecar window its own controls and never saves settings from it',
   })
   await press('Ask Bot')
   expect(calls).toContainEqual(['sidecar_ask_bot', { bot: 'rev', prompt: 'What is next?' }])
-  await act(() => emit('ui://changed', { theme: 'dark' }))
-  expect(useApp.getState().settings.theme).toBe('dark')
-  await new Promise((resolve) => setTimeout(resolve, 200))
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  try {
+    await act(() => emit('ui://changed', { theme: 'dark' }))
+    expect(useApp.getState().settings.theme).toBe('dark')
+    await act(() => vi.runOnlyPendingTimersAsync())
+  } finally {
+    vi.useRealTimers()
+  }
   expect(calls.some(([name]) => name === 'settings_save')).toBe(false)
 })
 
 it('records a new shortcut for the sidecar window and can turn it off', async () => {
   await act(async () => updateSettings({ page: 'settings' }))
-  await settle()
   await press('Appearance')
   await press('Change shortcut (Ctrl+Shift+Space)')
   const keys = document.querySelector('[aria-label="Change shortcut (Ctrl+Shift+Space)"]')!
@@ -564,7 +547,6 @@ it('edits the order of a bot\'s fallback models', async () => {
   const bot = (ANSWERS.bots_list as object[])[0]
   ANSWERS.bots_list = [{ ...bot, model: 'opus', fallbackModels: [{ agentId: 'codex', model: 'gpt', effort: 'high' }, { agentId: 'gemini' }] }]
   await act(async () => updateSettings({ page: 'bots' }))
-  await settle()
   await press('Details', '[role=tab]')
   await press('Move fallback 2 up')
   await press('Add fallback')
@@ -582,13 +564,11 @@ it('edits the order of a bot\'s fallback models', async () => {
 it('says which agent really answered, and starts over when the next one takes over', async () => {
   const reply = { ...message, id: 40, role: 'assistant', content: 'Half', status: 'running' }
   ANSWERS.thread_messages = [reply]
-  await act(async () => updateSettings({ page: 'settings' }))
-  await act(async () => updateSettings({ page: 'workspaces' }))
-  await settle()
+  await reopenChat()
   expect(document.querySelector('[role=log]')!.textContent).toContain('Half')
   ANSWERS.thread_messages = [{ ...reply, content: '' }]
   await act(() => emit('agent://fallback', { threadId: 7, messageId: 40, from: { agentId: 'claude' }, to: { agentId: 'codex' }, category: 'rate_limit' }))
-  await settle()
+  await shows('codex is working')
   expect(document.querySelector('[role=log]')!.textContent).not.toContain('Half')
   expect(document.querySelector('[role=log]')!.textContent).toContain('codex is working')
   ANSWERS.thread_messages = [{ ...reply, status: 'done', content: 'Whole', fallback: {
@@ -596,8 +576,8 @@ it('says which agent really answered, and starts over when the next one takes ov
     attempts: [{ agentId: 'claude', category: 'rate_limit', error: 'usage limit reached' }]
   } }]
   await act(() => emit('agent://done', { threadId: 7, messageId: 40, status: 'done', error: null }))
-  await settle()
-  expect(document.querySelector('article summary')!.textContent).toBe('Fallback: claude → codex (rate_limit)')
+  const summary = await element('article summary')
+  expect(summary.textContent).toBe('Fallback: claude → codex (rate_limit)')
   expect(document.querySelector('article details')!.textContent).toContain('usage limit reached')
 })
 

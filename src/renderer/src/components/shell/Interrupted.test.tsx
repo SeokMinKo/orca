@@ -1,6 +1,7 @@
 import { act } from 'react'
 import { emit } from '@tauri-apps/api/event'
 import { expect, it, vi } from 'vitest'
+import { shows, until } from '@/test-setup'
 import { App } from '@/App'
 import type { Interruption } from '@/lib/ipc'
 import { goTo, useApp } from '@/store/app-store'
@@ -49,18 +50,16 @@ async function app(open: Interruption[], answer: (command: string) => unknown = 
   }
 }
 const banner = () => document.querySelector<HTMLElement>('section[aria-label="중단된 작업"]')
-/** A toast appears on a timer of its own, after the click has been handled. */
-const says = (text: string) => vi.waitFor(() => expect(document.body.textContent).toContain(text))
 const bar = () => document.querySelector<HTMLElement>('section[aria-label="중단된 작업 재개"]')
 
-it('shows what was cut off on every page and starts nothing by itself', async () => {
+it('shows what was cut off on every page and starts nothing by itself', { timeout: 15000 }, async () => {
   const { calls } = await app([cut(11), cut(12, { kind: 'bot', scope: 'rev', threadId: 9 })])
   expect(banner()!.textContent).toContain('이전 실행에서 중단된 작업 2건')
   expect(banner()!.textContent).toContain('Fix <b>the</b> login')
   expect(banner()!.querySelector('b')).toBeNull()
   for (const page of ['bots', 'skills', 'settings', 'workspaces'] as const) {
     await act(async () => goTo({ page }))
-    expect(banner()).not.toBeNull()
+    await until(page + ' banner', () => !document.body.textContent?.includes('Loading page…') && banner())
   }
   await act(async () => { await emit('interrupted://changed', null); window.dispatchEvent(new Event('focus')) })
   expect(new Set(calls.map(([command]) => command))).toEqual(new Set(['interrupted_list']))
@@ -71,7 +70,8 @@ it('goes to the chat, says there what is known, and resumes it once', async () =
   expect(bar()).toBeNull()
   await press('대화로 이동', banner()!)
   expect(useApp.getState().settings).toMatchObject({ page: 'workspaces', tab: 'chat', workspace })
-  expect(bar()!.textContent).toMatch(/Fix <b>the<\/b> login.*비정상 종료.*부분 진행 있음 \(2단계\)/)
+  const interrupted = await until('interrupted worktree chat', bar)
+  expect(interrupted.textContent).toMatch(/Fix <b>the<\/b> login.*비정상 종료.*부분 진행 있음 \(2단계\)/)
 
   work.hold()
   const [inline, top] = [button('작업 재개(Resume)', bar()!), button('재개(Resume)', banner()!)]
@@ -90,8 +90,9 @@ it('opens the chat of a bot and dismisses its work for good', async () => {
   const work = await app(open)
   await press('대화로 이동', banner()!)
   expect(useApp.getState().settings.page).toBe('bots')
-  expect(bar()!.textContent).toMatch(/종료되어 중단됨 · 부분 진행 없음/)
-  await press('닫기/무시(Dismiss)', bar()!)
+  const interrupted = await until('interrupted bot chat', bar)
+  expect(interrupted.textContent).toMatch(/종료되어 중단됨 · 부분 진행 없음/)
+  await press('닫기/무시(Dismiss)', interrupted)
   expect(work.asked('interrupted_dismiss')).toEqual([{ id: 12 }])
   expect(work.asked('interrupted_resume')).toEqual([])
   expect(bar()).toBeNull()
@@ -104,7 +105,7 @@ it('follows a decision made in another window', async () => {
   const open = [cut(11)]
   const work = await app(open, (command) => (command === 'interrupted_resume' ? { started: false, state: 'resumed' } : undefined))
   await press('재개(Resume)', banner()!)
-  await says('이미 처리된 작업입니다')
+  await shows('이미 처리된 작업입니다')
   open.length = 0
   await act(() => emit('interrupted://changed', null))
   expect(banner()).toBeNull()
@@ -114,7 +115,7 @@ it('follows a decision made in another window', async () => {
 it('keeps the work when it could not be resumed', async () => {
   await app([cut(11)], (command) => (command === 'interrupted_resume' ? Promise.reject(new Error('claude was not found')) : undefined))
   await press('재개(Resume)', banner()!)
-  await says('claude was not found')
+  await shows('claude was not found')
   await vi.waitFor(() => expect(button('재개(Resume)', banner()!).disabled).toBe(false))
   expect(document.body.textContent, 'a toast of the test before').not.toContain('이미 처리된 작업입니다')
 })
