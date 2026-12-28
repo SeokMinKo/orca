@@ -9,7 +9,11 @@ import { check, forbiddenModule, trackedFiles } from './verify-lite-guardrails.m
 // Run the same mutations under the workspace runner and standalone Node.
 const runner = process.env.VITEST ? await import('vitest') : createRequire(import.meta.url)('node:test')
 const { describe } = runner
-const it = (label, fn) => runner.it(label, fn)
+// One test checks many changed copies of the repository, which takes over the 5 s default of Vitest on Windows CI.
+const VITEST_TIMEOUT_MS = 30_000
+// node:test has no limit and takes its options second, so it gets no timeout.
+const itArgs = (label, fn, vitest = Boolean(process.env.VITEST)) => vitest ? [label, fn, VITEST_TIMEOUT_MS] : [label, fn]
+const it = (label, fn) => runner.it(...itArgs(label, fn))
 it.each = (rows) => (label, fn) => rows.forEach((row) =>
   it(label + ' ' + String(row), () => fn(...(Array.isArray(row) ? row : [row]))))
 const expect = (actual) => ({
@@ -29,6 +33,18 @@ const edited = (path, from, to) => {
   expect(repo.get(path)).toContain(from)
   return after(path, repo.get(path).replace(from, to))
 }
+
+it('gives every test enough time under Vitest and keeps the node:test arguments', ({ task }) => {
+  const fn = () => {}
+  expect(itArgs('x', fn, true)).toEqual(['x', fn, VITEST_TIMEOUT_MS])
+  expect(itArgs('x', fn, false)).toEqual(['x', fn])
+  expect(VITEST_TIMEOUT_MS >= 30_000).toBe(true)
+  if (!process.env.VITEST) return
+  const tests = (tasks) => tasks.flatMap((t) => t.type === 'suite' ? tests(t.tasks) : [t])
+  const all = tests(task.file.tasks)
+  expect(all.length).toBeGreaterThan(400)
+  expect(all.filter((t) => !(t.timeout >= VITEST_TIMEOUT_MS)).map((t) => t.name)).toEqual([])
+})
 
 it('passes on this repository', () => {
   expect(check(repo)).toEqual([])
