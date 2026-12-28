@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Fails when a removed feature, private data or a bug fixed once comes back into any tracked file.
+// Fails when a removed feature, private data or a bug fixed once comes back into any file that is tracked or about to be.
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { lstatSync, readFileSync } from 'node:fs'
@@ -214,6 +214,21 @@ const TREE = 'a sidecar runs and shows only while the hash of all its files is t
 const CONFINED = 'no path, link or size in a package gets past the checks'
 const SEALED = 'a panel runs its scripts, so its policy keeps it off every network'
 const FEW = 'a sidecar sees only the variables the user approved by name'
+const WAITS = 'Phase 8 an agent that is cooling down is not started'
+const CHANNEL = 'Phase 8 only the error channel of a CLI decides about a fallback, never its answer'
+const VETO = 'Phase 8 a login problem, a refusal or a change that was made stops the fallback'
+const HOME = 'Phase 8 an account home is checked again at every launch and reaches only its own agent'
+const OWNER = 'Phase 8 only the user changes accounts, cooldowns, notifications and hooks'
+const QUIET = 'Phase 8 no secret, error output or answer of another program is passed on'
+const ASKED = 'Phase 8 GitHub is asked and ports are read only when the user asks'
+const INSIDE = 'Phase 8 files, changes and ports are shown for registered worktrees only'
+const HOOK = 'Phase 8 a hook runs only as the private copy of exactly what was approved'
+const BOUNDED = 'Phase 8 a hook has a time limit and an output limit, and leaves no process behind'
+const LOOP = 'Phase 8 what a hook does calls no hook'
+const NOTICE = 'Phase 8 the script of a notification is a constant and its texts are data'
+const LINKED = 'Phase 8 the Git folder of a linked worktree lies elsewhere and is watched too'
+const LOGIN = 'Phase 8 only an entry of this app is replaced or removed, in the folder that was chosen'
+const BUSY = 'Phase 8 a worktree with a waiting or running turn stays'
 /** Lines that once were missing. A function is looked at alone; without one the whole file counts. */
 const REQUIRED_CODE = [
   [`${CORE}autostart.rs`, 'configure', /action != "status" \{\s*crate::require_user\(\)\?/, 'Phase 7 only the user changes login registration'],
@@ -306,8 +321,143 @@ const REQUIRED_CODE = [
   [`${CORE}skills.rs`, 'shared_dir', /\bif db\.setting\("sharedSkills"\)\? == Some\(json!\(false\)\) \{\s*return Ok\(None\);/, 'shared skills that are switched off are neither listed nor readable'],
   [`${CORE}bots.rs`, 'import_with_slug', /\bfor name in \[SOUL, MEMORY, "memory", "skills"\] \{/, 'an import ignores the bot.json of its source, or a shared folder could bring full access along'],
   [`${COMPONENTS}bots/Orchestration.tsx`, null, /<Field label="Access" action=\{mode === 'full' \? <FullAccessBadge \/> : null\}/, 'the import says when the copy gets full access'],
-  [`${CORE}agents.rs`, 'start_chain', /\brecord_access\(message_id, access\)[\s\S]*\bspawn\(/, RECORD]
+  [`${CORE}agents.rs`, 'start_chain', /\brecord_access\(message_id, access\)[\s\S]*\bspawn\(/, RECORD],
+  [`${CORE}agents.rs`, 'run', /\bcooling = if targets\.len\(\) > 1 \{\s*match crate::cooldown::active\([\s\S]*\bif let Some\(\(why, ms\)\) = cooling \{[\s\S]*?\} else \{\s*let attempt = self\.attempt\(/, WAITS],
+  [`${CORE}agents.rs`, 'attempt', /\blet envelope = match [\s\S]*?\(Kind::Claude, Some\("result"\)\) if value\["is_error"\] == true && value\["parent_tool_use_id"\]\.is_null\(\) =>[\s\S]*?_ => None,\s*\};\s*if let Some\(error\) = envelope \{\s*signals\.error\(error, /, CHANNEL],
+  [`${CORE}fallback/signals.rs`, 'classify', /\{\s*if self\.blocked \|\| matches!\(exit, None \| Some\([^)]*\)\) \{\s*return None;/, VETO],
+  [`${CORE}fallback/signals.rs`, 'note', /\bREFUSED\s*\.iter\(\)\s*\.chain\(&AUTH\)[\s\S]*\bself\.blocked = true;/, VETO],
+  [`${CORE}agents.rs`, 'reason', /\bif self\.ran && \(\(edit && \(blind \|\| self\.midway\)\) \|\| changed \|\| denied\) \{\s*return None;[\s\S]*\bself\.signals\.classify\(/, VETO],
+  [`${CORE}accounts.rs`, 'home', /\bcanonical = validate\(agent, path\)\?;\s*if &canonical != path \{\s*return Err\(/, HOME],
+  [`${CORE}child_env.rs`, 'apply_profile', /\bvars\.retain\(\|\(k, _\)\| !k\.eq_ignore_ascii_case\("CODEX_HOME"\) && !k\.eq_ignore_ascii_case\("CLAUDE_CONFIG_DIR"\)\);\s*if let Some\(home\) = profile\.home\(agent\)\? \{\s*let key = crate::accounts::variable\(agent\)/, HOME],
+  [`${CORE}agents.rs`, 'attempt', /\bvars\.extend\(call\.env\);\s*if let Err\(error\) = crate::child_env::apply_profile\(&mut vars, &target\.agent_id, profile\) \{[\s\S]*?\breturn\b[\s\S]*\bCommand::new\(&program\)/, HOME],
+  ['crates/orca-lite-daemon/src/terminals.rs', null, /\bif supplied != profile\.home\(agent\)\? \{\s*return Err\([\s\S]*?\bchild_env::apply_profile\(&mut launch\.env, agent, &profile\)\?;/, HOME],
+  ['src-tauri/src/commands.rs', null, /\bprofile = orca_lite_core::accounts::selected\(&app\.db, &id, None\)\?;\s*child_env::apply_profile\(&mut env, &id, &profile\)\?;/, HOME],
+  ['crates/orca-lite-cli/src/main.rs', null, /\bif area == "account" && action != "list" \{\s*only_the_user\([^\n]*\)\?;\s*\}\s*if area == "cooldown" && action == "reset" \{\s*only_the_user\(/, OWNER],
+  ['crates/orca-lite-cli/src/workspace.rs', null, /\("hook", "add" \| "remove" \| "trust"\) => only_the_user\([^\n]*\)\?,\s*\("notifications", "on" \| "off"\) => only_the_user\([\s\S]*\bConfig::from_env\(\)/, OWNER],
+  [`${CORE}hooks.rs`, 'command', /^[^\n]*\{\s*if matches!\(name, "add" \| "remove" \| "trust"\) \{\s*crate::require_user\(\)\?;/, OWNER],
+  [`${CORE}events.rs`, 'set_enabled', /\{\s*crate::require_user\(\)\?;/, OWNER],
+  ['src-tauri/src/commands.rs', 'account_change', /\{\s*orca_lite_core::require_user\(\)\?;/, OWNER],
+  ['src-tauri/src/commands.rs', 'cooldown_reset', /\{\s*orca_lite_core::require_user\(\)\?;/, OWNER],
+  ['src-tauri/src/lib.rs', 'allowed_command', /^(?=[\s\S]*\blabel == "main" \|\| label == "sidecar" && \[)(?![\s\S]*"(?:account|cooldown|event_hook|notifications|reference|ports|models|fs|pty|mcp|statusline|settings|daemon|automation)_)/, 'Phase 8 the sidecar window gets only the commands of its own page'],
+  [`${CORE}mcp_http.rs`, 'stdio', /\.stderr\(Stdio::null\(\)\);/, QUIET],
+  [`${CORE}agents.rs`, 'configure_mcp', /\.env_vars=\{\}", json!\(names\)\)[\s\S]*\benv\.extend\(server\.env\.iter\(\)/, QUIET],
+  [`${CORE}references.rs`, 'plain', /"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"[\s\S]*\bif secret\(&word\) \{ "\[hidden\]" \}/, QUIET],
+  [`${CORE}references.rs`, 'ask_gh', /\.env_remove\("GH_DEBUG"\)[\s\S]*\breturn Err\(failed\(plain\(&run\.stderr\)\)\);/, QUIET],
+  [`${CORE}file_request.rs`, 'check', /\bplatform::canonicalize\(&path\)[\s\S]*\.containing\(db, &real\)\.await\?\s*\.ok_or_else\([\s\S]*\breal\.strip_prefix\(&workspace\)/, INSIDE],
+  [`${CORE}file_request.rs`, 'answer', /\bcheck\(db, target\.kind, [\s\S]*\bif checked != target \{\s*return Err\([\s\S]*\bshow\(&checked\)/, INSIDE],
+  [`${CORE}ports.rs`, 'list', /\bSome\(path\) => Some\(workspaces\.authorize\(db, path\)\.await\?\),[\s\S]*\broots: workspaces\.roots\(db\)\.await\?/, INSIDE],
+  [`${CORE}ports.rs`, 'report', /\bmatch self\.place\(process, &parents\)[\s\S]*\bsockets\(&inside\.iter\(\)/, INSIDE],
+  [`${CORE}hooks.rs`, 'check', /\blocal_unlinked\(path\)[\s\S]*\bINTERPRETERS\.contains\([\s\S]*\bopen_no_follow\(path\)[\s\S]*\bdigest\(json!\(\[event, command, path, digest\(&bytes\)\]\)/, HOOK],
+  [`${CORE}hooks.rs`, 'trust', /\bif check\(&hook\.event, &hook\.command\)\?\.sha256 != sha256 \{\s*return Err\(/, HOOK],
+  [`${CORE}hooks.rs`, 'run', /\bnow = check\(&hook\.event, &hook\.command\)[\s\S]*\bSome\(hash\) if \*hash == now\.sha256 => \{\}\s*Some\(_\) => return Err\([\s\S]*\bNone => return Err\([\s\S]*\bcopy = self\.copy\(&now\)[\s\S]*\bCommand::new\(&copy\)/, HOOK],
+  [`${CORE}hooks.rs`, 'copy', /\bopen_private\([^\n]*create_new\(true\), &copy\)\?;\s*file\.write_all\(&program\.bytes\)\?;/, HOOK],
+  [`${CORE}hooks.rs`, 'run', /\.env\(AGENT_ENV, "1"\)\.env\(HOOK_ENV, "1"\)[\s\S]*\brunner\.execute\(command, payload\.to_string\(\), timeout\)/, BOUNDED],
+  [`${CORE}hooks.rs`, null, /\bconst TIMEOUT: Duration = Duration::from_secs\(30\);/, BOUNDED],
+  [`${CORE}statusline.rs`, 'execute', /\bOutput::read\(child\.stdout\.take\(\), MAX_STDOUT_BYTES\);\s*let stderr = Output::read\(child\.stderr\.take\(\), MAX_STDERR_BYTES\);[\s\S]*\bstarted\.elapsed\(\) >= timeout;[\s\S]*\bfinish\(&mut child, &tree\)\?;[\s\S]*\bInstant::now\(\) < deadline/, BOUNDED],
+  [`${CORE}hooks.rs`, 'run_due_within', /\bUPDATE events SET hooked_at=\?1[\s\S]*\bif from_hook \|\| created < now_ms\(\) - EXPIRY_MS \{[\s\S]*?\bcontinue;[\s\S]*\bINSERT OR IGNORE INTO hook_runs/, LOOP],
+  [`${CORE}hooks.rs`, 'mark_connection', /\bUPDATE events SET from_hook=1[\s\S]*\bUPDATE orch_messages SET wake_pending=0/, LOOP],
+  [`${CORE}hooks.rs`, 'test', /\{\s*if in_hook\(\) \{\s*return Err\(/, LOOP],
+  [`${CORE}storage.rs`, null, /\bif crate::hooks::in_hook\(\) \{\s*crate::hooks::mark_connection\(&conn\)/, LOOP],
+  [`${CORE}daemon_proto.rs`, 'connect', /\{\s*if crate::hooks::in_hook\(\) \{\s*return Err\([\s\S]*\bPlatformClient::connect\(/, LOOP],
+  [`${CORE}events.rs`, null, /\bcommand\.args\(\["-e", "on run argv", (?:"(?:[^"\\]|\\.)*",? ?)+\]\);\s*command\.args\(\["--", head, body\]\);/, NOTICE],
+  [`${CORE}events.rs`, null, /\bconst SCRIPT: &str = "[^"]*";[\s\S]*"-Command", SCRIPT\]\);\s*command\.env\("ORCA_LITE_NOTICE_HEAD", [^\n]*\.env\("ORCA_LITE_NOTICE_BODY", body\);/, NOTICE],
+  [`${CORE}git.rs`, 'git_dir', /"rev-parse", "--absolute-git-dir"/, LINKED],
+  ['src-tauri/src/fs_watch.rs', 'start', /\bgit_dir\.as_deref\(\)\.filter\(\|d\| !d\.starts_with\(root\)\) \{\s*watcher\.watch\(dir, /, LINKED],
+  ['src-tauri/src/fs_watch.rs', 'classify', /\bgit_dirs = \[Some\(root\.join\("\.git"\)\), git_dir\.map\(/, LINKED],
+  [`${CORE}automation.rs`, 'git_dirs', /\bstrip_prefix\("gitdir:"\)[\s\S]*\bown\.join\("commondir"\)/, LINKED],
+  [`${CORE}automation.rs`, 'head', /\(own, dir\) = git_dirs\(root\)\?;[\s\S]*\bown\.join\("HEAD"\)[\s\S]*\bdir\.join\(name\)[\s\S]*\bdir\.join\("packed-refs"\)/, LINKED],
+  [`${CORE}autostart.rs`, 'registered', /\bbefore == "@echo off[^\n]*" && after == " --resident\\r\\n";[\s\S]*\bif string_after\("Label"\)\? != LABEL \{\s*return None;[\s\S]*\brsplit\(\['\/', '\\\\'\]\)\.next\(\) == Some\(name\)/, LOGIN],
+  [`${CORE}autostart.rs`, 'register', /\bregistered\(&s, windows\)\.map\(Some\)\.ok_or\([\s\S]*\bfound = inspect\(\)\?;\s*match action \{/, LOGIN],
+  [`${CORE}autostart.rs`, 'login_dir', /\bvar_os\("ORCA_LITE_AUTOSTART_DIR"\)/, LOGIN],
+  ['crates/orca-lite-cli/src/main.rs', null, /\bor_else\(orca_lite_core::autostart::login_dir\)/, LOGIN],
+  ['src-tauri/src/commands.rs', 'daemon_autostart_set', /\blogin_dir\(\)\.as_deref\(\)/, LOGIN],
+  [`${CORE}worktrees.rs`, 'busy', /\bqueued_turns\b[\s\S]*\bif busy \{[\s\S]*\breturn Err\(/, BUSY],
+  [`${CORE}worktrees.rs`, 'remove', /\bbusy\(db, &cwd\)\?;[\s\S]*\barchive[\s\S]*\bbusy\(db, &cwd\)\?;/, BUSY]
 ]
+/** The tests of bugs that were fixed once. Taking one away would let its bug back in unseen. */
+const REGRESSIONS = {
+  rust: [
+    'phase8_a_broken_project_file_is_a_limit_and_still_stops_a_launch',
+    'phase8_a_choice_can_be_taken_back',
+    'phase8_a_damaged_list_switches_nothing_back_on',
+    'phase8_a_descendant_that_left_the_group_does_not_hold_up_the_run',
+    'phase8_a_file_that_vanishes_during_a_scan_is_no_failure',
+    'phase8_a_hook_runs_once_across_restarts_and_beside_the_app',
+    'phase8_a_lost_account_home_is_a_problem_of_that_agent_only',
+    'phase8_a_lost_account_home_keeps_the_models_of_the_others',
+    'phase8_a_running_daemon_never_asks_gh',
+    'phase8_a_turn_that_begins_during_the_archive_script_keeps_its_worktree',
+    'phase8_a_waiting_turn_keeps_its_worktree',
+    'phase8_accounts_are_owner_only_and_models_are_local',
+    'phase8_an_entry_of_a_moved_app_is_recognized_replaced_and_removed',
+    'phase8_an_item_changed_in_the_app_is_told_at_once',
+    'phase8_autostart_uses_the_same_folder_as_the_app',
+    'phase8_breaker_survives_restart_and_isolates_accounts',
+    'phase8_changed_home_without_new_session_forgets_the_old_one',
+    'phase8_codex_gives_its_servers_the_meaning_they_have_for_claude',
+    'phase8_codex_mcp_restricts_tools_and_transports',
+    'phase8_codex_says_how_to_get_a_server_back',
+    'phase8_comments_are_found_with_their_item_and_follow_every_change',
+    'phase8_completed_changes_and_tool_denials_veto_plain_limits',
+    'phase8_concurrent_expirations_keep_the_later_reset',
+    'phase8_cooling_skips_spawn_and_preserves_messages',
+    'phase8_empty_sse_block_does_not_authorize_next_endpoint',
+    'phase8_error_type_veto_beats_status_or_text',
+    'phase8_limits_reach_read_even_without_a_fallback',
+    'phase8_linked_worktrees_follow_head_branches_and_packed_refs',
+    'phase8_only_consecutive_outages_count',
+    'phase8_orphan_stdout_cannot_hold_a_finished_turn',
+    'phase8_profile_switch_restarts_with_history_and_rechecks_home',
+    'phase8_provider_wordings_give_the_right_wait',
+    'phase8_rate_limit_event_uses_the_provider_reset',
+    'phase8_retry_after_and_reset_are_bounded',
+    'phase8_statusline_stderr_stays_out_of_logs',
+    'phase8_stdio_secrets_are_private_and_cannot_override_profiles',
+    'phase8_structured_failures_respect_safety',
+    'phase8_structured_read_only_changes_and_auth_veto',
+    'phase8_switching_a_schedule_on_again_never_runs_the_missed_time',
+    'phase8_the_sidecar_window_gets_only_what_its_page_calls',
+    'phase8_transcript_is_not_an_error_channel',
+    'phase8_upgrades_from_v1_v8_and_v10_index_existing_comments',
+    'phase8_what_belonged_to_a_deleted_item_or_worktree_goes_with_it',
+    'a_file_that_is_swapped_after_the_check_never_runs',
+    'a_hook_that_hangs_floods_or_fails_changes_nothing_else',
+    'neither_an_agent_nor_a_hook_can_approve_a_hook',
+    'one_changed_byte_or_argument_needs_a_new_approval',
+    'only_a_refresh_runs_gh_and_a_failure_keeps_the_old_values',
+    'only_real_files_and_places_in_a_workspace_pass',
+    'only_registered_worktrees_are_answered',
+    'the_texts_are_arguments_and_no_script',
+    'what_a_hook_does_calls_no_hook_and_wakes_nobody'
+  ],
+  'src/renderer/src/': {
+    'lib/reasons.test.ts': [
+      'shows %i ms as %s'
+    ],
+    'store/app-store.test.ts': [
+      'keeps the agents of the latest look when an older one answers last'
+    ],
+    'components/chat/ChatPane.test.tsx': [
+      'keeps what is typed while a message is being sent',
+      'offers to end the cooldowns of the candidates when all of them are waiting'
+    ],
+    'components/files/FilesPane.test.tsx': [
+      'keeps unsaved text when the open file is asked for again',
+      'shows text whose draft was still being written when the view came back',
+      'does not replace text typed while a change on disk was being read',
+      'keeps a draft of what was typed while the file was being saved'
+    ],
+    'components/settings/Phase8Settings.test.tsx': [
+      'approves a hook only after showing its event, command, real path and hash',
+      'offers to replace or drop a login entry that starts another copy'
+    ],
+    'components/workspace/WorkspaceLinks.test.tsx': [
+      'asks GitHub only after a click, whatever mounts, focuses or lists',
+      'looks for ports when opened and on the button, and says what it could not see',
+      'keeps the ports of the latest look when an older one answers last'
+    ]
+  }
+}
 /** Starts a program for a caller that filters its environment; see REQUIRED_CODE. */
 const FILTERED_BY_CALLER = { [`${CORE}computer_use_windows.rs`]: ['powershell'] }
 /** Every shipped function, outer ones first. */
@@ -414,7 +564,9 @@ function checkPhase7(files, text, fail) {
       }
     }
   }
-  requireCode(settings, /onCheckedChange=\{async \(enabled\) => \{\s*setSaving\(true\)\s*try \{\s*await call\('daemon_autostart_set', \{ enabled \}\)/, 'login changes only on toggle')
+  requireCode(settings, /const setLogin = async \(enabled: boolean\): Promise<void> => \{\s*setSaving\(true\)\s*try \{\s*await call\('daemon_autostart_set', \{ enabled \}\)/, 'login changes only on toggle')
+  const handled = text(settings).replace(/const setLogin =|onClick=\{\(\) => void setLogin\(true\)\}|onCheckedChange=\{\(enabled\) => void setLogin\(enabled\)\}/g, '')
+  if (/\bsetLogin\b/.test(handled)) fail(settings, 'Phase 7 login changes only on toggle')
   requireCode(COMPONENTS + 'bots/Schedules.tsx', /onClick=\{\(\) => void perform\(async \(\) => \{\s*await call\('automation_approve', \{ id: detail.id, sha256: detail.sha256 \}\)/, 'trust only the displayed hash on click')
   const proto = text(CORE + 'daemon_proto.rs')
   const protocol = Number(/pub const PROTOCOL: u32 = (\d+);/.exec(proto)?.[1])
@@ -427,6 +579,72 @@ function checkPhase7(files, text, fail) {
     }
   } catch (e) {
     fail('docs/DAEMON_API.md', 'Phase 7 invalid daemon contract ' + e.message)
+  }
+}
+
+function checkPhase8(files, text, fail) {
+  const ui = 'src/renderer/src/'
+  const links = COMPONENTS + 'workspace/WorkspaceLinks.tsx'
+  const page = COMPONENTS + 'workspace/WorkspacePage.tsx'
+  const wrappers = ui + 'lib/local.ts'
+  // Who may ask GitHub or read ports, and with which exact words. Anything else is a timer or a mount.
+  const uses = [
+    [/\breferences\s*::\s*(?:refresh|command)\b/g, { 'src-tauri/src/commands.rs': 1, 'crates/orca-lite-cli/src/workspace.rs': 1 }],
+    [/\bports\s*::\s*list\b/g, { 'src-tauri/src/commands.rs': 1, 'crates/orca-lite-cli/src/workspace.rs': 3 }],
+    [/\bask_gh\s*\(/g, { [CORE + 'references.rs']: 2 }],
+    [/\breference_refresh\b/g, { 'src-tauri/src/commands.rs': 2, [wrappers]: 1 }],
+    [/\bports_list\b/g, { 'src-tauri/src/commands.rs': 2, [wrappers]: 1 }],
+    [/\breferences\s*(?:\?\.|\.)\s*refresh\b|\breferences\s*\[/g, { [links]: 1 }],
+    [/\blocal\s*(?:\?\.|\.)\s*ports\b/g, { [links]: 1 }]
+  ]
+  for (const [path, source] of files) {
+    if (typeof source !== 'string' || !/^(?:src-tauri|crates\/[^/]+)\/src\/.*\.rs$|^src\/renderer\/.*\.tsx?$/.test(path) || /\.test\.tsx?$|\/tests\.rs$/.test(path)) continue
+    const code = path.endsWith('.rs') ? shipped(source) : source
+    for (const [pattern, allowed] of uses) {
+      if ((code.match(pattern) ?? []).length > (allowed[path] ?? 0)) fail(path, ASKED)
+    }
+    // GitHub is reached through the user's gh and nowhere else.
+    if (path.endsWith('.rs') && path !== CORE + 'references.rs' && /\bfind\("gh"\)|\bCommand::new\("gh"\)/.test(code)) fail(path, ASKED)
+  }
+  const strip = text(links)
+  if (!/<IconButton label=\{`Refresh \$\{name\}`\}[^>]*\n\s*onClick=\{\(\) => void act\('[^']+', \(\) => local\.references\.refresh\(id\)\)\}>/.test(strip) ||
+      !/\bconst look = async \(\): Promise<void> => \{[\s\S]{0,160}await local\.ports\(workspace\)/.test(strip) ||
+      !/onSubmit=\{\(\) => void look\(\)\}/.test(strip) || (strip.match(/\blook\(\)|\(look\)/g) ?? []).length !== 2 || (strip.match(/\buseEffect\(/g) ?? []).length !== 1 ||
+      /\bset(?:Interval|Timeout)\b|\baddEventListener\b|\blisten\(|\bon\('/.test(strip)) {
+    fail(links, ASKED)
+  }
+  const opened = text(page)
+  if (!/\{linking \? \(\s*<LinkDialog\b/.test(opened) || !/onClick=\{\(\) => setLinking\('ports'\)\}/.test(opened) || (opened.match(/setLinking\('ports'\)/g) ?? []).length !== 1 ||
+      !/useState<'reference' \| 'ports' \| null>\(null\)/.test(opened)) {
+    fail(page, ASKED)
+  }
+  // Only a dialog that shows the hash approves a hook, and with the hash it shows.
+  const events = COMPONENTS + 'settings/EventSettings.tsx'
+  if (!/\bconst facts = \[\['Event', eventName\(hook\.event\)\], \['Command', joinArgs\(hook\.command\)\], \['Program file', hook\.path [^\]]*\], \['SHA-256', hook\.sha256\]\]/.test(text(events)) ||
+      !/local\.eventHooks\.trust\(hook\.id, hook\.sha256\)/.test(text(events)) || (text(events).match(/\btrust\(/g) ?? []).length !== 1) {
+    fail(events, HOOK)
+  }
+  // The screens of the settings and of a worktree load when they are opened.
+  for (const [path, module] of [[COMPONENTS + 'settings/SettingsPage.tsx', 'AccountSettings'], [COMPONENTS + 'settings/SettingsPage.tsx', 'EventSettings'], [page, 'WorkspaceLinks']]) {
+    if (!new RegExp(`import\\('\\./${module}'\\)`).test(text(path)) || new RegExp(`^import .*'\\./${module}'`, 'm').test(text(path))) fail(path, `Phase 8 load ${module} only when it is opened`)
+  }
+
+  const comments = text(CORE + 'phase8_events.sql')
+  for (const op of ['insert', 'update', 'delete']) {
+    if (!new RegExp(`CREATE TRIGGER search_comments_${op} AFTER ${op.toUpperCase()} ON item_comments BEGIN\\s+DELETE FROM search_fts[^;]*;\\s+INSERT INTO search_fts[^;]*FROM search_items`).test(comments)) {
+      fail(CORE + 'phase8_events.sql', 'Phase 8 keep the comments of an item in its search row on ' + op)
+    }
+  }
+  if (!/^DELETE FROM search_fts WHERE kind='items';\nINSERT INTO search_fts\(rowid,body,kind,target\) SELECT [^;]* FROM search_items;/m.test(comments)) {
+    fail(CORE + 'phase8_events.sql', 'Phase 8 index the comments that were there before')
+  }
+
+  const rust = [...files].filter(([path]) => /\.rs$/.test(path)).map(([, source]) => source).join('\n')
+  for (const name of REGRESSIONS.rust) {
+    if (!new RegExp(`#\\[(?:tokio::)?test[^\\n]*\\]\\n(?:\\s*#\\[(?!ignore)[^\\n]*\\]\\n)*\\s*(?:async )?fn ${name}\\(`).test(rust)) fail('crates', `Phase 8 lost the regression test ${name}`)
+  }
+  for (const [file, names] of Object.entries(REGRESSIONS[ui])) {
+    for (const name of names) if (!new RegExp(`^(?:  )?it(?:\\.each\\([\\s\\S]*?\\))?\\('${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}'`, 'm').test(text(ui + file))) fail(ui + file, `Phase 8 lost the regression test "${name}"`)
   }
 }
 
@@ -492,6 +710,7 @@ export function check(files) {
   checkSidecarPlatform(text, fail)
   checkSidecarStartup(files, fail)
   checkPhase7(files, text, fail)
+  checkPhase8(files, text, fail)
 
   const permissions = [...files].filter(([path]) => /^src-tauri\/capabilities\//.test(path)).flatMap(([path]) => json(path).permissions)
   for (const permission of permissions) {
@@ -607,7 +826,7 @@ export function check(files) {
   for (const { name, body } of rustFns(agents)) {
     if (name === 'full_access') continue
     const guarded = name === 'resume_args' && /\bif access == AccessMode::Full \{\n([\s\S]*?)\n    \}\n/.exec(body)?.[1]
-    const loose = body.replace(guarded || /\bif full \{\s*args\.extend\(full_access\(kind\)\);\s*\} else \{|\bif full => full_access\(kind\)/g, '')
+    const loose = body.replace(guarded || /\bif full \{\s*args\.extend\(full_access\(kind\)\);\s*\} else \{|\bif full => full_access\(kind\)|\bif full_access\(Kind::Codex\)\.iter\(\)\.all\(\|flag\| args\.contains\(flag\)\)/g, '')
     if (/\bfull_access\(/.test(loose) || (name === 'invocation' && !/\bfull, can_edit\) = \(access == AccessMode::Full,/.test(body))) fail(`${CORE}agents.rs`, `${name}: ${ONLY_FULL}`)
     const codex = [...body.matchAll(/\bKind::Codex => (?:\{[\s\S]*?\n        \}|[^\n]*)/g)].map((m) => m[0]).filter((arm) => /\bfull_access\(/.test(arm))
     const both = codex.some((arm) => /"(?:--sandbox|-s|-a)"/.test(arm.replace(/\} else \{[^}]*\{[^}]*\}[^}]*\{[^}]*\}[^}]*\}/, '')))
@@ -644,8 +863,10 @@ export function check(files) {
   return found
 }
 
+/** What a commit of everything here would hold: a new file counts before it is added, a deleted one no more. */
 export function trackedFiles(root = process.cwd()) {
-  const paths = execFileSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8', maxBuffer: 64 << 20 }).split('\0').filter(Boolean)
+  const listed = execFileSync('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--deduplicate'], { cwd: root, encoding: 'utf8', maxBuffer: 64 << 20 }).split('\0').filter(Boolean)
+  const paths = listed.filter((path) => lstatSync(`${root}/${path}`, { throwIfNoEntry: false }))
   return new Map(
     paths.map((path) => {
       if (!lstatSync(`${root}/${path}`).isFile()) return [path, null]
@@ -659,6 +880,6 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   const files = trackedFiles()
   const found = check(files)
   for (const line of found) console.error(`✗ ${line}`)
-  console.log(`${files.size} tracked files checked, ${found.length} problems`)
+  console.log(`${files.size} files checked, ${found.length} problems`)
   process.exit(found.length > 0 ? 1 : 0)
 }

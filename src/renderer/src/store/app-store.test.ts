@@ -5,6 +5,7 @@ import {
   DEFAULT_SETTINGS,
   preferredAgent,
   readSettings,
+  refreshAgents,
   refreshRepos,
   updateSettings,
   useApp
@@ -55,4 +56,15 @@ it('prefers the chosen agent only while it is installed', () => {
   expect(preferredAgent(agents, 'gemini')?.id).toBe('gemini')
   expect(preferredAgent(agents, 'claude')?.id).toBe('codex')
   expect(preferredAgent([], 'claude')).toBeUndefined()
+})
+
+it('keeps the agents of the latest look when an older one answers last', async () => {
+  const waiting: ((agents: unknown) => void)[] = []
+  mockIPC((command) => (command === 'agents_list' ? new Promise((resolve) => waiting.push(resolve)) : null))
+  const looks = [refreshAgents(), refreshAgents()]
+  await vi.waitFor(() => expect(waiting).toHaveLength(2))
+  waiting[1]([{ id: 'new' }])
+  waiting[0]([{ id: 'old' }])
+  await Promise.all(looks)
+  expect(useApp.getState().agents).toEqual([{ id: 'new' }])
 })

@@ -1,4 +1,8 @@
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import assert from 'node:assert/strict'
 import { check, forbiddenModule, trackedFiles } from './verify-lite-guardrails.mjs'
 
@@ -483,7 +487,8 @@ describe('phase 5.6', () => {
     [`${core}skills.rs`, 'if db.setting("sharedSkills")? == Some(json!(false)) {', 'if false {', 'neither listed nor readable'],
     [`${core}bots.rs`, '[SOUL, MEMORY, "memory", "skills"] {', '[SOUL, MEMORY, "memory", "skills", "bot.json"] {', 'ignores the bot.json'],
     [`${page}components/bots/Orchestration.tsx`, "action={mode === 'full' ? <FullAccessBadge /> : null}", '', 'when the copy gets full access'],
-    [`${page}components/skills/SkillsPage.tsx`, 'Claude or OpenCode Workspace Edit', 'Claude Workspace Edit', 'does not name OpenCode'],
+    [`${page}components/skills/SkillsPage.tsx`, 'Claude, Codex or OpenCode Workspace Edit', 'Claude or Codex Workspace Edit', 'does not name OpenCode'],
+    [`${page}components/skills/SkillsPage.tsx`, 'Claude, Codex or OpenCode Workspace Edit', 'Claude or OpenCode Workspace Edit', 'does not name Codex'],
     [`${page}components/settings/SettingsPage.tsx`, 'Claude and OpenCode can run', 'Claude can run', 'does not name OpenCode'],
     [agents, 'matches!(kind, Kind::Claude | Kind::OpenCode)', 'matches!(kind, Kind::Claude | Kind::OpenCode | Kind::Codex)', 'does not name Codex']
   ])('keeps skills read-only for OpenCode and says who follows a permission: %s', (path, from, to, why) => expect(edited(path, from, to)).toContain(why))
@@ -491,7 +496,7 @@ describe('phase 5.6', () => {
   it('accepts other words around the same protection', () => {
     const says = [
       edited(agents, "    // Refusals last here too: whatever may be read as a skill must not be written.\n", ''),
-      edited(`${page}components/skills/SkillsPage.tsx`, 'Claude or OpenCode Workspace Edit', 'OpenCode or Claude Workspace Edit'),
+      edited(`${page}components/skills/SkillsPage.tsx`, 'Claude, Codex or OpenCode Workspace Edit', 'OpenCode, Codex or Claude Workspace Edit'),
       edited(`${page}components/settings/SettingsPage.tsx`, 'Claude and OpenCode can run', 'OpenCode and Claude can run')
     ]
     expect(says).toEqual(['', '', ''])
@@ -680,4 +685,151 @@ it.each([
   [renderer + 'components/shell/Frame.tsx', "import { CommandPalette } from './CommandPalette'"]
 ])('phase7 rejects eager imports and ambient privileged calls in %s', (path, code) => {
   expect(after(path, repo.get(path) + '\n' + code)).toContain('Phase 7')
+})
+
+describe('phase 8', () => {
+  const core = 'crates/orca-lite-core/src/'
+  const cli = 'crates/orca-lite-cli/src/'
+  const commands = 'src-tauri/src/commands.rs'
+  const links = renderer + 'components/workspace/WorkspaceLinks.tsx'
+  const page = renderer + 'components/workspace/WorkspacePage.tsx'
+  const settings = renderer + 'components/settings/'
+  const [waits, channel, veto, home, owner, quiet, asked, inside, hook, bounded, loop, notice, linked, login, busy] = [
+    'cooling down is not started', 'only the error channel', 'stops the fallback', 'checked again at every launch', 'only the user changes accounts',
+    'no secret, error output', 'only when the user asks', 'registered worktrees only', 'private copy of exactly', 'time limit and an output limit',
+    'calls no hook', 'is a constant and its texts are data', 'watched too', 'only an entry of this app', 'waiting or running turn stays'
+  ]
+
+  it.each([
+    [core + 'agents.rs', 'if let Some((why, ms)) = cooling {', 'if let Some((why, ms)) = None::<(String, i64)> {', waits],
+    [core + 'agents.rs', 'match crate::cooldown::active(', 'match crate::cooldown::ignored(', waits],
+    [core + 'agents.rs', 'if value["is_error"] == true && value["parent_tool_use_id"].is_null() =>', '=>', channel],
+    [core + 'agents.rs', 'if let Some(error) = envelope {', 'if let Some(error) = Some(value) {', channel],
+    [core + 'agents.rs', '|| changed || denied) {', '|| denied) {', veto],
+    [core + 'fallback/signals.rs', 'if self.blocked || matches!(exit,', 'if matches!(exit,', veto],
+    [core + 'fallback/signals.rs', '.chain(&AUTH)', '', veto],
+    [core + 'accounts.rs', 'let canonical = validate(agent, path)?;', 'let canonical = path.clone();', home],
+    [core + 'child_env.rs', '&& !k.eq_ignore_ascii_case("CLAUDE_CONFIG_DIR")', '', home],
+    [core + 'agents.rs', 'crate::child_env::apply_profile(&mut vars, &target.agent_id, profile)', 'crate::child_env::skip()', home],
+    ['crates/orca-lite-daemon/src/terminals.rs', 'if supplied != profile.home(agent)? {', 'if false {', home],
+    [commands, 'child_env::apply_profile(&mut env, &id, &profile)?;', '', home],
+    [cli + 'main.rs', 'only_the_user("change agent accounts")?;', '', owner],
+    [cli + 'main.rs', 'only_the_user("reset cooldowns")?;', '', owner],
+    [cli + 'workspace.rs', '("hook", "add" | "remove" | "trust") => only_the_user', '("hook", "add" | "remove") => only_the_user', owner],
+    [core + 'hooks.rs', 'if matches!(name, "add" | "remove" | "trust") {', 'if matches!(name, "add") {', owner],
+    [core + 'events.rs', 'crate::require_user()?;', '', owner],
+    [core + 'mcp_http.rs', '.stderr(Stdio::null());', '.stderr(Stdio::inherit());', quiet],
+    [core + 'agents.rs', 'let names: Vec<&String> = server.env.keys().collect();\n                args.extend(["-c".into(), format!("{key}.env_vars={}", json!(names))]);', 'args.extend(["-c".into(), format!("{key}.env={}", json!(server.env))]);', quiet],
+    [core + 'references.rs', '"github_pat_"]', ']', quiet],
+    [core + 'references.rs', 'failed(plain(&run.stderr))', 'failed(run.stderr)', quiet],
+    [core + 'file_request.rs', 'Workspaces::default().containing(db, &real).await?', 'Some(real.clone())', inside],
+    [core + 'file_request.rs', 'if checked != target {', 'if false {', inside],
+    [core + 'ports.rs', 'Some(workspaces.authorize(db, path).await?)', 'Some(path.into())', inside],
+    [core + 'hooks.rs', 'json!([event, command, path, digest(&bytes)])', 'json!([event, path, digest(&bytes)])', hook],
+    [core + 'hooks.rs', 'json!([event, command, path, digest(&bytes)])', 'json!([event, command, path])', hook],
+    [core + 'hooks.rs', 'if check(&hook.event, &hook.command)?.sha256 != sha256 {', 'if false {', hook],
+    [core + 'hooks.rs', 'Command::new(&copy)', 'Command::new(&now.path)', hook],
+    [core + 'hooks.rs', 'file.write_all(&program.bytes)?;', 'fs::copy(&program.path, &copy)?;', hook],
+    [core + 'hooks.rs', 'Duration::from_secs(30)', 'Duration::from_secs(30_000)', bounded],
+    [core + 'statusline.rs', 'Output::read(child.stderr.take(), MAX_STDERR_BYTES)', 'Output::read(child.stderr.take(), usize::MAX)', bounded],
+    [core + 'statusline.rs', 'started.elapsed() >= timeout;', 'false;', bounded],
+    [core + 'hooks.rs', 'if from_hook || created', 'if created', loop],
+    [core + 'hooks.rs', 'UPDATE events SET from_hook=1', 'UPDATE events SET from_hook=0', loop],
+    [core + 'hooks.rs', '.env(HOOK_ENV, "1")', '', bounded],
+    [core + 'storage.rs', 'if crate::hooks::in_hook() {', 'if false {', loop],
+    [core + 'daemon_proto.rs', 'if crate::hooks::in_hook() {', 'if false {', loop],
+    [core + 'events.rs', 'command.args(["--", head, body]);', 'command.args([head, body]);', notice],
+    [core + 'events.rs', '"-Command", SCRIPT]', '"-Command", &SCRIPT.replace("X", body)]', notice],
+    [core + 'git.rs', '"--absolute-git-dir"', '"--git-dir"', linked],
+    ['src-tauri/src/fs_watch.rs', 'watcher.watch(dir, ', 'watcher.watch(root, ', linked],
+    [core + 'automation.rs', 'own.join("commondir")', 'own.join("other")', linked],
+    [core + 'autostart.rs', 'if string_after("Label")? != LABEL {', 'if false {', login],
+    [core + 'autostart.rs', 'var_os("ORCA_LITE_AUTOSTART_DIR")', 'var_os("OTHER")', login],
+    [cli + 'main.rs', 'or_else(orca_lite_core::autostart::login_dir)', 'or_else(|| None)', login],
+    [core + 'worktrees.rs', 'JOIN queued_turns q', 'JOIN messages q', busy],
+    ['src-tauri/src/lib.rs', '"sidecar_window_state",\n    ]', '"sidecar_window_state", "account_change",\n    ]', 'only the commands of its own page'],
+    ['src-tauri/src/lib.rs', 'label == "main" || label == "sidecar" && [', '![', 'only the commands of its own page']
+  ])('keeps the core boundary in %s', (path, from, to, why) => expect(edited(path, from, to)).toContain(why))
+
+  it('checks the user before the app changes accounts or cooldowns, and the worktree twice', () => {
+    const source = repo.get(commands)
+    for (const name of ['account_change', 'cooldown_reset']) {
+      const at = source.indexOf('fn ' + name)
+      expect(after(commands, source.slice(0, at) + source.slice(at).replace('orca_lite_core::require_user()?;', ''))).toContain(owner)
+    }
+    const path = core + 'worktrees.rs'
+    const at = repo.get(path).lastIndexOf('busy(db, &cwd)?;')
+    expect(after(path, repo.get(path).slice(0, at) + repo.get(path).slice(at + 16))).toContain(busy)
+  })
+
+  it.each([
+    [links, 'useEffect(() => { void local.references.refresh(1) }, [])'],
+    [links, 'setInterval(() => void look(), 5000)'],
+    [page, 'useEffect(() => { void local.references.refresh(1) }, [])'],
+    [renderer + 'App.tsx', "setInterval(() => local.ports('/w'), 1000)"],
+    [renderer + 'App.tsx', "listen('focus', () => call('reference_refresh', { id: 1 }))"],
+    [renderer + 'components/sidebar/WorkspaceSidebar.tsx', 'const { refresh } = local.references; local?.ports(path); local.references?.refresh(1)'],
+    ['crates/orca-lite-daemon/src/scheduler.rs', 'fn poll() { orca_lite_core::references::refresh(c, d, e, None, None); }'],
+    ['src-tauri/src/lib.rs', 'fn startup() { orca_lite_core::ports::list(c, d, None); }'],
+    ['crates/orca-lite-core/src/git.rs', 'fn ask() { Command::new("gh"); }']
+  ])('asks GitHub and reads ports only for the user, not in %s', (path, code) => expect(after(path, code + '\n' + repo.get(path))).toContain(asked))
+
+  it.each([
+    [links, 'onClick={() => void act(', 'onFocus={() => void act('],
+    [links, 'onSubmit={() => void look()}', 'onMouseMove={() => void look()}'],
+    [page, "onClick={() => setLinking('ports')}", "onMouseEnter={() => setLinking('ports')}"],
+    [page, "'ports' | null>(null)", "'ports' | null>('ports')"]
+  ])('keeps the buttons that ask in %s', (path, from, to) => expect(edited(path, from, to)).toContain(asked))
+
+  it('approves a hook only with the facts on screen', () => {
+    expect(edited(settings + 'EventSettings.tsx', "['SHA-256', hook.sha256]", "['SHA-256', '…']")).toContain(hook)
+    expect(after(settings + 'EventSettings.tsx', repo.get(settings + 'EventSettings.tsx') + '\nlocal.eventHooks.trust(1, hash)')).toContain(hook)
+  })
+
+  it('loads the new screens only when they are opened', () => {
+    for (const [path, name] of [[settings + 'SettingsPage.tsx', 'AccountSettings'], [settings + 'SettingsPage.tsx', 'EventSettings'], [page, 'WorkspaceLinks']]) {
+      expect(after(path, `import { ${name} } from './${name}'\n` + repo.get(path))).toContain(`load ${name} only when`)
+    }
+  })
+
+  it('changes the login entry only from its two controls', () => {
+    const path = settings + 'SettingsPage.tsx'
+    expect(after(path, repo.get(path) + '\nuseEffect(() => void setLogin(true), [])')).toContain('login changes only on toggle')
+  })
+
+  it.each([
+    ['CREATE TRIGGER search_comments_insert', 'CREATE TRIGGER other_insert', 'on insert'],
+    ['AFTER UPDATE ON item_comments', 'AFTER UPDATE OF id ON item_comments', 'on update'],
+    ['CREATE TRIGGER search_comments_delete', 'CREATE TRIGGER other_delete', 'on delete'],
+    ["DELETE FROM search_fts WHERE kind='items';", '', 'that were there before']
+  ])('indexes comments: %s', (from, to, why) => expect(edited(core + 'phase8_events.sql', from, to)).toContain(why))
+
+  it('misses a regression test that was removed, renamed or ignored', () => {
+    const rust = 'phase8_provider_wordings_give_the_right_wait'
+    const path = core + 'fallback/signals.rs'
+    expect(edited(path, 'fn ' + rust, 'fn other')).toContain('lost the regression test ' + rust)
+    expect(after(path, repo.get(path).replace(new RegExp('( *)fn ' + rust), '$1#[ignore]\n$1fn ' + rust))).toContain('lost the regression test ' + rust)
+    const kept = 'keeps unsaved text when the open file is asked for again'
+    for (const to of ["it.skip('" + kept, "it('other"]) {
+      expect(edited(renderer + 'components/files/FilesPane.test.tsx', "it('" + kept, to)).toContain(`lost the regression test "${kept}"`)
+    }
+    const files = new Map(repo)
+    files.delete(renderer + 'components/workspace/WorkspaceLinks.test.tsx')
+    expect(check(files).join('\n')).toContain('WorkspaceLinks.test.tsx: is missing')
+  })
+})
+
+it('checks a file before it is added to Git', () => {
+  const root = mkdtempSync(join(tmpdir(), 'guardrails-'))
+  try {
+    const git = (...args) => execFileSync('git', args, { cwd: root, stdio: 'ignore' })
+    git('init', '-q')
+    for (const [name, text] of [['.gitignore', 'ignored\n'], ['kept', 'a'], ['gone', 'b'], ['ignored', 'c']]) writeFileSync(join(root, name), text)
+    git('add', 'kept', 'gone', '.gitignore')
+    writeFileSync(join(root, 'new.ts'), 'd')
+    rmSync(join(root, 'gone'))
+    expect([...trackedFiles(root).keys()].sort()).toEqual(['.gitignore', 'kept', 'new.ts'])
+  } finally {
+    rmSync(root, { recursive: true })
+  }
 })
