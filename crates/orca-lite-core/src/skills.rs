@@ -380,12 +380,14 @@ pub struct McpServer {
     pub headers: BTreeMap<String, String>,
     #[serde(default)]
     pub args: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub env: BTreeMap<String, String>,
     #[serde(default = "enabled")]
     pub enabled: bool,
     #[serde(default)]
     pub allow_tools: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_enabled_tools: Option<Vec<String>>,
 }
 
 fn stdio() -> String {
@@ -449,6 +451,9 @@ fn to_json(servers: &[McpServer], with_state: bool) -> Value {
             if with_state {
                 value["enabled"] = json!(s.enabled);
                 value["allowTools"] = json!(s.allow_tools);
+                if let Some(tools) = &s.codex_enabled_tools {
+                    value["codexEnabledTools"] = json!(tools);
+                }
             }
             (s.name.clone(), value)
         })
@@ -482,6 +487,11 @@ pub fn header_var(s: &McpServer, i: usize) -> String {
     format!("LITE_MCP_{}_{}", crate::orca_yaml::digest(s.name.as_bytes()), i)
 }
 fn validate(server: &McpServer) -> Res<()> {
+    if server.codex_enabled_tools.as_ref().is_some_and(|tools| tools.len() > 128 || tools.iter().any(|name| {
+        name.is_empty() || name.len() > 128 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    })) {
+        return Err("Invalid Codex MCP tool list".into());
+    }
     if !valid_name(&server.name) {
         return Err("Use letters, digits, - and _ in a server name".into());
     }
@@ -520,20 +530,28 @@ fn validate(server: &McpServer) -> Res<()> {
     if let Some(key) = server.env.keys().find(|k| !valid_key(k)) {
         return Err(format!("\"{key}\" is not a variable name"));
     }
+    if server.env.keys().any(|key| {
+        let key=key.to_ascii_uppercase();
+        crate::child_env::is_stale_dir(&key) || key.starts_with("ORCA_")
+            || matches!(key.as_str(), "CODEX_HOME" | "CLAUDE_CONFIG_DIR" | "HOME" | "USERPROFILE")
+    }) {
+        return Err("An MCP variable cannot override the caller or its home".into());
+    }
     Ok(())
 }
 pub fn put_mcp(config: &Config, server: McpServer) -> Res<()> {
-    update_registry(config, server, false)
+    update_registry(config, server, false, false)
 }
 
 /// A list response omits secrets. Preserve them for a toggle, never for a different endpoint.
 /// Sending an explicit empty headers object clears all saved headers.
 pub fn edit_mcp(config: &Config, data: Value) -> Res<()> {
     let preserve = data.get("headers").is_none();
+    let keep_env = data["clearEnv"] != true && data.get("env").is_none_or(|v|v.as_object().is_some_and(|o|o.is_empty()));
     let server = serde_json::from_value(data).map_err(|_| "Invalid MCP definition")?;
-    update_registry(config, server, preserve)
+    update_registry(config, server, preserve, keep_env)
 }
-fn update_registry(config: &Config, mut server: McpServer, preserve: bool) -> Res<()> {
+fn update_registry(config: &Config, mut server: McpServer, preserve: bool, keep_env: bool) -> Res<()> {
     validate(&server)?;
     let _registry = lock_registry();
     let mut servers = mcp_servers(config)?;
@@ -541,6 +559,13 @@ fn update_registry(config: &Config, mut server: McpServer, preserve: bool) -> Re
         Some(existing) => {
             if preserve && existing.url == server.url && existing.transport == server.transport {
                 server.headers = std::mem::take(&mut existing.headers);
+            }
+            if keep_env && existing.transport == "stdio" && server.transport == "stdio"
+                && existing.command == server.command && existing.args == server.args {
+                server.env = std::mem::take(&mut existing.env);
+            }
+            if server.codex_enabled_tools.is_none() {
+                server.codex_enabled_tools.clone_from(&existing.codex_enabled_tools);
             }
             *existing = server;
         }
@@ -760,6 +785,15 @@ pub fn session(config: &Config, db: &Db, root: &Path, agent: &str) -> Res<Sessio
 
 /// The servers for one turn of `agent`, by the rules of `bot` when one is given.
 pub fn session_for_bot(config: &Config, db: &Db, root: &Path, agent: &str, bot: Option<&str>) -> Res<Session> {
+    prepare(config, db, root, agent, bot, true)
+}
+
+pub fn capabilities(config: &Config, db: &Db, root: &Path, agent: &str, bot: Option<&str>) -> Res<Value> {
+    let session = prepare(config, db, root, agent, bot, false)?;
+    Ok(json!({"agentId":agent,"mcp":mcp_support(agent),"codexEnabledTools":agent=="codex","limits":session.limits}))
+}
+
+fn prepare(config:&Config,db:&Db,root:&Path,agent:&str,bot:Option<&str>,launch:bool)->Res<Session> {
     let policy = bot.map(|slug| crate::bots::policies(config, slug)).transpose()?.unwrap_or_default().1;
     let mut servers = available(config, db, root)?;
     apply_policy(&policy, &mut servers);
@@ -777,6 +811,9 @@ pub fn session_for_bot(config: &Config, db: &Db, root: &Path, agent: &str, bot: 
         }
     }
     let support = mcp_support(agent);
+    if !support.stdio {
+        limit("session_mcp_unsupported", None, format!("{agent}: no session-only MCP injection. The CLI may load its own settings."));
+    }
     servers.retain(|s| {
         if !s.enabled {
             return false;
@@ -785,13 +822,15 @@ pub fn session_for_bot(config: &Config, db: &Db, root: &Path, agent: &str, bot: 
         let ok = support.takes(&s.transport);
         if !ok {
             limit("transport_unsupported", server, format!("{agent}: no session override for {} ({})", s.name, s.transport));
+        } else if agent == "codex" && (!s.allow_tools || s.codex_enabled_tools.as_ref().is_some_and(Vec::is_empty)) {
+            limit("tools_disabled", server, format!("{agent}: {} disabled by its tool policy.", s.name));
         } else if s.allow_tools && !support.allow_tools {
-            limit("allow_tools_unsupported", server, format!("{agent}: decides by itself which tools of {} may run", s.name));
+            limit("allow_tools_unsupported", server, format!("{agent}: {} remains subject to CLI tool approval. Read and plan turns disable the server.", s.name));
         }
         ok
     });
     let mut path = PathBuf::new();
-    if agent == "claude" && !servers.is_empty() {
+    if launch && agent == "claude" && !servers.is_empty() {
         path = config.run_dir().join(format!("mcp-{}.json", crate::random_hex(12)));
         crate::write_new_secret(&path, &to_json(&servers, false).to_string()).map_err(|e| e.to_string())?;
     }
@@ -929,6 +968,22 @@ mod tests {
         assert!(!file.exists());
     }
 
+
+    #[test]
+    fn phase8_stdio_secrets_are_private_and_cannot_override_profiles() {
+        let (_tmp, cfg) = config();
+        let server = json!({"name":"files","command":"echo","env":{"TOKEN":"private-value"}});
+        edit_mcp(&cfg, server.clone()).unwrap();
+        let mut view = json!(mcp_servers(&cfg).unwrap()[0]);
+        assert!(!view.to_string().contains("private-value"));
+        view["enabled"] = json!(false);
+        edit_mcp(&cfg, view).unwrap();
+        assert_eq!(mcp_servers(&cfg).unwrap()[0].env["TOKEN"], "private-value");
+        for name in ["CODEX_HOME", "claude_config_dir", "PWD", "ORCA_LITE_SENDER"] {
+            assert!(edit_mcp(&cfg, json!({"name":"bad","command":"echo","env":{(name):"x"}})).is_err());
+        }
+    }
+
     #[test]
     fn every_agent_says_what_it_cannot_use() {
         let (tmp, config) = config();
@@ -941,11 +996,11 @@ mod tests {
         crate::bots::patch_meta(&config, &slug, &json!({ "mcp": { "servers": { "gone": { "enabled": true } } } })).unwrap();
         for (agent, kept, codes) in [
             ("claude", 3, vec!["server_missing"]),
-            ("codex", 2, vec!["server_missing", "allow_tools_unsupported", "transport_unsupported"]),
+            ("codex", 2, vec!["server_missing", "allow_tools_unsupported", "transport_unsupported", "tools_disabled"]),
             ("opencode", 3, vec!["server_missing"]),
-            ("antigravity", 0, vec!["server_missing", "transport_unsupported", "transport_unsupported", "transport_unsupported"]),
-            ("gemini", 0, vec!["no_sandbox", "server_missing", "transport_unsupported", "transport_unsupported", "transport_unsupported"]),
-            ("custom-x", 0, vec!["no_sandbox", "server_missing", "transport_unsupported", "transport_unsupported", "transport_unsupported"]),
+            ("antigravity", 0, vec!["server_missing", "session_mcp_unsupported", "transport_unsupported", "transport_unsupported", "transport_unsupported"]),
+            ("gemini", 0, vec!["no_sandbox", "server_missing", "session_mcp_unsupported", "transport_unsupported", "transport_unsupported", "transport_unsupported"]),
+            ("custom-x", 0, vec!["no_sandbox", "server_missing", "session_mcp_unsupported", "transport_unsupported", "transport_unsupported", "transport_unsupported"]),
         ] {
             let session = session_for_bot(&config, &db, tmp.path(), agent, Some(&slug)).unwrap();
             assert_eq!(session.servers.len(), kept, "{agent}");
@@ -1100,6 +1155,7 @@ mod tests {
             env: [("KEY".to_string(), "v".to_string())].into(),
             enabled,
             allow_tools: false,
+            codex_enabled_tools: None,
         };
         put_mcp(&config, server("on", true)).unwrap();
         put_mcp(&config, server("off", false)).unwrap();
@@ -1133,6 +1189,7 @@ mod tests {
             env: BTreeMap::new(),
             enabled: true,
             allow_tools: false,
+            codex_enabled_tools: None,
         };
         assert!(put_mcp(&config, server).unwrap_err().contains("mcp.json"));
         assert_eq!(fs::read_to_string(config.mcp_file()).unwrap(), "{ nope");
@@ -1149,6 +1206,7 @@ mod tests {
             env: BTreeMap::new(),
             enabled,
             allow_tools: false,
+            codex_enabled_tools: None,
         }
     }
 

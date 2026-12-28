@@ -8,6 +8,8 @@ Each method has a parameter map and a result type. A trailing ? on a key means o
 
 Events have an `event` discriminator plus the fields under that name below. `pty_attach` returns a snapshot before live data. Decode standard base64 and acknowledge consumed raw bytes via `pty_ack`. The end offset counts all bytes since spawn. Detaching stops that subscription. Apps receive exit, automation and agent events including usage, limits and interruption updates. Closed is client-local. CLI terminals survive disconnect. CLI idle waits require 500 ms without new output. CLI agent IDs are thread IDs. Launch with one of bot, worktree, thread or dispatch. Omit chat for the latest open bot chat or pass new to create one.
 
+Each `agent_read` message includes nullable `error` and `fallback` fields. The latter can carry `limits` on a primary reply even when `fellBack` is false. The byte budget applies to content.
+
 Controls use a dispatch ID for abandon, keep-open or deny. Abandon records uncertainty without signalling a process. Reset fences the selected workers and reopens only scoped tasks, preserving history. Supply exactly one explicit run, task, worker or bot. Broadcasts target running workers and retained completed sessions in one run. Idle selects only retained completed sessions. Queued mail waits for a free turn. Use a unique retry-request key with identical arguments and inspect request-show after transport loss. Pending after a crash requires reconciliation before using a fresh key.
 
 Custom commands require local user approval via `automations approve ID --sha256 HASH` before any claim. Review the hash in `automations show ID`. Edits to argv, prompt or bot revoke approval. Manual runs leave the schedule intact. Cancellation returns after collection. Use `--watch PATH` or `--git REPO` with absolute paths, `--debounce-ms` (default 1000) and `--concurrency` (default 1). File watches scan metadata up to 10,000 entries and depth 32. Git watches read a local .git directory, including packed branch refs. Changes during execution and the next three seconds are suppressed.
@@ -51,7 +53,7 @@ Custom commands require local user approval via `automations approve ID --sha256
         "limit?": "uint",
         "maxBytes?": "uint"
       },
-      "result": "{threadId:i64,busy:bool,messages:{id:i64,role:string,status:string,content:string,truncated:bool}[]}"
+      "result": "{threadId:i64,busy:bool,messages:{id:i64,role:string,status:string,content:string,truncated:bool,fallback:json?,error:string?}[]}"
     },
     "agent_start": {
       "params": {

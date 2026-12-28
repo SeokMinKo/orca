@@ -153,6 +153,7 @@ fn a_bot_chat_resumes_with_changes_only_and_a_fallback_is_told_everything() {
     assert_eq!(taken_over.matches("fourth-words").count(), 1);
     // The old session missed that turn, so the next one starts over with all of it.
     std::fs::remove_file(f.tmp.path().join("log/busy-claude")).unwrap();
+    orca_lite_core::cooldown::reset(&f.daemon.db,None).unwrap();
     f.turn(json!({ "bot": "a", "body": "fifth-words" }));
     let restarted = f.log("bot-a.claude.4.prompt");
     assert!(restarted.contains("soul-fixture") && restarted.contains("codex-reply-0"));
@@ -190,6 +191,7 @@ fn phase7_worker_followup_after_fallback_delivers_current_message_last() {
     let db = &f.daemon.db;
     f.until("worker finished", || db.worker(worker).unwrap()["status"] == "done" && f.daemon.jobs.running() == 0);
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    orca_lite_core::cooldown::reset(db,None).unwrap();
     let sent = runtime.block_on(orchestration::execute(&f.daemon.config, db, "send",
         &json!({"to":format!("dispatch:{worker}"),"body":"scenario=followup"}))).unwrap();
     let ack = f.call("wake_mail", json!({"id":sent["id"]})).unwrap();
@@ -753,4 +755,15 @@ fn phase7_cancel_bot_turn_releases_the_chat() {
     assert_eq!(cancelled["status"], "cancelled");
     let chat = f.daemon.db.threads("bot", "job").unwrap().remove(0);
     assert!(!f.daemon.db.is_replying(chat.id).unwrap());
+}
+
+#[test]
+fn phase8_limits_reach_read_even_without_a_fallback() {
+    let f = fixture();
+    f.bot("g", "gemini", json!({}));
+    let (thread, result) = f.started(json!({"bot":"g","body":"hello"}));
+    assert_eq!(result.recv().unwrap().exit_code, Some(0));
+    let read = f.call("agent_read", json!({"id":thread})).unwrap();
+    let limits = read["messages"][1]["fallback"]["limits"].as_array().unwrap();
+    assert!(limits.iter().any(|l| l["code"] == "session_mcp_unsupported"));
 }

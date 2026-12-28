@@ -278,3 +278,16 @@ fn a_status_line_is_set_approved_and_tested_from_the_command_line() {
     assert_eq!(cli(dir, &["statusline", "set", "--command", &format!("{command} ")])["result"]["approved"], false);
     assert!(cli(dir, &["statusline", "clear"])["result"]["config"].is_null());
 }
+
+#[cfg(unix)]
+#[test]
+fn phase8_statusline_stderr_stays_out_of_logs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let set = cli(dir, &["statusline", "set", "--command", "echo private-fixture >&2"]);
+    let sha = set["result"]["sha256"].as_str().unwrap();
+    assert_eq!(cli(dir, &["statusline", "approve", "--sha256", sha])["result"]["approved"], true);
+    assert_eq!(cli(dir, &["statusline", "test"])["result"]["stderr"], "private-fixture\n");
+    let log = std::fs::read_to_string(dir.join("data/logs/runtime.jsonl")).unwrap();
+    assert!(log.contains("status_line_run") && !log.contains("private-fixture"));
+}

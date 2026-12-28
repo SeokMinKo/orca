@@ -267,6 +267,20 @@ fn probe_login_path(shell: &str) -> Option<String> {
     (!path.is_empty()).then_some(path)
 }
 
+/// Strip both inherited homes before supplying only the profile bound to this launch.
+pub fn apply_profile(
+    vars: &mut Vec<(String, String)>,
+    agent: &str,
+    profile: &crate::accounts::Profile,
+) -> Result<(), String> {
+    vars.retain(|(k, _)| !k.eq_ignore_ascii_case("CODEX_HOME") && !k.eq_ignore_ascii_case("CLAUDE_CONFIG_DIR"));
+    if let Some(home) = profile.home(agent)? {
+        let key = crate::accounts::variable(agent).ok_or("Unsupported agent account")?;
+        vars.push((key.into(), home.to_string_lossy().into_owned()));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

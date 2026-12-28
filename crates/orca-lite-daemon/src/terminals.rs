@@ -71,6 +71,14 @@ impl Terminals {
         }
         launch.env.retain(|(k, _)| !orca_lite_core::child_env::is_stale_dir(k));
         let settings = if let Some(agent) = launch.agent_id.as_deref() {
+            let profile = orca_lite_core::accounts::selected(&daemon.db, agent, None)?;
+            let supplied = orca_lite_core::accounts::variable(agent)
+                .and_then(|key| launch.env.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)))
+                .map(|(_, v)| std::path::PathBuf::from(v));
+            if supplied != profile.home(agent)? {
+                return Err("Account changed before terminal launch".into());
+            }
+            orca_lite_core::child_env::apply_profile(&mut launch.env, agent, &profile)?;
             let session =
                 orca_lite_core::skills::session(&daemon.config, &daemon.db, std::path::Path::new(&launch.cwd), agent)?;
             orca_lite_core::agents::configure_mcp(

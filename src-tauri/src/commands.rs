@@ -579,8 +579,11 @@ async fn pty_create(
         return Err("Select an agent to resume".into());
     }
     let mut rules = Vec::new();
+    let mut env = app.env.vars();
     let (program, args, title) = match agent_id.clone() {
         Some(id) => {
+            let profile = orca_lite_core::accounts::selected(&app.db, &id, None)?;
+            child_env::apply_profile(&mut env, &id, &profile)?;
             let session = match thread_id {
                 Some(thread) => {
                     if app.db.fenced_threads()?.contains(&thread) {
@@ -589,6 +592,9 @@ async fn pty_create(
                     let t = app.db.thread(thread)?;
                     if t.scope != cwd || t.kind != "worktree" || t.agent_id != id || app.agents.is_running(thread) {
                         return Err("Session does not match this idle workspace".into());
+                    }
+                    if t.session_profile!=profile.key() {
+                        return Err("Account changed. Send a chat message to start a new session with history.".into());
                     }
                     Some(t.session_ref.ok_or("No provider session id was exposed")?)
                 }
@@ -615,7 +621,6 @@ async fn pty_create(
             (shell, args, title)
         }
     };
-    let mut env = app.env.vars();
     env.extend(rules);
     env.push(("COLORTERM".into(), "truecolor".into()));
     env.push(("TERM_PROGRAM".into(), "OrcaLite".into()));
@@ -787,7 +792,7 @@ impl App {
             origin: resume.map_or(Origin::New, |(id, _)| Origin::Resume(id)),
             extra_env,
         };
-        self.agents.start_chain(&self.db, &self.env, &self.emit, &turn, (&chain, Some(&self.config)), move |v| {
+        self.agents.start_chain(&self.db, &self.env, &self.emit, &turn, (&chain, Some(&self.config), &session.limits), move |v| {
             drop(cleanup);
             finished(v)
         })

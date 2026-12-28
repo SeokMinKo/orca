@@ -233,7 +233,7 @@ impl Db {
     }
 
     /// Saves how far a running reply came. `session` is the agent it belongs to and its ID.
-    pub(crate) fn checkpoint_turn(&self, id: i64, content: &str, tools: &[String], session: Option<&(String, String)>) -> Res<()> {
+    pub(crate) fn checkpoint_turn(&self, id: i64, content: &str, tools: &[String], session: Option<&(String, String, String)>) -> Res<()> {
         let saved = self
             .conn()
             .execute(
@@ -242,7 +242,7 @@ impl Db {
             )
             .map_err(db_err)?;
         // A session that has not answered yet may not exist for its CLI either.
-        let Some((agent, session)) = session.filter(|_| saved == 1 && !(content.trim().is_empty() && tools.is_empty())) else {
+        let Some((agent, session, profile)) = session.filter(|_| saved == 1 && !(content.trim().is_empty() && tools.is_empty())) else {
             return Ok(());
         };
         let thread: i64 = self
@@ -250,8 +250,8 @@ impl Db {
             .query_row("SELECT thread_id FROM messages WHERE id=?1", [id], |r| r.get(0))
             .map_err(db_err)?;
         let thread = self.thread(thread)?;
-        if thread.agent_id == *agent && thread.session_ref.as_ref() != Some(session) {
-            self.set_session_ref(thread.id, Some(session))?;
+        if thread.agent_id == *agent && (thread.session_ref.as_ref() != Some(session) || thread.session_profile != *profile) {
+            self.set_profile_session(thread.id, Some(session), profile)?;
         }
         Ok(())
     }
@@ -583,7 +583,7 @@ mod tests {
         assert!(work.message.ends_with("\n\ndo it") && work.message.contains("git status") && work.message.contains("Do not repeat edits"));
         assert_eq!(work.recap, "", "nothing was saved");
         let again = db.begin_owned_turn(thread, &work.message, None, Origin::Resume(id)).unwrap();
-        let session = ("claude".to_owned(), "s1".to_owned());
+        let session = ("claude".to_owned(), "s1".to_owned(),String::new());
         db.checkpoint_turn(again, "", &[], Some(&session)).unwrap();
         assert_eq!(db.thread(thread).unwrap().session_ref, None, "a session without an answer may not exist");
         db.checkpoint_turn(again, &format!("{}가나", "x".repeat(9_000)), &["Edit a.rs".into()], Some(&session)).unwrap();

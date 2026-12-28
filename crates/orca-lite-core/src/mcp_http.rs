@@ -50,8 +50,11 @@ fn event(reader: &mut impl BufRead) -> Res<(String, String)> {
             return Err("SSE ended or exceeded 2 MiB".into());
         }
         let line = line.trim_end();
-        if line.is_empty() && !data.is_empty() {
-            return Ok((name, data.join("\n")));
+        if line.is_empty() {
+            if !data.is_empty() {
+                return Ok((name, data.join("\n")));
+            }
+            name.clear();
         }
         if let Some(v) = line.strip_prefix("event:") {
             name = v.trim().into()
@@ -215,6 +218,11 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    #[test]
+    fn phase8_empty_sse_block_does_not_authorize_next_endpoint() {
+        let mut input = &b"event: endpoint\n\ndata: /other\n\n"[..];
+        assert_eq!(event(&mut input).unwrap().0, "");
+    }
     #[test]
     fn handshake_and_redirect_boundary() {
         for redirect in [false, true] {

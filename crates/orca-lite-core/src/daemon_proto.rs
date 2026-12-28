@@ -376,6 +376,7 @@ mod phase7 {
             name: "contract".into(), at: Some(1), command: vec!["echo".into()], ..Default::default()
         }).unwrap();
         assert_eq!(fields(&json!(created)), record(&methods["automation_create"]["result"]));
+        assert_eq!(methods["agent_read"]["result"], "{threadId:i64,busy:bool,messages:{id:i64,role:string,status:string,content:string,truncated:bool,fallback:json?,error:string?}[]}");
         assert_eq!(methods["automation_run"]["result"], "{runId:i64}");
         assert_eq!(methods["automation_cancel"]["result"], "{runId:i64,status:cancelled}");
         let launch = Launch {

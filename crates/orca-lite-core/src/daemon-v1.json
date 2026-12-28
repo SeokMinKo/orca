@@ -122,7 +122,7 @@
         "limit?": "uint",
         "maxBytes?": "uint"
       },
-      "result": "{threadId:i64,busy:bool,messages:{id:i64,role:string,status:string,content:string,truncated:bool}[]}"
+      "result": "{threadId:i64,busy:bool,messages:{id:i64,role:string,status:string,content:string,truncated:bool,fallback:json?,error:string?}[]}"
     },
     "agent_list": {
       "params": {

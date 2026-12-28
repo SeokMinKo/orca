@@ -494,7 +494,10 @@ impl Daemon {
                     let start = m.content.ceil_char_boundary(m.content.len().saturating_sub(left));
                     let text = &m.content[start..];
                     left -= text.len();
-                    rows.push(json!({"id":m.id,"role":m.role,"status":m.status,"content":text,"truncated":start>0}));
+                    rows.push(json!({
+                        "id":m.id,"role":m.role,"status":m.status,"content":text,"truncated":start>0,
+                        "fallback":m.fallback,"error":m.error,
+                    }));
                     if start > 0 || left == 0 {
                         break;
                     }

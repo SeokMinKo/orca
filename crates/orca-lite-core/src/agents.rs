@@ -152,7 +152,9 @@ pub async fn detect(db: &Db, env: Arc<ChildEnv>) -> Res<Vec<AgentInfo>> {
     let mut tasks = tokio::task::JoinSet::new();
     for (index, agent) in agents.iter().enumerate().filter(|(_, a)| !a.custom) {
         if let Some(path) = agent.path.clone() {
-            let vars = env.vars();
+            let mut vars = env.vars();
+            let profile = crate::accounts::selected(db, &agent.id, None)?;
+            crate::child_env::apply_profile(&mut vars, &agent.id, &profile)?;
             tasks.spawn(async move { (index, version_of(&path, vars).await) });
         }
     }
@@ -226,8 +228,22 @@ pub fn configure_mcp(agent: &str, args: &mut Vec<String>, env: &mut Vec<(String,
             }
         }
         "codex" => {
-            for server in mcp.0 {
+            for server in mcp.0.iter().filter(|s| mcp_support("codex").takes(&s.transport)) {
                 let key = format!("mcp_servers.{}", server.name);
+                if !server.enabled || !server.allow_tools || server.codex_enabled_tools.as_ref().is_some_and(Vec::is_empty)
+                    || args.windows(2).any(|w| matches!(w[0].as_str(), "-s" | "--sandbox") && w[1] == "read-only") {
+                    // Codex requires a valid transport even for a disabled entry.
+                    let transport = if server.transport == "http" {
+                        format!("{key}.url={}", json!(server.url))
+                    } else {
+                        format!("{key}.command={}", json!(server.command))
+                    };
+                    args.extend(["-c".into(), transport, "-c".into(), format!("{key}.enabled=false")]);
+                    continue;
+                }
+                if let Some(tools) = &server.codex_enabled_tools {
+                    args.extend(["-c".into(), format!("{key}.enabled_tools={}", json!(tools))]);
+                }
                 if server.transport == "http" {
                     args.extend(["-c".into(), format!("{key}.url={}", json!(server.url))]);
                     for (i, (header, value)) in server.headers.iter().enumerate() {
@@ -851,7 +867,7 @@ struct Partial {
     content: String,
     tools: Vec<String>,
     /// Which agent reported a session, and its ID.
-    session: Option<(String, String)>,
+    session: Option<(String, String, String)>,
     /// Something here is not in the database yet.
     unsaved: bool,
 }
@@ -932,6 +948,8 @@ struct Job {
     /// The session of the thread's own agent. No other agent ever sees it.
     session: Option<String>,
     mcp: (Vec<McpServer>, PathBuf),
+    limits: Vec<Limit>,
+    profiles: Vec<crate::accounts::Profile>,
     cancel: Arc<Notify>,
     tree: Arc<Mutex<Option<ProcessTree>>>,
     partial: Arc<Mutex<Partial>>,
@@ -939,6 +957,8 @@ struct Job {
 
 /// How one agent's try ended.
 struct Attempt {
+    signals: fallback::Signals,
+    exit: Option<i32>,
     status: &'static str,
     error: Option<String>,
     session: Option<String>,
@@ -956,32 +976,41 @@ struct Attempt {
 
 impl Attempt {
     fn unavailable(error: String) -> Self {
-        Self { status: "failed", error: Some(error), session: None, calls: Vec::new(), usage: Usage::default(), limits: Vec::new(), unavailable: true, ran: false, midway: false }
+        Self { signals:Default::default(), exit:None, status: "failed", error: Some(error), session: None, calls: Vec::new(), usage: Usage::default(), limits: Vec::new(), unavailable: true, ran: false, midway: false }
     }
 
     /// Why another agent may take over, if it may.
     fn reason(&self, kind: Kind, edit: bool) -> Option<Reason> {
         let error = self.error.as_deref().filter(|_| self.status == "failed")?;
         let blind = matches!(kind, Kind::Custom | Kind::Gemini);
-        if edit && self.ran && (blind || self.midway || fallback::changed_something(&self.calls, kind == Kind::Codex)) {
+        let changed = self.calls.iter().any(|call| {
+            (edit || self.signals.structured() || call["status"] != "running")
+                && fallback::changed_something(std::slice::from_ref(call), kind == Kind::Codex)
+        });
+        let denied = crate::tool_calls::classify_issues(&self.calls)
+            .iter()
+            .any(|issue| issue["kind"] == "permission_blocked" || issue["kind"] == "hook_blocked");
+        if self.ran && ((edit && (blind || self.midway)) || changed || denied) {
             return None;
         }
         if self.unavailable {
             return Some(Reason::CliUnavailable);
         }
-        fallback::reason(error)
+        self.signals.classify(self.exit, error)
     }
 }
 
 impl Job {
     /// Runs one agent to its end. `backup` says that another one could still take over.
-    async fn attempt(&self, target: &ModelTarget, first: bool, backup: bool) -> Attempt {
+    async fn attempt(&self, target: &ModelTarget, index: usize, backup: bool) -> Attempt {
+        let first = index == 0;
+        let profile = &self.profiles[index];
         let (kind, program, base) = match agent_program(&self.db, &self.env, &target.agent_id) {
             Ok(found) => found,
             Err(e) => return Attempt::unavailable(e),
         };
         let own;
-        let mut limits = Vec::new();
+        let mut limits = self.limits.clone();
         let mcp = match (&self.config, first) {
             (Some(config), false) => {
                 own = match crate::skills::session_for_bot(config, &self.db, &self.cwd, &target.agent_id, self.bot.as_deref()) {
@@ -1051,13 +1080,18 @@ impl Job {
             call.env.push((OPENCODE_RULES.into(), opencode_rules(self.access, false, &[], mcp.0, &self.skill_folders())));
         }
 
+        let mut vars = self.env.vars();
+        vars.extend(call.env);
+        if let Err(error) = crate::child_env::apply_profile(&mut vars, &target.agent_id, profile) {
+            diagnostics::log("error", "account_home_rejected", json!({"thread":self.thread_id,"agent":target.agent_id}));
+            return Attempt { unavailable: false, ..Attempt::unavailable(error) };
+        }
         let mut command = Command::new(&program);
         command
             .args(&call.args)
             .current_dir(&self.cwd)
             .env_clear()
-            .envs(self.env.vars())
-            .envs(call.env)
+            .envs(vars)
             .envs(self.extra_env.clone())
             .env(AGENT_ENV, "1")
             .env("NO_COLOR", "1")
@@ -1082,13 +1116,15 @@ impl Job {
             }
         });
         let stderr = child.stderr.take();
-        let errors = tokio::spawn(async move { read_tail(stderr).await });
+        let mut errors = tokio::spawn(async move { read_tail(stderr).await });
 
         let mut session_seen = None;
         let mut calls = crate::tool_calls::Calls::default();
         let mut usage = Usage { agent_id: Some(target.agent_id.clone()), model: target.model.clone(), ..Usage::default() };
         let mut failure = None;
+        let mut signals = fallback::Signals::default();
         let mut midway = false;
+        let mut incomplete = false;
         let mut cancelled = false;
         let mut silent = false;
         let heard = AtomicBool::new(false);
@@ -1099,6 +1135,32 @@ impl Job {
                     Some("step_start") => midway = true,
                     Some("step_finish") => midway = false,
                     _ => {}
+                }
+                if kind == Kind::Claude && value["parent_tool_use_id"].is_null() {
+                    if value["type"] == "assistant" {
+                        if let Some(code) = value["error"].as_str() {
+                            signals.token(code);
+                        }
+                    } else if value["type"] == "rate_limit_event" && value["rate_limit_info"]["status"] == "rejected" {
+                        signals.error(
+                            &json!({"type":"rate_limit","reset":value["rate_limit_info"]["resetsAt"]}),
+                            diagnostics::now_ms(),
+                        );
+                    }
+                }
+                let envelope = match (kind, value["type"].as_str()) {
+                    (Kind::Claude, Some("result")) if value["is_error"] == true && value["parent_tool_use_id"].is_null() => {
+                        Some(value)
+                    }
+                    (Kind::Codex, Some("turn.failed" | "error")) | (Kind::OpenCode, Some("error")) => Some(value),
+                    (Kind::Claude, Some("error")) if value["parent_tool_use_id"].is_null() => Some(value),
+                    (Kind::Antigravity, _) if value["event"] == "result" && value["result"]["status"] != "SUCCESS" => {
+                        Some(&value["result"])
+                    }
+                    _ => None,
+                };
+                if let Some(error) = envelope {
+                    signals.error(error, diagnostics::now_ms());
                 }
                 calls.accept(value);
                 usage.accept(&target.agent_id, value);
@@ -1123,13 +1185,27 @@ impl Job {
                     self.chunk(json!({ "tool": label }));
                 }
                 Event::Session(id) => {
-                    lock(&self.partial).session = Some((target.agent_id.clone(), id.clone()));
+                    lock(&self.partial).session = Some((target.agent_id.clone(), id.clone(), profile.key()));
                     session_seen = Some(id);
                 }
                 Event::Failed(reason) => failure = Some(reason),
             };
+            let reply = read_reply(stdout, parser, &mut on_line, &mut on_event);
+            tokio::pin!(reply);
             tokio::select! {
-                () = read_reply(stdout, parser, &mut on_line, &mut on_event) => {}
+                () = &mut reply => {}
+                result = child.wait() => {
+                    if let Err(e) = result {
+                        diagnostics::log("warn","agent_wait_error",json!({"thread":self.thread_id,"error":e.to_string()}));
+                    }
+                    if let Some(tree) = lock(&self.tree).take() {
+                        tree.kill();
+                    }
+                    if tokio::time::timeout(KILL_GRACE, &mut reply).await.is_err() {
+                        diagnostics::log("warn","agent_pipe_timeout",json!({"thread":self.thread_id}));
+                        incomplete = true;
+                    }
+                }
                 () = self.cancel.notified() => cancelled = true,
                 // A crash leaves no time to save anything.
                 () = async {
@@ -1167,10 +1243,19 @@ impl Job {
             }
         };
         // Helpers the CLI left behind would keep stderr open and outlive the turn.
-        tree.kill();
-        lock(&self.tree).take();
+        if let Some(tree) = lock(&self.tree).take() {
+            tree.kill();
+        }
         feed.abort();
-        let stderr = errors.await.unwrap_or_default();
+        let stderr = match tokio::time::timeout(KILL_GRACE, &mut errors).await {
+            Ok(Ok(text)) => text,
+            _ => {
+                errors.abort();
+                diagnostics::log("warn", "agent_stderr_unavailable", json!({"thread":self.thread_id}));
+                incomplete = true;
+                String::new()
+            }
+        };
 
         if kind == Kind::Gemini {
             if let Ok(value) = serde_json::from_str(lock(&self.partial).content.trim()) {
@@ -1178,6 +1263,21 @@ impl Job {
             }
         }
         let ok = status.as_ref().is_ok_and(|s| s.success());
+        let exit = status.as_ref().ok().and_then(|s| s.code());
+        for line in stderr.lines() {
+            if let Ok(v) = serde_json::from_str::<Value>(line) {
+                if v.is_object() {
+                    signals.error(&v, diagnostics::now_ms());
+                }
+            }
+        }
+        if failure.is_none() && (!ok || lock(&self.partial).content.trim().is_empty()) {
+            failure = signals.message.take();
+        }
+        signals.note(&stderr, diagnostics::now_ms());
+        if let Some(text) = &failure {
+            signals.note(text, diagnostics::now_ms());
+        }
         let (status, error) = if cancelled {
             ("cancelled", None)
         } else if silent {
@@ -1193,7 +1293,7 @@ impl Job {
             let code = status.map_or_else(|e| e.to_string(), |s| s.to_string());
             ("failed", Some(if stderr.is_empty() { format!("The agent stopped: {code}") } else { stderr }))
         };
-        Attempt { status, error, session: session_seen, calls: calls.rows, usage, limits, unavailable: silent, ran: true, midway }
+        Attempt { signals, exit, status, error, session: session_seen, calls: calls.rows, usage, limits, unavailable: silent, ran: true, midway:midway || incomplete }
     }
 
     /// The index names skills by a path outside the workspace; OpenCode would refuse to read them.
@@ -1233,20 +1333,50 @@ impl Job {
         let mut attempts = Vec::new();
         let mut index = 0;
         loop {
+            if self.cancelled().await {
+                return (Attempt { status: "cancelled", error: None, ..Attempt::unavailable(String::new()) }, None, attempts);
+            }
             let target = &targets[index];
             let kind = kind_of(&target.agent_id);
             // An agent that cannot ask must not run a turn that has to be approved.
             let next = (index + 1..targets.len()).find(|&i| {
                 !(approval_needed && matches!(kind_of(&targets[i].agent_id), Kind::Custom | Kind::Gemini))
             });
-            let mut attempt = self.attempt(target, index == 0, next.is_some()).await;
-            if attempt.status != "failed" {
-                return (attempt, Some(target.clone()), attempts);
-            }
-            let reason = attempt.reason(kind, self.access.can_edit());
+            let account = &self.profiles[index].name;
+            let cooling = if targets.len() > 1 {
+                match crate::cooldown::active(&self.db, target, account) {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        diagnostics::log("error", "cooldown_read_failed", json!({"thread":self.thread_id,"error":error}));
+                        return (Attempt::unavailable(error), None, attempts);
+                    }
+                }
+            } else {
+                None
+            };
             let mut record = json!(target);
+            let (mut attempt, reason) = if let Some((why, ms)) = cooling {
+                record["remainingMs"] = json!(ms);
+                record["reason"] = json!(why);
+                (Attempt::unavailable(format!("{why}, retry in {} s", (ms + 999) / 1000)), Some(Reason::Cooldown))
+            } else {
+                let attempt = self.attempt(target, index, next.is_some()).await;
+                let reason = attempt.reason(kind, self.access.can_edit());
+                if attempt.ran && attempt.status != "cancelled" {
+                    if let Err(error) = crate::cooldown::record(&self.db, target, account, reason, attempt.signals.delay) {
+                        diagnostics::log("error", "cooldown_write_failed", json!({"thread":self.thread_id,"error":error}));
+                    }
+                }
+                if attempt.status != "failed" {
+                    return (attempt, Some(target.clone()), attempts);
+                }
+                (attempt, reason)
+            };
             record["category"] = json!(reason);
             record["error"] = json!(attempt.error);
+            if !attempt.limits.is_empty() {
+                record["limits"] = json!(attempt.limits);
+            }
             attempts.push(record);
             let Some((reason, next)) = reason.zip(next) else {
                 if targets.len() > 1 && reason.is_some() {
@@ -1254,7 +1384,7 @@ impl Job {
                         "thread": self.thread_id, "message": self.message_id, "attempts": attempts.len(), "category": reason,
                     }));
                 }
-                if attempts.len() > 1 {
+                if attempts.len() > 1 || reason == Some(Reason::Cooldown) {
                     attempt.error = Some(fallback::summary(&attempts));
                 }
                 return (attempt, None, attempts);
@@ -1355,7 +1485,7 @@ impl AgentRunner {
         turn: &Turn<'_>,
         finished: impl FnOnce(&Outcome) + Send + 'static,
     ) -> Res<i64> {
-        self.start_chain(db, env, emit, turn, (&[], None), finished)
+        self.start_chain(db, env, emit, turn, (&[], None, &[]), finished)
     }
 
     /// Stores the turn and returns; the agents run behind it. `finished` gets the stored result.
@@ -1366,7 +1496,7 @@ impl AgentRunner {
         env: &Arc<ChildEnv>,
         emit: &Emit,
         turn: &Turn<'_>,
-        chain: (&[ModelTarget], Option<&Config>),
+        chain: (&[ModelTarget], Option<&Config>, &[Limit]),
         finished: impl FnOnce(&Outcome) + Send + 'static,
     ) -> Res<i64> {
         let thread = db.thread(turn.thread_id)?;
@@ -1376,7 +1506,12 @@ impl AgentRunner {
         if targets.len() == 1 {
             agent_program(db, env, &first.agent_id)?;
         }
-        let session = thread.session_ref.clone().filter(|_| first.agent_id == thread.agent_id);
+        let profiles =
+            targets.iter().map(|t| crate::accounts::selected(db, &t.agent_id, turn.bot)).collect::<Res<Vec<_>>>()?;
+        let session = thread
+            .session_ref
+            .clone()
+            .filter(|_| first.agent_id == thread.agent_id && profiles[0].key() == thread.session_profile);
         if let Some(id) = &session {
             resume_args(&thread.agent_id, id, &thread.mode)?;
         }
@@ -1411,9 +1546,12 @@ impl AgentRunner {
             knows_skills: session.is_some() && turn.skills_hash.is_some_and(|hash| thread.knows_skills(hash)),
             cwd: turn.cwd.to_owned(),
             access,
-            extra_env: turn.extra_env.clone(),
+            extra_env: turn.extra_env.iter().filter(|(k,_)| !crate::child_env::is_stale_dir(k)
+                && !k.eq_ignore_ascii_case("CODEX_HOME") && !k.eq_ignore_ascii_case("CLAUDE_CONFIG_DIR")).cloned().collect(),
             session,
             mcp: (turn.mcp.0.to_vec(), turn.mcp.1.to_owned()),
+            limits: chain.2.to_vec(),
+            profiles,
             cancel: Arc::default(),
             tree: Arc::default(),
             partial: Arc::default(),
@@ -1434,7 +1572,7 @@ impl AgentRunner {
         tokio::spawn(async move {
             let (attempt, winner, attempts) = job.run(&targets, approval_needed).await;
             let (db, thread_id) = (&job.db, job.thread_id);
-            let fallback = (!attempts.is_empty() && targets.len() > 1)
+            let fallback = (!attempt.limits.is_empty() || !attempts.is_empty() && targets.len() > 1)
                 .then(|| {
                     let mut record = fallback::record(&targets, &attempts, winner.as_ref());
                     record["limits"] = json!(attempt.limits);
@@ -1461,7 +1599,9 @@ impl AgentRunner {
                     );
                 }
                 let saved = db.finish_message(message_id, &done);
-                attempt.usage.save(db, message_id);
+                if attempt.ran {
+                    attempt.usage.save(db, message_id);
+                }
                 match saved {
                     // `shutdown` was first and has stored everything a resume needs.
                     Err(_) if db.interruption(message_id).is_ok() => Outcome { status: "interrupted", content: done.content.to_string(), error: None },
@@ -1481,14 +1621,15 @@ impl AgentRunner {
             // a session belongs to the agent that made it.
             let own = winner.as_ref().is_none_or(|w| w.agent_id == thread.agent_id);
             let had_session = thread.session_ref.is_some();
+            let changed_home = thread.session_profile != job.profiles[0].key();
             // A second model of the same agent never saw the session the first one was given.
             let first = attempts.is_empty();
             let session = attempt.session.as_deref()
                 .or(job.session.as_deref().filter(|_| outcome.status == "done" && own && first))
                 .filter(|_| own && !(outcome.status == "failed" && had_session));
             let interrupted = outcome.status == "interrupted";
-            if !interrupted && (session.is_some() || (had_session && (outcome.status == "failed" || !own || !first))) {
-                if let Err(error) = db.set_session_ref(thread_id, session) {
+            if !interrupted && (session.is_some() || (had_session && (changed_home || outcome.status == "failed" || !own || !first))) {
+                if let Err(error) = db.set_profile_session(thread_id, session, &job.profiles[0].key()) {
                     diagnostics::log("warn", "agent_session_not_saved", json!({"thread":thread_id,"error":error}));
                 } else if let Some(session) = session.filter(|_| outcome.status == "done") {
                     if job.skills_hash.is_some() {
@@ -1868,13 +2009,13 @@ echo '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}'
 
     #[test]
     fn mcp_auth_survives_both_transports_without_argv_or_disk_values() {
-        let server:McpServer=serde_json::from_value(json!({"type":"http","name":"fixture","url":"http://127.0.0.1:8888","headers":{"Authorization":"fixture-value"}})).unwrap();
+        let server:McpServer=serde_json::from_value(json!({"type":"http","name":"fixture","allowTools":true,"url":"http://127.0.0.1:8888","headers":{"Authorization":"fixture-value"}})).unwrap();
         for kind in [Kind::Claude, Kind::Codex] {
             let call = invocation(
                 kind,
                 &[],
                 "request",
-                AccessMode::Read,
+                AccessMode::Edit,
                 None,
                 (std::slice::from_ref(&server), Path::new("mcp.json")),
             );
@@ -1901,6 +2042,7 @@ echo '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}'
             env: [("TOKEN".to_string(), "hunter2".to_string())].into(),
             enabled: true,
             allow_tools: false,
+            codex_enabled_tools: None,
         };
         for kind in [Kind::Claude, Kind::Codex, Kind::Antigravity, Kind::Gemini, Kind::Custom] {
             let call = invocation(kind, &[], "--help", AccessMode::Edit, Some("sid"), (std::slice::from_ref(&server), Path::new("/m.json")));
@@ -2084,11 +2226,212 @@ echo '{"type":"result","is_error":false}'"#,
                 thread_id: thread, message: "hi", prompt: "context and hi", resumed: None, bot: None, cwd: self.tmp.path(), approved: false, origin: Origin::New,
                 extra_env: vec![], mcp: (&[], Path::new("")), skills_hash: None, skills_prompt: "",
             };
-            self.runner.start_chain(&self.db, &self.env, &self.emit, &turn, (targets, None), |o| {
+            self.runner.start_chain(&self.db, &self.env, &self.emit, &turn, (targets, None, &[]), |o| {
                 let _ = tx.send(o.clone());
             }).unwrap();
             let outcome = rx.await.unwrap();
             (outcome, self.db.messages(thread).unwrap().pop().unwrap())
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn phase8_profile_switch_restarts_with_history_and_rechecks_home() {
+        use crate::accounts::{command, selected};
+        let f = fixture("codex", &format!("echo \"$CODEX_HOME|$CLAUDE_CONFIG_DIR\" >> homes; {CODEX}"));
+        let dir = crate::platform::canonicalize(f.tmp.path()).unwrap();
+        let thread = f.thread("codex");
+        let chain = [ModelTarget::agent("codex")];
+        for name in ["a", "b"] {
+            let home = dir.join(name);
+            fs::create_dir(&home).unwrap();
+            let args = json!({"agent":"codex","name":name,"home":home});
+            command(&f.db, "add", &args).unwrap();
+            assert!(command(&f.db, "add", &json!({"agent":"claude","name":"mix","home":home})).is_err());
+            command(&f.db, "select", &args).unwrap();
+            assert_eq!(f.chain_in(thread, &chain).await.0.status, "done");
+        }
+        assert_eq!(fs::read_to_string(dir.join("homes")).unwrap(), format!("{}/a|\n{}/b|\n", dir.display(), dir.display()));
+        assert!(!fs::read_to_string(dir.join("calls")).unwrap().contains("resume"));
+        assert_eq!(fs::read_to_string(dir.join("prompt")).unwrap(), "context and hi");
+        command(&f.db, "select", &json!({"agent":"codex","name":"a","bot":"worker"})).unwrap();
+        assert_eq!(selected(&f.db, "codex", Some("worker")).unwrap().name, "a");
+        assert_eq!(selected(&f.db, "codex", Some("other")).unwrap().name, "b");
+        f.db.forget_bot("worker").unwrap();
+        assert_eq!(selected(&f.db, "codex", Some("worker")).unwrap().name, "b");
+        fs::set_permissions(dir.join("b"), fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(f.chain_in(thread, &chain).await.0.status, "failed");
+        fs::rename(dir.join("b"), dir.join("old")).unwrap();
+        std::os::unix::fs::symlink(dir.join("a"), dir.join("b")).unwrap();
+        assert_eq!(f.chain_in(thread, &chain).await.0.status, "failed");
+        assert_eq!(fs::read_to_string(dir.join("homes")).unwrap().lines().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn phase8_transcript_is_not_an_error_channel() {
+        for event in [
+            json!({"type":"item.completed","item":{"type":"agent_message","text":"429 rate limit"}}),
+            json!({"type":"item.completed","item":{"type":"command_execution","aggregated_output":"429 rate limit"}}),
+        ] {
+            let f = fixture("codex", &format!("cat >/dev/null; echo '{event}'; exit 1"));
+            f.install("claude", BUSY);
+            let (_, m) = f.chain("read", &[ModelTarget::agent("codex"), ModelTarget::agent("claude")]).await;
+            assert_eq!(m.fallback.unwrap()["attempts"].as_array().unwrap().len(), 1);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn phase8_completed_changes_and_tool_denials_veto_plain_limits() {
+        for (agent, stream) in [
+            ("codex", r#"{"type":"item.completed","item":{"type":"file_change","changes":[{"path":"changed"}]}}"#),
+            ("claude", r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","id":"a"}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a","is_error":true,"content":"permission denied"}]}}"#),
+        ] {
+            let f = fixture(agent, &format!("cat >/dev/null; echo '{stream}'; echo 429 >&2; exit 1"));
+            let (_, m) = f.chain("read", &[ModelTarget::agent(agent), ModelTarget::agent("gemini")]).await;
+            assert_eq!(m.fallback.unwrap()["attempts"].as_array().unwrap().len(), 1, "{stream}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn phase8_structured_read_only_changes_and_auth_veto() {
+        let tool = r#"{"type":"item.completed","item":{"type":"file_change","changes":[{"path":"changed"}]}}"#;
+        for (agent,stream) in [
+                ("codex",format!(r#"{tool}
+    {{"type":"turn.failed","error":{{"status":429}}}}"#)),
+                ("claude",r#"{"type":"assistant","error":"authentication_failed","message":{"content":[{"type":"text","text":"429"}]}}
+    {"type":"result","is_error":true,"result":"rate limit"}"#.into()),
+                ("claude",r#"{"type":"result","is_error":true,"result":"429","error":"invalid_request_error"}"#.into()),
+            ] {
+                let f=fixture(agent,&format!("cat >/dev/null; echo '{stream}'; exit 1"));
+                let (_,m)=f.chain("read",&[ModelTarget::agent(agent),ModelTarget::agent("gemini")]).await;
+                assert_eq!(m.fallback.unwrap()["attempts"].as_array().unwrap().len(),1,"{stream}");
+            }
+    }
+
+    #[test]
+    fn phase8_codex_terminal_plan_cannot_enable_tools() {
+        let server: McpServer = serde_json::from_value(json!({"name":"x","command":"echo","allowTools":true})).unwrap();
+        let mut args = resume_args("codex", "sid", "ask").unwrap();
+        configure_mcp("codex", &mut args, &mut vec![], (&[server], Path::new("")));
+        assert!(args.contains(&"mcp_servers.x.enabled=false".into()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn phase8_changed_home_without_new_session_forgets_the_old_one() {
+        let f = fixture(
+            "codex",
+            "cat >/dev/null; echo '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"ok\"}}'",
+        );
+        let thread = f.thread("codex");
+        f.db.set_session_ref(thread, Some("old")).unwrap();
+        let home = crate::platform::canonicalize(f.tmp.path()).unwrap().join("account");
+        fs::create_dir(&home).unwrap();
+        let p = json!({"agent":"codex","name":"new","home":home});
+        crate::accounts::command(&f.db, "add", &p).unwrap();
+        crate::accounts::command(&f.db, "select", &p).unwrap();
+        assert_eq!(f.chain_in(thread, &[ModelTarget::agent("codex")]).await.0.status, "done");
+        assert!(f.db.thread(thread).unwrap().session_ref.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn phase8_rate_limit_event_uses_the_provider_reset() {
+        let f = fixture(
+            "claude",
+            r#"cat >/dev/null
+    echo '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":9999999999}}'
+    echo '{"type":"result","is_error":true,"result":"busy"}'
+    exit 1"#,
+        );
+        f.install("codex", CODEX);
+        let (outcome, m) = f.chain("read", &[ModelTarget::agent("claude"), ModelTarget::agent("codex")]).await;
+        assert_eq!(outcome.status, "done");
+        assert_eq!(m.fallback.unwrap()["category"], "rate_limit");
+        assert!(crate::cooldown::list(&f.db).unwrap()[0]["remainingMs"].as_i64().unwrap() > 600_000);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn phase8_orphan_stdout_cannot_hold_a_finished_turn() {
+        let f = fixture(
+            "claude",
+            r#"cat >/dev/null; sleep 15 & echo $! > pid
+    echo '{"type":"result","result":"ok"}'"#,
+        );
+        let thread = f.thread("claude");
+        let (_, mut done) = f.start(thread, "hi");
+        let result = tokio::time::timeout(Duration::from_secs(3), &mut done).await;
+        if result.is_err() {
+            f.runner.cancel(thread).unwrap();
+            let _ = done.await;
+        }
+        assert_eq!(result.unwrap().unwrap().status, "done");
+        let pid = fs::read_to_string(f.tmp.path().join("pid")).unwrap().trim().parse().unwrap();
+        until("helper exit", || !crate::platform::is_process_alive(pid)).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn phase8_structured_failures_respect_safety() {
+        for (status, message, tool, exit, switches) in [
+            (401, "429", false, 1, false),
+            (403, "usage limit", false, 1, false),
+            (400, "rate limit", false, 1, false),
+            (499, "429", false, 1, false),
+            (429, "permission denied", false, 1, false),
+            (429, "busy", true, 1, false),
+            (429, "busy", false, 130, false),
+            (429, "busy", false, 1, true),
+            (529, "busy", false, 1, true),
+            (503, "busy", false, 1, true),
+        ] {
+            let edit = if tool {
+                r#"echo '{"type":"item.started","item":{"type":"command_execution","command":"edit"}}'"#
+            } else {
+                ":"
+            };
+            let error = json!({"type":"turn.failed","error":{"status":status,"message":message}});
+            let f = fixture("codex", &format!("cat >/dev/null; {edit}; echo '{error}'; exit {exit}"));
+            f.install("claude", r#"echo '{"type":"result","result":"ok"}'"#);
+            let (o, _) = f.chain("edit", &[ModelTarget::agent("codex"), ModelTarget::agent("claude")]).await;
+            assert_eq!(o.status == "done", switches, "{error} {exit} {tool}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn phase8_cooling_skips_spawn_and_preserves_messages() {
+        let f = fixture("claude", &format!("echo run >> calls; {BUSY}"));
+        f.install("codex", "echo run >> calls; echo 429 >&2; exit 1");
+        let chain = [ModelTarget::agent("claude"), ModelTarget::agent("codex")];
+        f.chain("read", &chain).await;
+        let (o, m) = f.chain("read", &chain).await;
+        assert_eq!(fs::read_to_string(f.tmp.path().join("calls")).unwrap(), "run\nrun\n");
+        assert_eq!(m.fallback.unwrap()["category"], "cooldown");
+        assert!(o.error.unwrap().contains("cooldown reset"));
+        assert_eq!(f.db.messages(m.thread_id).unwrap()[0].content, "hi");
+        assert!(f.db.thread(m.thread_id).unwrap().usage.is_none());
+        f.chain("read", &chain[..1]).await;
+        assert_eq!(fs::read_to_string(f.tmp.path().join("calls")).unwrap().lines().count(), 3);
+    }
+
+    #[test]
+    fn phase8_codex_mcp_restricts_tools_and_transports() {
+        let servers:Vec<McpServer>=serde_json::from_value(json!([
+                {"name":"off","command":"echo"}, {"name":"on","command":"echo","allowTools":true,"codexEnabledTools":["search"]},
+                {"name":"stream","type":"sse","url":"https://example.org/"}
+            ])).unwrap();
+        for mode in [AccessMode::Read, AccessMode::Edit] {
+            let args = invocation(Kind::Codex, &[], "hi", mode, None, (&servers, Path::new(""))).args;
+            assert!(!args.iter().any(|a| a.contains("mcp_servers.stream")));
+            assert!(args.contains(&"mcp_servers.off.enabled=false".into()));
+            assert_eq!(args.contains(&"mcp_servers.on.enabled=false".into()), mode == AccessMode::Read);
+            assert_eq!(args.contains(&r#"mcp_servers.on.enabled_tools=["search"]"#.into()), mode == AccessMode::Edit);
         }
     }
 
@@ -2630,7 +2973,7 @@ echo '{"type":"step_finish","sessionID":"ses_1","part":{"cost":0.5,"tokens":{"in
                 extra_env: vec![], mcp: (&[], Path::new("")), skills_hash: None, skills_prompt: "",
             };
             let (tx, rx) = tokio::sync::oneshot::channel();
-            f.runner.start_chain(&f.db, &f.env, &f.emit, &turn, (&[], Some(&config)), |o| tx.send(o.status).unwrap()).unwrap();
+            f.runner.start_chain(&f.db, &f.env, &f.emit, &turn, (&[], Some(&config), &[]), |o| tx.send(o.status).unwrap()).unwrap();
             assert_eq!(rx.await.unwrap(), "done");
             let rules = fs::read_to_string(f.tmp.path().join("rules")).unwrap();
             assert_eq!(decides(&rules, "external_directory", &format!("{}/a/*", config.skills_dir().display())), "allow", "{rules}");

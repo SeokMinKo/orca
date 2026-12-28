@@ -28,6 +28,10 @@ orca-lite <command> [flags]        Every command prints one JSON object.
   terminal list | show ID | create [--cwd DIR] [-- PROGRAM ARGS...] | close ID
   terminal read ID [--max-bytes N] [--limit LINES] | resize ID --cols N --rows N
   terminal send ID [--text TEXT] [--enter] [--interrupt] | wait ID --for exit|idle [--timeout-ms N]
+  account list [--agent ID] [--bot SLUG] | add --agent ID --name NAME --home PATH
+  account select --agent ID --name NAME [--bot SLUG] | remove --agent ID --name NAME
+  cooldown list | reset (--all | --agent ID [--model MODEL] [--account NAME])
+  agent models [--agent ID] [--bot SLUG] | capabilities --agent ID [--repo PATH] [--bot SLUG]
   agent installed | list | launch [AGENT --worktree PATH | --bot SLUG] --body TEXT
   agent read ID [--limit N] [--max-bytes N] | send ID --body TEXT | wait ID [--timeout-ms N]
   worktree ps
@@ -166,7 +170,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut out = std::io::stdout().lock();
     let area_help = matches!(args.as_slice(), [area, flag]
-        if matches!(area.as_str(), "terminal" | "agent" | "search" | "update" | "daemon" | "worktree" | "bot" | "orchestration" | "orchestrate" | "automations" | "mcp" | "computer" | "sidecar" | "statusline" | "interrupted")
+        if matches!(area.as_str(), "account" | "cooldown" | "terminal" | "agent" | "search" | "update" | "daemon" | "worktree" | "bot" | "orchestration" | "orchestrate" | "automations" | "mcp" | "computer" | "sidecar" | "statusline" | "interrupted")
         && matches!(flag.as_str(), "--help" | "-h"));
     if area_help || matches!(args.first().map(String::as_str), None | Some("help" | "--help" | "-h")) {
         let _ = out.write_all(USAGE.as_bytes());
@@ -199,6 +203,11 @@ fn only_the_user(what: &str) -> Res<()> {
 
 fn run(args: &[String]) -> Res<Value> {
     let (area, args) = args.split_first().ok_or_else(|| invalid("a command is missing"))?;
+    if matches!(area.as_str(), "account" | "cooldown")
+        || area == "agent" && matches!(args.first().map(String::as_str), Some("models" | "capabilities"))
+    {
+        return agent_settings(area, args);
+    }
     if matches!(area.as_str(), "terminal" | "agent") {
         return live::run(area, args);
     }
@@ -473,5 +482,67 @@ fn automations(config: &Config, command: &str, args: &Args) -> Res<Value> {
             Ok(json!({ "removed": id }))
         }
         _ => Err(invalid(format!("unknown automations command: {command}"))),
+    }
+}
+
+fn agent_settings(area: &str, args: &[String]) -> Res<Value> {
+    use orca_lite_core::{accounts, agents, cooldown, models, skills};
+    let (action, tail) = args.split_first().ok_or_else(|| invalid("Missing action"))?;
+    let agent = ("agent", "agent", Text);
+    let bot = ("bot", "bot", Text);
+    let name = ("name", "name", Text);
+    let flags = match (area, action.as_str()) {
+        ("account", "list") | ("agent", "models") => vec![agent, bot],
+        ("account", "select") => vec![agent, name, bot],
+        ("account", "add") => vec![agent, name, ("home", "home", Text)],
+        ("account", "remove") => vec![agent, name],
+        ("agent", "capabilities") => vec![agent, bot, ("repo", "repo", Text)],
+        ("cooldown", "list") => vec![],
+        ("cooldown", "reset") => {
+            vec![agent, ("all", "all", Switch), ("model", "model", Text), ("account", "account", Text)]
+        }
+        _ => return Err(invalid("Unknown action")),
+    };
+    if area == "account" && action != "list" {
+        only_the_user("change agent accounts")?;
+    }
+    if area == "cooldown" && action == "reset" {
+        only_the_user("reset cooldowns")?;
+    }
+    let mut p = args::parse(tail, &flags, &mut std::io::empty()).map_err(invalid)?;
+    if !p.rest.is_empty() {
+        return Err(invalid("Unexpected trailing arguments"));
+    }
+    if let Some(word) = p.word().map_err(invalid)? {
+        if area != "account" || action == "list" || p.text("name").is_some() {
+            return Err(invalid("Unexpected argument"));
+        }
+        p.params.insert("name".into(), json!(word));
+    }
+    let cfg = Config::from_env().map_err(failed)?;
+    log::init(&cfg.runtime_log());
+    let db = Db::open(&cfg.database()).map_err(failed)?;
+    let agent = || p.text("agent").ok_or_else(|| invalid("--agent required"));
+    match (area, action.as_str()) {
+        ("account", _) => accounts::command(&db, action, &Value::Object(p.params)).map_err(failed),
+        ("agent", "models") => models::list(&db, p.text("agent"), p.text("bot")).map_err(failed),
+        ("agent", "capabilities") => {
+            let id = agent()?;
+            agents::known(&db, id).map_err(invalid)?;
+            let root = std::path::Path::new(p.text("repo").unwrap_or("."));
+            skills::capabilities(&cfg, &db, root, id, p.text("bot")).map_err(failed)
+        }
+        ("cooldown", "list") => Ok(json!(cooldown::list(&db).map_err(failed)?)),
+        _ => {
+            let key = if p.params.contains_key("all") {
+                if p.params.len() != 1 {
+                    return Err(invalid("Use --all alone"));
+                }
+                None
+            } else {
+                Some((agent()?, p.text("model").unwrap_or_default(), p.text("account").unwrap_or_default()))
+            };
+            Ok(json!({"reset":cooldown::reset(&db,key).map_err(failed)?}))
+        }
     }
 }

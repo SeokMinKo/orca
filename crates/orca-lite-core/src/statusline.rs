@@ -28,7 +28,6 @@ const APPROVED: &str = "statusLineApproved";
 const MAX_COMMAND_BYTES: usize = 16 * 1024;
 const MAX_STDOUT_BYTES: usize = 16 * 1024;
 const MAX_STDERR_BYTES: usize = 16 * 1024;
-const LOGGED_STDERR_CHARS: usize = 500;
 /// How long output may still arrive after everything that could write it was killed.
 const DRAIN: Duration = Duration::from_millis(500);
 
@@ -226,13 +225,17 @@ impl Runner {
                 command
             }
         };
-        command.env_clear().envs(env.vars()).env(AGENT_ENV, "1").current_dir(&config.data_dir)
+        let agent = input["thread"]["agent_id"].as_str().unwrap_or_default();
+        let profile = crate::accounts::selected(db, agent, input["bot"]["slug"].as_str())?;
+        let mut vars = Vec::new();
+        crate::child_env::apply_profile(&mut vars, agent, &profile)?;
+        command.env_clear().envs(env.vars()).env(AGENT_ENV, "1")
+            .env_remove("CODEX_HOME").env_remove("CLAUDE_CONFIG_DIR").envs(vars).current_dir(&config.data_dir)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let run = self.execute(command, input.to_string(), Duration::from_millis(line.timeout_ms))?;
         if run.exit_code != Some(0) && !run.superseded || !run.stderr.is_empty() {
-            let stderr: String = run.stderr.chars().take(LOGGED_STDERR_CHARS).collect();
             log("warn", "status_line_run", json!({
-                "exitCode": run.exit_code, "timedOut": run.timed_out, "truncated": run.truncated, "ms": run.duration_ms, "stderr": stderr,
+                "exitCode": run.exit_code, "timedOut": run.timed_out, "truncated": run.truncated, "ms": run.duration_ms, "stderrBytes": run.stderr.len(),
             }));
         }
         Ok(run)

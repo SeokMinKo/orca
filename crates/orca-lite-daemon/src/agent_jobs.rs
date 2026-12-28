@@ -305,7 +305,7 @@ impl Daemon {
                 return Err("Daemon is stopping".into());
             }
             let (tx, rx) = tokio::sync::oneshot::channel();
-            let msg = self.runner.start_chain(&self.db, &self.env, &emit, &turn, (&chain, Some(&self.config)), move |v| {
+            let msg = self.runner.start_chain(&self.db, &self.env, &emit, &turn, (&chain, Some(&self.config), &session.limits), move |v| {
                 let _ = tx.send(v.clone());
             })?;
             let _ = ready.send(Ok(

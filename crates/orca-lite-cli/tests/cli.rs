@@ -164,3 +164,62 @@ echo '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"ok"}}]
     let now = statusline::command(&config, &db, &env, &statusline::Runner::default(), "get", &Value::Null).unwrap();
     assert_eq!(now["approved"], false);
 }
+
+#[cfg(unix)]
+#[test]
+fn phase8_accounts_are_owner_only_and_models_are_local() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let root = orca_lite_core::platform::canonicalize(dir.path()).unwrap();
+    let home = root.join("profile");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(home.join("config.toml"), "model = 'local-model'\napi_key = 'private-value'").unwrap();
+    std::fs::write(home.join("models_cache.json"), r#"{"models":[{"slug":"cached","notes":"private-value"}]}"#)
+        .unwrap();
+    let run = |args: &[&str], mark: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_orca-lite"));
+        command
+            .args(args)
+            .arg("--json")
+            .env("HOME", &root)
+            .env("ORCA_LITE_DATA_DIR", root.join("data"))
+            .env_remove("ORCA_LITE_SENDER")
+            .env_remove("ORCA_LITE_AGENT")
+            .env("PATH", &root);
+        if let Some(name) = mark {
+            command.env(name, "1");
+        }
+        let out = command.output().unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(!text.contains("private-value"));
+        serde_json::from_str::<Value>(&text).unwrap()
+    };
+    let account = |verb, path: &std::path::Path, mark| {
+        let mut args = vec!["account", verb, "--agent", "codex", "--name", "work"];
+        if verb == "add" {
+            args.extend(["--home", path.to_str().unwrap()]);
+        }
+        run(&args, mark)
+    };
+    for mark in ["ORCA_LITE_AGENT", "ORCA_LITE_SENDER"] {
+        for verb in ["add", "select", "remove"] {
+            assert!(account(verb, &home, Some(mark))["error"]["message"].as_str().unwrap().contains("Only the user"));
+        }
+    }
+    symlink(&root, root.join("alias")).unwrap();
+    for path in [root.join("alias/profile"), home.join("../profile"), root.join("missing"), "relative".into()] {
+        assert_eq!(account("add", &path, None)["ok"], false);
+    }
+    for verb in ["add", "select"] {
+        assert_eq!(account(verb, &home, None)["ok"], true);
+    }
+    let models = || run(&["agent", "models", "--agent", "codex"], None)["result"].clone();
+    let m = models();
+    assert!(m["models"].as_array().unwrap().iter().any(|v| v["model"] == "local-model" && v["source"] == "config"));
+    assert!(m["models"].as_array().unwrap().iter().any(|v| v["model"] == "cached" && v["source"] == "cache"));
+    std::fs::write(home.join("config.toml"), "model = [ private-value").unwrap();
+    assert!(!models()["warnings"].as_array().unwrap().is_empty());
+    assert_eq!(account("remove", &home, None)["ok"], true);
+    assert!(home.join("config.toml").exists());
+    assert_eq!(run(&["cooldown", "list"], None)["result"], serde_json::json!([]));
+}

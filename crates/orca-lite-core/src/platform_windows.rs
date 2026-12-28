@@ -121,9 +121,14 @@ fn user_sid(process: HANDLE) -> io::Result<String> {
     let mut buffer = vec![0_usize; (size as usize).div_ceil(size_of::<usize>()).max(1)];
     // SAFETY: the buffer is aligned and at least `size` bytes long.
     check(unsafe { GetTokenInformation(token.0, TokenUser, buffer.as_mut_ptr().cast(), size, &mut size) })?;
+    // SAFETY: the token owns the SID for the duration of this conversion.
+    unsafe { sid_string((*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid) }
+}
+
+unsafe fn sid_string(sid: *mut c_void) -> io::Result<String> {
     let mut text = ptr::null_mut();
-    // SAFETY: the call above filled the buffer with a TOKEN_USER whose SID lies in the same buffer.
-    check(unsafe { ConvertSidToStringSidW((*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid, &mut text) })?;
+    // SAFETY: the caller keeps the SID alive.
+    check(unsafe { ConvertSidToStringSidW(sid, &mut text) })?;
     // SAFETY: `text` is NUL-terminated and was allocated for us, so it is read once and freed once.
     unsafe {
         let length = (0..).take_while(|&i| *text.add(i) != 0).count();
@@ -131,6 +136,61 @@ fn user_sid(process: HANDLE) -> io::Result<String> {
         LocalFree(text.cast());
         Ok(sid)
     }
+}
+
+pub(crate) fn check_account_owner(path: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Security::{
+        Authorization::GetNamedSecurityInfoW, GetAce, ACCESS_ALLOWED_ACE, ACE_HEADER, OWNER_SECURITY_INFORMATION,
+    };
+    let (mut owner, mut acl, mut descriptor) = (ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+    // SAFETY: the name is terminated and all output pointers are valid.
+    let code = unsafe {
+        GetNamedSecurityInfoW(
+            wide(path).as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            ptr::null_mut(),
+            &mut acl,
+            ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if code != 0 {
+        return Err(io::Error::from_raw_os_error(code as i32));
+    }
+    // SAFETY: the security descriptor owns the SID and ACL until LocalFree after the closure.
+    let result = unsafe {
+        (|| {
+            let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
+            if owner.is_null() || acl.is_null() || sid_string(owner)? != user_sid(GetCurrentProcess())? {
+                return Err(denied());
+            }
+            for i in 0..(*acl).AceCount {
+                let mut raw = ptr::null_mut();
+                check(GetAce(acl, i.into(), &mut raw))?;
+                match (*raw.cast::<ACE_HEADER>()).AceType {
+                    1 => continue, // ACCESS_DENIED_ACE
+                    0 => {
+                        let ace = raw.cast::<ACCESS_ALLOWED_ACE>();
+                        // Generic all/write, delete, change ACL/owner and directory write rights.
+                        if (*ace).Mask & 0x500d_0156 != 0 {
+                            let sid = ptr::addr_of_mut!((*ace).SidStart).cast();
+                            if windows_sys::Win32::Security::EqualSid(owner, sid) == 0 && sid_string(sid)? != "S-1-5-18"
+                            {
+                                return Err(denied());
+                            }
+                        }
+                    }
+                    _ => return Err(denied()),
+                }
+            }
+            Ok(())
+        })()
+    };
+    // SAFETY: this was allocated by GetNamedSecurityInfoW.
+    unsafe { LocalFree(descriptor) };
+    result
 }
 
 /// Replaces the access list with one entry for this user and stops inheriting from the parent.

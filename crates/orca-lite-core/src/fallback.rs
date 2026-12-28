@@ -1,5 +1,7 @@
 //! When another agent may answer instead of the chosen one, and which.
 
+mod signals;
+pub(crate) use signals::Signals;
 use crate::agents;
 use crate::storage::Db;
 use serde::{Deserialize, Serialize};
@@ -102,6 +104,8 @@ pub fn chain(primary: ModelTarget, fallbacks: &[ModelTarget]) -> Vec<ModelTarget
 #[serde(rename_all = "snake_case")]
 pub enum Reason {
     RateLimit,
+    Cooldown,
+    Overloaded,
     ProviderError,
     AuthError,
     CliUnavailable,
@@ -180,7 +184,14 @@ pub fn summary(attempts: &[Value]) -> String {
         let category = a["category"].as_str().unwrap_or("failed");
         format!("- {}{model} ({category}): {}", text(&a["agentId"]), text(&a["error"]))
     });
-    format!("No agent could answer:\n{}", lines.collect::<Vec<_>>().join("\n"))
+    let mut summary = format!("No agent could answer:\n{}", lines.collect::<Vec<_>>().join("\n"));
+    if let Some(ms) = attempts.iter().filter_map(|a| a["remainingMs"].as_i64()).min() {
+        summary.push_str(&format!(
+            "\nEarliest retry in {} s. Reset with orca-lite cooldown reset --all.",
+            (ms + 999) / 1000
+        ));
+    }
+    summary
 }
 
 #[cfg(test)]
