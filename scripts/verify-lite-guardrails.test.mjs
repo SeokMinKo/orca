@@ -482,3 +482,35 @@ describe('phase 5.6', () => {
     expect(says).toEqual(['', '', ''])
   })
 })
+
+describe('sidecar packages', () => {
+  const core = 'crates/orca-lite-core/src/'
+  const cli = 'crates/orca-lite-cli/src/sidecar.rs'
+  const watch = 'src-tauri/src/sidecar_watch.rs'
+  it.each([
+    [cli, '"install" | "uninstall"', '"uninstall"', 'never an agent'],
+    [cli, ' || (command == "trust" && args.params.contains_key("approve"))', '', 'never an agent'],
+    [cli, 'only_the_user("install, trust, change or run a sidecar")?;', '', 'never an agent'],
+    [cli, 'if sidecar.needs_trust() {', 'if false {', 'never an agent'],
+    [`${core}sidecars.rs`, 'let sha256 = tree_hash(&files);', 'let sha256 = digest(command);', 'hash of all its files'],
+    [`${core}sidecars.rs`, 'Reason::Changed => Err(Failure::new("changed"', 'Reason::Changed => Ok(state), _ => Err(Failure::new("changed"', 'hash of all its files'],
+    [`${core}sidecars.rs`, 'if !state.sidecar.enabled {', 'if false {', 'hash of all its files'],
+    [`${core}sidecars.rs`, 'let action = state.sidecar.allowed_action(action)?;', 'let action = state.sidecar.actions.first().unwrap();', 'hash of all its files'],
+    [`${core}sidecars.rs`, 'let state = approved(config, db, id)?;\n    if state.sidecar.mode', 'let state = approval(config, db, id)?;\n    if state.sidecar.mode', 'hash of all its files'],
+    [`${core}sidecars.rs`, 'forget(config, db, id)?;\n    package::unpack', 'package::unpack', 'hash of all its files'],
+    [`${core}sidecars.rs`, '.envs(child_vars(env, sidecar))', '.envs(env.vars())', 'carries ORCA_LITE_AGENT'],
+    [`${core}sidecars.rs`, 'vars.retain(|(key, _)| BASE', 'drop(|(key, _)| BASE', 'approved by name'],
+    [`${core}sidecar_package.rs`, 'safe_name(folder.unwrap_or(name))?;', '', 'gets past the checks'],
+    [`${core}sidecar_package.rs`, '0o120_000 => return Err(', '0o130_000 => return Err(', 'gets past the checks'],
+    [`${core}sidecar_package.rs`, 'if is_link(&path) {', 'if false {', 'gets past the checks'],
+    [`${core}sidecar_package.rs`, 'budget.read(name, DeflateDecoder::new(data), room)?', 'inflate(data)?', 'gets past the checks'],
+    [`${core}sidecar_panel.rs`, "connect-src 'none'", 'connect-src *', 'off every network'],
+    [`${core}sidecar_panel.rs`, '{PANEL_POLICY}', '', 'off every network'],
+    [watch, 'sidecars::enabled(config)', 'sidecars::all(config)', 'neither refreshed nor followed'],
+    [watch, 'watcher.unwatch(&folder.join(id))', 'forget(id)', 'neither refreshed nor followed']
+  ])('protects %s: %s', (path, from, to, why) => expect(edited(path, from, to)).toContain(why))
+
+  it('never gives a frame the origin of the app', () => {
+    expect(after('src/renderer/src/a.tsx', '<iframe sandbox="allow-scripts allow-same-origin" />')).toContain('lift its own sandbox')
+  })
+})

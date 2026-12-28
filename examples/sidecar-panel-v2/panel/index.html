@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <title>Interactive Panel</title>
+    <link rel="stylesheet" href="./style.css">
+    <script defer src="./app.js"></script>
+  </head>
+  <body>
+    <h1 id="title">Interactive Panel</h1>
+    <input id="search" type="search" placeholder="Filter" aria-label="Filter">
+    <ul id="items"></ul>
+    <p id="empty" hidden>Nothing here</p>
+    <div class="buttons">
+      <button data-do="refresh">Refresh</button>
+      <button data-do="askBot">Ask Bot</button>
+      <button data-do="openExternal">Open Link</button>
+      <button data-do="invokeAction">Reset Data</button>
+    </div>
+    <p id="status" role="status"></p>
+  </body>
+</html>

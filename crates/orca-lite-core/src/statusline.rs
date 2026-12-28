@@ -8,6 +8,7 @@ use crate::bots;
 use crate::child_env::ChildEnv;
 use crate::config::{Config, AGENT_ENV};
 use crate::log::log;
+pub use crate::orca_yaml::Shell;
 use crate::platform::{self, ProcessTree};
 use crate::storage::Db;
 use crate::usage::ThreadUsage;
@@ -30,16 +31,6 @@ const MAX_STDERR_BYTES: usize = 16 * 1024;
 const LOGGED_STDERR_CHARS: usize = 500;
 /// How long output may still arrive after everything that could write it was killed.
 const DRAIN: Duration = Duration::from_millis(500);
-
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Shell {
-    /// `/bin/sh -c`, or a `cmd.exe` script on Windows.
-    System,
-    PowerShell,
-    /// `command` is a program that gets `args`; no shell reads either.
-    Direct,
-}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

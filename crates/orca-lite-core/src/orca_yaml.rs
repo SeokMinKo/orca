@@ -4,7 +4,7 @@ use crate::{
     platform::{self, is_link, ProcessTree},
     storage::Db,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -418,6 +418,17 @@ fn hook_with_timeout(
     result
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Shell {
+    /// `/bin/sh -c`, or a `cmd.exe` script on Windows.
+    #[default]
+    System,
+    PowerShell,
+    /// `command` is a program that gets `args`; no shell reads either.
+    Direct,
+}
+
 pub(crate) enum ScriptError {
     Timeout,
     Failed(String),
@@ -429,10 +440,9 @@ pub(crate) struct ScriptRun {
     pub end: Result<ExitStatus, ScriptError>,
 }
 
-/// Runs a script the user approved with the system's shell. It ends when the shell and everything
-/// that shares its output have ended; at the deadline all of them are ended.
+/// Runs a script the user approved with the system's shell.
 pub(crate) fn run_script(
-    script: &str, cwd: &Path, env: Vec<(String, String)>, timeout: Duration, mut on_output: impl FnMut(&[u8]),
+    script: &str, cwd: &Path, env: Vec<(String, String)>, timeout: Duration, on_output: impl FnMut(&[u8]),
 ) -> Res<ScriptRun> {
     let shell = platform::Script::new(script).map_err(err)?;
     let mut command = Command::new(shell.program());
@@ -440,11 +450,14 @@ pub(crate) fn run_script(
     command
         .env_clear()
         .envs(env)
-        .env(crate::config::AGENT_ENV, "1")
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .env(crate::config::AGENT_ENV, "1");
+    run_command(command, cwd, timeout, on_output)
+}
+
+/// It ends when the program and everything that shares its output have ended; at the deadline all of
+/// them are ended.
+pub(crate) fn run_command(mut command: Command, cwd: &Path, timeout: Duration, mut on_output: impl FnMut(&[u8])) -> Res<ScriptRun> {
+    command.current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     // The child stays uncollected until its output ends, so its PID cannot be reused during cleanup.
     let (mut child, tree) = ProcessTree::spawn(&mut command).map_err(err)?;
     // The commands hold the ends the child writes to, and only the child may.

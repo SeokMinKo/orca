@@ -1,0 +1,625 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "OrcaLite sidecar manifest, version 2",
+  "description": "sidecar.json of a sidecar package. Without schemaVersion it is read as version 1, which has no panel, refresh or actions. The data of the mode cards is described by #/$defs/cards.",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "id",
+    "title",
+    "mode"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "For editors only."
+    },
+    "schemaVersion": {
+      "const": 2
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,47}$",
+      "description": "Also the name of the folder it is installed in."
+    },
+    "title": {
+      "type": "string",
+      "description": "Shown in the tab.",
+      "minLength": 1,
+      "maxLength": 80
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?$",
+      "description": "Semantic version of the package."
+    },
+    "minAppVersion": {
+      "type": "string",
+      "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?$",
+      "description": "Older versions of OrcaLite refuse to install it."
+    },
+    "description": {
+      "type": "string",
+      "description": "What it shows.",
+      "maxLength": 500
+    },
+    "author": {
+      "type": "string",
+      "description": "Who made it.",
+      "maxLength": 120
+    },
+    "icon": {
+      "type": "string",
+      "description": "An emoji or the name of an icon, such as gauge.",
+      "maxLength": 32
+    },
+    "enabled": {
+      "type": "boolean",
+      "default": true,
+      "description": "Whether it starts switched on. What the user chooses later counts more."
+    },
+    "order": {
+      "type": "integer",
+      "minimum": -2147483648,
+      "maximum": 2147483647,
+      "description": "Lower ones come first; without one, sidecars are sorted by title at the end."
+    },
+    "mode": {
+      "enum": [
+        "cards",
+        "markdown",
+        "html",
+        "panel"
+      ]
+    },
+    "dataFile": {
+      "type": "string",
+      "description": "The only file the sidecar may write in its folder. It is not part of the hash the user approves, so it cannot be a script, style sheet or program.",
+      "default": "data.json"
+    },
+    "panel": {
+      "type": "string",
+      "description": "Entry page of the mode panel: a path in the package. Addresses are refused.",
+      "pattern": "^(?!/)(?!.*\\.\\.)[^:\\\\]+\\.[hH][tT][mM][lL]$",
+      "examples": [
+        "panel/index.html"
+      ]
+    },
+    "refresh": {
+      "$ref": "#/$defs/runner",
+      "description": "Writes new data to the file named by ORCA_LITE_SIDECAR_DATA_FILE. Needs permissions.exec. Ends after 60 seconds."
+    },
+    "refreshCommand": {
+      "type": "string",
+      "description": "The form of version 1: one line for the system's shell. Use either this or refresh.",
+      "minLength": 1
+    },
+    "refreshIntervalSec": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295,
+      "description": "Seconds between refreshes while the app runs, at least 10. 0 or none: only by hand."
+    },
+    "botSlug": {
+      "type": "string",
+      "description": "The bot that gets the questions. It has to exist where the sidecar is installed."
+    },
+    "defaultVisible": {
+      "type": "boolean",
+      "description": "Shown first when nothing else was chosen."
+    },
+    "sample": {
+      "type": "boolean",
+      "description": "Marks the data as made up."
+    },
+    "permissions": {
+      "$ref": "#/$defs/permissions"
+    },
+    "actions": {
+      "type": "array",
+      "maxItems": 16,
+      "items": {
+        "$ref": "#/$defs/action"
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "mode": {
+            "const": "panel"
+          }
+        },
+        "required": [
+          "mode"
+        ]
+      },
+      "then": {
+        "required": [
+          "panel"
+        ]
+      },
+      "else": {
+        "not": {
+          "required": [
+            "panel"
+          ]
+        }
+      }
+    },
+    {
+      "not": {
+        "required": [
+          "refresh",
+          "refreshCommand"
+        ]
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {
+            "required": [
+              "refresh"
+            ]
+          },
+          {
+            "required": [
+              "refreshCommand"
+            ]
+          }
+        ]
+      },
+      "then": {
+        "required": [
+          "permissions"
+        ],
+        "properties": {
+          "permissions": {
+            "required": [
+              "exec"
+            ],
+            "properties": {
+              "exec": {
+                "const": true
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "exec": {
+      "type": "object",
+      "required": [
+        "command"
+      ],
+      "additionalProperties": false,
+      "description": "One command. It starts in the folder of the package.",
+      "properties": {
+        "shell": {
+          "enum": [
+            "system",
+            "powershell",
+            "direct"
+          ],
+          "default": "system",
+          "description": "system: sh on macOS, cmd on Windows. direct: a program that gets args, without any shell."
+        },
+        "command": {
+          "type": "string",
+          "description": "The line for the shell. For direct: a name in PATH, an absolute path, or ./path of a file in the package.",
+          "minLength": 1
+        },
+        "args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "For direct only."
+        }
+      }
+    },
+    "runner": {
+      "description": "One command for every system, or one for each.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/exec"
+        },
+        {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": false,
+          "properties": {
+            "macos": {
+              "$ref": "#/$defs/exec"
+            },
+            "windows": {
+              "$ref": "#/$defs/exec"
+            }
+          }
+        }
+      ]
+    },
+    "permissions": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Shown to the user, who approves them together with all files. What is not named is refused.",
+      "properties": {
+        "exec": {
+          "type": "boolean",
+          "default": false,
+          "description": "Runs the commands of refresh and run_action."
+        },
+        "network": {
+          "type": "boolean",
+          "default": false,
+          "description": "Says that the commands use the network. Only shown; a panel never has one."
+        },
+        "envAllow": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "string",
+            "pattern": "^(?!ORCA_)[A-Za-z_][A-Za-z0-9_]{0,127}$"
+          },
+          "description": "Variables of the user the commands see besides PATH, HOME, the temporary folder and LANG."
+        },
+        "askBot": {
+          "type": "boolean",
+          "default": false,
+          "description": "ask_bot actions and askBot of a panel."
+        },
+        "openUrl": {
+          "type": "boolean",
+          "default": false,
+          "description": "open_url actions and openExternal of a panel."
+        },
+        "actions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,47}$"
+          },
+          "uniqueItems": true,
+          "description": "The id of every action, each once more."
+        }
+      }
+    },
+    "action": {
+      "type": "object",
+      "required": [
+        "id",
+        "label",
+        "kind"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,47}$"
+        },
+        "label": {
+          "type": "string",
+          "description": "The button.",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "icon": {
+          "type": "string",
+          "description": "An emoji or the name of an icon."
+        },
+        "kind": {
+          "enum": [
+            "open_url",
+            "ask_bot",
+            "run_action"
+          ]
+        },
+        "url": {
+          "type": "string",
+          "description": "For open_url: an http or https address.",
+          "pattern": "^[hH][tT][tT][pP][sS]?://"
+        },
+        "prompt": {
+          "type": "string",
+          "description": "For ask_bot: the question, up to 8 KB.",
+          "minLength": 1,
+          "maxLength": 8192
+        },
+        "run": {
+          "$ref": "#/$defs/runner",
+          "description": "For run_action."
+        },
+        "timeoutSec": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 300,
+          "default": 60,
+          "description": "For run_action."
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "const": "open_url"
+            }
+          },
+          "required": [
+            "url"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "prompt"
+                ]
+              },
+              {
+                "required": [
+                  "run"
+                ]
+              },
+              {
+                "required": [
+                  "timeoutSec"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "ask_bot"
+            }
+          },
+          "required": [
+            "prompt"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "url"
+                ]
+              },
+              {
+                "required": [
+                  "run"
+                ]
+              },
+              {
+                "required": [
+                  "timeoutSec"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "run_action"
+            }
+          },
+          "required": [
+            "run"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "url"
+                ]
+              },
+              {
+                "required": [
+                  "prompt"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "plain": {
+      "type": [
+        "string",
+        "number",
+        "boolean",
+        "null"
+      ]
+    },
+    "metric": {
+      "type": "object",
+      "required": [
+        "label",
+        "value"
+      ],
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "value": {
+          "$ref": "#/$defs/plain"
+        },
+        "unit": {
+          "type": "string"
+        },
+        "trend": {
+          "enum": [
+            "up",
+            "down",
+            "flat"
+          ]
+        }
+      }
+    },
+    "table": {
+      "type": "object",
+      "required": [
+        "columns"
+      ],
+      "properties": {
+        "columns": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 20,
+          "items": {
+            "type": "string"
+          }
+        },
+        "rows": {
+          "type": "array",
+          "maxItems": 1000,
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/plain"
+            }
+          },
+          "description": "One value for each column."
+        }
+      }
+    },
+    "cards": {
+      "type": "object",
+      "required": [
+        "sections"
+      ],
+      "description": "The data file of the mode cards.",
+      "properties": {
+        "updatedAt": {
+          "type": [
+            "string",
+            "number"
+          ]
+        },
+        "summary": {
+          "type": "string"
+        },
+        "isSample": {
+          "type": "boolean"
+        },
+        "search": {
+          "type": "boolean",
+          "description": "Shows a search field."
+        },
+        "filters": {
+          "type": "boolean",
+          "description": "Offers the tags of the cards as filters."
+        },
+        "metrics": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/metric"
+          }
+        },
+        "actions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,47}$"
+          },
+          "description": "Ids of declared actions. Others are left out."
+        },
+        "sections": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/section"
+          }
+        }
+      }
+    },
+    "section": {
+      "type": "object",
+      "required": [
+        "title"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "icon": {
+          "type": "string"
+        },
+        "collapsed": {
+          "type": "boolean",
+          "description": "Present: the section folds, and starts like this."
+        },
+        "metrics": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/metric"
+          }
+        },
+        "table": {
+          "$ref": "#/$defs/table"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/card"
+          }
+        }
+      }
+    },
+    "card": {
+      "type": "object",
+      "required": [
+        "title"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "subtitle": {
+          "type": "string"
+        },
+        "badge": {
+          "type": "string"
+        },
+        "time": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string",
+          "description": "An http or https address. Others are left out."
+        },
+        "promptForBot": {
+          "type": "string"
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "fields": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/metric"
+          }
+        },
+        "actions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,47}$"
+          }
+        }
+      }
+    }
+  }
+}

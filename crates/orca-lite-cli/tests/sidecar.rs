@@ -6,9 +6,17 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 fn cli(dir: &Path, args: &[&str], stdin: &str) -> Value {
+    cli_with(dir, args, stdin, &[])
+}
+
+fn cli_with(dir: &Path, args: &[&str], stdin: &str, env: &[(&str, &str)]) -> Value {
     let mut child = Command::new(env!("CARGO_BIN_EXE_orca-lite"))
         .current_dir(dir)
         .env("ORCA_LITE_DATA_DIR", dir.join("data"))
+        // The tests may be run by an agent.
+        .env_remove("ORCA_LITE_AGENT")
+        .env_remove("ORCA_LITE_SENDER")
+        .envs(env.iter().copied())
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -55,6 +63,113 @@ fn a_script_adds_fills_approves_refreshes_and_removes_a_sidecar() {
         &["sidecar", "add", "--id", "x"][..], &["sidecar", "push", "x"], &["sidecar", "nonsense"], &["sidecar", "list", "extra"],
         &["sidecar", "refresh"], &["sidecar", "toggle-window", "--show", "--hide"], &["sidecar", "toggle-window", "--edge", "top"],
         &["sidecar", "remove", "x", "--text", "y"],
+    ] {
+        assert_eq!(run(bad)["error"]["code"], "invalid_argument", "{bad:?}");
+    }
+}
+
+#[test]
+fn no_agent_installs_trusts_changes_or_runs_a_sidecar() {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| cli(tmp.path(), args, "");
+    assert_eq!(run(&["sidecar", "init", "pkg"])["ok"], true);
+    let hash = run(&["sidecar", "install", "pkg"])["result"]["sha256"].as_str().unwrap().to_string();
+    let state = || run(&["sidecar", "list"])["result"].clone();
+    let before = state();
+    for mark in ["ORCA_LITE_AGENT", "ORCA_LITE_SENDER"] {
+        // Even an empty mark is one.
+        for value in ["1", ""] {
+            let agent = |args: &[&str]| cli_with(tmp.path(), args, "", &[(mark, value)]);
+            for refused in [
+                &["sidecar", "trust", "pkg", "--approve", &hash][..], &["sidecar", "trust", "pkg", &format!("--approve={hash}")], &["sidecar", "install", "pkg"],
+                &["sidecar", "uninstall", "pkg"], &["sidecar", "remove", "pkg"], &["sidecar", "enable", "pkg"], &["sidecar", "disable", "pkg"],
+                &["sidecar", "reorder", "pkg"], &["sidecar", "reorder", "--ids", "pkg"], &["sidecar", "run-action", "pkg", "recheck"],
+                &["sidecar", "add", "--id", "x", "--title", "x", "--mode", "cards", "--data-file", "x.json", "--refresh-command", "echo"],
+            ] {
+                let answer = agent(refused);
+                assert_eq!(answer["error"]["code"], "invalid_argument", "{mark} {refused:?}: {answer}");
+                assert!(answer["error"]["message"].as_str().unwrap().contains("Only the user"), "{answer}");
+            }
+            for allowed in [&["sidecar", "list"][..], &["sidecar", "trust", "pkg"], &["sidecar", "validate", "pkg"]] {
+                assert_eq!(agent(allowed)["ok"], true, "{allowed:?}");
+            }
+        }
+    }
+    assert_eq!(state(), before);
+}
+
+#[test]
+fn a_package_goes_from_a_template_to_a_running_sidecar_and_away() {
+    let tmp = tempfile::tempdir().unwrap();
+    let secret = [("MY_SECRET", "hidden"), ("MY_CHOICE", "shown")];
+    let run = |args: &[&str]| cli_with(tmp.path(), args, "", &secret);
+    let ok = |args: &[&str]| {
+        let answer = run(args);
+        assert_eq!(answer["ok"], true, "{args:?}: {answer}");
+        answer["result"].clone()
+    };
+    ok(&["sidecar", "list"]);
+    ok(&["sidecar", "remove", "briefing-sample"]);
+    for template in ["cards", "panel"] {
+        ok(&["sidecar", "init", template, "--template", template]);
+        let zip = format!("{template}.zip");
+        let checked = ok(&["sidecar", "validate", template]);
+        assert_eq!(ok(&["sidecar", "pack", template, "--out", &zip])["sha256"], checked["sha256"]);
+        let installed = ok(&["sidecar", "install", &zip]);
+        assert_eq!((&installed["sha256"], &installed["trusted"]), (&checked["sha256"], &json!(false)));
+        assert!(run(&["sidecar", "refresh", template])["error"]["message"].as_str().unwrap().contains("not trusted"));
+        ok(&["sidecar", "trust", template, "--approve", checked["sha256"].as_str().unwrap()]);
+        ok(&["sidecar", "refresh", template]);
+        assert_eq!(ok(&["sidecar", "trust", template])["reason"], "approved", "its own data changes nothing");
+    }
+    let data: Value = serde_json::from_slice(&std::fs::read(tmp.path().join("data/sidecars/cards/data.json")).unwrap()).unwrap();
+    assert_eq!(data["sections"][1]["table"]["rows"][0][2], false);
+    assert_eq!(ok(&["sidecar", "run-action", "cards", "recheck"])["kind"], "run_action");
+    assert_eq!(ok(&["sidecar", "run-action", "cards", "docs"])["url"], "https://example.com/runbook");
+    assert_eq!(run(&["sidecar", "run-action", "cards", "other"])["ok"], false);
+
+    ok(&["sidecar", "disable", "cards"]);
+    assert!(run(&["sidecar", "refresh", "cards"])["error"]["message"].as_str().unwrap().contains("switched off"));
+    ok(&["sidecar", "enable", "cards"]);
+    ok(&["sidecar", "reorder", "panel", "cards"]);
+    let ids = |list: Value| list.as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(ids(ok(&["sidecar", "list"])), ["panel", "cards"]);
+    assert_eq!(ok(&["sidecar", "reorder", "--ids", "cards,panel"])["order"], json!(["cards", "panel"]));
+
+    std::fs::write(tmp.path().join("data/sidecars/cards/refresh.sh"), "echo changed").unwrap();
+    assert_eq!(ok(&["sidecar", "trust", "cards"])["reason"], "changed");
+    assert!(run(&["sidecar", "run-action", "cards", "docs"])["error"]["message"].as_str().unwrap().contains("not trusted"));
+    ok(&["sidecar", "uninstall", "cards"]);
+    ok(&["sidecar", "remove", "panel"]);
+    assert_eq!(ok(&["sidecar", "list"]), json!([]));
+
+    std::fs::write(tmp.path().join("cards/refresh.sh"), "env > \"$ORCA_LITE_SIDECAR_DATA_FILE\"").unwrap();
+    std::fs::write(tmp.path().join("cards/refresh.ps1"), "Get-ChildItem env: | % { \"$($_.Name)=$($_.Value)\" } | Set-Content $env:ORCA_LITE_SIDECAR_DATA_FILE").unwrap();
+    let meta = tmp.path().join("cards/sidecar.json");
+    let text = std::fs::read_to_string(&meta).unwrap().replace("\"envAllow\": []", "\"envAllow\": [\"MY_CHOICE\"]");
+    std::fs::write(&meta, text).unwrap();
+    let hash = ok(&["sidecar", "install", "cards"])["sha256"].as_str().unwrap().to_string();
+    ok(&["sidecar", "trust", "cards", "--approve", &hash]);
+    ok(&["sidecar", "refresh", "cards"]);
+    let seen = std::fs::read_to_string(tmp.path().join("data/sidecars/cards/data.json")).unwrap();
+    assert!(seen.contains("MY_CHOICE=shown") && seen.contains("ORCA_LITE_AGENT=1") && seen.contains("ORCA_LITE_SIDECAR_ID=cards"), "{seen}");
+    assert!(!seen.contains("MY_SECRET") && !seen.contains("OLDPWD="), "{seen}");
+}
+
+#[test]
+fn a_bad_package_says_why_and_leaves_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| cli(tmp.path(), args, "");
+    std::fs::write(tmp.path().join("a.zip"), "no archive").unwrap();
+    std::fs::create_dir(tmp.path().join("empty")).unwrap();
+    for source in ["a.zip", "empty", "missing"] {
+        assert_eq!(run(&["sidecar", "validate", source])["error"]["code"], "invalid_package", "{source}");
+        assert_eq!(run(&["sidecar", "install", source])["ok"], false, "{source}");
+    }
+    assert_eq!(std::fs::read_dir(tmp.path().join("data/sidecars")).unwrap().count(), 0);
+    for bad in [
+        &["sidecar", "install"][..], &["sidecar", "install", "a", "b"], &["sidecar", "pack", "empty"], &["sidecar", "run-action", "x"], &["sidecar", "run-action", "x", "y", "z"],
+        &["sidecar", "init", "x", "--out", "y"], &["sidecar", "list", "--template", "cards"],
     ] {
         assert_eq!(run(bad)["error"]["code"], "invalid_argument", "{bad:?}");
     }

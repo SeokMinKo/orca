@@ -93,8 +93,8 @@ $data = @{ sections = @(@{ title = '오늘'; items = @(@{ title = '빌드 통과
 ```sh
 orca-lite sidecar add --id build --title "빌드" --mode cards --data-file data.json \
   --refresh-command 'python3 "$HOME/scripts/briefing.py"' --interval 300
-orca-lite sidecar trust build                      # 명령과 sha256을 보여 줍니다.
-orca-lite sidecar trust build --approve <sha256>   # 읽어 본 명령을 허용합니다.
+orca-lite sidecar trust build                      # 명령, 권한, 파일 목록과 sha256을 보여 줍니다.
+orca-lite sidecar trust build --approve <sha256>   # 읽어 본 그대로를 허용합니다.
 orca-lite sidecar refresh build
 ```
 
@@ -105,8 +105,22 @@ orca-lite sidecar add --id build --title "빌드" --mode cards --data-file data.
   --refresh-command 'powershell -NoProfile -ExecutionPolicy Bypass -File %USERPROFILE%\scripts\briefing.ps1'
 ```
 
-승인은 **그 명령 문장 하나**에만 적용됩니다. 명령을 바꾸면 다시 승인할 때까지 실행되지 않습니다. 명령이 부르는
-스크립트 파일의 내용까지 확인하지는 않으므로, 스크립트는 나만 고칠 수 있는 곳에 두세요. `--interval`은 앱이
+승인은 **사이드카 폴더의 모든 파일**에 적용됩니다. `sidecar.json`이든 스크립트든 1바이트라도 바뀌거나 새 파일이 생기면
+다시 승인할 때까지 실행되지 않습니다. 데이터 파일과 그 임시 파일(`<이름>.tmp`)만 예외이므로, 스크립트는 다른 파일을 이 폴더에
+쓰지 말아야 합니다. 위 예처럼 폴더 밖의 스크립트를 부르면 그 내용은 확인하지 못하니, 나만 고칠 수 있는 곳에 두거나 폴더
+안에 넣으세요. 이전 버전에서 한 승인은 명령 문장만 확인했으므로 한 번 다시 승인해야 합니다.
+
+명령은 `PATH`, `HOME`(`USERPROFILE`), 임시 폴더, `LANG`과 `ORCA_LITE_*`만 봅니다. 다른 환경 변수가 필요하면 `sidecar.json`에 적고
+다시 승인합니다.
+
+```json
+"permissions": { "exec": true, "envAllow": ["GITHUB_TOKEN"] }
+```
+
+`trust --approve`와 실행 명령이 있는 `add`, `install`, `uninstall`, `enable`, `disable`, `reorder`, `run-action`은 사용자만 실행할 수 있습니다.
+봇이나 자동화가 부르면 거절합니다. `push`와 이미 승인한 사이드카의 `refresh`는 그대로 쓸 수 있습니다.
+
+`--interval`은 앱이
 켜져 있을 때의 새로고침 간격(초)이며 10초보다 짧게는 돌지 않습니다.
 
 앱에서도 할 수 있습니다. 아직 승인하지 않은 명령이 있으면 사이드카 위쪽에 명령 문장과 **Trust Sidecar Command**
@@ -164,7 +178,8 @@ orca-lite sidecar toggle-window --edge left  # 화면 왼쪽에 붙입니다.
 
 | 증상 | 확인할 것 |
 | --- | --- |
-| `not trusted yet` | `sidecar trust <id>`로 명령을 읽고 `--approve`로 승인합니다. |
+| `not trusted yet` | `sidecar trust <id>`로 내용을 읽고 `--approve`로 승인합니다. |
+| `not trusted any more` | 폴더의 파일이 바뀌었습니다. 스크립트가 데이터 파일 말고 다른 파일을 쓰는지 봅니다. |
 | `is being refreshed already` | 앞선 새로고침이 끝난 뒤 다시 실행합니다. |
 | 새로고침은 되는데 화면이 그대로 | 스크립트가 `ORCA_LITE_SIDECAR_DATA_FILE`에 쓰는지 봅니다. |
 | 데이터 오류 | `sidecar push <id> --file <파일>`이 틀린 곳을 알려 줍니다. |

@@ -69,11 +69,17 @@ orca-lite <command> [flags]        Every command prints one JSON object.
     run-create|run-use|run-current|run-list|run-show, task-create|task-list|task-update
     worker-start|worker-show|worker-read|worker-stop|worker-release|worker-list
     dispatch|dispatch-show|brief, send|reply|check|inbox|ask, gate-create|gate-resolve|gate-list
-  sidecar list | remove <id> | refresh <id>
+  sidecar list | refresh <id> | enable <id> | disable <id> | uninstall <id> (or: remove <id>)
+  sidecar init <dir> [--template cards|panel]    Starts a package to edit.
+  sidecar validate <dir|zip> | pack <dir> --out <file.zip>
+  sidecar install <dir|zip>    Runs nothing: trust it first.
+  sidecar reorder <id>... | reorder --ids <id>,<id>
+  sidecar run-action <id> <action>
   sidecar add --id <id> --title <t> --mode cards|markdown|html --data-file <file>
               [--icon <i>] [--refresh-command <c>] [--bot <slug>] [--interval <seconds>]
   sidecar push <id> (--file <path> | --text <t> | --text-stdin)
-  sidecar trust <id> [--approve <sha256>]    Shows the refresh command; with its hash, allows it.
+  sidecar trust <id> [--approve <sha256>]
+    Shows what it may do and the hash of all its files; with that hash, allows it. Any change asks again.
   sidecar toggle-window [--show | --hide | --edge left|right]
 
   mcp list|put --file json|remove --name name|inspect --name name|project|trust --sha256 hash

@@ -45,7 +45,7 @@ const SECRETS = [
 ]
 /** Schemas, license texts and source credits. None of them is ever requested. */
 const ALLOWED_HOSTS = new Set([
-  'ipc.localhost', '127.0.0.1', 'tauri.localhost', 'www.w3.org', 'schema.tauri.app', 'ui.shadcn.com', 'github.com', 'scripts.sil.org', 'ryanlmcintyre.com'
+  'ipc.localhost', '127.0.0.1', 'tauri.localhost', 'www.w3.org', 'schema.tauri.app', 'ui.shadcn.com', 'json-schema.org', 'github.com', 'scripts.sil.org', 'ryanlmcintyre.com'
 ])
 const LOCK_SOURCES = {
   'package-lock.json': [/"resolved": "([^"]+)"/g, 'https://registry.npmjs.org/'],
@@ -75,6 +75,7 @@ const BANNED_CODE = [
   [/^src\/renderer\/src\/(?:App\.tsx|components\/(?!ui\/))/, /\bmetaKey\b|⌘|this Mac\b|\bFinder\b/, 'other systems have other keys and names; ask lib/keyboard/shortcut-platform'],
   [/^src\/renderer\/src\/components\/git\/Review\.tsx$/, /\bmode\s*:\s*(['"])\s*read\s*\1/, 'use the selected review chat mode'],
   [/^src\/renderer\//, /<iframe(?![^>]*\bsandbox="")/, 'a sidecar page runs nothing; keep its sandbox empty'],
+  [/^src\/renderer\/(?!.*\.test\.tsx?$)/, /allow-same-origin/, 'a frame of the same origin could reach the app and lift its own sandbox'],
   [/^src\/renderer\//, /dangerouslySetInnerHTML|\b(?:inner|outer)HTML\b|\binsertAdjacentHTML\b/, 'text from a command, an agent or a file is never markup; render elements'],
   [/^(?!crates\/orca-lite-(?:daemon|cli)\/|crates\/orca-lite-core\/(?:src\/(?:lib|statusline)|tests\/stale_dirs)\.rs$|src-tauri\/src\/(?:lib|commands)\.rs$)(?:crates|src-tauri|native)\/.*\.rs$/, /status_?line/i, 'a repository must not bring a status line command; it comes only from the settings of the app'],
   [/^src\/renderer\//, /\bMap\.groupBy|Object\.groupBy/, 'missing before Safari 17.4; macOS 13 has 16'],
@@ -107,6 +108,11 @@ const FULL = 'full access is chosen by the user, never a default'
 const ONLY_FULL = 'only full access switches off the limits of a CLI'
 const RECORD = 'every reply records what its agent was allowed to do'
 const LOCKED = 'OpenCode may read the skills it is told about, also the shared ones, and never write them'
+const PACKAGE = 'only the user installs, trusts, changes or runs a sidecar, never an agent or the sidecar itself'
+const TREE = 'a sidecar runs and shows only while the hash of all its files is the approved one'
+const CONFINED = 'no path, link or size in a package gets past the checks'
+const SEALED = 'a panel runs its scripts, so its policy keeps it off every network'
+const FEW = 'a sidecar sees only the variables the user approved by name'
 /** Lines that once were missing. A function is looked at alone; without one the whole file counts. */
 const REQUIRED_CODE = [
   [`${CORE}storage.rs`, 'forget_bot_rows', /DELETE FROM settings[^"]*'skills:bot:' \|\| \?1/, 'a new bot with the name of a deleted one would get its skill switches'],
@@ -144,6 +150,23 @@ const REQUIRED_CODE = [
   ['crates/orca-lite-cli/src/main.rs', 'only_the_user', /\["ORCA_LITE_SENDER", AGENT_ENV\]\.iter\(\)\.any\([^\n]*\bvar_os\(mark\)\.is_some\(\)\)/, USER],
   ['crates/orca-lite-cli/src/main.rs', 'run', /\barea == "statusline" && [^\n]*"approve"\) \{\s*only_the_user\([^\n]*\)\?;[\s\S]*\blocal::run\(/, USER],
   ['crates/orca-lite-cli/src/main.rs', 'interrupted', /\bmatches!\(command, "resume" \| "dismiss"\) \{\s*only_the_user\([^\n]*\)\?;[\s\S]*\bmatch command \{/, USER],
+  ['crates/orca-lite-cli/src/sidecar.rs', 'run', /\bchanges = matches!\(command, "install" \| "uninstall" \| "remove" \| "enable" \| "disable" \| "reorder" \| "run-action"\);\s*if changes \|\| \(command == "trust" && args\.params\.contains_key\("approve"\)\) \{\s*only_the_user\([^\n]*\)\?;[\s\S]*\bmatch command \{/, PACKAGE],
+  ['crates/orca-lite-cli/src/sidecar.rs', 'run', /\bif sidecar\.needs_trust\(\) \{\s*only_the_user\([^\n]*\)\?;\s*\}\s*sidecars::add\(/, PACKAGE],
+  [`${CORE}sidecars.rs`, 'approval', /\bread_tree\([\s\S]*\bsha256 = tree_hash\(&files\);[\s\S]*\bSome\(approved\) if approved == sha256 => Reason::Approved,/, TREE],
+  [`${CORE}sidecars.rs`, 'approved', /\bif !state\.sidecar\.enabled \{\s*return Err\([\s\S]*\bReason::Approved => Ok\(state\),\s*Reason::Unapproved => Err\([\s\S]*\bReason::Changed => Err\(/, TREE],
+  [`${CORE}sidecars.rs`, 'refresh_within', /\bstate = approved\(config, db, id\)[^;]*\?;[\s\S]*\brun\(/, TREE],
+  [`${CORE}sidecars.rs`, 'run_action', /\bstate = approved\(config, db, id\)[^;]*\?;\s*let action = state\.sidecar\.allowed_action\(action\)\?;[\s\S]*\brun\(/, TREE],
+  [`${CORE}sidecars.rs`, 'panel', /\bstate = approved\(config, db, id\)\?;[\s\S]*\bsidecar_panel::build\(&state\.sidecar, &state\.files\)/, TREE],
+  [`${CORE}sidecars.rs`, 'install', /\bpackage::open\(source\)\?;[\s\S]*\bforget\(config, db, id\)\?;\s*package::unpack\(/, TREE],
+  [`${CORE}sidecars.rs`, 'run', /\.envs\(child_vars\(env, sidecar\)\)[\s\S]*\.env\(AGENT_ENV, "1"\);/, ALONE],
+  [`${CORE}sidecars.rs`, 'child_vars', /\bvars\.retain\(\|\(key, _\)\| BASE\.iter\(\)\.any\([^\n]*\) \|\| allowed\.iter\(\)\.any\(/, FEW],
+  [`${CORE}sidecar_package.rs`, 'read_zip', /\bsafe_name\(folder\.unwrap_or\(name\)\)\?;[\s\S]*\b0o120_000 => return Err\([\s\S]*\bbudget\.next_file\(\)\?;[\s\S]*\bbudget\.read\(name, DeflateDecoder::new\(data\), room\)\?/, CONFINED],
+  [`${CORE}sidecar_package.rs`, 'read_tree', /\bif is_link\(&path\) \{\s*return Err\([\s\S]*\bbudget\.next_file\(\)\?;/, CONFINED],
+  [`${CORE}sidecar_package.rs`, 'write_files', /\bsafe_name\(name\)\?;[\s\S]*\bcreate_new\(true\)/, CONFINED],
+  [`${CORE}sidecar_panel.rs`, null, /\bPANEL_POLICY: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'";/, SEALED],
+  [`${CORE}sidecar_panel.rs`, 'build', /\bformat!\("<!doctype html><meta http-equiv=[^\n]*\{PANEL_POLICY\}/, SEALED],
+  ['src-tauri/src/sidecar_watch.rs', 'wanted', /\bsidecars::enabled\(config\)/, 'a sidecar that is off is neither refreshed nor followed'],
+  ['src-tauri/src/sidecar_watch.rs', 'follow_folders', /\bsidecars::watched\(config\)[\s\S]*\.unwatch\(/, 'a sidecar that is off is neither refreshed nor followed'],
   [`${CORE}interrupted.rs`, 'mark', /\bSET wake_pending=0 WHERE wake_pending=1 AND wake_body=\?2\s+AND \(chat [^\n]*\s+AND COALESCE\([^\n]*recipient\) IN\b/, 'an interruption settles only the mail of its own chat'],
   [`${CORE}agents.rs`, 'run', /\bif self\.session\.is_some\(\) \|\| attempt\.session\.is_some\(\) \{[^}]*\bset_session_ref\(self\.thread_id, None\)/, 'the session of a failed attempt outlives no fallback'],
   ['src/renderer/src/test-fixture.tsx', null, /\bafterEach\(\(\) => \{[^}]*\btoast\.dismiss\(\)/, 'a toast of one test shows up in the next'],

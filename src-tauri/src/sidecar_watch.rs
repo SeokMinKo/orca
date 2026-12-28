@@ -8,7 +8,7 @@ use orca_lite_core::child_env::ChildEnv;
 use orca_lite_core::config::Config;
 use orca_lite_core::sidecars;
 use orca_lite_core::storage::Db;
-use orca_sidecar::notify::{self, RecursiveMode, Watcher};
+use orca_sidecar::notify::{self, event::ModifyKind, EventKind, RecursiveMode, Watcher};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -26,6 +26,8 @@ const MAX_DELAY: Duration = Duration::from_millis(1000);
 #[derive(Debug, Default, PartialEq)]
 struct Changes {
     ids: BTreeSet<String>,
+    /// Folders that came, went or were renamed, so what followed them follows nothing any more.
+    renewed: BTreeSet<PathBuf>,
     all: bool,
     request: bool,
 }
@@ -35,9 +37,11 @@ impl Changes {
         if path == request {
             self.request = true;
         } else if let Ok(inside) = path.strip_prefix(sidecars) {
-            match inside.components().next() {
-                Some(id) => drop(self.ids.insert(id.as_os_str().to_string_lossy().into_owned())),
-                None => self.all = true,
+            match inside.components().next().map(|first| first.as_os_str().to_string_lossy()) {
+                // A package that is still being unpacked, or a temporary file.
+                Some(name) if name.starts_with('.') && name != sidecars::PLACES => {}
+                Some(name) if name != sidecars::PLACES => drop(self.ids.insert(name.into_owned())),
+                _ => self.all = true,
             }
         }
     }
@@ -78,16 +82,37 @@ impl Plan {
     }
 }
 
-/// Every sidecar that wants a refresh, approved or not: approval is read when it is due.
-fn wanted(config: &Config, db: &Db) -> Vec<(String, Duration)> {
-    let all = sidecars::list(config, db).unwrap_or_else(|e| {
+/// Every sidecar that is on and wants a refresh, approved or not: approval is read when it is due.
+fn wanted(config: &Config) -> Vec<(String, Duration)> {
+    let all = sidecars::enabled(config).unwrap_or_else(|e| {
         log("warn", "sidecars_unread", json!({ "error": e }));
         Vec::new()
     });
-    all.into_iter()
-        .filter_map(|v| serde_json::from_value::<sidecars::Sidecar>(v).ok())
-        .filter_map(|s| Some((s.id.clone(), sidecars::interval(&s)?)))
-        .collect()
+    all.iter().filter_map(|s| Some((s.id.clone(), sidecars::interval(s)?))).collect()
+}
+
+/// Follows the folder of each sidecar that is on. The folder above them is followed without what is
+/// below it, so a sidecar that is off costs nothing and is still noticed when it is switched on.
+fn follow_folders(watcher: &mut dyn Watcher, config: &Config, folder: &Path, followed: &mut BTreeSet<String>, renewed: &BTreeSet<PathBuf>) {
+    let now: BTreeSet<String> = match sidecars::watched(config) {
+        Ok(ids) => ids.into_iter().collect(),
+        Err(e) => return log("warn", "sidecars_unread", json!({ "error": e })),
+    };
+    let stale = |id: &&String| !now.contains(*id) || renewed.contains(&folder.join(id));
+    for id in followed.iter().filter(stale) {
+        // The system forgot a folder that is gone by itself.
+        if let Err(e) = watcher.unwatch(&folder.join(id)) {
+            log("info", "sidecar_unwatch", json!({ "sidecar": id, "error": e.to_string() }));
+        }
+    }
+    let mut kept: BTreeSet<String> = followed.iter().filter(|id| !stale(id)).cloned().collect();
+    for id in now.iter().filter(|id| !kept.contains(*id)).collect::<Vec<_>>() {
+        match watcher.watch(&folder.join(id), RecursiveMode::Recursive) {
+            Ok(()) => drop(kept.insert(id.clone())),
+            Err(e) => log("warn", "sidecar_watch_failed", json!({ "sidecar": id, "error": e.to_string() })),
+        }
+    }
+    *followed = kept;
 }
 
 /// One scheduled refresh. `None`: the command is not approved, so nothing ran.
@@ -111,22 +136,26 @@ pub fn start(handle: &AppHandle) -> Res<()> {
         let _ = tx.send(event);
     })
     .map_err(|e| format!("Could not watch the sidecars: {e}"))?;
-    for (dir, mode) in [(&folder, RecursiveMode::Recursive), (&run, RecursiveMode::NonRecursive)] {
-        watcher.watch(dir, mode).map_err(|e| format!("Could not watch {}: {e}", dir.display()))?;
+    for dir in [&folder, &run] {
+        watcher.watch(dir, RecursiveMode::NonRecursive).map_err(|e| format!("Could not watch {}: {e}", dir.display()))?;
     }
+    let mut followed = BTreeSet::new();
+    follow_folders(&mut watcher, &app.config, &folder, &mut followed, &BTreeSet::new());
     let handle = handle.clone();
     std::thread::spawn(move || {
-        let _watcher = watcher;
-        follow(&handle, &rx, &folder, &request);
+        follow(&handle, &mut watcher, followed, &rx, &folder, &request);
     });
     sidecars::announce_app(&app.config)
 }
 
-fn follow(handle: &AppHandle, rx: &Receiver<notify::Result<notify::Event>>, folder: &Path, request: &Path) {
+fn follow(
+    handle: &AppHandle, watcher: &mut dyn Watcher, mut followed: BTreeSet<String>, rx: &Receiver<notify::Result<notify::Event>>, folder: &Path,
+    request: &Path,
+) {
     let app = handle.state::<App>();
     let running: Arc<Mutex<HashSet<String>>> = Arc::default();
     let mut plan = Plan::default();
-    plan.update(wanted(&app.config, &app.db), Instant::now());
+    plan.update(wanted(&app.config), Instant::now());
     loop {
         let first = match plan.next() {
             Some(due) => rx.recv_timeout(due.saturating_duration_since(Instant::now())),
@@ -142,6 +171,9 @@ fn follow(handle: &AppHandle, rx: &Receiver<notify::Result<notify::Event>>, fold
                         changes.all |= event.need_rescan();
                         changes.request |= event.need_rescan();
                         event.paths.iter().for_each(|path| changes.add(folder, request, path));
+                        if !matches!(event.kind, EventKind::Modify(ModifyKind::Any | ModifyKind::Data(_) | ModifyKind::Metadata(_))) {
+                            changes.renewed.extend(event.paths.into_iter().filter(|path| path.parent() == Some(folder)));
+                        }
                     }
                     Err(e) => {
                         log("warn", "sidecar_watch_error", json!({ "error": e.to_string() }));
@@ -155,11 +187,16 @@ fn follow(handle: &AppHandle, rx: &Receiver<notify::Result<notify::Event>>, fold
                 }
             }
         }
+        if !changes.is_empty() {
+            follow_folders(watcher, &app.config, folder, &mut followed, &changes.renewed);
+            // A request that came while the watcher changed its folders was not reported.
+            changes.request = true;
+        }
         if changes.request {
             answer(handle, &app.config);
         }
         if !changes.is_empty() {
-            plan.update(wanted(&app.config, &app.db), Instant::now());
+            plan.update(wanted(&app.config), Instant::now());
             (app.emit)("sidecar://changed", json!({ "ids": changes.ids, "all": changes.all }));
         }
         for id in plan.take_due(Instant::now()) {
@@ -219,7 +256,8 @@ mod tests {
         };
         let data = of(&["/d/sidecars/a/data.json", "/d/sidecars/a/sidecar.json", "/d/sidecars/b"]);
         assert_eq!((data.ids.len(), data.all, data.request), (2, false, false));
-        assert!(of(&["/d/sidecars"]).all);
+        assert!(of(&["/d/sidecars"]).all && of(&["/d/sidecars/.state.json"]).all, "on, off and order");
+        assert!(of(&["/d/sidecars/.install-1/sidecar.json", "/d/sidecars/..state.json.1.0.tmp"]).is_empty());
         let asked = of(&["/d/run/sidecar-window-cmd.json", "/d/run/sidecar-window-ack.json", "/d/run/app.pid"]);
         assert!(asked.request && asked.is_empty());
         assert_eq!(of(&["/d/run/x.lock", "/elsewhere"]), Changes::default());
@@ -243,6 +281,87 @@ mod tests {
         assert_eq!(plan.next(), None);
     }
 
+    /// Remembers what it was told to follow.
+    #[derive(Default, Debug)]
+    struct Told(Vec<String>);
+
+    impl Watcher for Told {
+        fn new<F: notify::EventHandler>(_: F, _: notify::Config) -> notify::Result<Self> {
+            Ok(Self::default())
+        }
+        fn watch(&mut self, path: &Path, mode: RecursiveMode) -> notify::Result<()> {
+            assert_eq!(mode, RecursiveMode::Recursive);
+            self.0.push(format!("+{}", path.file_name().unwrap().to_string_lossy()));
+            Ok(())
+        }
+        fn unwatch(&mut self, path: &Path) -> notify::Result<()> {
+            self.0.push(format!("-{}", path.file_name().unwrap().to_string_lossy()));
+            Ok(())
+        }
+        fn kind() -> notify::WatcherKind {
+            notify::WatcherKind::NullWatcher
+        }
+    }
+
+    #[test]
+    fn a_sidecar_that_is_off_is_neither_followed_nor_planned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = Config::at(&tmp.path().join("data")).unwrap();
+        for id in ["a", "b"] {
+            let sidecar = json!({ "id": id, "title": id, "mode": "markdown", "dataFile": "a.md", "refreshIntervalSec": 10, "refreshCommand": "x" });
+            sidecars::add(&config, &serde_json::from_value(sidecar).unwrap()).unwrap();
+        }
+        let folder = config.sidecars_dir();
+        let (mut watcher, mut followed) = (Told::default(), BTreeSet::new());
+        let mut told = |renewed: &[&str]| {
+            follow_folders(&mut watcher, &config, &folder, &mut followed, &renewed.iter().map(|id| folder.join(id)).collect());
+            std::mem::take(&mut watcher.0)
+        };
+        assert_eq!(told(&[]), ["+a", "+b"]);
+        sidecars::set_enabled(&config, "b", false).unwrap();
+        assert_eq!((told(&[]), wanted(&config).len()), (vec!["-b".to_string()], 1));
+        assert!(told(&["b"]).is_empty());
+        sidecars::set_enabled(&config, "b", true).unwrap();
+        assert_eq!((told(&[]), wanted(&config).len()), (vec!["+b".to_string()], 2));
+        assert_eq!(told(&["a"]), ["-a", "+a"], "a folder that came back under its old name");
+    }
+
+    /// Needs the file events of the system, which a sandbox may keep back.
+    #[test]
+    fn the_system_reports_a_sidecar_only_while_it_is_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = Config::at(&tmp.path().join("data")).unwrap();
+        let sidecar = json!({ "id": "a", "title": "A", "mode": "markdown", "dataFile": "a.md" });
+        sidecars::add(&config, &serde_json::from_value(sidecar).unwrap()).unwrap();
+        let folder = config.sidecars_dir();
+        let (tx, rx) = channel();
+        let mut watcher = notify::recommended_watcher(move |event| drop(tx.send(event))).unwrap();
+        watcher.watch(&folder, RecursiveMode::NonRecursive).unwrap();
+        let mut followed = BTreeSet::new();
+        follow_folders(&mut watcher, &config, &folder, &mut followed, &BTreeSet::new());
+        // Whether a change of this file is reported within the time. A folder itself may change with it.
+        let sees = |file: &Path, wait: u64| {
+            let deadline = Instant::now() + Duration::from_millis(wait);
+            while let Ok(event) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                if event.unwrap().paths.iter().any(|path| path == file) {
+                    return true;
+                }
+            }
+            false
+        };
+        let data = folder.join("a/a.md");
+        sidecars::push(&config, "a", b"1").unwrap();
+        assert!(sees(&data, 5000), "new data of a sidecar that is on");
+        sidecars::set_enabled(&config, "a", false).unwrap();
+        assert!(sees(&folder.join(sidecars::PLACES), 5000), "it was switched off");
+        follow_folders(&mut watcher, &config, &folder, &mut followed, &BTreeSet::new());
+        while rx.recv_timeout(Duration::from_millis(500)).is_ok() {}
+        sidecars::push(&config, "a", b"2").unwrap();
+        assert!(!sees(&data, 1500), "nothing below a sidecar that is off");
+        sidecars::set_enabled(&config, "a", true).unwrap();
+        assert!(sees(&folder.join(sidecars::PLACES), 5000), "it was switched on again");
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_scheduled_refresh_reads_the_approval_every_time() {
@@ -256,7 +375,7 @@ mod tests {
         }))
         .unwrap();
         sidecars::add(&config, &sidecar).unwrap();
-        assert!(wanted(&config, &db).contains(&("a".into(), Duration::from_secs(10))), "never more often than that");
+        assert!(wanted(&config).contains(&("a".into(), Duration::from_secs(10))), "never more often than that");
         let data = config.sidecars_dir().join("a/a.md");
         assert!(scheduled(&config, &db, &env, "a").is_none() && !data.exists());
         let hash = sidecars::trust(&config, &db, "a", None).unwrap()["sha256"].as_str().unwrap().to_string();

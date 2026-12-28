@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 2,
+  "id": "sidecar-panel-v2",
+  "title": "Interactive Panel",
+  "version": "1.0.0",
+  "minAppVersion": "0.1.0",
+  "description": "A page of its own in a sealed frame. It talks to the app only through orca-sidecar-panel/v1.",
+  "author": "OrcaLite",
+  "icon": "layout-dashboard",
+  "mode": "panel",
+  "panel": "panel/index.html",
+  "dataFile": "data.json",
+  "refresh": {
+    "macos": { "shell": "system", "command": "sh refresh.sh" },
+    "windows": { "shell": "powershell", "command": "& ./refresh.ps1" }
+  },
+  "permissions": {
+    "exec": true,
+    "network": false,
+    "envAllow": [],
+    "askBot": true,
+    "openUrl": true,
+    "actions": ["reset"]
+  },
+  "actions": [
+    {
+      "id": "reset",
+      "label": "Reset Data",
+      "kind": "run_action",
+      "run": {
+        "macos": { "shell": "system", "command": "printf '{\"items\":[]}' > \"$ORCA_LITE_SIDECAR_DATA_FILE\"" },
+        "windows": { "shell": "powershell", "command": "[IO.File]::WriteAllText($env:ORCA_LITE_SIDECAR_DATA_FILE, '{\"items\":[]}')" }
+      },
+      "timeoutSec": 10
+    }
+  ]
+}

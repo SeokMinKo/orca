@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 2,
+  "id": "sidecar-cards-v2",
+  "title": "Service Status",
+  "version": "1.0.0",
+  "minAppVersion": "0.1.0",
+  "description": "Cards with metrics, a table, filters and actions. Edit refresh.sh and refresh.ps1 to show your own data.",
+  "author": "OrcaLite",
+  "icon": "gauge",
+  "mode": "cards",
+  "dataFile": "data.json",
+  "refreshIntervalSec": 300,
+  "refresh": {
+    "macos": { "shell": "system", "command": "sh refresh.sh" },
+    "windows": { "shell": "powershell", "command": "& ./refresh.ps1" }
+  },
+  "permissions": {
+    "exec": true,
+    "network": false,
+    "envAllow": [],
+    "askBot": true,
+    "openUrl": true,
+    "actions": ["docs", "explain", "recheck"]
+  },
+  "actions": [
+    { "id": "docs", "label": "Open Runbook", "icon": "book-open", "kind": "open_url", "url": "https://example.com/runbook" },
+    { "id": "explain", "label": "Explain", "icon": "message-circle", "kind": "ask_bot", "prompt": "Explain the current service status in three sentences." },
+    {
+      "id": "recheck",
+      "label": "Check Again",
+      "icon": "refresh-cw",
+      "kind": "run_action",
+      "run": {
+        "macos": { "shell": "system", "command": "sh refresh.sh" },
+        "windows": { "shell": "powershell", "command": "& ./refresh.ps1" }
+      },
+      "timeoutSec": 30
+    }
+  ]
+}

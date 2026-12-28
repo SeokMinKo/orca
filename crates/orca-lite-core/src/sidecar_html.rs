@@ -16,14 +16,14 @@ const DROPPED_TAGS: [&str; 6] = ["base", "embed", "link", "param", "source", "tr
 /// Their content is text for the browser too, whatever it looks like.
 const TEXT_ONLY: [&str; 2] = ["textarea", "title"];
 /// Attributes that make the browser load an address without being asked.
-const LOADS: [&str; 11] =
+pub(crate) const LOADS: [&str; 11] =
     ["src", "srcset", "poster", "background", "data", "action", "formaction", "ping", "manifest", "cite", "longdesc"];
 
-struct Tag<'a> {
-    name: String,
-    closing: bool,
-    attributes: Vec<(String, String)>,
-    rest: &'a str,
+pub(crate) struct Tag<'a> {
+    pub name: String,
+    pub closing: bool,
+    pub attributes: Vec<(String, String)>,
+    pub rest: &'a str,
 }
 
 /// Every tag is written again from its parsed parts, so nothing half-open reaches the browser.
@@ -91,7 +91,7 @@ pub fn sanitize(html: &str) -> String {
 }
 
 /// Reads one tag that starts at `<`, by the rules a browser follows.
-fn parse(html: &str) -> Option<Tag<'_>> {
+pub(crate) fn parse(html: &str) -> Option<Tag<'_>> {
     let mut rest = &html[1..];
     let closing = rest.starts_with('/');
     if closing {
@@ -128,7 +128,7 @@ fn parse(html: &str) -> Option<Tag<'_>> {
 }
 
 /// Splits at the end tag of an element whose content is not markup.
-fn skip_past_end<'a>(html: &'a str, name: &str) -> (&'a str, &'a str) {
+pub(crate) fn skip_past_end<'a>(html: &'a str, name: &str) -> (&'a str, &'a str) {
     let lower = html.to_ascii_lowercase();
     let mut from = 0;
     while let Some(at) = lower[from..].find("</").map(|i| i + from) {
@@ -231,7 +231,7 @@ fn clean_css(css: &str) -> String {
 }
 
 /// Character references as far as they matter for reading an address or a style.
-fn decode(value: &str) -> String {
+pub(crate) fn decode(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     let mut rest = value;
     while let Some(at) = rest.find('&') {
