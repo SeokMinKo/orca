@@ -98,6 +98,19 @@ it('sorts enabled Dock tabs and destroys the panel after switching or closing', 
   expect(frame()).toBeNull()
 })
 
+it('uses a native label and reports a failed window action inline', async () => {
+  const ipc = backend([panel], (name) => name === 'sidecar_window_set' ? Promise.reject('Window service unavailable') : undefined)
+  await mount(<SidecarWindowApp />, ipc)
+  const close = document.querySelector('button[aria-label="Close sidecar window"]')
+  expect(close?.getAttribute('title')).toBe('Close sidecar window')
+  await press('Close sidecar window')
+  const alert = document.querySelector('[role="alert"]')
+  expect(alert?.textContent).toContain('Window service unavailable')
+  expect(frame()).not.toBeNull()
+  await press('Dismiss sidecar error')
+  expect(document.querySelector('[role="alert"]')).toBeNull()
+})
+
 it('destroys the panel when the independent window closes', async () => {
   const remove = vi.spyOn(window, 'removeEventListener')
   await mount(<SidecarWindowApp />, backend())

@@ -565,14 +565,20 @@ describe('sidecar window startup dependencies', () => {
   const content = root + 'sidecar/SidecarContent.tsx'
   const note = 'sidecar window eagerly loads'
   it('allows type and deferred imports', () => {
-    expect(after(content, repo.get(content) + "\nimport type { SidecarCards } from './SidecarCards'\nconst Cards = lazy(() => import('./SidecarCards'))")).not.toContain(note)
+    expect(after(content, repo.get(content) + "\nimport type { SidecarCards } from './SidecarCards'\nconst Cards = lazy(() => import('./SidecarCards'))\nvoid import('sonner')")).not.toContain(note)
   })
   it.each([
     [window, "import { FormDialog } from '../shell/common'"],
     [content, "import { ErrorNote } from '@/components/shell/common'"],
     [content, "import { SidecarCards } from './SidecarCards'"],
     [window, "export { SidecarPanelFrame } from './SidecarPanelFrame'"],
-    [window, "import '@radix-ui/react-dialog'"]
+    [window, "import '@radix-ui/react-dialog'"],
+    [window, "import { TooltipProvider } from '@radix-ui/react-tooltip'"],
+    [content, "import { Tooltip } from '@/components/ui/tooltip'"],
+    [window, "import '@floating-ui/dom'"],
+    [content, "import { Toaster } from '@/components/ui/sonner'"],
+    [window, "import { toast } from 'sonner'"],
+    [content, "import { cn } from '@/lib/class-names'"]
   ])('rejects eager dependencies', (path, statement) => {
     expect(after(path, repo.get(path) + '\n' + statement)).toContain(note)
   })

@@ -9,6 +9,8 @@ mod linux_inotify;
 mod macos_path_cache;
 #[cfg(target_os = "macos")]
 mod macos_shallow_kqueue;
+#[cfg(target_os = "macos")]
+pub use macos_shallow_kqueue::MacosDirectoryChanges;
 pub mod protocol;
 pub mod watcher;
 #[cfg(target_os = "windows")]

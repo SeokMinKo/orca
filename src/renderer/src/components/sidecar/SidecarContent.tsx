@@ -1,12 +1,11 @@
 import { lazy, Suspense, useEffect, useState } from 'react'
 import { RefreshCw } from 'lucide-react'
-import { Badge } from '@/components/ui/badge'
-import { cn } from '@/lib/class-names'
 import { call, on, report } from '@/lib/ipc'
 import { sidecarBlocked, type Sidecar, type SidecarData } from '@/lib/sidecar'
 import { useLoad } from '@/lib/use-load'
-import { ErrorNote, IconButton, PillTab } from '../shell/primitives'
+import { ErrorNote, PillTab } from '../shell/simple-controls'
 import { SidecarIcon } from './SidecarIcon'
+import { SidecarIconButton } from './SidecarIconButton'
 
 import { DeferredMarkdown } from '../chat/DeferredMarkdown'
 
@@ -62,14 +61,14 @@ function StaticContent({ sidecar, onChanged }: { sidecar: Sidecar; onChanged: ()
   return <>
     <div className="flex min-h-9 shrink-0 items-center gap-2 border-b border-border px-3 text-xs">
       <h2 className="min-w-0 truncate font-medium">{sidecar.title}</h2>
-      {sidecar.sample || cards?.isSample ? <Badge variant="secondary">Sample Data</Badge> : null}
+      {sidecar.sample || cards?.isSample ? <span className="shrink-0 rounded-full bg-secondary px-2 py-0.5 text-xs font-medium text-secondary-foreground">Sample Data</span> : null}
       <span className="min-w-0 flex-1 truncate text-right text-2xs text-muted-foreground">
         {cards?.updatedAt != null ? when(cards.updatedAt) : null}
       </span>
       {(sidecar.refresh || sidecar.refreshCommand) && sidecar.trusted && !blocked &&
-        <IconButton label="Refresh sidecar" side="bottom" disabled={busy} onClick={() => void refresh()}>
-          <RefreshCw className={cn(busy && 'motion-safe:animate-spin')} />
-        </IconButton>}
+        <SidecarIconButton label="Refresh sidecar" disabled={busy} onClick={() => void refresh()}>
+          <RefreshCw className={busy ? 'motion-safe:animate-spin' : undefined} />
+        </SidecarIconButton>}
     </div>
     {blocked && <Suspense fallback={<LoadingContent />}><SidecarBlocked sidecar={sidecar} onChanged={onChanged} /></Suspense>}
     {failed && <ErrorNote>{failed}</ErrorNote>}

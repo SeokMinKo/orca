@@ -1,6 +1,5 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { toast } from 'sonner'
 
 export type Theme = 'system' | 'light' | 'dark'
 /** `full` has no sandbox and asks nothing, so the user agrees to it each time and it is never a default. */
@@ -292,11 +291,28 @@ export function log(
   call('log_event', { level, event, data }).catch((error) => console.warn('log_event', error))
 }
 
+export type ActionFailure = { action: string; reason: string }
+const ACTION_FAILURE = 'orca:action-failure'
+
+/** A window with inline feedback consumes the event before the default toast. */
+export function onActionFailure(handler: (failure: ActionFailure) => void): () => void {
+  const listener = (event: Event) => {
+    const failure = event as CustomEvent<ActionFailure>
+    event.preventDefault()
+    handler(failure.detail)
+  }
+  window.addEventListener(ACTION_FAILURE, listener)
+  return () => window.removeEventListener(ACTION_FAILURE, listener)
+}
+
 /** Shows a failed action to the user and keeps it in the log. */
 export function report(action: string, error: unknown): void {
   const reason = errorText(error)
-  toast.error(action, { description: reason })
   log('warn', 'action_failed', { action, reason })
+  if (window.dispatchEvent(new CustomEvent<ActionFailure>(ACTION_FAILURE, { detail: { action, reason }, cancelable: true }))) {
+    void import('sonner').then(({ toast }) => toast.error(action, { description: reason }))
+      .catch((failure) => log('warn', 'action_notification_failed', { action, reason: errorText(failure) }))
+  }
 }
 
 /** Subscribes until the returned function runs, even when that is before the subscription settles. */

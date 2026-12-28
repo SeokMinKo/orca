@@ -129,6 +129,62 @@ pub(crate) fn register_vnode(kq: RawFd, fd: RawFd, notes: u32) -> io::Result<()>
     Ok(())
 }
 
+fn open_kqueue() -> io::Result<OwnedFd> {
+    // SAFETY: kqueue returns a new kernel queue descriptor on success.
+    let fd = unsafe { libc::kqueue() };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let queue = OwnedFd(fd);
+    // SAFETY: queue holds the new descriptor, which children must not inherit.
+    if unsafe { libc::fcntl(queue.0, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(queue)
+}
+
+/// Watches one directory for changes to its entries without FSEvents or polling.
+pub struct MacosDirectoryChanges {
+    queue: OwnedFd,
+    _directory: OwnedFd,
+}
+
+impl MacosDirectoryChanges {
+    pub fn new(path: &Path) -> io::Result<Self> {
+        let queue = open_kqueue()?;
+        let directory = open_evtonly(path, true, false)?;
+        register_vnode(queue.0, directory.0, DIR_NOTES)?;
+        Ok(Self { queue, _directory: directory })
+    }
+
+    pub fn wait(&self) -> io::Result<()> {
+        let mut ready = std::mem::MaybeUninit::<libc::kevent>::uninit();
+        loop {
+            // SAFETY: the queue is open, ready holds one kevent, and a null timeout waits indefinitely.
+            let count = unsafe { libc::kevent(self.queue.0, std::ptr::null(), 0, ready.as_mut_ptr(), 1, std::ptr::null()) };
+            if count < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            if count == 0 {
+                continue;
+            }
+            // SAFETY: kevent returned one initialized event.
+            let event = unsafe { ready.assume_init() };
+            if event.flags & libc::EV_ERROR != 0 {
+                return Err(io::Error::from_raw_os_error(event.data as i32));
+            }
+            if event.fflags & (libc::NOTE_DELETE | libc::NOTE_RENAME | libc::NOTE_REVOKE) != 0 {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "The watched directory was removed or moved"));
+            }
+            return Ok(());
+        }
+    }
+}
+
 fn register_read(kq: RawFd, fd: RawFd) -> io::Result<()> {
     let kev = libc::kevent {
         ident: fd as usize,
@@ -308,16 +364,7 @@ pub fn start_macos_shallow_kqueue(
     overflow_pending: Arc<AtomicBool>,
     fatal_error: Arc<Mutex<Option<String>>>,
 ) -> Result<MacosShallowKqueue, String> {
-    // SAFETY: kqueue() creates a new kernel event queue descriptor.
-    let kq_raw = unsafe { libc::kqueue() };
-    if kq_raw < 0 {
-        return Err(format!("kqueue() failed: {}", io::Error::last_os_error()));
-    }
-    let kq = OwnedFd(kq_raw);
-    // SAFETY: kq.0 is a valid newly opened kqueue descriptor.
-    unsafe {
-        libc::fcntl(kq.0, libc::F_SETFD, libc::FD_CLOEXEC);
-    }
+    let kq = open_kqueue().map_err(|err| format!("kqueue() failed: {err}"))?;
 
     let mut pipe_fds = [-1 as RawFd; 2];
     // SAFETY: pipe_fds is a 2-element stack array.

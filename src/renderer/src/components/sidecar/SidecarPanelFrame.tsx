@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, useState } from 'react'
 import { call, log } from '@/lib/ipc'
 import { botPrompt, httpAddress, PANEL_PROTOCOL, runSidecarAction, sidecarBlocked, type Sidecar, type SidecarData } from '@/lib/sidecar'
 import { useLoad } from '@/lib/use-load'
-import { ErrorNote } from '../shell/primitives'
+import { ErrorNote } from '../shell/simple-controls'
 import { SidecarBlocked } from './SidecarBlocked'
 
 type PanelDocument = { id: string; sha256: string; protocol: string; html: string }

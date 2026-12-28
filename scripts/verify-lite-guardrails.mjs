@@ -164,8 +164,10 @@ function checkSidecarStartup(files, fail) {
   const root = 'src/renderer/src/'
   const blocked = new Set([
     sidecar + 'SidecarCards.tsx', sidecar + 'SidecarPanelFrame.tsx', sidecar + 'SidecarTrustReview.tsx',
-    COMPONENTS + 'chat/Markdown.tsx', COMPONENTS + 'ui/dialog.tsx'
+    COMPONENTS + 'chat/Markdown.tsx', COMPONENTS + 'ui/dialog.tsx',
+    COMPONENTS + 'ui/tooltip.tsx', COMPONENTS + 'ui/sonner.tsx'
   ])
+  const blockedPackage = /^(?:@radix-ui\/react-(?:dialog|tooltip|popper)|sonner|tailwind-merge)(?:\/|$)|^@floating-ui\//
   for (const entry of [root + 'main.tsx', sidecar + 'SidecarContent.tsx', sidecar + 'SidecarWindowApp.tsx']) {
     const visited = new Set()
     const scan = (path) => {
@@ -177,7 +179,7 @@ function checkSidecarStartup(files, fail) {
         const base = name.startsWith('@/') ? root + name.slice(2) :
           name.startsWith('.') ? posix.normalize(posix.join(posix.dirname(path), name)) : null
         const local = base && [base, base + '.ts', base + '.tsx', base + '/index.ts', base + '/index.tsx'].find((target) => files.has(target))
-        if (name === '@radix-ui/react-dialog' || blocked.has(local)) {
+        if (blockedPackage.test(name) || blocked.has(local)) {
           fail(entry, 'sidecar window eagerly loads ' + name + ' through ' + path)
         } else if (local) {
           scan(local)

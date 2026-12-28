@@ -172,12 +172,21 @@ pub fn start(handle: &AppHandle) -> Res<()> {
     // The system reports real paths.
     let real = |dir: PathBuf| orca_lite_core::platform::canonicalize(&dir).map_err(|e| format!("{}: {e}", dir.display()));
     let (folder, run) = (real(app.config.sidecars_dir())?, real(app.config.run_dir())?);
-    let (run_tx, run_rx) = channel();
-    let mut run_watcher = notify::recommended_watcher(move |event| {
-        let _ = run_tx.send(event);
-    })
-    .map_err(|e| format!("Could not watch sidecar window requests: {e}"))?;
-    run_watcher.watch(&run, RecursiveMode::NonRecursive).map_err(|e| format!("Could not watch {}: {e}", run.display()))?;
+    #[cfg(target_os = "macos")]
+    let run_watcher = orca_sidecar::MacosDirectoryChanges::new(&run)
+        .map_err(|e| format!("Could not watch sidecar window requests: {e}"))?;
+    #[cfg(target_os = "macos")]
+    let mut trust_before = trust_stamp(&run);
+    #[cfg(not(target_os = "macos"))]
+    let (run_watcher, run_rx) = {
+        let (run_tx, run_rx) = channel();
+        let mut watcher = notify::recommended_watcher(move |event| {
+            let _ = run_tx.send(event);
+        })
+        .map_err(|e| format!("Could not watch sidecar window requests: {e}"))?;
+        watcher.watch(&run, RecursiveMode::NonRecursive).map_err(|e| format!("Could not watch {}: {e}", run.display()))?;
+        (watcher, run_rx)
+    };
 
     let (tx, rx) = channel();
     let files = tx.clone();
@@ -188,28 +197,52 @@ pub fn start(handle: &AppHandle) -> Res<()> {
     watcher.watch(&folder, RecursiveMode::NonRecursive).map_err(|e| format!("Could not watch {}: {e}", folder.display()))?;
     let mut followed = BTreeSet::new();
     follow_folders(&mut watcher, &app.config, &folder, &mut followed, &BTreeSet::new());
+    // Clear stale files before publishing the PID. The native watch is already armed.
+    sidecars::announce_app(&app.config)?;
     *app.sidecar_watch.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
     let window_handle = handle.clone();
     std::thread::spawn(move || {
-        // Keep this registration stable while the package watcher changes its directories.
-        let _watch = run_watcher;
         let app = window_handle.state::<App>();
-        watch_run_events(&run_rx, &run, |trust_changed| {
+        let wake = |trust_changed| {
             answer(&window_handle, &app.config);
             if trust_changed {
                 (app.emit)("sidecar://changed", json!({ "ids": [], "all": true }));
             }
-        });
+        };
+        wake(false);
+        #[cfg(target_os = "macos")]
+        loop {
+            if let Err(error) = run_watcher.wait() {
+                log("warn", "sidecar_run_watch_error", json!({ "error": error.to_string() }));
+                break;
+            }
+            let trust_after = trust_stamp(&run);
+            wake(trust_before != trust_after);
+            trust_before = trust_after;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _watch = run_watcher;
+            watch_run_events(&run_rx, &run, wake);
+        }
     });
     let handle = handle.clone();
     std::thread::spawn(move || {
         follow(&handle, &mut watcher, followed, &rx, &folder);
     });
-    sidecars::announce_app(&app.config)
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn trust_stamp(run: &Path) -> Option<(u64, i64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    let stamp = std::fs::symlink_metadata(run.join(sidecars::TRUST_CHANGED)).ok()?;
+    Some((stamp.ino(), stamp.mtime(), stamp.mtime_nsec()))
 }
 
 /// The stable run watch is never debounced with package activity. An event can report
 /// only the directory after an atomic rename, so always try the request file.
+#[cfg(any(not(target_os = "macos"), test))]
 fn watch_run_events(rx: &Receiver<notify::Result<notify::Event>>, run: &Path, mut wake: impl FnMut(bool)) {
     let trust_file = run.join(sidecars::TRUST_CHANGED);
     for event in rx {
@@ -329,6 +362,38 @@ fn answer(handle: &AppHandle, config: &Config) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_macos_run_watch_wakes_on_an_atomic_request_rename() {
+        let temp = tempfile::tempdir().unwrap();
+        let staging = temp.path().join(".request.tmp");
+        std::fs::write(&staging, "request").unwrap();
+        let watcher = orca_sidecar::MacosDirectoryChanges::new(temp.path()).unwrap();
+        let request = temp.path().join("sidecar-window-cmd.json");
+        std::fs::rename(staging, &request).unwrap();
+        let (tx, rx) = channel();
+        let wait = std::thread::spawn(move || {
+            tx.send(watcher.wait().and_then(|()| std::fs::read_to_string(request))).unwrap();
+        });
+        let seen = rx.recv_timeout(Duration::from_secs(2)).expect("an atomic rename should wake kqueue").unwrap();
+        wait.join().unwrap();
+        assert_eq!(seen, "request");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_run_trust_stamp_detects_replacement_with_the_same_content() {
+        let run = tempfile::tempdir().unwrap();
+        assert!(trust_stamp(run.path()).is_none());
+        let notice = run.path().join(sidecars::TRUST_CHANGED);
+        std::fs::write(&notice, "approval").unwrap();
+        let before = trust_stamp(run.path()).unwrap();
+        let next = run.path().join(".next-approval.tmp");
+        std::fs::write(&next, "approval").unwrap();
+        std::fs::rename(next, notice).unwrap();
+        assert_ne!(Some(before), trust_stamp(run.path()));
+    }
 
     #[test]
     fn the_run_lane_checks_an_ambiguous_event_without_waiting_for_packages() {

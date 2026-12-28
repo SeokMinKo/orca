@@ -9,7 +9,8 @@ import {
   DialogTitle
 } from '@/components/ui/dialog'
 
-export { ContentHeader, Empty, ErrorNote, Field, IconButton, PillTab, SideHeading, SideRow } from './primitives'
+export { ContentHeader, Empty, ErrorNote, Field, PillTab, SideHeading, SideRow } from './primitives'
+export { IconButton } from './IconButton'
 
 /** A dialog whose form submits on Enter. The page keeps `busy` and `error`. */
 export function FormDialog({

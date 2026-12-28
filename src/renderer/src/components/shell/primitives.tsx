@@ -1,24 +1,7 @@
 import type { ComponentProps, ReactNode } from 'react'
-import { Button } from '@/components/ui/button'
-import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { cn } from '@/lib/class-names'
 
-export function IconButton({
-  label,
-  side = 'top',
-  ...props
-}: ComponentProps<typeof Button> & { label: string; side?: 'top' | 'right' | 'bottom' }) {
-  return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <Button type="button" variant="ghost-muted" size="icon-xs" aria-label={label} {...props} />
-      </TooltipTrigger>
-      <TooltipContent side={side} sideOffset={4}>
-        {label}
-      </TooltipContent>
-    </Tooltip>
-  )
-}
+export { ErrorNote, PillTab } from './simple-controls'
 
 export function Empty({
   icon,
@@ -36,19 +19,6 @@ export function Empty({
       {icon ? <div className="text-muted-foreground [&_svg]:size-7">{icon}</div> : null}
       <p className="text-sm font-medium">{title}</p>
       {children ? <div className="max-w-sm text-xs leading-relaxed text-muted-foreground">{children}</div> : null}
-    </div>
-  )
-}
-
-export function ErrorNote({ children, retry }: { children: ReactNode; retry?: () => void }) {
-  return (
-    <div role="alert" className="m-3 flex items-start gap-3 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs">
-      <span className="min-w-0 flex-1 break-words whitespace-pre-wrap text-destructive select-text">{children}</span>
-      {retry ? (
-        <Button size="xs" variant="outline" onClick={retry}>
-          Retry
-        </Button>
-      ) : null}
     </div>
   )
 }
@@ -120,29 +90,6 @@ export function SideRow({
         <span className="block truncate">{children}</span>
         {detail ? <span className="block truncate text-2xs text-muted-foreground">{detail}</span> : null}
       </span>
-    </button>
-  )
-}
-
-export function PillTab({
-  active,
-  children,
-  ...props
-}: Omit<ComponentProps<'button'>, 'role'> & { active: boolean }) {
-  return (
-    <button
-      type="button"
-      role="tab"
-      aria-selected={active}
-      className={cn(
-        'inline-flex h-pill shrink-0 items-center gap-1.5 rounded-md px-2.5 text-xs outline-none focus-visible:ring-1 focus-visible:ring-ring [&_svg]:size-3.5',
-        active
-          ? 'bg-pill-active-bg text-tab-active-foreground'
-          : 'bg-pill-bg text-tab-inactive-foreground hover:bg-pill-hover-bg'
-      )}
-      {...props}
-    >
-      {children}
     </button>
   )
 }
