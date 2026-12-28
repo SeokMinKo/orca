@@ -314,6 +314,7 @@ describe('phase 5', () => {
 describe('interrupted work', () => {
   const core = 'crates/orca-lite-core/src/'
   const daemon = 'crates/orca-lite-daemon/src/'
+  const cli = 'crates/orca-lite-cli/src/main.rs'
   const byItself = 'interrupted work resumes only when the user asks'
 
   it.each([
@@ -352,6 +353,23 @@ describe('interrupted work', () => {
     [`${daemon}lib.rs`, 'db.claim_instance("daemon")?', 'String::new()', 'never that of a live daemon'],
     ['src-tauri/src/lib.rs', 'db.claim_instance("app")?', 'String::new()', 'never that of a live daemon'],
     [`${core}storage.rs`, "WHERE id = ?1 AND status = 'running'", 'WHERE id = ?1', 'must not overwrite'],
-    [`${core}agents.rs`, 'run.db.interrupt_message(run.message_id, interrupted::Reason::Shutdown)', 'Ok::<_, String>(false)', 'before it kills']
+    [`${core}agents.rs`, 'run.db.interrupt_message(run.message_id, interrupted::Reason::Shutdown)', 'Ok::<_, String>(false)', 'before it kills'],
+    [`${core}config.rs`, '"ORCA_LITE_AGENT"', '"ORCA_LITE_ROBOT"', 'carries ORCA_LITE_AGENT'],
+    [`${core}agents.rs`, '.env(AGENT_ENV, "1")', '', 'carries ORCA_LITE_AGENT'],
+    [`${core}agents.rs`, '.envs(self.extra_env.clone())\n            .env(AGENT_ENV, "1")', '.env(AGENT_ENV, "1")\n            .envs(self.extra_env.clone())', 'set last'],
+    [`${core}orca_yaml.rs`, '.env(crate::config::AGENT_ENV, "1")', '', 'carries ORCA_LITE_AGENT'],
+    [`${core}statusline.rs`, '.env(AGENT_ENV, "1")', '', 'carries ORCA_LITE_AGENT'],
+    [`${core}mcp_http.rs`, '.env(crate::config::AGENT_ENV, "1")', '', 'carries ORCA_LITE_AGENT'],
+    [`${daemon}scheduler.rs`, '.env(AGENT_ENV, "1")', '', 'carries ORCA_LITE_AGENT'],
+    [cli, '["ORCA_LITE_SENDER", AGENT_ENV]', '["ORCA_LITE_SENDER"]', 'never an agent'],
+    [cli, '["ORCA_LITE_SENDER", AGENT_ENV]', '[AGENT_ENV]', 'never an agent'],
+    [cli, 'only_the_user("approve a status line")?;', '', 'never an agent'],
+    [cli, 'only_the_user("resume or dismiss interrupted work")?;', '', 'never an agent'],
+    [cli, '"resume" | "dismiss") {', '"resume") {', 'never an agent'],
+    [`${core}interrupted.rs`, "AND (chat IS NULL OR chat IN ('new',?1))", '', 'only the mail of its own chat'],
+    [`${core}interrupted.rs`, "recipient),recipient) IN", "recipient),recipient) NOT IN", 'only the mail of its own chat'],
+    [`${core}agents.rs`, 'if self.session.is_some() || attempt.session.is_some() {', 'if self.session.is_some() {', 'outlives no fallback'],
+    [`${core}interrupted.rs`, 'assert_eq!(app.claim_instance("app").unwrap(), mine);', 'assert_eq!(app.claim_instance("app").unwrap(), mine);\n        drop(daemon);', 'only_work_of_ended_instances_is_interrupted ends an instance inside'],
+    ['src/renderer/src/test-fixture.tsx', '  toast.dismiss()\n', '', 'shows up in the next']
   ])('in %s', (path, from, to, why) => expect(edited(path, from, to)).toContain(why))
 })

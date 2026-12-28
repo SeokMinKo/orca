@@ -2,7 +2,7 @@
 //! streams their replies and stores the conversation. Credentials stay with each CLI.
 
 use crate::child_env::ChildEnv;
-use crate::config::Config;
+use crate::config::{Config, AGENT_ENV};
 use crate::context::Resumed;
 use crate::fallback::{self, ModelTarget, Reason};
 use crate::interrupted::{self, Origin};
@@ -817,6 +817,7 @@ impl Job {
             .envs(self.env.vars())
             .envs(call.env)
             .envs(self.extra_env.clone())
+            .env(AGENT_ENV, "1")
             .env("NO_COLOR", "1")
             .env("TERM", "dumb")
             .stdin(Stdio::piped())
@@ -1020,8 +1021,9 @@ impl Job {
             *partial = Partial::default();
             partial.save(&self.db, self.message_id);
             drop(partial);
-            // No later attempt continues the session of an earlier one, not even after a crash.
-            if self.session.is_some() {
+            // No later attempt continues the session of an earlier one, not even after a crash. In a new
+            // chat it is a checkpoint of this attempt that may have saved one.
+            if self.session.is_some() || attempt.session.is_some() {
                 if let Err(error) = self.db.set_session_ref(self.thread_id, None) {
                     diagnostics::log("warn", "agent_session_not_saved", json!({"thread":self.thread_id,"error":error}));
                 }
@@ -1864,6 +1866,49 @@ esac"#);
         assert_eq!((outcome.status, outcome.content.as_str()), ("done", "from second"));
         assert_eq!(message.session_id, None);
         assert_eq!(f.db.thread(thread).unwrap().session_ref, None, "the second model never had this session");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fallback_drops_the_session_that_a_checkpoint_saved_in_a_new_chat() {
+        // Says something, waits until the test saw it saved, and only then fails.
+        let first = r#"cat >/dev/null
+case "$*" in *second*) echo '{"type":"assistant","message":{"content":[{"type":"text","text":"from second"}]}}'; exit;; esac
+echo '{"type":"system","subtype":"init","session_id":"s1"}'
+echo '{"type":"assistant","message":{"content":[{"type":"text","text":"half"}]}}'
+while [ ! -e saved ]; do sleep 0.05; done
+echo '{"type":"result","is_error":true,"result":"5-hour limit reached"}'; exit 1"#;
+        let second = ModelTarget { model: Some("second".into()), ..ModelTarget::agent("claude") };
+        for (next, reply) in [(second, "from second"), (ModelTarget::agent("codex"), "from codex")] {
+            let f = fixture("claude", first);
+            f.install("codex", CODEX);
+            let thread = f.thread("claude");
+            let targets = [ModelTarget::agent("claude"), next];
+            let saved = async {
+                until("a checkpoint", || f.db.thread(thread).unwrap().session_ref.as_deref() == Some("s1")).await;
+                fs::write(f.tmp.path().join("saved"), "").unwrap();
+            };
+            let ((outcome, _), ()) = tokio::join!(f.chain_in(thread, &targets), saved);
+            assert_eq!((outcome.status, outcome.content.as_str()), ("done", reply));
+            assert_eq!(f.db.thread(thread).unwrap().session_ref, None, "the next turn would resume the session that failed");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn every_agent_is_told_that_it_is_one_whatever_its_chat() {
+        for (extra, sender) in [(vec![], ""), (vec![("ORCA_LITE_SENDER", "bot:a")], "bot:a"), (vec![("ORCA_LITE_SENDER", "dispatch:1"), (AGENT_ENV, "")], "dispatch:1")] {
+            let f = fixture("claude", r#"cat >/dev/null; printf '%s|%s' "$ORCA_LITE_AGENT" "$ORCA_LITE_SENDER" > who
+echo '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}'"#);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let turn = Turn {
+                thread_id: f.thread("claude"), message: "x", prompt: "x", resumed: None, bot: None, cwd: f.tmp.path(), approved: false, origin: Origin::New,
+                extra_env: extra.iter().map(|&(k, v)| (k.to_owned(), v.to_owned())).collect(), mcp: (&[], Path::new("/unused")), skills_hash: None, skills_prompt: "",
+            };
+            f.runner.start(&f.db, &f.env, &f.emit, &turn, |o| tx.send(o.status).unwrap()).unwrap();
+            assert_eq!(rx.await.unwrap(), "done");
+            assert_eq!(fs::read_to_string(f.tmp.path().join("who")).unwrap(), format!("1|{sender}"));
+        }
     }
 
     /// Says something, then works until it is killed.

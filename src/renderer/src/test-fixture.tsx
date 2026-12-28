@@ -1,6 +1,7 @@
 import { mockIPC } from '@tauri-apps/api/mocks'
 import { act, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
+import { toast } from 'sonner'
 import { afterEach } from 'vitest'
 import { TooltipProvider } from './components/ui/tooltip'
 import { DEFAULT_SETTINGS, useApp } from './store/app-store'
@@ -27,6 +28,8 @@ const clean: (() => void)[] = []
 afterEach(() => {
   clean.splice(0).forEach((dispose) => dispose())
   document.body.replaceChildren()
+  // Toasts live outside React; the next page would show those of this one.
+  toast.dismiss()
 })
 
 export function button(name: string, within: ParentNode = document): HTMLButtonElement {

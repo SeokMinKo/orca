@@ -119,11 +119,20 @@ fn mark(tx: &Transaction<'_>, id: i64, reason: Reason) -> rusqlite::Result<bool>
         params![id, reason.name(), now],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    // Its turn began, so delivering this mail again would run it twice.
-    tx.execute("UPDATE orch_messages SET wake_pending=0 WHERE wake_pending=1 AND wake_body=?1", [&request])?;
     // Stopped, not failed: a failure would wake the coordinator. A resume may start it again.
     const WORKER: &str = "SELECT CAST(substr(key,14) AS INTEGER) FROM settings WHERE key LIKE 'workerThread:%' AND value=?1";
     let thread = thread.to_string();
+    // Its turn began, so delivering this mail again would run it twice. What others were sent still has
+    // to arrive; mail to a run goes to its coordinator, as in `wake_target`.
+    tx.execute(
+        &format!(
+            "UPDATE orch_messages SET wake_pending=0 WHERE wake_pending=1 AND wake_body=?2
+             AND (chat IS NULL OR chat IN ('new',?1))
+             AND COALESCE((SELECT coordinator FROM orch_runs WHERE 'run:'||id=recipient),recipient) IN
+               (SELECT 'bot:'||scope FROM threads WHERE id=?1 AND kind='bot' UNION ALL SELECT 'dispatch:'||id FROM orch_dispatches WHERE id IN ({WORKER}))"
+        ),
+        params![thread, request],
+    )?;
     tx.execute(
         &format!(
             "UPDATE orch_tasks SET status='cancelled',updated_at=?2 WHERE id IN
@@ -478,6 +487,8 @@ mod tests {
         db.conn().execute("INSERT INTO message_owners VALUES(?1,?2)", params![2, me]).unwrap();
     }
 
+    // What happens once an instance ended needs a process that ends: here, a program that another test
+    // starts at that moment would hold a copy of the lock. See `tests/interrupted_crash.rs`.
     #[test]
     fn only_work_of_ended_instances_is_interrupted() {
         let (tmp, daemon) = open();
@@ -498,16 +509,6 @@ mod tests {
         assert_eq!(ids, [id]);
         assert!(app.is_replying(live).unwrap());
         assert_eq!(app.rows("SELECT id FROM process_instances", []).unwrap().len(), 2);
-
-        // Its lock goes with the process.
-        drop(daemon);
-        assert_eq!(app.interrupt_stale_messages().unwrap(), 2, "the reply and the turn that waited for it");
-        let open = app.interruptions().unwrap();
-        let requests: Vec<_> = open.iter().map(|i| (i.request.as_str(), i.reason.as_str())).collect();
-        assert_eq!(requests, [("waits", "crash"), ("dead", "crash"), ("live", "crash")]);
-        assert!(!app.is_replying(live).unwrap());
-        assert_eq!(app.rows("SELECT id FROM process_instances", []).unwrap(), [json!({ "id": mine })]);
-        assert_eq!(std::fs::read_dir(tmp.path().join("run/instances")).unwrap().count(), 1);
     }
 
     #[test]
@@ -598,6 +599,34 @@ mod tests {
         assert!(!db.interrupt_message(again, Reason::Crash).unwrap());
         db.checkpoint_turn(again, "late", &[], None).unwrap();
         assert!(db.messages(thread).unwrap()[3].content.ends_with("가나"));
+    }
+
+    #[test]
+    fn only_the_mail_of_the_interrupted_chat_counts_as_delivered() {
+        let (_tmp, db) = open();
+        let worker = db.create_thread("worktree", "/w", "claude", "edit").unwrap().id;
+        let ada = db.create_thread("bot", "ada", "claude", "edit").unwrap().id;
+        let other = db.create_thread("bot", "ada", "claude", "edit").unwrap().id;
+        db.conn().execute_batch(&format!(
+            "INSERT INTO orch_runs(id,title,coordinator,created_at,updated_at) VALUES(1,'r','bot:ada',1,1),(2,'r','bot:bob',1,1);
+             INSERT INTO orch_dispatches(id,run_id,agent_id,created_at,updated_at) VALUES(7,1,'claude',1,1),(8,1,'claude',1,1);
+             INSERT INTO orch_messages(kind,sender,recipient,chat,body,created_at,wake_pending,wake_body) VALUES
+               ('handoff','owner','dispatch:7',NULL,'b',1,1,'same'),('handoff','owner','dispatch:8',NULL,'b',1,1,'same'),
+               ('handoff','owner','bot:ada',NULL,'b',1,1,'same'),('handoff','owner','bot:ada','new','b',1,1,'same'),
+               ('handoff','owner','bot:ada','{ada}','b',1,1,'same'),('handoff','owner','bot:ada','{other}','b',1,1,'same'),
+               ('worker_done','dispatch:7','run:1',NULL,'b',1,1,'same'),('worker_done','dispatch:8','run:2',NULL,'b',1,1,'same'),
+               ('handoff','owner','bot:bob',NULL,'b',1,1,'same'),('handoff','owner','bot:ada',NULL,'b',1,1,'something else');"
+        )).unwrap();
+        db.worker_running(7, worker).unwrap();
+        let pending = || -> Vec<i64> {
+            db.rows("SELECT id FROM orch_messages WHERE wake_pending=1 ORDER BY id", []).unwrap().iter().map(|r| r["id"].as_i64().unwrap()).collect()
+        };
+        crashed(&db, worker, "same");
+        db.interrupt_stale_messages().unwrap();
+        assert_eq!(pending(), [2, 3, 4, 5, 6, 7, 8, 9, 10], "only what worker 7 was sent");
+        crashed(&db, ada, "same");
+        db.interrupt_stale_messages().unwrap();
+        assert_eq!(pending(), [2, 6, 8, 9, 10], "what the bot was sent, also by way of its run, but not to its other chat");
     }
 
     #[test]

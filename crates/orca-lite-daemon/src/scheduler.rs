@@ -1,7 +1,7 @@
 //! Starts automations when they are due. The database decides what is due and records every run.
 
 use crate::{Daemon, Res};
-use orca_lite_core::config::DATA_DIR_ENV;
+use orca_lite_core::config::{AGENT_ENV, DATA_DIR_ENV};
 use orca_lite_core::log::{log, now_ms};
 use orca_lite_core::storage::{Automation, RunOutcome};
 use serde_json::json;
@@ -55,6 +55,7 @@ fn execute(daemon: &Arc<Daemon>, automation: &Automation) -> Res<RunOutcome> {
         .env_clear()
         .envs(daemon.env.vars())
         .env(DATA_DIR_ENV, &daemon.config.data_dir)
+        .env(AGENT_ENV, "1")
         .env("ORCA_LITE_AUTOMATION_ID", automation.id.to_string())
         .env("ORCA_LITE_BOT", automation.bot.as_deref().unwrap_or_default())
         .env("ORCA_LITE_PROMPT", &automation.prompt);

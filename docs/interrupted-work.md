@@ -45,3 +45,11 @@ The event `interrupted://changed` tells every open window to read the list again
 
 - Text from the last 500 ms before a crash can be missing, and the usage of a reply that crashed is unknown.
 - An agent without a native approval mode still refuses to run in an `ask` chat. The work stays interrupted.
+- Only the user resumes or dismisses. Every program the app or the daemon starts by itself (agents, scheduled
+  commands, scripts, status lines, MCP servers) gets `ORCA_LITE_AGENT=1`, and the command line then refuses `resume`,
+  `dismiss` and `statusline approve`. This stops mistakes; it is no sandbox for a program that clears its environment.
+- On macOS and Linux a killed daemon (SIGKILL) cannot take its agent along. The agent lives on without an owner until
+  it next writes to its closed output, or until its work is done if it writes nothing. On Windows the job object
+  (`KILL_ON_JOB_CLOSE`) ends it together with the daemon. A resume right after such a crash can therefore overlap with
+  the old agent, and in `edit` mode both may change the same files. Check that no old agent process is left first.
+  A shutdown (quit, SIGTERM) ends the agents on every system.

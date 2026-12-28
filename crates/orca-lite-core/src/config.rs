@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const DATA_DIR_ENV: &str = "ORCA_LITE_DATA_DIR";
+/// Set for every program that runs without the user at the keyboard. Commands that are up to the user refuse it.
+pub const AGENT_ENV: &str = "ORCA_LITE_AGENT";
 const DEFAULT_DIR_NAME: &str = ".orca-lite";
 const DATABASE: &str = "orca-lite.db";
 /// `run` holds the daemon's socket, which can exist before the database does.

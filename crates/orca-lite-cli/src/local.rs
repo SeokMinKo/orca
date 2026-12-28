@@ -132,10 +132,7 @@ fn status_line(cfg: &Config, db: &Db, cmd: &str, p: &Value) -> Res<Value> {
             call("save", &json!({"config":config}))
         }
         "clear" => call("clear", p),
-        // Approving is for the person at the keyboard; an agent only gets this far by mistake.
-        "approve" if std::env::var_os("ORCA_LITE_SENDER").is_some() => {
-            Err("Only the user can approve a status line, not an agent".into())
-        }
+        // `main` let only the user get this far.
         "approve" => call("approve", p),
         "test" => call("run", p),
         _ => Err("Unknown statusline command".into()),

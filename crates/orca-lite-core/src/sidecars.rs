@@ -662,10 +662,10 @@ mod tests {
             let hash = trust(&f.config, &f.db, id, None).unwrap()["sha256"].as_str().unwrap().to_string();
             trust(&f.config, &f.db, id, Some(&hash)).unwrap();
         };
-        start("env", "printf '%s|%s|%s' \"$ORCA_LITE_SIDECAR_ID\" \"$ORCA_LITE_DATA_DIR\" \"$PWD\" > \"$ORCA_LITE_SIDECAR_DATA_FILE\"");
+        start("env", "printf '%s|%s|%s|%s' \"$ORCA_LITE_AGENT\" \"$ORCA_LITE_SIDECAR_ID\" \"$ORCA_LITE_DATA_DIR\" \"$PWD\" > \"$ORCA_LITE_SIDECAR_DATA_FILE\"");
         refresh(&f.config, &f.db, &f.env, "env").unwrap();
         let data = f.config.data_dir.display();
-        assert_eq!(content(&f.config, "env").unwrap()["markdown"], format!("env|{data}|{data}/sidecars/env"));
+        assert_eq!(content(&f.config, "env").unwrap()["markdown"], format!("1|env|{data}|{data}/sidecars/env"));
 
         start("bad", "echo why >&2; exit 4");
         assert!(refresh(&f.config, &f.db, &f.env, "bad").unwrap_err().contains("why"));

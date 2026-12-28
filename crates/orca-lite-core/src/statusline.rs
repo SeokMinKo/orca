@@ -6,7 +6,7 @@
 
 use crate::bots;
 use crate::child_env::ChildEnv;
-use crate::config::Config;
+use crate::config::{Config, AGENT_ENV};
 use crate::log::log;
 use crate::platform::{self, ProcessTree};
 use crate::storage::Db;
@@ -235,7 +235,7 @@ impl Runner {
                 command
             }
         };
-        command.env_clear().envs(env.vars()).current_dir(&config.data_dir)
+        command.env_clear().envs(env.vars()).env(AGENT_ENV, "1").current_dir(&config.data_dir)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let run = self.execute(command, input.to_string(), Duration::from_millis(line.timeout_ms))?;
         if run.exit_code != Some(0) && !run.superseded || !run.stderr.is_empty() {

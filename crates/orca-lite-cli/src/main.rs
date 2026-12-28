@@ -8,7 +8,7 @@ mod when;
 use args::{Args, Flag, Kind::*};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use orca_lite_core::computer_use::{self, Failure};
-use orca_lite_core::config::Config;
+use orca_lite_core::config::{Config, AGENT_ENV};
 use orca_lite_core::daemon_proto::{Client, Role, Status};
 use orca_lite_core::{log, platform};
 use orca_lite_core::storage::Db;
@@ -155,8 +155,19 @@ fn failed(message: String) -> Failure {
     Failure::new("failed", message)
 }
 
+/// Some decisions are for the person at the keyboard; whatever Orca Lite starts by itself carries a mark.
+fn only_the_user(what: &str) -> Res<()> {
+    if ["ORCA_LITE_SENDER", AGENT_ENV].iter().any(|mark| std::env::var_os(mark).is_some()) {
+        return Err(invalid(format!("Only the user can {what}, not an agent")));
+    }
+    Ok(())
+}
+
 fn run(args: &[String]) -> Res<Value> {
     let (area, args) = args.split_first().ok_or_else(|| invalid("a command is missing"))?;
+    if area == "statusline" && args.first().is_some_and(|command| command == "approve") {
+        only_the_user("approve a status line")?;
+    }
     if matches!(
         area.as_str(),
         "worktree" | "bot" | "orchestration" | "orchestrate" | "mcp" | "statusline"
@@ -250,8 +261,8 @@ fn interrupted(config: &Config, command: &str, args: &Args) -> Res<Value> {
         id.parse::<i64>().map_err(|_| invalid(format!("not an id: {id}")))
     };
     // Going on with cut-off work can change files, so it is up to the person at the keyboard.
-    if matches!(command, "resume" | "dismiss") && std::env::var_os("ORCA_LITE_SENDER").is_some() {
-        return Err(invalid("Only the user can resume or dismiss interrupted work, not an agent"));
+    if matches!(command, "resume" | "dismiss") {
+        only_the_user("resume or dismiss interrupted work")?;
     }
     let db = || Db::open(&config.database()).map_err(failed);
     match command {

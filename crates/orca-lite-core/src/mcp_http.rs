@@ -110,6 +110,7 @@ fn stdio(s: &McpServer) -> Res<Value> {
         .env_clear()
         .envs(env.vars())
         .envs(&s.env)
+        .env(crate::config::AGENT_ENV, "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());

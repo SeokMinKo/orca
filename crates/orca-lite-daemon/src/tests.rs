@@ -232,6 +232,19 @@ fn each_bot_runs_with_its_own_servers_and_skills_on_every_path() {
 }
 
 #[test]
+fn a_scheduled_command_is_not_the_user() {
+    let f = fixture();
+    let new = json!({ "name": "n", "command": ["/bin/sh", "-c", "echo \"agent=$ORCA_LITE_AGENT\""], "at": log::now_ms() + 50 });
+    f.daemon.db.create_automation(&serde_json::from_value(new).unwrap()).unwrap();
+    f.until("the run", || {
+        scheduler::run_due(&f.daemon).unwrap();
+        f.daemon.db.automation_runs(None, 1).unwrap().iter().any(|r| r.finished_at.is_some())
+    });
+    let run = f.daemon.db.automation_runs(None, 1).unwrap().remove(0);
+    assert_eq!(run.output.trim(), "agent=1", "{:?}", run.error);
+}
+
+#[test]
 fn a_fallback_that_loses_tools_says_so() {
     let f = fixture();
     f.servers();

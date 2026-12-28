@@ -93,6 +93,8 @@ const AGAIN = 'another command, or an old one that comes back, has to be approve
 const ONCE = 'interrupted work is resumed at most once, in the transaction that stores the new turn'
 const GONE = 'dismissed work is never offered again'
 const LIVE = 'only work of a process that ended is interrupted, never that of a live daemon'
+const ALONE = 'whatever runs without the user carries ORCA_LITE_AGENT, set last so nothing overrides it'
+const USER = 'only the user resumes or dismisses work and approves a status line, never an agent'
 const KILL = 'a status line that ends, hangs or is replaced leaves no process behind'
 /** Lines that once were missing. A function is looked at alone; without one the whole file counts. */
 const REQUIRED_CODE = [
@@ -122,6 +124,18 @@ const REQUIRED_CODE = [
   [`${CORE}interrupted.rs`, 'interrupt_stale_messages', /\(Some\(instance\), _\) => self\.instance_alive\(&instance\)[\s\S]*\bif !alive && self\.interrupt_message\([\s\S]*\bif !self\.instance_alive\([^\n]* && self\.interrupt_queued\(/, LIVE],
   [`${CORE}storage.rs`, 'finish_message', / WHERE id = \?1 AND status = 'running'"/, 'a killed agent must not overwrite its interrupted reply'],
   [`${CORE}agents.rs`, 'shutdown', /\bstopping\.store\(true[\s\S]*\.interrupt_message\([\s\S]*\btree\.kill\(\)/, 'a shutdown marks a reply as interrupted before it kills the agent'],
+  [`${CORE}config.rs`, null, /\bAGENT_ENV: &str = "ORCA_LITE_AGENT";/, ALONE],
+  [`${CORE}agents.rs`, 'attempt', /\.envs\(self\.extra_env\.clone\(\)\)\s*\.env\(AGENT_ENV, "1"\)/, ALONE],
+  [`${CORE}orca_yaml.rs`, 'run_script', /\.envs\(env\)\s*\.env\(crate::config::AGENT_ENV, "1"\)/, ALONE],
+  [`${CORE}statusline.rs`, 'run', /\.envs\(env\.vars\(\)\)\.env\(AGENT_ENV, "1"\)/, ALONE],
+  [`${CORE}mcp_http.rs`, 'stdio', /\.envs\(&s\.env\)\s*\.env\(crate::config::AGENT_ENV, "1"\)/, ALONE],
+  ['crates/orca-lite-daemon/src/scheduler.rs', 'execute', /\.envs\(daemon\.env\.vars\(\)\)[\s\S]*\.env\(AGENT_ENV, "1"\)/, ALONE],
+  ['crates/orca-lite-cli/src/main.rs', 'only_the_user', /\["ORCA_LITE_SENDER", AGENT_ENV\]\.iter\(\)\.any\([^\n]*\bvar_os\(mark\)\.is_some\(\)\)/, USER],
+  ['crates/orca-lite-cli/src/main.rs', 'run', /\barea == "statusline" && [^\n]*"approve"\) \{\s*only_the_user\([^\n]*\)\?;[\s\S]*\blocal::run\(/, USER],
+  ['crates/orca-lite-cli/src/main.rs', 'interrupted', /\bmatches!\(command, "resume" \| "dismiss"\) \{\s*only_the_user\([^\n]*\)\?;[\s\S]*\bmatch command \{/, USER],
+  [`${CORE}interrupted.rs`, 'mark', /\bSET wake_pending=0 WHERE wake_pending=1 AND wake_body=\?2\s+AND \(chat [^\n]*\s+AND COALESCE\([^\n]*recipient\) IN\b/, 'an interruption settles only the mail of its own chat'],
+  [`${CORE}agents.rs`, 'run', /\bif self\.session\.is_some\(\) \|\| attempt\.session\.is_some\(\) \{[^}]*\bset_session_ref\(self\.thread_id, None\)/, 'the session of a failed attempt outlives no fallback'],
+  ['src/renderer/src/test-fixture.tsx', null, /\bafterEach\(\(\) => \{[^}]*\btoast\.dismiss\(\)/, 'a toast of one test shows up in the next'],
   ['crates/orca-lite-daemon/src/lib.rs', 'run', /\bclaim\(&config\)[\s\S]*\bclaim_instance\("daemon"\)\?;[\s\S]*\binterrupt_stale_messages\(\)\?;/, LIVE],
   ['src-tauri/src/lib.rs', 'open_core', /\bclaim_instance\("app"\)\?;[\s\S]*\binterrupt_stale_messages\(\)\?;/, LIVE]
 ]
@@ -293,6 +307,12 @@ export function check(files) {
   }
   for (const [path, source] of files) {
     if (typeof source !== 'string') continue
+    // A program another test starts holds a copy of the lock until its exec, so the instance still looks alive.
+    if (/^crates\/orca-lite-core\/src\/.*\.rs$/.test(path)) {
+      for (const [, test] of source.matchAll(/^    fn (\w+)\(\)[^\n]*\{\n(?:(?!^    \}$)[^\n]*\n)*?[^\n]*\bclaim_instance\((?:(?!^    \}$)[^\n]*\n)*?[^\n]*\bdrop\(/gm)) {
+        fail(path, `${test} ends an instance inside the test process; use a process of its own as in tests/interrupted_crash.rs`)
+      }
+    }
     if (/^(?:src-tauri|(?:crates|native)\/[^/]+)\/src\/.*\.rs$/.test(path) && !/\/tests\.rs$/.test(path)) {
       const rest = (MAY_RESUME[path] ?? []).reduce((left, name) => left.replace(rustFn(source, name), ''), shipped(source))
       if (RESUMES.test(rest)) fail(path, BY_ITSELF)

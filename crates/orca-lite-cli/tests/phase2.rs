@@ -6,6 +6,8 @@ fn cli(dir: &Path, args: &[&str]) -> Value {
         .current_dir(dir)
         .env("ORCA_LITE_DATA_DIR", dir.join("data"))
         .env("ORCA_LITE_SHARED_SKILLS_DIR", dir.join("shared"))
+        .env_remove("ORCA_LITE_SENDER")
+        .env_remove("ORCA_LITE_AGENT")
         .args(args)
         .output()
         .unwrap();
@@ -260,10 +262,15 @@ fn a_status_line_is_set_approved_and_tested_from_the_command_line() {
     let blocked = cli(dir, &["statusline", "test"])["result"].clone();
     assert_eq!((&blocked["approved"], &blocked["stdout"]), (&false.into(), &"".into()));
     let hash = set["sha256"].as_str().unwrap();
-    let as_agent = Command::new(env!("CARGO_BIN_EXE_orca-lite"))
-        .env("ORCA_LITE_DATA_DIR", dir.join("data")).env("ORCA_LITE_SENDER", "bot:a")
-        .args(["statusline", "approve", "--sha256", hash]).output().unwrap();
-    assert!(!as_agent.status.success());
+    for (name, value) in [("ORCA_LITE_SENDER", "bot:a"), ("ORCA_LITE_AGENT", "1")] {
+        let as_agent = Command::new(env!("CARGO_BIN_EXE_orca-lite"))
+            .env("ORCA_LITE_DATA_DIR", dir.join("data")).env_remove("ORCA_LITE_SENDER").env_remove("ORCA_LITE_AGENT").env(name, value)
+            .args(["statusline", "approve", "--sha256", hash]).output().unwrap();
+        assert!(!as_agent.status.success());
+        let answer: Value = serde_json::from_slice(&as_agent.stdout).unwrap();
+        assert_eq!(answer["error"]["code"], "invalid_argument", "{name}");
+        assert_eq!(cli(dir, &["statusline", "show"])["result"]["approved"], false, "{name}");
+    }
     assert_eq!(cli(dir, &["statusline", "approve", "--sha256", hash])["result"]["approved"], true);
     let run = cli(dir, &["statusline", "test"])["result"].clone();
     assert_eq!((&run["stdout"], &run["stderr"], &run["exitCode"]), (&"v={\n".into(), &"why\n".into(), &4.into()), "{run}");

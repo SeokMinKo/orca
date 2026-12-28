@@ -439,6 +439,7 @@ pub(crate) fn run_script(
     command
         .env_clear()
         .envs(env)
+        .env(crate::config::AGENT_ENV, "1")
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

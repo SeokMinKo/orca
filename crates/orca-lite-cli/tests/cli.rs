@@ -49,18 +49,20 @@ fn interrupted_work_is_listed_and_dismissed_without_a_daemon_and_only_by_the_use
     let thread = db.create_thread("worktree", "/w", "claude", "edit").unwrap().id;
     // Nobody owns this reply, as after a crash.
     let id = db.begin_turn(thread, "fix it").unwrap().to_string();
-    let run = |args: &[&str], sender: Option<&str>| {
+    let run = |args: &[&str], agent: Option<(&str, &str)>| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_orca-lite"));
-        command.args(args).env("ORCA_LITE_DATA_DIR", &data).env_remove("ORCA_LITE_SENDER");
-        if let Some(sender) = sender {
-            command.env("ORCA_LITE_SENDER", sender);
+        command.args(args).env("ORCA_LITE_DATA_DIR", &data).env_remove("ORCA_LITE_SENDER").env_remove("ORCA_LITE_AGENT");
+        if let Some((name, value)) = agent {
+            command.env(name, value);
         }
         serde_json::from_slice::<Value>(&command.output().unwrap().stdout).unwrap()
     };
     let list = run(&["interrupted", "list"], None);
     assert_eq!((&list["result"][0]["request"], &list["result"][0]["reason"]), (&"fix it".into(), &"crash".into()), "{list}");
     for command in ["resume", "dismiss"] {
-        assert_eq!(run(&["interrupted", command, &id], Some("bot:a"))["error"]["code"], "invalid_argument");
+        for agent in [("ORCA_LITE_SENDER", "bot:a"), ("ORCA_LITE_AGENT", "1"), ("ORCA_LITE_AGENT", "")] {
+            assert_eq!(run(&["interrupted", command, &id], Some(agent))["error"]["code"], "invalid_argument", "{agent:?}");
+        }
         assert_eq!(run(&["interrupted", command], None)["error"]["code"], "invalid_argument");
         assert_eq!(run(&["interrupted", command, "x"], None)["error"]["code"], "invalid_argument");
     }
@@ -69,4 +71,58 @@ fn interrupted_work_is_listed_and_dismissed_without_a_daemon_and_only_by_the_use
     assert_eq!(run(&["interrupted", "dismiss", &id], None)["result"]["dismissed"], false);
     assert_eq!(run(&["interrupted", "list"], None)["result"], serde_json::json!([]));
     assert_eq!(run(&["interrupted", "dismiss", "999"], None)["ok"], false);
+}
+
+/// The agent of a plain worktree chat has no name of its own, so only what every agent is given can stop it.
+#[cfg(unix)]
+#[test]
+fn the_agent_of_a_worktree_chat_cannot_decide_for_the_user() {
+    use orca_lite_core::{agents, child_env::ChildEnv, config::Config, statusline, storage::Db};
+    use std::{os::unix::fs::PermissionsExt, path::Path, sync::Arc};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config::at(&dir.path().join("data")).unwrap();
+    let db = Arc::new(Db::open(&config.database()).unwrap());
+    let thread = |mode: &str| db.create_thread("worktree", "/w", "claude", mode).unwrap().id;
+    // Work of another chat that could change files.
+    let id = db.begin_turn(thread("edit"), "edit it").unwrap();
+    assert_eq!(db.interrupt_stale_messages().unwrap(), 1);
+    let env = ChildEnv::with_path(&format!("{}:/usr/bin:/bin", dir.path().display()));
+    let line = serde_json::json!({ "config": { "command": "echo hi" } });
+    let set = statusline::command(&config, &db, &env, &statusline::Runner::default(), "save", &line).unwrap();
+    let hash = set["sha256"].as_str().unwrap();
+
+    let agent = dir.path().join("claude");
+    let cli = env!("CARGO_BIN_EXE_orca-lite");
+    std::fs::write(&agent, format!(r#"#!/bin/sh
+cat >/dev/null
+for what in "interrupted resume {id}" "interrupted dismiss {id}" "statusline approve --sha256 {hash}" "interrupted list"; do '{cli}' $what; done > answers
+echo '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"ok"}}]}}}}'
+"#)).unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let runner = Arc::new(agents::AgentRunner::default());
+    let emit: orca_lite_core::Emit = Arc::new(|_, _| {});
+    let (done, ended) = std::sync::mpsc::channel();
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let turn = agents::Turn {
+            thread_id: thread("read"), message: "x", prompt: "x", resumed: None, bot: None, cwd: dir.path(), approved: false, origin: Default::default(),
+            extra_env: vec![("ORCA_LITE_DATA_DIR".into(), config.data_dir.to_string_lossy().into_owned())],
+            mcp: (&[], Path::new("/unused")), skills_hash: None, skills_prompt: "",
+        };
+        runner.start(&db, &env, &emit, &turn, move |o| done.send(o.clone()).unwrap()).unwrap();
+    });
+    let outcome = ended.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+    assert_eq!((outcome.status, outcome.error), ("done", None));
+
+    let answers = std::fs::read_to_string(dir.path().join("answers")).unwrap();
+    let answers: Vec<Value> = answers.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(answers.len(), 4);
+    for refused in &answers[..3] {
+        assert_eq!(refused["error"]["code"], "invalid_argument", "{refused}");
+    }
+    assert_eq!(answers[3]["result"][0]["id"], id, "it may look");
+    assert_eq!(db.interruption(id).unwrap().state, "interrupted");
+    let now = statusline::command(&config, &db, &env, &statusline::Runner::default(), "get", &Value::Null).unwrap();
+    assert_eq!(now["approved"], false);
 }

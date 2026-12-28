@@ -1,6 +1,6 @@
 export const baseName = (path: string): string => path.split(/[\\/]/).filter(Boolean).pop() ?? path
 
-export const dirName = (path: string): string => path.slice(0, Math.max(0, path.lastIndexOf('/')))
+export const dirName = (path: string): string => path.slice(0, Math.max(0, path.search(/[\\/][^\\/]*$/)))
 
 export function timeAgo(ms: number, now = Date.now()): string {
   const minutes = Math.floor((now - ms) / 60_000)

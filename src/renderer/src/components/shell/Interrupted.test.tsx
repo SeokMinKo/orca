@@ -1,6 +1,6 @@
 import { act } from 'react'
 import { emit } from '@tauri-apps/api/event'
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 import { App } from '@/App'
 import type { Interruption } from '@/lib/ipc'
 import { goTo, useApp } from '@/store/app-store'
@@ -49,6 +49,8 @@ async function app(open: Interruption[], answer: (command: string) => unknown = 
   }
 }
 const banner = () => document.querySelector<HTMLElement>('section[aria-label="중단된 작업"]')
+/** A toast appears on a timer of its own, after the click has been handled. */
+const says = (text: string) => vi.waitFor(() => expect(document.body.textContent).toContain(text))
 const bar = () => document.querySelector<HTMLElement>('section[aria-label="중단된 작업 재개"]')
 
 it('shows what was cut off on every page and starts nothing by itself', async () => {
@@ -102,7 +104,7 @@ it('follows a decision made in another window', async () => {
   const open = [cut(11)]
   const work = await app(open, (command) => (command === 'interrupted_resume' ? { started: false, state: 'resumed' } : undefined))
   await press('재개(Resume)', banner()!)
-  expect(document.body.textContent).toContain('이미 처리된 작업입니다')
+  await says('이미 처리된 작업입니다')
   open.length = 0
   await act(() => emit('interrupted://changed', null))
   expect(banner()).toBeNull()
@@ -112,6 +114,7 @@ it('follows a decision made in another window', async () => {
 it('keeps the work when it could not be resumed', async () => {
   await app([cut(11)], (command) => (command === 'interrupted_resume' ? Promise.reject(new Error('claude was not found')) : undefined))
   await press('재개(Resume)', banner()!)
-  expect(document.body.textContent).toContain('claude was not found')
-  expect(button('재개(Resume)', banner()!).disabled).toBe(false)
+  await says('claude was not found')
+  await vi.waitFor(() => expect(button('재개(Resume)', banner()!).disabled).toBe(false))
+  expect(document.body.textContent, 'a toast of the test before').not.toContain('이미 처리된 작업입니다')
 })
