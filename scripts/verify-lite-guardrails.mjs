@@ -232,6 +232,13 @@ const NOTICE = 'Phase 8 the script of a notification is a constant and its texts
 const LINKED = 'Phase 8 the Git folder of a linked worktree lies elsewhere and is watched too'
 const LOGIN = 'Phase 8 only an entry of this app is replaced or removed, in the folder that was chosen'
 const BUSY = 'Phase 8 a worktree with a waiting or running turn stays'
+/** The first icacls argument of an array that has no switch of its own, or a switch without its user. */
+function strayIcaclsArgument(array) {
+  // Commas inside a string or a call separate nothing.
+  const args = array.match(/(?:"(?:[^"\\]|\\.)*"|\((?:[^()"]|"(?:[^"\\]|\\.)*")*\)|[^,"(])+/g)?.map((arg) => arg.trim()).filter(Boolean) ?? []
+  const needsUser = (arg) => /^"\/(?:grant(?::r)?|deny|remove(?::[gd])?|setowner)"$/i.test(arg ?? '')
+  return args.find((arg, i) => arg.startsWith('"/') ? needsUser(arg) && (args[i + 1] ?? '"/').startsWith('"/') : !needsUser(args[i - 1]))
+}
 /** Lines that once were missing. A function is looked at alone; without one the whole file counts. */
 const BROWSER_VIEW = COMPONENTS + 'sidecar/SidecarBrowser.tsx'
 const BROWSER_CHILD = 'src-tauri/src/sidecar_browser.rs'
@@ -855,6 +862,13 @@ export function check(files) {
   }
   for (const [path, source] of files) {
     if (typeof source !== 'string') continue
+    // Tests of Windows access lists run on Windows only, so their arguments are checked here.
+    if (/\.rs$/.test(path) && /\bicacls\b/.test(source)) {
+      for (const [, array] of source.matchAll(/\[((?:[^[\]"]|"(?:[^"\\]|\\.)*")*)\]/g)) {
+        const stray = /"\/(?:grant|deny|remove|setowner)\b/i.test(array) && strayIcaclsArgument(array)
+        if (stray) fail(path, `give every icacls user a switch of its own, and every switch its user: ${stray}`)
+      }
+    }
     // A program another test starts holds a copy of the lock until its exec, so the instance still looks alive.
     if (/^crates\/orca-lite-core\/src\/.*\.rs$/.test(path)) {
       for (const [, test] of source.matchAll(/^    fn (\w+)\(\)[^\n]*\{\n(?:(?!^    \}$)[^\n]*\n)*?[^\n]*\bclaim_instance\((?:(?!^    \}$)[^\n]*\n)*?[^\n]*\bdrop\(/gm)) {

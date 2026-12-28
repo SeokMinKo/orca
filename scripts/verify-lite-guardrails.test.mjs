@@ -945,3 +945,26 @@ describe('Phase 9 browser boundaries', () => {
     expect(after(path, repo.get(path) + "\nimport Browser from '@/components/sidecar/SidecarBrowser'")).toContain('sidecar window eagerly loads')
   })
 })
+
+describe('icacls arguments', () => {
+  const path = 'crates/orca-lite-core/src/accounts.rs'
+  const why = 'give every icacls user a switch of its own'
+
+  it.each([
+    ['"/grant:r", "*S-1-5-32-544:(OI)(CI)F"', '"*S-1-5-32-544:(OI)(CI)F"'],
+    ['"/grant:r", &me]', '&me]'],
+    ['"/grant:r", &me]', '"/grant:r"]'],
+    ['&["/inheritance:r", "/grant:r", "*S-1-5-18', '&["/inheritance:r", "*S-1-5-18'],
+    ['"*S-1-5-32-546:(W)"]', '"*S-1-5-32-546:(W)", "*S-1-1-0:(W)"]']
+  ])('rejects a user without a switch and a switch without a user: %s', (from, to) => expect(edited(path, from, to)).toContain(why))
+
+  it('reads other ways to pass them, and calls and commas inside an argument', () => {
+    const run = (args) => after('crates/orca-lite-core/src/x.rs', `// icacls\n#[cfg(test)]\nmod tests {\n    fn run() { command.args([${args}]); }\n}\n`)
+    for (const bad of ['"/deny", a, b', '"/remove", "/grant", a', 'a, "/grant", b', '"/remove:g", &format!("{},{}", a, b), c', '"/GRANT", a,\n        b']) {
+      expect(run(bad)).toContain(why)
+    }
+    for (const good of ['"/remove:g", &format!("{},{}", a, b), "/deny", c', '"/inheritance:r", "/grant", "a,b:(R)", "/T",', '"/setowner", a']) {
+      expect(run(good)).toBe('')
+    }
+  })
+})

@@ -136,6 +136,12 @@ fn user_sid(process: HANDLE) -> io::Result<String> {
     token_sid(process, TokenUser)
 }
 
+#[cfg(test)]
+pub(crate) fn current_user_sid() -> io::Result<String> {
+    // SAFETY: the pseudo handle of this process is always valid.
+    user_sid(unsafe { GetCurrentProcess() })
+}
+
 /// `TokenUser` or `TokenOwner`: both answers start with the pointer to their SID.
 fn token_sid(process: HANDLE, what: TOKEN_INFORMATION_CLASS) -> io::Result<String> {
     let mut token = ptr::null_mut();

@@ -241,8 +241,8 @@ mod tests {
             assert!(out.status.success(), "{out:?}");
         };
         // The list of a user profile, which every folder in it inherits.
-        let me = format!("{}:(OI)(CI)F", std::env::var("USERNAME").unwrap());
-        icacls(&base, &["/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", &me]);
+        let me = format!("*{}:(OI)(CI)F", platform::current_user_sid().unwrap());
+        icacls(&base, &["/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "/grant:r", &me]);
         let inherited = folder("inherited");
         assert_eq!(validate("codex", &inherited).unwrap(), inherited);
         let closed = folder("closed");
