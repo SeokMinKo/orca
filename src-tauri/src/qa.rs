@@ -6,6 +6,7 @@ use std::path::Path;
 pub const SIDECAR_WINDOW: u8 = 16;
 /// Runs until the test ends it: both windows log what they show and press the buttons its cards name.
 pub const LIVE: u8 = 20;
+pub const BROWSER: u8 = 21;
 
 pub fn scene(hidden: bool, data: &Path, value: &str) -> Option<u8> {
     let folder = data.parent()?;
@@ -15,7 +16,7 @@ pub fn scene(hidden: bool, data: &Path, value: &str) -> Option<u8> {
     {
         return None;
     }
-    value.parse().ok().filter(|n| *n <= 20)
+    value.parse().ok().filter(|n| *n <= BROWSER)
 }
 
 #[cfg(target_os = "macos")]

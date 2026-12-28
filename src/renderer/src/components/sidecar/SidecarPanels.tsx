@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useState } from 'react'
 import { Badge } from '@/components/ui/badge'
 import { parsePatch } from '@/lib/diff'
 import { call, on, type BotItem } from '@/lib/ipc'
@@ -82,16 +82,22 @@ function Items() {
   )
 }
 
+const SidecarBrowser = lazy(() => import('./SidecarBrowser'))
+
 export const PANELS = [
   { tab: ':files', label: 'Files' },
   { tab: ':diff', label: 'Diff' },
-  { tab: ':items', label: 'Bot Items' }
+  { tab: ':items', label: 'Bot Items' },
+  { tab: ':browser', label: 'Browser' }
 ] as const
 
 export function QuickPanel({ tab }: { tab: string }) {
   const repos = useApp((state) => state.repos)
   const wanted = useApp((state) => state.settings.workspace)
   const workspace = findWorktree(repos, wanted)?.tree.path
+  if (tab === ':browser') {
+    return <Suspense fallback={null}><SidecarBrowser /></Suspense>
+  }
   if (tab === ':items') {
     return <Items />
   }

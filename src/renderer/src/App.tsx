@@ -8,6 +8,7 @@ import { call, on, report, type TerminalInfo } from '@/lib/ipc'
 import { useInterrupted } from '@/lib/interrupted'
 import { isPrimaryMod } from '@/lib/keyboard/shortcut-platform'
 import { useAgentReports, useStatusLine } from '@/lib/status-line'
+import { receiveHandoff } from '@/lib/chat-handoff'
 import { askInChat, goTo, refreshRepos, showFile, updateSettings, useApp } from '@/store/app-store'
 import { TAB_LABELS } from './components/workspace/tab-labels'
 import { WorkspacePage } from './components/workspace/WorkspacePage'
@@ -83,9 +84,20 @@ export function App({ onReady }: { onReady?: () => void }) {
     void call<TerminalInfo[]>('pty_list').then((items) => {
       if (active) useApp.setState({ reconnected: items.filter((item) => !item.exit && !pending?.has(item.id)) })
     }).catch((e) => report('Could not reconnect to terminals', e)).finally(() => { pending = undefined })
-    const asked = on('sidecar://ask-bot', ({ bot, prompt }) => askInChat(bot, prompt))
+    const asked = on('sidecar://ask-bot', ({ bot, prompt }) => receiveHandoff(prompt, () => askInChat(bot, prompt)))
+    let browserOpen = false
+    const browserState = on('browser:state', ({ open }) => {
+      if (!active || browserOpen === open) return
+      browserOpen = open
+      const { sidecarOpen, sidecarTab } = useApp.getState().settings
+      if (open && (!sidecarOpen || sidecarTab !== ':browser')) {
+        updateSettings({ sidecarOpen: true, sidecarTab: ':browser' })
+      } else if (!open && sidecarOpen && sidecarTab === ':browser') {
+        updateSettings({ sidecarOpen: false, sidecarTab: null })
+      }
+    })
     const shown = on('file://request', (request) => void showFile(request))
-    return () => { active = false; stop(); exited(); asked(); shown() }
+    return () => { active = false; stop(); exited(); asked(); browserState(); shown() }
   }, [])
   useAgentReports()
   useStatusLine()

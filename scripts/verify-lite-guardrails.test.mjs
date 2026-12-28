@@ -853,3 +853,72 @@ describe('Phase 9 browser boundaries', () => {
     expect(edited(path, from, to)).toContain('Phase 9')
   })
 })
+
+describe('Phase 9 browser boundaries', () => {
+  const child = 'src-tauri/src/sidecar_browser.rs'
+  const host = 'src-tauri/src/lib.rs'
+  const core = 'crates/orca-lite-core/src/'
+  const policy = core + 'browser_policy.rs'
+  const rpc = core + 'browser_rpc.rs'
+  const ui = 'src/renderer/src/'
+  const panels = ui + 'components/sidecar/'
+  const view = panels + 'SidecarBrowser.tsx'
+  it.each([
+    [host, 'pub fn run() {', 'pub fn run() { Window::add_child();', 'direct wry'],
+    [child, 'session.state.borrow().wrap(json!({"elements":elements}), truncated)', 'json!(elements)', 'wrap snapshots'],
+    [child, 'session.state.borrow().wrap(json!({"annotations":list}), false)', 'json!(list)', 'wrap RPC state and comments'],
+    [child, 'state.wrap(json!(*state), false)', 'json!(*state)', 'wrap RPC state and comments'],
+    [child, 'platform::open_private', 'std::fs::write', 'private annotation capture'],
+    ['crates/orca-lite-cli/src/browser.rs', 'request.validate(&browser_rpc::caller_mode()).map_err(invalid)?;', '', 'check CLI access'],
+    [child, 'builder.build_as_child(&parent_window)', 'builder.build(&parent_window)', 'isolated child'],
+    [child, 'let builder =', 'Window::add_child(); let builder =', 'direct wry'],
+    [child, 'let builder =', 'tauri::WebviewBuilder::new(); let builder =', 'direct wry'],
+    [child, 'browser_policy::validate_navigation_url(&url)', 'Ok(())', 'isolated child'],
+    [child, 'wry::PermissionResponse::Deny', 'wry::PermissionResponse::Allow', 'isolated child'],
+    [child, 'with_download_started_handler(|_, _| false)', 'with_download_started_handler(|_, _| true)', 'isolated child'],
+    [policy, 'Some(5183)', 'None', 'destination policy'],
+    [policy, '"tauri.localhost"', '"test"', 'destination policy'],
+    [policy, '"ipc.localhost"', '"test"', 'destination policy'],
+    [policy, '"metadata.google.internal"', '"test"', 'destination policy'],
+    [policy, 'ip.is_link_local()', 'false', 'reserved IPv4'],
+    [policy, 'ip.is_unicast_link_local()', 'false', 'destination policy'],
+    [policy, 'ip.to_ipv4()', 'None', 'destination policy'],
+    [policy, 'destination(raw).map(drop)', 'Ok(())', 'validate every navigation'],
+    [policy, '"untrusted": true', '"untrusted": false', 'external data'],
+    [child, 'untrusted_web_content(&self.url', 'trusted(&self.url', 'untrusted web content'],
+    [rpc, 'env.token != token', 'false', 'authenticate before dispatch'],
+    [rpc, 'crate::random_hex(32)', 'String::new()', 'private local RPC'],
+    [rpc, 'platform::make_private_file', 'public', 'private local RPC'],
+    [rpc, 'config::write_private', 'public', 'private local RPC'],
+    [rpc, 'tokio::net::UnixListener', 'tokio::net::TcpListener', 'never talks to a network'],
+    [core + 'platform_unix.rs', 'Permissions::from_mode(0o600)', 'Permissions::from_mode(0o666)', 'browser file permissions'],
+    [core + 'platform_windows.rs', '.reject_remote_clients(true)', '.reject_remote_clients(false)', 'private browser pipe'],
+    [rpc, 'm.can_edit()', 'true', 'read-only agent'],
+    [rpc, 'request.validate(&mode)?;', '', 'before wake'],
+    [rpc, 'std::env::var("ORCA_LITE_ACCESS_MODE").unwrap_or_default()', '"full".into()', 'agent mode'],
+    [rpc, 'self.task.abort();', '', 'remove the endpoint'],
+    [child, 'let server = Server::bind', 'let server = Other::bind', 'on demand'],
+    [child, 'BROWSER.take()', 'current()', 'destroy the child'],
+    [child, '        shutdown();', '', 'close request'],
+    [host, 'sidecar_browser::shutdown();', '', 'drop the child at shutdown'],
+    [host, '"bootstrap", "bots_list"', '"browser_open", "bootstrap", "bots_list"', 'only main'],
+    ['src-tauri/tauri.conf.json', "frame-src 'none'", "frame-src 'self'", 'content security policy'],
+    ['src-tauri/capabilities/default.json', '["main", "sidecar"]', '["main", "sidecar", "browser"]', 'exactly the windows'],
+    [panels + 'SidecarPanels.tsx', "lazy(() => import('./SidecarBrowser'))", 'SidecarBrowser', 'lazy browser'],
+    [view, 'browser.setVisible(false)', 'browser.setVisible(true)', 'mask the native browser'],
+    [view, 'new MutationObserver', 'new ResizeObserver', 'mask the native browser'],
+    [view, '<img className=', '<span className=', 'mask the native browser'],
+    [view, 'void browser.close().catch(fail)', 'void 0', 'close on unmount'],
+    [view, 'if (await askBot(target || null, prompt))', '', 'successful handoff'],
+    [child, 'fn browser_replies_are_consumed_only_once', 'fn gone', 'lost the regression test'],
+    [panels + 'SidecarBrowser.test.tsx', 'opens navigates and destroys', 'gone', 'lost the regression test']
+  ])('rejects a missing boundary', (path, from, to, reason) => {
+    expect(edited(path, from, to)).toContain(reason)
+  })
+  it.each(['tauri', 'ipc', 'file', 'javascript', 'data'])('rejects adding a scheme', (scheme) => {
+    expect(edited(policy, '"http" | "https"', '"http" | "https" | "' + scheme + '"')).toContain('destination policy')
+  })
+  it.each([ui + 'main.tsx', panels + 'SidecarWindowApp.tsx', panels + 'SidecarContent.tsx', panels + 'SidecarCards.tsx'])('rejects eager browser imports', (path) => {
+    expect(after(path, repo.get(path) + "\nimport Browser from '@/components/sidecar/SidecarBrowser'")).toContain('sidecar window eagerly loads')
+  })
+})

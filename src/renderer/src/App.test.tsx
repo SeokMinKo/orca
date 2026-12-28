@@ -594,3 +594,15 @@ it('imports an absolute Windows folder with automatic agent selection and chosen
   await press('Import copy')
   expect(calls).toContainEqual(['bot_import', { from: 'C:\\Bots\\reviewer', agent: undefined, mode: 'edit' }])
 })
+
+it('selects the browser dock on CLI wake without reopening the child', async () => {
+  const state = { open: true, url: 'http://localhost:3000/', title: 'Sample', loading: false, annotationCount: 0 }
+  ANSWERS.browser_status = state
+  await act(async () => emit('browser:state', state))
+  expect(useApp.getState().settings).toMatchObject({ sidecarOpen: true, sidecarTab: ':browser' })
+  await element('[aria-label="Browser address"]')
+  await act(async () => emit('browser:state', state))
+  expect(calls.some(([name]) => name === 'browser_open')).toBe(false)
+  await act(async () => emit('browser:state', { ...state, open: false }))
+  expect(useApp.getState().settings.sidecarOpen).toBe(false)
+})

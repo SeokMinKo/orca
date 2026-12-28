@@ -11,6 +11,8 @@ use serde_json::{json, Value};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
+    io::Write,
+    path::{Path, PathBuf},
     rc::{Rc, Weak},
     time::Duration,
 };
@@ -48,12 +50,56 @@ impl State {
 }
 
 #[derive(Serialize)]
+#[serde(transparent)]
+struct Capture {
+    path: PathBuf,
+    #[serde(skip)]
+    sent: bool,
+}
+
+impl Capture {
+    fn save(root: &Path, png: &[u8]) -> Res<Self> {
+        if !png.starts_with(b"\x89PNG\r\n\x1a\n") || png.len() > browser_policy::MAX_PNG {
+            return Err("Invalid browser capture".into());
+        }
+        let folder = root.join("browser-captures");
+        if platform::is_link(&folder) {
+            return Err("Refusing linked browser capture folder".into());
+        }
+        platform::create_private_dir(&folder).map_err(error)?;
+        let path = folder.join(format!("{}.png", random_hex(16)));
+        let mut file =
+            platform::open_private(std::fs::OpenOptions::new().write(true).create_new(true), &path).map_err(error)?;
+        let capture = Self { path, sent: false };
+        file.write_all(png).map_err(error)?;
+        log("info", "browser_capture_saved", json!({"bytes":png.len()}));
+        Ok(capture)
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        // Sent files must remain available after a chat changes pages.
+        if self.sent {
+            return;
+        }
+        if self.path.parent().is_some_and(platform::is_link) {
+            log("warn", "browser_capture_folder_changed", json!({}));
+            return;
+        }
+        if let Err(e) = std::fs::remove_file(&self.path) {
+            log("warn", "browser_capture_cleanup_failed", json!({"error":e.to_string()}));
+        }
+    }
+}
+
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Annotation {
     id: String,
     pin: Pin,
     comment: String,
-    screenshot_path: Option<String>,
+    screenshot_path: Option<Capture>,
     sent: bool,
 }
 
@@ -94,6 +140,7 @@ struct Session {
     pending: RefCell<Pending>,
     refs: RefCell<HashMap<String, String>>,
     draft: RefCell<Option<Pin>>,
+    selection: Cell<u64>,
     annotations: RefCell<Vec<Annotation>>,
     closed: Cell<bool>,
 }
@@ -119,6 +166,7 @@ fn active() -> Res<Rc<Browser>> {
 pub fn shutdown() {
     if let Some(browser) = BROWSER.take() {
         browser.session.closed.set(true);
+        browser.session.annotations.borrow_mut().clear();
         browser.session.pending.borrow_mut().clear();
         log("info", "browser_closed", json!({}));
     }
@@ -171,6 +219,7 @@ impl Session {
                 let state = self.state.borrow();
                 if state.picker_enabled && pin.url == state.url {
                     emit(handle, "browser:pin-selected", json!(pin));
+                    self.selection.set(self.selection.get().wrapping_add(1));
                     self.draft.replace(Some(pin));
                     return;
                 }
@@ -700,26 +749,46 @@ pub async fn browser_annotations_list(app: AppHandle, all: Option<bool>) -> Res<
     .await
 }
 #[tauri::command]
-pub async fn browser_annotation_save(app: AppHandle, comment: String, screenshot_path: Option<String>) -> Res<Value> {
-    main_thread(&app, move |handle| {
-        if comment.trim().is_empty() || comment.len() > 4096 {
-            return Err("Use a comment of 1 to 4096 bytes".into());
-        }
-        if let Some(path) = &screenshot_path {
-            let path = std::path::Path::new(path);
-            if !path.is_absolute()
-                || path.as_os_str().len() > 4096
-                || !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png"))
-                || platform::is_link(path)
-                || !path
-                    .metadata()
-                    .is_ok_and(|m| m.is_file() && m.len() <= browser_policy::MAX_PNG as u64)
-            {
-                return Err("Invalid screenshot path".into());
-            }
-        }
+pub async fn browser_annotation_save(app: AppHandle, comment: String, capture_screenshot: Option<bool>) -> Res<Value> {
+    if comment.trim().is_empty() || comment.len() > 4096 {
+        return Err("Use a comment of 1 to 4096 bytes".into());
+    }
+    let (key, selection, rx) = main_thread(&app, move |_| {
         let browser = active()?;
         let session = &browser.session;
+        if session.draft.borrow().is_none() {
+            return Err("Select a browser element first".into());
+        }
+        let rx = if capture_screenshot.unwrap_or(false) {
+            let (tx, rx) = oneshot::channel();
+            browser_native::capture(&browser.view, tx)?;
+            Some(rx)
+        } else {
+            None
+        };
+        Ok((browser.id.clone(), session.selection.get(), rx))
+    })
+    .await?;
+    let screenshot_path = if let Some(rx) = rx {
+        let bytes = tokio::time::timeout(TIMEOUT, rx)
+            .await
+            .map_err(|_| "Browser screenshot timed out")?
+            .map_err(error)??;
+        let root = app.state::<App>().config.data_dir.clone();
+        Some(
+            tauri::async_runtime::spawn_blocking(move || Capture::save(&root, &bytes))
+                .await
+                .map_err(error)??,
+        )
+    } else {
+        None
+    };
+    main_thread(&app, move |handle| {
+        let browser = checked(Some(&key))?;
+        let session = &browser.session;
+        if session.selection.get() != selection {
+            return Err("The selected element changed. Check your comment and try again".into());
+        }
         let mut annotations = session.annotations.borrow_mut();
         if annotations.len() >= 100 {
             return Err("Annotation limit reached".into());
@@ -755,6 +824,9 @@ async fn edit_annotations(app: AppHandle, id: Option<String>, sent: bool) -> Res
             let index = items.iter().position(|a| a.id == id).ok_or("Unknown annotation")?;
             if sent {
                 items[index].sent = true;
+                if let Some(file) = &mut items[index].screenshot_path {
+                    file.sent = true;
+                }
             } else {
                 items.remove(index);
             }
@@ -789,6 +861,28 @@ pub async fn browser_annotation_clear(app: AppHandle) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_captures_are_private_and_unsent_files_are_temporary() {
+        let root = tempfile::tempdir().unwrap();
+        let png = b"\x89PNG\r\n\x1a\nsample";
+        let file = Capture::save(root.path(), png).unwrap();
+        let name = file.path.clone();
+        assert_eq!(std::fs::read(&name).unwrap(), png);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&name).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        drop(file);
+        assert!(!name.exists());
+        let mut kept = Capture::save(root.path(), png).unwrap();
+        kept.sent = true;
+        let path = kept.path.clone();
+        drop(kept);
+        assert!(path.is_file());
+        assert!(Capture::save(root.path(), b"bad png").is_err());
+    }
 
     #[test]
     fn browser_bridge_rejects_unknown_nested_fields_and_extra_commands() {

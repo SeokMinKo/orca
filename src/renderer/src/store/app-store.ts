@@ -305,8 +305,13 @@ export async function bootstrap(lists = true): Promise<void> {
     const boot = await call<{ settings: Record<string, unknown>; dataDir: string; version: string }>(
       'bootstrap'
     )
+    const settings = readSettings(boot.settings)
+    if (settings.sidecarTab === ':browser') {
+      settings.sidecarOpen = false
+      settings.sidecarTab = null
+    }
     useApp.setState({
-      settings: readSettings(boot.settings),
+      settings,
       dataDir: boot.dataDir,
       version: boot.version
     })

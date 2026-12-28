@@ -203,7 +203,7 @@ pub fn run() {
                 diagnostics::log("error", "sidecar_watch_failed", json!({ "error": e }));
             }
             sidecar_window::start_shortcut(app.handle());
-            if matches!(scene, Some(0 | qa::LIVE)) {
+            if matches!(scene, Some(0 | qa::LIVE | qa::BROWSER)) {
                 qa::watch_probe(app.handle().clone());
             }
             Ok(())
@@ -283,7 +283,8 @@ mod isolated_qa {
         let path = Path::new("/private/tmp/orca-lite-qa-abcdefgh/data");
         assert_eq!(scene(true, path, "7"), Some(7));
         assert_eq!(scene(true, path, "20"), Some(20));
-        assert_eq!(scene(true, path, "21"), None);
+        assert_eq!(scene(true, path, "21"), Some(21));
+        assert_eq!(scene(true, path, "22"), None);
         assert_eq!(scene(false, path, "7"), None);
         assert_eq!(scene(true, Path::new("/private/tmp/data"), "7"), None);
         assert_eq!(scene(true, path, "999"), None);

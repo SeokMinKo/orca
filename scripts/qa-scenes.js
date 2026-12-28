@@ -51,6 +51,39 @@ async (scene) => {
     return
   }
   try {
+    if (scene === 21) {
+      await invoke('log_event', { level: 'info', event: 'qa_browser_ready', data: { scene } })
+      const title = '[aria-label="Browser"] [title="Browser QA pins"]'
+      await new Promise((resolve) => {
+        const detect = () => {
+          if (!document.querySelector(title)) return
+          observer.disconnect()
+          resolve()
+        }
+        const observer = new MutationObserver(detect)
+        observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['title'] })
+        detect()
+      })
+      const viewport = document.querySelector('[aria-label="Browser viewport"]')
+      const initial = viewport.getBoundingClientRect()
+      if (!initial.width || !initial.height) throw Error('Empty browser viewport')
+      await press('Pick element')
+      const field = await wait('browser comment', () => document.querySelector('textarea[aria-label="Comment"]'))
+      const reduced = viewport.getBoundingClientRect()
+      if (!reduced.height || reduced.height >= initial.height || reduced.bottom > field.getBoundingClientRect().top) {
+        throw Error('Comment bar must shrink the browser viewport without overlap')
+      }
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(field, 'Check the button')
+      field.dispatchEvent(new Event('input', { bubbles: true }))
+      await press('Attach screenshot')
+      const save = await wait('browser save', () => {
+        const bar = field.closest('section')
+        return bar.querySelector('[aria-label="Attach screenshot"][data-state="checked"]') &&
+          [...bar.querySelectorAll('button')].find(el => el.textContent.trim() === 'Save' && !el.disabled)
+      })
+      save.click()
+      return
+    }
     // WebKit freezes ::details-content transitions in a hidden window.
     // Use the same disclosure rule as the app's reduced-motion stylesheet.
     if ([2, 13, 18].includes(scene)) {

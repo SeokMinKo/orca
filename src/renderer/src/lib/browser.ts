@@ -52,7 +52,7 @@ export const browser = {
   scroll: (dx: number, dy: number, target?: string) => call<Action>('browser_scroll', { dx, dy, target }),
   picker: (enabled: boolean) => call('browser_picker_set', { enabled }),
   annotations: (all = false) => call<ExternalContent<{ annotations: BrowserAnnotation[] }>>('browser_annotations_list', { all }),
-  save: (comment: string, screenshotPath?: string) => call<{ id: string }>('browser_annotation_save', { comment, screenshotPath }),
+  save: (comment: string, captureScreenshot = false) => call<{ id: string }>('browser_annotation_save', { comment, captureScreenshot }),
   delete: (id: string) => call('browser_annotation_delete', { id }),
   clear: () => call('browser_annotation_clear'),
   markSent: (id: string) => call('browser_annotation_mark_sent', { id }),

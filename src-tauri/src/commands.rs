@@ -1839,8 +1839,11 @@ fn sidecar_ask_bot(app: Ctx<'_>, handle: tauri::AppHandle, bot: Option<String>, 
     if std::env::var("ORCA_BACKGROUND_LAUNCH").as_deref() != Ok("1") {
         main.unminimize().and_then(|()| main.show()).and_then(|()| main.set_focus()).map_err(|e| e.to_string())?;
     }
-    (app.emit)("sidecar://ask-bot", json!({ "bot": bot, "prompt": prompt }));
-    Ok(())
+    use tauri::Emitter;
+    handle.emit_to("main", "sidecar://ask-bot", json!({ "bot": bot, "prompt": prompt })).map_err(|e| {
+        diagnostics::log("error", "sidecar_chat_handoff_failed", json!({"error":e.to_string()}));
+        e.to_string()
+    })
 }
 
 #[cfg(all(test, unix))]

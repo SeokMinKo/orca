@@ -60,6 +60,7 @@ const WINDOWS = ['main', 'sidecar']
 const UNLIMITED = /dangerously|bypassPermissions|yolo|danger-full-access|--mode(?:=|["']\s*,\s*["'])auto\b/i
 /** Each one was a real defect or a promise the app makes; see the message. */
 const BANNED_CODE = [
+  [/^src-tauri\/src\/.*\.rs$/, /\badd_child\s*\(|\bWebviewBuilder\s*::\s*new\s*\(/, 'Phase 9 direct wry child only'],
   [/^src\/renderer\/src\/(?:.*\.(?:test|spec)|(?:.*\/)?test-[^/]+)\.tsx?$/, /\b(?:settle|sleep|delay)\s*\(\s*\d|\bsetTimeout\s*\([^,]*,\s*\d/, 'wait for a rendered condition with until() instead of sleeping through Suspense'],
   [/^src\/renderer\/src\/(?!components\/skills\/)/, /\blocal\s*\.\s*inspect\s*\(/, 'never invoke the inspector outside the explicit tools view'],
   [/^(?:crates\/orca-lite-(?:daemon|core)\/src\/(?!update\.rs$)|src-tauri\/src\/(?!commands\.rs$))/, /\bupdate\s*::\s*check\b|\buse\s+[^;]*\bupdate::|\bupdate_check\s*\(/, 'Phase 7 release checks require an explicit user action'],
@@ -166,7 +167,7 @@ function checkSidecarStartup(files, fail) {
   const root = 'src/renderer/src/'
   const blocked = new Set([
     root + 'assets/main.css',
-    sidecar + 'SidecarCards.tsx', sidecar + 'SidecarPanelFrame.tsx', sidecar + 'SidecarTrustReview.tsx',
+    sidecar + 'SidecarBrowser.tsx', sidecar + 'SidecarCards.tsx', sidecar + 'SidecarPanelFrame.tsx', sidecar + 'SidecarTrustReview.tsx',
     COMPONENTS + 'chat/Markdown.tsx', COMPONENTS + 'ui/dialog.tsx',
     COMPONENTS + 'ui/tooltip.tsx', COMPONENTS + 'ui/sonner.tsx'
   ])
@@ -230,7 +231,33 @@ const LINKED = 'Phase 8 the Git folder of a linked worktree lies elsewhere and i
 const LOGIN = 'Phase 8 only an entry of this app is replaced or removed, in the folder that was chosen'
 const BUSY = 'Phase 8 a worktree with a waiting or running turn stays'
 /** Lines that once were missing. A function is looked at alone; without one the whole file counts. */
+const BROWSER_VIEW = COMPONENTS + 'sidecar/SidecarBrowser.tsx'
+const BROWSER_CHILD = 'src-tauri/src/sidecar_browser.rs'
+const BROWSER_POLICY = CORE + 'browser_policy.rs'
+const BROWSER_RPC = CORE + 'browser_rpc.rs'
 const REQUIRED_CODE = [
+  [BROWSER_CHILD, 'finish_dom', /Ok\(session\.state\.borrow\(\)\.wrap\(json!\(\{"elements":elements\}\), truncated\)\)/, 'Phase 9 wrap snapshots'],
+  [BROWSER_CHILD, 'start', /session\.state\.borrow\(\)\.wrap\(json!\(\{"annotations":list\}\), false\)[\s\S]*if key\.is_some\(\) \{\s*state\.wrap\(json!\(\*state\), false\)/, 'Phase 9 wrap RPC state and comments'],
+  [BROWSER_CHILD, 'save', /root\.join\("browser-captures"\)[\s\S]*platform::is_link\(&folder\)[\s\S]*platform::open_private\([^\n]*\.create_new\(true\)/, 'Phase 9 private annotation capture'],
+  ['crates/orca-lite-cli/src/browser.rs', 'run', /request\.validate\(&browser_rpc::caller_mode\(\)\).map_err\(invalid\)\?;[\s\S]*browser_rpc::call\(&config, request\)/, 'Phase 9 check CLI access'],
+  [BROWSER_CHILD, null, /use wry::\{[^}]*WebViewBuilder\}/, 'Phase 9 direct wry child only'],
+  [BROWSER_CHILD, 'build', /WebViewBuilder::new_with_web_context\(&mut web_context\)[\s\S]*\.build_as_child\(&parent_window\)[\s\S]*let server = Server::bind\(&app.config[\s\S]*_server: server/, 'Phase 9 create child and RPC on demand'],
+  [BROWSER_CHILD, 'shutdown', /BROWSER\.take\(\)[\s\S]*annotations\.borrow_mut\(\)\.clear\(\)/, 'Phase 9 destroy the child and unsent captures'],
+  [BROWSER_CHILD, 'start', /if matches!\(request, Request::Close\) \{\s*shutdown\(\);/, 'Phase 9 honor the close request'],
+  [BROWSER_POLICY, 'blocked_v4', /ip\.octets\(\)\[0\] == 0\s*\|\| ip\.is_link_local\(\)\s*\|\| ip == Ipv4Addr::new\(100, 100, 100, 200\)[\s\S]*dev && ip\.is_loopback\(\)/, 'Phase 9 reserved IPv4 destinations'],
+  [BROWSER_POLICY, 'destination', /if !matches!\(url\.scheme\(\), "http" \| "https"\)[\s\S]*url\.port\(\) == Some\(5183\)[\s\S]*name\.trim_end_matches\('\.'\)[\s\S]*"tauri\.localhost",\s*"ipc\.localhost",\s*"metadata\.google\.internal",\s*"metadata\.goog"[\s\S]*dev && \(name == "localhost"[\s\S]*Host::Ipv4\(ip\) => blocked_v4\(ip, dev\)[\s\S]*ip\.is_unicast_link_local\(\)[\s\S]*dev && ip\.is_loopback\(\)[\s\S]*0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254[\s\S]*ip\.to_ipv4\(\)\.is_some_and\(\|v4\| blocked_v4\(v4, dev\)\)[\s\S]*if blocked \|\| url\.as_str\(\)\.len\(\) > 4096 \{\s*return Err/, 'Phase 9 destination policy'],
+  [BROWSER_POLICY, 'validate_navigation_url', /if raw == "about:blank" \{\s*Ok\(\(\)\)\s*\} else \{\s*destination\(raw\)\.map\(drop\)/, 'Phase 9 validate every navigation'],
+  [BROWSER_POLICY, 'untrusted_web_content', /len\(\) > MAX_CONTENT[\s\S]*"untrusted_web_content":\{\s*"untrusted": true[\s\S]*"content":if overflow/, 'Phase 9 bound and label external data'],
+  [BROWSER_RPC, 'bind', /crate::random_hex\(32\)[\s\S]*tokio::net::UnixListener::bind[\s\S]*platform::browser_pipe\(&name, true\)[\s\S]*platform::make_private_file\(&server.run.join\("browser.sock"\)\)[\s\S]*config::write_private\(&server.run.join\("browser.token"\), token.as_bytes\(\)\)/, 'Phase 9 private local RPC'],
+  [CORE + 'platform_unix.rs', 'make_private_file', /Permissions::from_mode\(0o600\)/, 'Phase 9 browser file permissions'],
+  [CORE + 'platform_windows.rs', 'browser_pipe', /D:P\(A;;GA;;;\{sid\}\)[\s\S]*\.reject_remote_clients\(true\)[\s\S]*\.create_with_security_attributes_raw/, 'Phase 9 private browser pipe'],
+  [BROWSER_RPC, 'caller_mode', /if crate::require_user\(\)\.is_ok\(\)[\s\S]*else \{\s*std::env::var\("ORCA_LITE_ACCESS_MODE"\).unwrap_or_default\(\)/, 'Phase 9 fail closed on missing agent mode'],
+  [BROWSER_RPC, 'validate', /if !matches!\(\s*self,\s*Self::Status \| Self::Snapshot \{ \.\. \} \| Self::Screenshot \| Self::Annotations \{ \.\. \}\s*\) && !AccessMode::parse\(mode\).is_ok_and\(\|m\| m.can_edit\(\)\)\s*\{\s*return Err[\s\S]*Self::Navigate \{ url \} => destination\(url\)/, 'Phase 9 read-only agent and navigation filter'],
+  [BROWSER_RPC, 'call', /request\.validate\(&mode\)\?;[\s\S]*sidecars::ask_app\(config, sidecars::BROWSER/, 'Phase 9 check access before wake'],
+  [COMPONENTS + 'sidecar/SidecarPanels.tsx', null, /lazy\(\(\) => import\('\.\/SidecarBrowser'\)\)[\s\S]*tab: ':browser'/, 'Phase 9 lazy browser tab'],
+  [BROWSER_VIEW, null, /browser\.screenshot\(\)[\s\S]*browser\.setVisible\(false\)[\s\S]*browser\.setBounds\([\s\S]*browser\.setVisible\(true\)[\s\S]*new ResizeObserver[\s\S]*new MutationObserver[\s\S]*<img [^>]*src=\{image\}/, 'Phase 9 mask the native browser with a still'],
+  [BROWSER_VIEW, null, /return \(\) => \{\s*active = false\s*changed\(\)\s*selected\(\)\s*if \(!closing.current\) void browser\.close\(\)/, 'Phase 9 close on unmount'],
+  [BROWSER_VIEW, null, /untrusted_web_content: \{\s*untrusted: true[\s\S]*if \(await askBot\(target \|\| null, prompt\)\) await browser.markSent\(id\)/, 'Phase 9 only mark a successful handoff'],
   [`${CORE}autostart.rs`, 'configure', /action != "status" \{\s*crate::require_user\(\)\?/, 'Phase 7 only the user changes login registration'],
   [`${CORE}automation.rs`, 'approve_automation', /crate::require_user\(\)\?;[\s\S]*?sha256\.as_deref\(\) != Some\(hash\)/, 'Phase 7 approval must bind the current command to the user'],
   ['crates/orca-lite-daemon/src/scheduler.rs', 'execute', /if !automation\.approved \|\| cancelled\(\)/, 'check trust and cancellation before launch'],
@@ -264,12 +291,12 @@ const REQUIRED_CODE = [
   [`${CORE}agents.rs`, 'shutdown', /\bstopping\.store\(true[\s\S]*\.interrupt_message\([\s\S]*\btree\.kill\(\)/, 'a shutdown marks a reply as interrupted before it kills the agent'],
   [`${CORE}config.rs`, null, /\bAGENT_ENV: &str = "ORCA_LITE_AGENT";/, ALONE],
   [`${CORE}agents.rs`, 'attempt', /\.envs\(self\.extra_env\.clone\(\)\)\s*\.env\("ORCA_LITE_ACCESS_MODE", self\.access\.as_str\(\)\)\s*\.env\(AGENT_ENV, "1"\)/, 'Phase 9 ' + ALONE],
-  ['src-tauri/src/sidecar_browser.rs', 'build', /^(?![\s\S]*\.add_child\()[\s\S]*\.with_permission_handler\(\|_\| wry::PermissionResponse::Deny\)[\s\S]*\.with_download_started_handler\(\|_, _\| false\)[\s\S]*\.with_new_window_req_handler\(\|_, _\| wry::NewWindowResponse::Deny\)[\s\S]*\.with_navigation_handler\(move \|url\| match browser_policy::validate_navigation_url\(&url\)[\s\S]*\.build_as_child\(&parent_window\)/, 'Phase 9 isolated child and navigation policy'],
-  ['src-tauri/src/sidecar_browser.rs', 'wrap', /untrusted_web_content\(&self.url, &self.title, value, truncated\)/, 'Phase 9 untrusted web content'],
+  [BROWSER_CHILD, 'build', /^(?![\s\S]*\.add_child\()[\s\S]*\.with_permission_handler\(\|_\| wry::PermissionResponse::Deny\)[\s\S]*\.with_download_started_handler\(\|_, _\| false\)[\s\S]*\.with_new_window_req_handler\(\|_, _\| wry::NewWindowResponse::Deny\)[\s\S]*\.with_navigation_handler\(move \|url\| match browser_policy::validate_navigation_url\(&url\)[\s\S]*\.build_as_child\(&parent_window\)/, 'Phase 9 isolated child and navigation policy'],
+  [BROWSER_CHILD, 'wrap', /untrusted_web_content\(&self.url, &self.title, value, truncated\)/, 'Phase 9 untrusted web content'],
   ['src-tauri/src/lib.rs', 'shutdown', /sidecar_browser::shutdown\(\);/, 'Phase 9 drop the child at shutdown'],
-  ['src-tauri/src/lib.rs', 'allowed_command', /^(?![\s\S]*"browser_)/, 'Phase 9 only main can control the browser'],
-  [CORE + 'browser_rpc.rs', 'exchange', /env\.token != token \|\| !live\.load[\s\S]*env\.request\.validate\(&env\.mode\)/, 'Phase 9 authenticate before dispatch'],
-  [CORE + 'browser_rpc.rs', 'drop', /self\.task\.abort\(\);[\s\S]*remove\(&self\.run\.join\("browser.token"\)\);[\s\S]*remove\(&self\.run\.join\("browser.sock"\)\);/, 'Phase 9 remove the endpoint on close'],
+  ['src-tauri/src/lib.rs', 'allowed_command', /^(?![\s\S]*"browser_)[\s\S]*label == "main" \|\| label == "sidecar" && \[[\s\S]*\]\.contains\(&name\)\s*\}$/, 'Phase 9 only main can control the browser'],
+  [BROWSER_RPC, 'exchange', /env\.token != token \|\| !live\.load[\s\S]*env\.request\.validate\(&env\.mode\)/, 'Phase 9 authenticate before dispatch'],
+  [BROWSER_RPC, 'drop', /self\.task\.abort\(\);[\s\S]*remove\(&self\.run\.join\("browser.token"\)\);[\s\S]*remove\(&self\.run\.join\("browser.sock"\)\);/, 'Phase 9 remove the endpoint on close'],
   [`${CORE}orca_yaml.rs`, 'run_script', /\.envs\(env\)\s*\.env\(crate::config::AGENT_ENV, "1"\)/, ALONE],
   [`${CORE}statusline.rs`, 'run', /\.envs\(env\.vars\(\)\)\.env\(AGENT_ENV, "1"\)/, ALONE],
   [`${CORE}mcp_http.rs`, 'stdio', /\.envs\(&s\.env\)\s*\.env\(crate::config::AGENT_ENV, "1"\)/, ALONE],
@@ -383,6 +410,17 @@ const REQUIRED_CODE = [
 /** The tests of bugs that were fixed once. Taking one away would let its bug back in unseen. */
 const REGRESSIONS = {
   rust: [
+    'browser_navigation_checks_the_parsed_host_even_for_full_access',
+    'browser_mutation_requires_an_explicit_grant',
+    'browser_external_data_has_a_bounded_untrusted_envelope',
+    'browser_authenticated_roundtrip_and_teardown',
+    'browser_wire_authenticates_and_authorizes_before_dispatch',
+    'browser_captures_are_private_and_unsent_files_are_temporary',
+    'browser_bridge_rejects_unknown_nested_fields_and_extra_commands',
+    'browser_snapshot_cannot_smuggle_fields_or_install_invalid_refs',
+    'browser_replies_are_consumed_only_once',
+    'every_agent_is_told_that_it_is_one_whatever_its_chat',
+    'scenes_require_a_hidden_throwaway_profile',
     'phase8_a_broken_project_file_is_a_limit_and_still_stops_a_launch',
     'phase8_a_choice_can_be_taken_back',
     'phase8_a_damaged_list_switches_nothing_back_on',
@@ -438,6 +476,12 @@ const REGRESSIONS = {
     'what_a_hook_does_calls_no_hook_and_wakes_nobody'
   ],
   'src/renderer/src/': {
+    'App.test.tsx': ['selects the browser dock on CLI wake without reopening the child'],
+    'components/sidecar/SidecarBrowser.test.tsx': [
+      'opens navigates and destroys the child on tab change',
+      'resizes and masks native content until every host overlay closes',
+      'keeps untrusted pins outside the viewport and marks only successful handoffs'
+    ],
     'lib/reasons.test.ts': [
       'shows %i ms as %s'
     ],
@@ -652,10 +696,10 @@ function checkPhase8(files, text, fail) {
 
   const rust = [...files].filter(([path]) => /\.rs$/.test(path)).map(([, source]) => source).join('\n')
   for (const name of REGRESSIONS.rust) {
-    if (!new RegExp(`#\\[(?:tokio::)?test[^\\n]*\\]\\n(?:\\s*#\\[(?!ignore)[^\\n]*\\]\\n)*\\s*(?:async )?fn ${name}\\(`).test(rust)) fail('crates', `Phase 8 lost the regression test ${name}`)
+    if (!new RegExp(`#\\[(?:tokio::)?test[^\\n]*\\]\\n(?:\\s*#\\[(?!ignore)[^\\n]*\\]\\n)*\\s*(?:async )?fn ${name}\\(`).test(rust)) fail('crates', `Phase ${name.startsWith('browser_') ? 9 : 8} lost the regression test ${name}`)
   }
   for (const [file, names] of Object.entries(REGRESSIONS[ui])) {
-    for (const name of names) if (!new RegExp(`^(?:  )?it(?:\\.each\\([\\s\\S]*?\\))?\\('${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}'`, 'm').test(text(ui + file))) fail(ui + file, `Phase 8 lost the regression test "${name}"`)
+    for (const name of names) if (!new RegExp(`^(?:  )?it(?:\\.each\\([\\s\\S]*?\\))?\\('${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}'`, 'm').test(text(ui + file))) fail(ui + file, `Phase ${file.includes('Browser') || file === 'App.test.tsx' ? 9 : 8} lost the regression test "${name}"`)
   }
 }
 
