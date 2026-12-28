@@ -99,25 +99,18 @@ function AddReference({ workspace, onClose, onAdded }: { workspace: string; onCl
 
 function PortsDialog({ workspace, onClose }: { workspace: string; onClose: () => void }) {
   const [state, setState] = useState<{ found?: Ports; error?: string; busy: boolean }>({ busy: true })
-  const run = useRef(0)
   const look = async (): Promise<void> => {
-    const id = ++run.current
     setState((old) => ({ ...old, busy: true }))
     try {
-      const found = await local.ports(workspace)
-      if (id === run.current) setState({ found, busy: false })
+      setState({ found: await local.ports(workspace), busy: false })
     } catch (error) {
-      if (id !== run.current) return
       log('warn', 'ports_failed', { reason: errorText(error) })
       setState((old) => ({ ...old, error: errorText(error), busy: false }))
     }
   }
   // The user opened this to see them. After that only the button looks again.
   const first = useRef(look)
-  useEffect(() => {
-    void first.current()
-    return () => { run.current++ }
-  }, [])
+  useEffect(() => void first.current(), [])
   const { found, error, busy } = state
   return (
     <FormDialog wide title="Ports of this worktree" description="Local TCP ports that its programs and terminals listen on, as of the last look."

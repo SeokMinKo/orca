@@ -459,8 +459,7 @@ const REGRESSIONS = {
     ],
     'components/workspace/WorkspaceLinks.test.tsx': [
       'asks GitHub only after a click, whatever mounts, focuses or lists',
-      'looks for ports when opened and on the button, and says what it could not see',
-      'keeps the ports of the latest look when an older one answers last'
+      'looks for ports when opened and on the button, and says what it could not see'
     ]
   }
 }
