@@ -236,6 +236,21 @@ const BROWSER_CHILD = 'src-tauri/src/sidecar_browser.rs'
 const BROWSER_POLICY = CORE + 'browser_policy.rs'
 const BROWSER_RPC = CORE + 'browser_rpc.rs'
 const REQUIRED_CODE = [
+  [BROWSER_CHILD, 'sync_url', /match view\.url\(\) \{\s*Ok\(live\) => self\.accept_engine_url\(live\)/, 'Phase 9 read the engine URL'],
+  [BROWSER_CHILD, 'accept_engine_url', /if browser_policy::validate_navigation_url\(&live\)\.is_err\(\) \{[\s\S]*return false;[\s\S]*state\.url = live;\s*self\.draft\.take\(\);\s*self\.refs\.borrow_mut\(\)\.clear\(\)/, 'Phase 9 validate live URLs and expire stale selections'],
+  [BROWSER_CHILD, 'accepts_pin', /state\.picker_enabled && pin\.url == state\.url\s*\}$/, 'Phase 9 verify pin origin'],
+  [BROWSER_CHILD, 'receive', /Message::PinSelect[\s\S]*if self\.sync_url\(&view\) \{\s*if self\.state\.borrow\(\)\.url != previous \{\s*self\.publish\(handle\);\s*\}\s*if self\.accepts_pin\(&pin\) \{\s*emit\(handle, "browser:pin-selected"/, 'Phase 9 synchronize before pin selection'],
+  [BROWSER_CHILD, 'publish', /self\.sync_url\(&view\);[\s\S]*emit\(handle, "browser:state"/, 'Phase 9 publish the live URL'],
+  [BROWSER_CHILD, 'start', /session\.sync_url\(view\)[\s\S]*Request::Annotations \{ all \}[\s\S]*\.wrap\(/, 'Phase 9 refresh RPC origin'],
+  [BROWSER_CHILD, 'finish_dom', /if !session\.sync_url\(&view\)[\s\S]*\.wrap\(/, 'Phase 9 refresh snapshot origin'],
+  [BROWSER_CHILD, 'render_picker', /!session\.sync_url\(&browser\.view\) && enabled[\s\S]*a\.pin\.url == url/, 'Phase 9 refresh picker origin'],
+  [BROWSER_CHILD, 'browser_picker_set', /session\.sync_url\(&browser\.view\);\s*render_picker\(&browser, enabled\)\?;\s*session\.draft\.take\(\);/, 'Phase 9 drop discarded drafts'],
+  [BROWSER_RPC, 'call', /let status = matches!\(request, Request::Status\);[\s\S]*PlatformClient::connect\(&endpoint\(config\)\)\.map_err\(error\)\? else \{\s*return if status \{\s*closed\(\)/, 'Phase 9 stale browser token only means closed for status'],
+  [CORE + 'config.rs', null, /const OWN_ENTRIES:[^=]*= \[[^\]]*"browser-profile",\s*"browser-captures",/, 'Phase 9 recognize browser data directories'],
+  [BROWSER_VIEW, null, /setPin\(\(prev\) => \(prev && prev\.url === state\?\.url \? prev : null\)\)/, 'Phase 9 keep matching SPA drafts'],
+  [BROWSER_VIEW, null, /closing\.current = !value\.open/, 'Phase 9 reset the close flag'],
+  [BROWSER_VIEW, null, /label="Discard draft"[\s\S]*await browser\.picker\(true\)\s*dismiss\(\)/, 'Phase 9 redraw saved pins on discard'],
+  [BROWSER_VIEW, null, /await Promise\.race\(\[\s*browser\.screenshot\(\)[\s\S]*window\.setTimeout\([\s\S]*if \(current !== revision\) return\s*visible = false\s*await browser\.setVisible\(false\)/, 'Phase 9 capture before hiding and ignore stale results'],
   [BROWSER_CHILD, 'finish_dom', /Ok\(session\.state\.borrow\(\)\.wrap\(json!\(\{"elements":elements\}\), truncated\)\)/, 'Phase 9 wrap snapshots'],
   [BROWSER_CHILD, 'start', /session\.state\.borrow\(\)\.wrap\(json!\(\{"annotations":list\}\), false\)[\s\S]*if key\.is_some\(\) \{\s*state\.wrap\(json!\(\*state\), false\)/, 'Phase 9 wrap RPC state and comments'],
   [BROWSER_CHILD, 'save', /root\.join\("browser-captures"\)[\s\S]*platform::is_link\(&folder\)[\s\S]*platform::open_private\([^\n]*\.create_new\(true\)/, 'Phase 9 private annotation capture'],
@@ -295,7 +310,7 @@ const REQUIRED_CODE = [
   [BROWSER_CHILD, 'wrap', /untrusted_web_content\(&self.url, &self.title, value, truncated\)/, 'Phase 9 untrusted web content'],
   ['src-tauri/src/lib.rs', 'shutdown', /sidecar_browser::shutdown\(\);/, 'Phase 9 drop the child at shutdown'],
   ['src-tauri/src/lib.rs', 'allowed_command', /^(?![\s\S]*"browser_)[\s\S]*label == "main" \|\| label == "sidecar" && \[[\s\S]*\]\.contains\(&name\)\s*\}$/, 'Phase 9 only main can control the browser'],
-  [BROWSER_RPC, 'exchange', /env\.token != token \|\| !live\.load[\s\S]*env\.request\.validate\(&env\.mode\)/, 'Phase 9 authenticate before dispatch'],
+  [BROWSER_RPC, 'exchange', /!bool::from\(env\.token\.as_bytes\(\)\.ct_eq\(token\.as_bytes\(\)\)\) \|\| !live\.load[\s\S]*env\.request\.validate\(&env\.mode\)/, 'Phase 9 authenticate before dispatch'],
   [BROWSER_RPC, 'drop', /self\.task\.abort\(\);[\s\S]*remove\(&self\.run\.join\("browser.token"\)\);[\s\S]*remove\(&self\.run\.join\("browser.sock"\)\);/, 'Phase 9 remove the endpoint on close'],
   [`${CORE}orca_yaml.rs`, 'run_script', /\.envs\(env\)\s*\.env\(crate::config::AGENT_ENV, "1"\)/, ALONE],
   [`${CORE}statusline.rs`, 'run', /\.envs\(env\.vars\(\)\)\.env\(AGENT_ENV, "1"\)/, ALONE],
@@ -414,6 +429,9 @@ const REGRESSIONS = {
     'browser_mutation_requires_an_explicit_grant',
     'browser_external_data_has_a_bounded_untrusted_envelope',
     'browser_authenticated_roundtrip_and_teardown',
+    'browser_same_document_routes_keep_only_engine_verified_pins',
+    'browser_stale_token_reports_closed_only_for_status',
+    'every_entry_we_ever_wrote_still_counts_as_our_own',
     'browser_wire_authenticates_and_authorizes_before_dispatch',
     'browser_captures_are_private_and_unsent_files_are_temporary',
     'browser_bridge_rejects_unknown_nested_fields_and_extra_commands',
@@ -478,6 +496,10 @@ const REGRESSIONS = {
   'src/renderer/src/': {
     'App.test.tsx': ['selects the browser dock on CLI wake without reopening the child'],
     'components/sidecar/SidecarBrowser.test.tsx': [
+      'keeps a matching SPA pin through URL sync and drops it on the next route',
+      'redraws saved pins on discard and closes again after reopening',
+      'waits for capture before hiding and ignores completion after restore',
+      'still hides the native child when preview capture fails',
       'opens navigates and destroys the child on tab change',
       'resizes and masks native content until every host overlay closes',
       'keeps untrusted pins outside the viewport and marks only successful handoffs'

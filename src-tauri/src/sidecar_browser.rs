@@ -184,11 +184,43 @@ fn emit(handle: &AppHandle, event: &str, payload: Value) {
     }
 }
 impl Session {
+    // A same-document navigation changes the engine URL without a page-load callback.
+    fn sync_url(&self, view: &WebView) -> bool {
+        match view.url() {
+            Ok(live) => self.accept_engine_url(live),
+            Err(e) => {
+                log("warn", "browser_url_unavailable", json!({"error":e.to_string()}));
+                false
+            }
+        }
+    }
+
+    fn accept_engine_url(&self, live: String) -> bool {
+        if browser_policy::validate_navigation_url(&live).is_err() {
+            log("warn", "browser_url_rejected", json!({}));
+            return false;
+        }
+        let mut state = self.state.borrow_mut();
+        if state.url != live {
+            state.url = live;
+            self.draft.take();
+            self.refs.borrow_mut().clear();
+            log("info", "browser_route_changed", json!({}));
+        }
+        true
+    }
+
+    fn accepts_pin(&self, pin: &Pin) -> bool {
+        let state = self.state.borrow();
+        state.picker_enabled && pin.url == state.url
+    }
+
     fn publish(&self, handle: &AppHandle) {
         if self.closed.get() {
             return;
         }
         if let Some(view) = self.view.borrow().upgrade() {
+            self.sync_url(&view);
             let mut state = self.state.borrow_mut();
             let unavailable = |e: wry::Error| {
                 log("warn", "browser_history_unavailable", json!({"error":e.to_string()}));
@@ -216,12 +248,19 @@ impl Session {
                 }
             }
             Some(Message::PinSelect { pin }) => {
-                let state = self.state.borrow();
-                if state.picker_enabled && pin.url == state.url {
-                    emit(handle, "browser:pin-selected", json!(pin));
-                    self.selection.set(self.selection.get().wrapping_add(1));
-                    self.draft.replace(Some(pin));
-                    return;
+                if let Some(view) = self.view.borrow().upgrade() {
+                    let previous = self.state.borrow().url.clone();
+                    if self.sync_url(&view) {
+                        if self.state.borrow().url != previous {
+                            self.publish(handle);
+                        }
+                        if self.accepts_pin(&pin) {
+                            emit(handle, "browser:pin-selected", json!(pin));
+                            self.selection.set(self.selection.get().wrapping_add(1));
+                            self.draft.replace(Some(pin));
+                            return;
+                        }
+                    }
                 }
             }
             None => {}
@@ -459,6 +498,10 @@ fn start(handle: &AppHandle, request: Request, key: Option<String>) -> Res<Respo
     };
     let session = &browser.session;
     let view = &browser.view;
+    let previous = session.state.borrow().url.clone();
+    if session.sync_url(view) && session.state.borrow().url != previous {
+        session.publish(handle);
+    }
     match request {
         Request::Open { url } | Request::Navigate { url } => {
             let url = browser_policy::destination(&url)?;
@@ -553,6 +596,11 @@ struct Element {
 }
 
 fn finish_dom(session: &Session, result: Value, max: Option<usize>) -> Res<Value> {
+    if let Some(view) = session.view.borrow().upgrade() {
+        if !session.sync_url(&view) {
+            return Err("Browser page unavailable".into());
+        }
+    }
     let Some(limit) = max else {
         if result["ok"] != true {
             return Err("Browser action failed. Check the element or selector".into());
@@ -599,13 +647,19 @@ async fn dispatch(app: AppHandle, request: Request, key: Option<String>) -> Res<
         }
         Response::Dom { id, rx, max, browser } => {
             let received = tokio::time::timeout(TIMEOUT, rx).await;
-            main_thread(&app, move |_| {
+            main_thread(&app, move |handle| {
                 let browser = checked(Some(&browser))?;
                 browser.session.pending.borrow_mut().remove(&id);
                 let value = received
                     .map_err(|_| "Browser script timed out")?
                     .map_err(|_| "Browser page changed")?;
-                finish_dom(&browser.session, value, max)
+                let session = &browser.session;
+                let previous = session.state.borrow().url.clone();
+                let result = finish_dom(session, value, max);
+                if session.state.borrow().url != previous {
+                    session.publish(handle);
+                }
+                result
             })
             .await
         }
@@ -701,6 +755,9 @@ pub async fn browser_scroll(app: AppHandle, dx: f64, dy: f64, target: Option<Str
 
 fn render_picker(browser: &Browser, enabled: bool) -> Res<()> {
     let session = &browser.session;
+    if !session.sync_url(&browser.view) && enabled {
+        return Err("Browser page unavailable".into());
+    }
     let url = session.state.borrow().url.clone();
     let annotations = session.annotations.borrow();
     let selectors: Vec<_> = annotations
@@ -729,7 +786,9 @@ pub async fn browser_picker_set(app: AppHandle, enabled: bool) -> Res<()> {
     main_thread(&app, move |handle| {
         let browser = active()?;
         let session = &browser.session;
+        session.sync_url(&browser.view);
         render_picker(&browser, enabled)?;
+        session.draft.take();
         session.state.borrow_mut().picker_enabled = enabled;
         log("info", "browser_picker_changed", json!({"enabled":enabled}));
         session.publish(handle);
@@ -756,7 +815,7 @@ pub async fn browser_annotation_save(app: AppHandle, comment: String, capture_sc
     let (key, selection, rx) = main_thread(&app, move |_| {
         let browser = active()?;
         let session = &browser.session;
-        if session.draft.borrow().is_none() {
+        if !session.sync_url(&browser.view) || session.draft.borrow().is_none() {
             return Err("Select a browser element first".into());
         }
         let rx = if capture_screenshot.unwrap_or(false) {
@@ -786,7 +845,7 @@ pub async fn browser_annotation_save(app: AppHandle, comment: String, capture_sc
     main_thread(&app, move |handle| {
         let browser = checked(Some(&key))?;
         let session = &browser.session;
-        if session.selection.get() != selection {
+        if !session.sync_url(&browser.view) || session.selection.get() != selection {
             return Err("The selected element changed. Check your comment and try again".into());
         }
         let mut annotations = session.annotations.borrow_mut();
@@ -861,6 +920,37 @@ pub async fn browser_annotation_clear(app: AppHandle) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_same_document_routes_keep_only_engine_verified_pins() {
+        let session = Session::default();
+        let mut pin: Pin = serde_json::from_value(json!({
+            "url":"http://localhost:3000/", "title":"Page", "selector":"button",
+            "textSnippet":"Go", "rect":{"x":0,"y":0,"width":1,"height":1}, "ref":"@e1"
+        })).unwrap();
+        session.state.borrow_mut().picker_enabled = true;
+        assert!(session.accept_engine_url(pin.url.clone()));
+        session.draft.replace(Some(pin.clone()));
+        session.refs.borrow_mut().insert("@e1".into(), "button".into());
+        let route = "http://localhost:3000/settings#panel";
+        assert!(session.accept_engine_url(route.into()));
+        assert!(session.draft.borrow().is_none());
+        assert!(session.refs.borrow().is_empty());
+        assert!(!session.accepts_pin(&pin));
+        pin.url = route.into();
+        assert!(session.accepts_pin(&pin));
+        session.draft.replace(Some(pin.clone()));
+        assert!(session.accept_engine_url(route.into()));
+        assert!(session.draft.borrow().is_some());
+        pin.url = "http://localhost:4000/spoof".into();
+        assert!(!session.accepts_pin(&pin));
+        assert!(!session.accept_engine_url("file:///blocked".into()));
+        let snapshot = finish_dom(&session, json!({"elements":[],"truncated":false}), Some(1)).unwrap();
+        assert_eq!(snapshot["untrusted_web_content"]["source_url"], route);
+        session.state.borrow_mut().picker_enabled = false;
+        pin.url = route.into();
+        assert!(!session.accepts_pin(&pin));
+    }
 
     #[test]
     fn browser_captures_are_private_and_unsent_files_are_temporary() {

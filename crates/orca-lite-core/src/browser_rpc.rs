@@ -19,6 +19,7 @@ use std::{
     },
     time::Duration,
 };
+use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 type Res<T> = Result<T, String>;
@@ -226,7 +227,7 @@ where
     let mut bytes = vec![0; size];
     stream.read_exact(&mut bytes).await.map_err(error)?;
     let env: Envelope = serde_json::from_slice(&bytes).map_err(error)?;
-    if env.token != token || !live.load(Ordering::Acquire) {
+    if !bool::from(env.token.as_bytes().ct_eq(token.as_bytes())) || !live.load(Ordering::Acquire) {
         return Err("Browser authentication failed".into());
     }
     let reply = match env.request.validate(&env.mode) {
@@ -245,10 +246,12 @@ where
 pub fn call(config: &Config, request: Request) -> Res<Value> {
     let mode = caller_mode();
     request.validate(&mode)?;
+    let status = matches!(request, Request::Status);
+    let closed = || Ok(json!({"open":false,"rpcReady":false}));
     let token_path = config.run_dir().join("browser.token");
     if !token_path.is_file() {
-        if matches!(request, Request::Status) {
-            return Ok(json!({"open":false,"rpcReady":false}));
+        if status {
+            return closed();
         }
         if !matches!(request, Request::Open { .. }) {
             return Err("Browser is closed".into());
@@ -268,9 +271,14 @@ pub fn call(config: &Config, request: Request) -> Res<Value> {
     if bytes.len() > MAX_FRAME {
         return Err("Request too large".into());
     }
-    let mut conn = platform::PlatformClient::connect(&endpoint(config))
-        .map_err(error)?
-        .ok_or("Browser is closed")?;
+    // Both transports return None for a missing or refused endpoint after an unclean exit.
+    let Some(mut conn) = platform::PlatformClient::connect(&endpoint(config)).map_err(error)? else {
+        return if status {
+            closed()
+        } else {
+            Err("Browser is closed".into())
+        };
+    };
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let response = (|| -> Res<Value> {
@@ -299,16 +307,33 @@ pub fn call(config: &Config, request: Request) -> Res<Value> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn browser_stale_token_reports_closed_only_for_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::at(dir.path()).unwrap();
+        let token = config.run_dir().join("browser.token");
+        config::write_private(&token, crate::random_hex(32).as_bytes()).unwrap();
+        assert_eq!(call(&config, Request::Status).unwrap(), json!({"open":false,"rpcReady":false}));
+        assert!(call(&config, Request::Screenshot).is_err());
+        assert!(token.exists());
+    }
+
     #[tokio::test]
     async fn browser_wire_authenticates_and_authorizes_before_dispatch() {
         let live = AtomicBool::new(true);
-        for (token, mode) in [("wrong", "edit"), ("session", "read"), ("session", "edit")] {
+        for (token, mode) in [
+            ("xession", "edit"),
+            ("sessiox", "edit"),
+            ("sessionx", "edit"),
+            ("session", "read"),
+            ("session", "edit"),
+        ] {
             let (mut client, server) = tokio::io::duplex(1024);
             let body = serde_json::to_vec(&json!({"token":token,"mode":mode,"request":{"action":"close"}})).unwrap();
             client.write_u32(body.len() as u32).await.unwrap();
             client.write_all(&body).await.unwrap();
             let result = exchange(server, "session", &live, &|_| async { Ok(json!("closed")) }).await;
-            if token == "wrong" {
+            if token != "session" {
                 assert!(result.is_err());
                 continue;
             }

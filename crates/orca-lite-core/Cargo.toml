@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 sha2 = "0.11"
+subtle = { version = "2.6", default-features = false }
 semver = "1"
 # Reads and writes the ZIP files of sidecars.
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }

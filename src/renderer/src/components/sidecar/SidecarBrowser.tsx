@@ -42,17 +42,30 @@ function Viewport({ open, fail }: { open: boolean; fail: (error: unknown) => voi
         }
       }
       if (!next) {
-        if (visible && covered) {
-          setImage(preview)
-          void browser.screenshot().then(({ pngBase64 }) => {
-            if (current === revision) {
-              preview = 'data:image/png;base64,' + pngBase64
-              setImage(preview)
+        const mask = async () => {
+          if (visible && covered) {
+            setImage(preview)
+            let deadline: number | undefined
+            try {
+              const frame = await Promise.race([
+                browser.screenshot(),
+                new Promise<null>((resolve) => { deadline = window.setTimeout(() => resolve(null), 150) })
+              ])
+              if (frame && current === revision) {
+                preview = 'data:image/png;base64,' + frame.pngBase64
+                setImage(preview)
+              }
+            } catch (e) {
+              log('warn', 'browser_preview_failed', { reason: errorText(e) })
+            } finally {
+              window.clearTimeout(deadline)
             }
-          }).catch((e) => log('warn', 'browser_preview_failed', { reason: errorText(e) }))
+          }
+          if (current !== revision) return
+          visible = false
+          await browser.setVisible(false)
         }
-        visible = false
-        void browser.setVisible(false).catch(failed)
+        void mask().catch(failed)
         return
       }
       setImage('')
@@ -163,7 +176,10 @@ function Comments({ pin, dismiss, fail }: { pin: BrowserPin | null; dismiss: () 
         <div className="grid min-w-0 gap-1 rounded-md bg-muted/50 p-2 text-muted-foreground">
           <div className="flex items-center justify-between gap-1">
             <span className="font-medium">Untrusted page content</span>
-            <IconButton label="Discard draft" disabled={busy} onClick={dismiss}><X /></IconButton>
+            <IconButton label="Discard draft" disabled={busy} onClick={() => void run(async () => {
+              await browser.picker(true)
+              dismiss()
+            })}><X /></IconButton>
           </div>
           <span className="truncate" title={pin.url}>{pin.title} · {pin.url}</span>
           <code className="truncate" title={pin.selector}>{pin.ref} {pin.selector}</code>
@@ -207,7 +223,7 @@ export default function SidecarBrowser() {
   useEffect(() => {
     let active = true
     const changed = browser.onState((value) => {
-      if (!value.open) closing.current = true
+      closing.current = !value.open
       setState(value)
     })
     const selected = browser.onPinSelected(setPin)
@@ -225,7 +241,7 @@ export default function SidecarBrowser() {
   }, [fail])
   useEffect(() => {
     setAddress(state?.url === 'about:blank' ? '' : state?.url ?? '')
-    setPin(null)
+    setPin((prev) => (prev && prev.url === state?.url ? prev : null))
   }, [state?.url])
   const navigate = (action: () => Promise<BrowserState>) => {
     setError('')
@@ -252,7 +268,7 @@ export default function SidecarBrowser() {
           {state?.loading && <span role="status" aria-label="Loading"><LoadingSpinner /></span>}
           <IconButton label="Pick element" aria-pressed={!!state?.pickerEnabled} disabled={!state?.open}
             className="aria-pressed:bg-accent aria-pressed:text-accent-foreground"
-            onClick={() => void browser.picker(!state?.pickerEnabled).catch(fail)}><MousePointer2 /></IconButton>
+            onClick={() => void browser.picker(!state?.pickerEnabled).then(() => setPin(null)).catch(fail)}><MousePointer2 /></IconButton>
           <IconButton label="Close browser" onClick={() => void close()}><X /></IconButton>
         </div>
         <form className="flex items-center gap-1" onSubmit={(e) => {

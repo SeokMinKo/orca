@@ -13,7 +13,7 @@ const slot = () => document.querySelector<HTMLElement>('[aria-label="Browser vie
 const notify = () => act(async () => emit('browser:pin-selected', pin))
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals() })
 
-async function setup() {
+async function setup(screenshot = async () => ({ pngBase64: 'iVBORw==' })) {
   let width = 320
   let resize = () => {}
   vi.stubGlobal('ResizeObserver', class {
@@ -35,7 +35,7 @@ async function setup() {
       case 'browser_status': return { open: false }
       case 'browser_open': case 'browser_back': case 'browser_forward': case 'browser_reload': return state
       case 'browser_navigate': return { ...state, url: args.url }
-      case 'browser_screenshot': return { pngBase64: 'iVBORw==' }
+      case 'browser_screenshot': return screenshot()
       case 'browser_annotations_list': return { untrusted_web_content: { content: { annotations: [...list] } } }
       case 'browser_annotation_save': {
         const id = String(++serial)
@@ -125,4 +125,60 @@ it('keeps untrusted pins outside the viewport and marks only successful handoffs
   await press('Send to Bot')
   expect(ipc).toHaveBeenCalledWith('browser_annotation_mark_sent', { id: '4' })
   expect(button('Close browser')).toBeTruthy()
+})
+
+it('keeps a matching SPA pin through URL sync and drops it on the next route', async () => {
+  await setup()
+  const route = url + 'settings#panel'
+  await act(async () => {
+    await emit('browser:state', { ...state, url: route, pickerEnabled: true })
+    await emit('browser:pin-selected', { ...pin, url: route })
+  })
+  expect(document.querySelector('textarea[aria-label="Comment"]')).toBeTruthy()
+  await fill('Comment', 'Preserve me')
+  await act(async () => emit('browser:state', { ...state, url: route, pickerEnabled: true }))
+  expect(document.querySelector('textarea')?.value).toBe('Preserve me')
+  await act(async () => emit('browser:state', { ...state, url: url + 'settings#next' }))
+  expect(document.querySelector('textarea')).toBeNull()
+})
+
+it('redraws saved pins on discard and closes again after reopening', async () => {
+  const { ipc } = await setup()
+  await act(async () => emit('browser:state', { ...state, pickerEnabled: true }))
+  await notify()
+  await press('Discard draft')
+  expect(ipc).toHaveBeenCalledWith('browser_picker_set', { enabled: true })
+  expect(document.querySelector('textarea')).toBeNull()
+  await act(async () => emit('browser:state', { ...state, open: false }))
+  await act(async () => emit('browser:state', state))
+  await press('Files')
+  expect(ipc.mock.calls.filter(([name]) => name === 'browser_close')).toHaveLength(1)
+})
+
+it('waits for capture before hiding and ignores completion after restore', async () => {
+  let finish!: (result: { pngBase64: string }) => void
+  const { ipc } = await setup(() => new Promise((resolve) => { finish = resolve }))
+  const modal = document.createElement('div')
+  modal.setAttribute('role', 'dialog')
+  const hidden = () => ipc.mock.calls.filter(([name, args]) => name === 'browser_set_visible' && !(args as {visible: boolean}).visible)
+  await act(async () => document.body.append(modal))
+  expect(finish).toBeTypeOf('function')
+  expect(hidden()).toHaveLength(0)
+  await act(async () => modal.remove())
+  await act(async () => finish({ pngBase64: 'stale' }))
+  expect(hidden()).toHaveLength(0)
+  expect(slot()?.querySelector('img')).toBeNull()
+  await act(async () => document.body.append(modal))
+  await act(async () => finish({ pngBase64: 'current' }))
+  expect(hidden()).toHaveLength(1)
+  await act(async () => modal.remove())
+})
+
+it('still hides the native child when preview capture fails', async () => {
+  const { ipc } = await setup(async () => { throw Error('No preview') })
+  const modal = document.createElement('div')
+  modal.setAttribute('role', 'alertdialog')
+  await act(async () => document.body.append(modal))
+  expect(ipc).toHaveBeenCalledWith('browser_set_visible', { visible: false })
+  await act(async () => modal.remove())
 })

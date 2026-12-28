@@ -836,26 +836,6 @@ it('checks a file before it is added to Git', () => {
 
 describe('Phase 9 browser boundaries', () => {
   const child = 'src-tauri/src/sidecar_browser.rs'
-  const rpc = 'crates/orca-lite-core/src/browser_rpc.rs'
-  it.each([
-    [child, 'build_as_child(&parent_window)', 'add_child(&parent_window)'],
-    [child, 'browser_policy::validate_navigation_url(&url)', 'Ok(())'],
-    [child, 'wry::PermissionResponse::Deny', 'wry::PermissionResponse::Allow'],
-    [child, 'with_download_started_handler(|_, _| false)', 'with_download_started_handler(|_, _| true)'],
-    [child, 'untrusted_web_content(&self.url, &self.title, value, truncated)', 'value'],
-    [rpc, 'env.token != token', 'false'],
-    [rpc, 'env.request.validate(&env.mode)', 'Ok(())'],
-    [rpc, 'remove(&self.run.join("browser.token"));', ''],
-    ['src-tauri/src/lib.rs', 'sidecar_browser::shutdown();', ''],
-    ['src-tauri/src/lib.rs', '"sidecar_window_state",\n    ]', '"sidecar_window_state", "browser_open",\n    ]'],
-    ['crates/orca-lite-core/src/agents.rs', '.env("ORCA_LITE_ACCESS_MODE", self.access.as_str())', '']
-  ])('keeps browser isolation in %s', (path, from, to) => {
-    expect(edited(path, from, to)).toContain('Phase 9')
-  })
-})
-
-describe('Phase 9 browser boundaries', () => {
-  const child = 'src-tauri/src/sidecar_browser.rs'
   const host = 'src-tauri/src/lib.rs'
   const core = 'crates/orca-lite-core/src/'
   const policy = core + 'browser_policy.rs'
@@ -864,6 +844,33 @@ describe('Phase 9 browser boundaries', () => {
   const panels = ui + 'components/sidecar/'
   const view = panels + 'SidecarBrowser.tsx'
   it.each([
+    [child, 'build_as_child(&parent_window)', 'add_child(&parent_window)', 'isolated child'],
+    [child, 'untrusted_web_content(&self.url, &self.title, value, truncated)', 'value', 'untrusted web content'],
+    [rpc, 'env.request.validate(&env.mode)', 'Ok(())', 'authenticate before dispatch'],
+    [rpc, 'remove(&self.run.join("browser.token"));', '', 'remove the endpoint'],
+    [host, '"sidecar_window_state",\n    ]', '"sidecar_window_state", "browser_open",\n    ]', 'only main'],
+    [core + 'agents.rs', '.env("ORCA_LITE_ACCESS_MODE", self.access.as_str())', '', 'Phase 9'],
+    [child, 'match view.url()', 'match page.url()', 'engine URL'],
+    [child, 'browser_policy::validate_navigation_url(&live).is_err()', 'false', 'validate live URLs'],
+    [child, 'state.picker_enabled && pin.url == state.url', 'true', 'pin origin'],
+    [child, 'if self.sync_url(&view) {', 'if true {', 'synchronize before pin selection'],
+    [child, 'if self.state.borrow().url != previous {\n                            self.publish(handle);', 'if false {', 'synchronize before pin selection'],
+    [child, 'self.sync_url(&view);', '', 'publish the live URL'],
+    [child, 'session.sync_url(view) &&', 'true &&', 'refresh RPC origin'],
+    [child, 'if !session.sync_url(&view) {', 'if false {', 'refresh snapshot origin'],
+    [child, 'if !session.sync_url(&browser.view) && enabled', 'if false', 'refresh picker origin'],
+    [child, 'render_picker(&browser, enabled)?;\n        session.draft.take();', 'render_picker(&browser, enabled)?;', 'drop discarded drafts'],
+    [child, 'session.sync_url(&browser.view);\n        render_picker', 'render_picker', 'drop discarded drafts'],
+    [rpc, 'return if status {', 'return if false {', 'stale browser token'],
+    [core + 'config.rs', '    "browser-profile",', '', 'browser data directories'],
+    [core + 'config.rs', '    "browser-captures",', '', 'browser data directories'],
+    [view, 'prev.url === state?.url', 'false', 'keep matching SPA drafts'],
+    [view, 'closing.current = !value.open', 'closing.current = true', 'reset the close flag'],
+    [view, 'await browser.picker(true)', '', 'redraw saved pins'],
+    [view, 'await Promise.race([', 'Promise.race([', 'capture before hiding'],
+    [view, 'if (current !== revision) return', '', 'capture before hiding'],
+    [child, 'fn browser_same_document_routes_keep_only_engine_verified_pins', 'fn gone', 'lost the regression test'],
+    [panels + 'SidecarBrowser.test.tsx', 'keeps a matching SPA pin', 'gone', 'lost the regression test'],
     [host, 'pub fn run() {', 'pub fn run() { Window::add_child();', 'direct wry'],
     [child, 'session.state.borrow().wrap(json!({"elements":elements}), truncated)', 'json!(elements)', 'wrap snapshots'],
     [child, 'session.state.borrow().wrap(json!({"annotations":list}), false)', 'json!(list)', 'wrap RPC state and comments'],
@@ -886,7 +893,8 @@ describe('Phase 9 browser boundaries', () => {
     [policy, 'destination(raw).map(drop)', 'Ok(())', 'validate every navigation'],
     [policy, '"untrusted": true', '"untrusted": false', 'external data'],
     [child, 'untrusted_web_content(&self.url', 'trusted(&self.url', 'untrusted web content'],
-    [rpc, 'env.token != token', 'false', 'authenticate before dispatch'],
+    [rpc, '!bool::from(env.token.as_bytes().ct_eq(token.as_bytes()))', 'env.token != token', 'authenticate before dispatch'],
+    [rpc, '!bool::from(env.token.as_bytes().ct_eq(token.as_bytes()))', 'false', 'authenticate before dispatch'],
     [rpc, 'crate::random_hex(32)', 'String::new()', 'private local RPC'],
     [rpc, 'platform::make_private_file', 'public', 'private local RPC'],
     [rpc, 'config::write_private', 'public', 'private local RPC'],

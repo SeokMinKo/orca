@@ -15,6 +15,7 @@ PAGE = b"""<!doctype html><meta charset="utf-8"><title>Browser QA</title>
 <button id="proof"></button><button id="send">Ready</button>
 <input id="field"><button id="echo">Empty</button>
 <button id="scrolled">Top</button><button id="prepare">Prepare</button>
+<button id="push">Push</button><button id="replace">Replace</button><button id="hash">Hash</button>
 <div id="area" style="height:60px;overflow:auto"><div style="height:900px">Scroll here</div></div>
 <script>
 const byId = id => document.getElementById(id)
@@ -24,7 +25,16 @@ byId('send').onclick = () => { byId('send').textContent = 'Clicked' }
 byId('field').oninput = e => { byId('echo').textContent = e.target.value }
 byId('field').onchange = () => { byId('echo').textContent += ' changed' }
 byId('area').onscroll = () => { if (byId('area').scrollTop > 0) byId('scrolled').textContent = 'Moved' }
+byId('push').onclick = () => history.pushState({}, '', '/settings#panel')
+byId('replace').onclick = () => history.replaceState({}, '', '/settings#details')
+byId('hash').onclick = () => { location.hash = 'advanced' }
 byId('prepare').onclick = () => { document.title = 'Browser QA pins' }
+// Run before the picker so no status read or title event can synchronize this final route.
+window.addEventListener('click', event => {
+  if (event.target === byId('send') && document.title === 'Browser QA pins') {
+    history.pushState({}, '', '/settings#comment')
+  }
+}, true)
 </script>"""
 
 
@@ -81,9 +91,9 @@ def exercise(profile, url):
         status = external(cli("status", mode="read"))
         return status["open"] and status["rpcReady"] and status["url"] == url and not status["loading"] and status["title"] == "Browser QA"
 
-    def elements():
+    def elements(origin=url):
         snapshot = cli("snapshot", "--max-elements", "20", mode="read")
-        require(snapshot["untrusted_web_content"]["source_url"] == url, "Snapshot origin")
+        require(snapshot["untrusted_web_content"]["source_url"] == origin, "Snapshot origin")
         return {item["selector"]: item for item in external(snapshot)["elements"]}
 
     closed()
@@ -119,12 +129,29 @@ def exercise(profile, url):
     wait_for(lambda: elements()["#scrolled"]["text"] == "Moved", 10, "scroll result")
     changed = elements()
     require(changed["#send"]["text"] == "Clicked" and changed["#echo"]["text"] == "Orca changed", "Click and type")
+
+    def check_route(route):
+        status = cli("status", mode="read")
+        require(external(status)["url"] == route and status["untrusted_web_content"]["source_url"] == route,
+                "Same-document status origin")
+        require(elements(route)["#send"]["text"] == "Clicked", "Same-document snapshot")
+
+    for button, fragment in [("#push", "panel"), ("#replace", "details"), ("#hash", "advanced")]:
+        cli("click", button, mode="edit")
+        check_route(url + "settings#" + fragment)
     cli("click", "#prepare", mode="edit")
     wait_for(lambda: external(cli("status", mode="read"))["pickerEnabled"], 12, "host picker toggle")
     cli("click", "#send", mode="edit")
-    saved = wait_for(lambda: external(cli("annotations", mode="read"))["annotations"], 12, "saved comment")
-    item, = saved
-    require(not item["sent"] and item["comment"] == "Check the button" and item["pin"]["url"] == url and
+    route = url + "settings#comment"
+    check_route(route)
+
+    def saved_annotations():
+        reply = cli("annotations", mode="read")
+        require(reply["untrusted_web_content"]["source_url"] == route, "Same-document annotation origin")
+        return external(reply)["annotations"]
+
+    item, = wait_for(saved_annotations, 12, "saved comment")
+    require(not item["sent"] and item["comment"] == "Check the button" and item["pin"]["url"] == route and
             item["pin"]["selector"] == "#send" and item["pin"]["textSnippet"] == "Clicked", "Pin metadata")
     capture = Path(item["screenshotPath"])
     require(capture.parent == profile.data / "browser-captures", "Host-owned capture path")
@@ -133,7 +160,7 @@ def exercise(profile, url):
     closed()
     require(not capture.exists(), "Unsent capture cleanup")
     return {"isolated": True, "screenshotBytes": size, "annotationBytes": attached,
-            "pin": item["pin"]["ref"], "chatHandoff": "covered separately in SidecarBrowser.test.tsx"}
+            "pin": item["pin"]["ref"], "pinUrl": item["pin"]["url"], "chatHandoff": "covered separately in SidecarBrowser.test.tsx"}
 
 
 def main():
