@@ -8,27 +8,35 @@ import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { thisComputer } from '@/lib/keyboard/shortcut-platform'
 import { joinArgs, splitArgs } from '@/lib/format'
-import { call, errorText, report, type McpServer, type McpStatus, type Skill } from '@/lib/ipc'
-import { local, type Context } from '@/lib/local'
+import { call, errorText, report, type Bot, type McpServer, type McpStatus, type Skill } from '@/lib/ipc'
+import { local, skillContext, type Context } from '@/lib/local'
 import { useLoad } from '@/lib/use-load'
 import { findWorktree, useApp } from '@/store/app-store'
 import { ContentHeader, Empty, ErrorNote, Field, FormDialog, IconButton, SideHeading, SideRow } from '../shell/common'
 import { Frame } from '../shell/Frame'
 
-function NewSkill({ onClose, onSaved }: { onClose: () => void; onSaved: () => void }) {
+/** Its folder names a skill; the name in its text can differ. */
+const folderOf = (skill: Pick<Skill, 'path'>): string => skill.path.split(/[\\/]/).at(-2) ?? ''
+
+export const deleteSkill = (skill: Pick<Skill, 'path'>, bot?: string): Promise<unknown> =>
+  bot ? local.botSkill('delete', bot, { name: folderOf(skill) }) : call('skill_delete', { name: folderOf(skill) })
+
+/** With `bot`, a skill only that bot has. */
+export function NewSkill({ bot, onClose, onSaved }: { bot?: string; onClose: () => void; onSaved: () => void }) {
   const [name, setName] = useState('')
   const [description, setDescription] = useState('')
   const [error, setError] = useState<string | null>(null)
   return (
     <FormDialog
       title="New skill"
-      description="Instructions an agent can read when a task matches."
+      description={bot ? 'Instructions only this bot can read when a task matches.' : 'Instructions an agent can read when a task matches.'}
       submit="Create"
       disabled={!name.trim() || !description.trim()}
       error={error}
       onClose={onClose}
       onSubmit={() => {
-        call('skill_create', { name, description }).then(
+        const created: Promise<unknown> = bot ? local.botSkill('create', bot, { name: name.trim(), description }) : call('skill_create', { name, description })
+        created.then(
           () => {
             onSaved()
             onClose()
@@ -55,13 +63,13 @@ function NewSkill({ onClose, onSaved }: { onClose: () => void; onSaved: () => vo
   )
 }
 
-function SkillEditor({ skill, context, onClose, onSaved }: { skill: Skill; context: Context; onClose: () => void; onSaved: () => void }) {
+export function SkillEditor({ skill, context, onClose, onSaved }: { skill: Skill; context: Context; onClose: () => void; onSaved: () => void }) {
   const [content, setContent] = useState(skill.content)
   const [error, setError] = useState<string | null>(null)
   const [asset, setAsset] = useState('')
   const preview = useLoad('asset:' + skill.path + asset, () =>
     asset ? local.asset(context, skill.path, asset) : Promise.resolve(''))
-  const readOnly = skill.source !== 'local' || !!asset
+  const readOnly = !(skill.source === 'local' || (skill.source === 'bot' && context.bot)) || !!asset
   return (
     <FormDialog
       wide
@@ -77,7 +85,10 @@ function SkillEditor({ skill, context, onClose, onSaved }: { skill: Skill; conte
           onClose()
           return
         }
-        call('skill_save', { name: skill.name, content }).then(
+        const saved: Promise<unknown> = skill.source === 'bot' && context.bot
+          ? local.botSkill('save', context.bot, { name: folderOf(skill), text: content })
+          : call('skill_save', { name: folderOf(skill), content })
+        saved.then(
           () => {
             onSaved()
             onClose()
@@ -109,11 +120,12 @@ function SkillEditor({ skill, context, onClose, onSaved }: { skill: Skill; conte
 function Skills() {
   const workspace = useApp((state) => findWorktree(state.repos, state.settings.workspace)?.tree.path ?? null)
   const [scope, setScope] = useState(workspace ? 'project' : 'global')
-  const bots = useLoad('skill-bots', () => call<{ slug: string; name: string }[]>('bots_list'))
+  const bots = useLoad('skill-bots', () => call<Bot[]>('bots_list'))
   const shared = useLoad('shared-enabled', () => call<boolean>('shared_skills_enabled'))
-  const context = { workspace: scope !== 'global' ? workspace ?? undefined : undefined,
-    bot: scope.startsWith('bot:') ? scope.slice(4) : undefined }
-  const skills = useLoad('catalog:' + scope + workspace, () => local.skills(context))
+  const bot = bots.data?.find((b) => scope === 'bot:' + b.slug)
+  const context: Context = scope.startsWith('bot:') ? skillContext('bot', scope.slice(4))
+    : scope !== 'global' && workspace ? skillContext('worktree', workspace) : {}
+  const skills = useLoad('catalog:' + JSON.stringify(context), () => local.skills(context))
   const [creating, setCreating] = useState(false)
   const [open, setOpen] = useState<Skill | null>(null)
   const [deleting, setDeleting] = useState<Skill | null>(null)
@@ -121,8 +133,8 @@ function Skills() {
   const groups = [
     { title: 'App local', hint: `Built-in guides and skills saved on ${thisComputer()}.`, list: skills.data?.filter((s) => ['local', 'builtin'].includes(s.source)) },
     { title: 'User shared', hint: 'Read-only references from your shared skills directory.', list: skills.data?.filter((s) => s.source === 'shared') },
-    { title: 'Project', hint: workspace, list: skills.data?.filter((s) => s.source === 'project') },
-    { title: 'Bot', hint: context.bot, list: skills.data?.filter((s) => s.source === 'bot') }
+    { title: 'Project', hint: context.bot ? bot?.workspace ?? 'The folder of this bot' : workspace, list: skills.data?.filter((s) => s.source === 'project') },
+    { title: 'Bot', hint: context.bot && `Only ${bot?.name ?? context.bot} has these.`, list: skills.data?.filter((s) => s.source === 'bot') }
   ]
   return (
     <>
@@ -173,7 +185,7 @@ function Skills() {
                           <span className="line-clamp-2 text-xs break-words whitespace-normal text-muted-foreground">{skill.description || 'No description'}</span>
                         </button>
                         <Badge variant="compactMuted">{skill.source}</Badge>
-                        {skill.source === 'local' && <IconButton label={'Delete ' + skill.name} onClick={() => setDeleting(skill)}>
+                        {(skill.source === 'local' || skill.source === 'bot') && <IconButton label={'Delete ' + skill.name} onClick={() => setDeleting(skill)}>
                           <Trash2 />
                         </IconButton>}
                         <Switch aria-label={'Use ' + skill.name} checked={skill.enabled}
@@ -188,7 +200,7 @@ function Skills() {
           </div>
         </div>
       )}
-      {creating ? <NewSkill onClose={() => setCreating(false)} onSaved={() => void reload()} /> : null}
+      {creating ? <NewSkill bot={context.bot} onClose={() => setCreating(false)} onSaved={() => void reload()} /> : null}
       {open ? <SkillEditor context={context} skill={open} onClose={() => setOpen(null)} onSaved={() => void reload()} /> : null}
       {deleting ? (
         <FormDialog
@@ -199,7 +211,7 @@ function Skills() {
           onClose={() => setDeleting(null)}
           onSubmit={() => {
             setDeleting(null)
-            call('skill_delete', { name: deleting.name })
+            deleteSkill(deleting, deleting.source === 'bot' ? context.bot : undefined)
               .catch((e) => report('Could not delete the skill', e))
               .finally(() => void reload())
           }}

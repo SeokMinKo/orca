@@ -86,11 +86,13 @@ function Fallbacks({ value, onChange }: { value: ModelTarget[]; onChange: (next:
   )
 }
 
-export function useBotForm(initial: BotMeta): { meta: BotMeta; fields: React.ReactNode } {
+/** `set` is for fields that only some forms have. */
+export function useBotForm(initial: BotMeta): { meta: BotMeta; set: (patch: Partial<BotMeta>) => void; fields: React.ReactNode } {
   const [meta, setMeta] = useState(initial)
   const set = (patch: Partial<BotMeta>): void => setMeta((old) => ({ ...old, ...patch }))
   return {
     meta,
+    set,
     fields: (
       <>
         <Field label="Name">

@@ -6,9 +6,15 @@ import {
   report,
   type AccessMode,
   type Agent,
+  type Bot,
+  type Limit,
+  type ModelTarget,
   type Repo,
+  type StatusLineRun,
+  type StatusLineState,
   type Theme,
   type ThreadKind,
+  type ThreadUsage,
   type Worktree
 } from '@/lib/ipc'
 
@@ -30,6 +36,9 @@ export type Settings = {
   sidecarWidth: number
   /** A sidecar's id, or a built-in panel such as `:files`. */
   sidecarTab: string | null
+  statusBar: boolean
+  /** Seconds between two runs of the custom status line without an event; 0 is off. */
+  statusLinePoll: number
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -43,8 +52,22 @@ export const DEFAULT_SETTINGS: Settings = {
   sidebarWidth: 260,
   sidecarOpen: false,
   sidecarWidth: 340,
-  sidecarTab: null
+  sidecarTab: null,
+  statusBar: true,
+  statusLinePoll: 0
 }
+
+export const MIN_STATUS_LINE_POLL = 5
+
+/** The chat last on screen, for the status bar. */
+export type ActiveChat = {
+  kind: ThreadKind
+  scope: string
+  threadId: number | null
+  agentId: string
+  fallback: { from: string; to: ModelTarget; category: string } | null
+}
+export type SettingsSection = 'appearance' | 'status' | 'agents' | 'computer' | 'diagnostics'
 
 export type Dialog =
   | { kind: 'add-repo' }
@@ -70,6 +93,17 @@ type State = {
   showBot: { slug: string; view: 'chat' | 'items' } | null
   /** The bot on screen, while the page of bots shows one. */
   activeBot: string | null
+  /** The bot last on screen. */
+  shownBot: Bot | null
+  chat: ActiveChat | null
+  /** By chat, as last reported. */
+  usage: Record<number, ThreadUsage | null>
+  /** By chat: what the agents of its latest turn do without. */
+  limits: Record<number, Limit[]>
+  statusLine: StatusLineState | null
+  /** The latest finished run; a superseded one never gets here. */
+  statusLineRun: StatusLineRun | null
+  settingsSection: SettingsSection
   /** A question from a sidecar, until the chat it is for sends it. */
   ask: { kind: ThreadKind; scope: string; prompt: string } | null
   reconnected: { id: number; cwd: string; pid: number }[]
@@ -90,6 +124,13 @@ export const useApp = create<State>(() => ({
   openChat: null,
   showBot: null,
   activeBot: null,
+  shownBot: null,
+  chat: null,
+  usage: {},
+  limits: {},
+  statusLine: null,
+  statusLineRun: null,
+  settingsSection: 'appearance',
   ask: null,
   reconnected: [],
   quitting: false
@@ -102,6 +143,10 @@ const clamp = (value: unknown, low: number, high: number, fallback: number): num
   typeof value === 'number' && Number.isFinite(value)
     ? Math.min(high, Math.max(low, Math.round(value)))
     : fallback
+
+/** Off, or at least the lower limit, so a typo cannot start a program many times a second. */
+export const pollSeconds = (value: unknown): number =>
+  typeof value === 'number' && value > 0 ? clamp(value, MIN_STATUS_LINE_POLL, 3600, 0) : 0
 
 /** Stored settings may come from another version, so every field is checked. */
 export function readSettings(raw: Record<string, unknown>): Settings {
@@ -117,7 +162,9 @@ export function readSettings(raw: Record<string, unknown>): Settings {
     sidebarWidth: clamp(raw.sidebarWidth, 200, 420, d.sidebarWidth),
     sidecarOpen: raw.sidecarOpen === true,
     sidecarWidth: clamp(raw.sidecarWidth, 260, 560, d.sidecarWidth),
-    sidecarTab: typeof raw.sidecarTab === 'string' ? raw.sidecarTab : null
+    sidecarTab: typeof raw.sidecarTab === 'string' ? raw.sidecarTab : null,
+    statusBar: raw.statusBar !== false,
+    statusLinePoll: pollSeconds(raw.statusLinePoll)
   }
 }
 

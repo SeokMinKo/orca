@@ -1,5 +1,5 @@
-import { useEffect, useState, type ReactNode } from 'react'
-import { Activity, Bot, Monitor, Moon, Palette, Plus, RefreshCw, Sun, Trash2 } from 'lucide-react'
+import { useEffect, useState } from 'react'
+import { Activity, Bot, Monitor, Moon, Palette, PanelBottom, Plus, RefreshCw, Sun, Trash2 } from 'lucide-react'
 import mark from '@/assets/app-icons/orca-blue-preview.webp'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -12,46 +12,20 @@ import { formatShortcut, isMac, shortcutOf } from '@/lib/keyboard/shortcut-platf
 import { changeWindow, useSidecarWindow } from '@/lib/sidecar'
 import { local } from '@/lib/local'
 import { useLoad } from '@/lib/use-load'
-import { preferredAgent, refreshAgents, updateSettings, useApp } from '@/store/app-store'
+import { preferredAgent, refreshAgents, updateSettings, useApp, type SettingsSection } from '@/store/app-store'
 import { AgentPicker, ModePicker } from '../chat/AgentPicker'
 import { ContentHeader, ErrorNote, Field, FormDialog, IconButton, SideHeading, SideRow } from '../shell/common'
 import { Frame } from '../shell/Frame'
+import { Group, Row } from './rows'
+import { StatusLineSettings } from './StatusLineSettings'
 
-type Section = 'appearance' | 'agents' | 'computer' | 'diagnostics'
-const SECTIONS: { section: Section; label: string; icon: typeof Bot }[] = [
+const SECTIONS: { section: SettingsSection; label: string; icon: typeof Bot }[] = [
   { section: 'appearance', label: 'Appearance', icon: Palette },
+  { section: 'status', label: 'Status bar', icon: PanelBottom },
   { section: 'agents', label: 'Agents', icon: Bot },
   { section: 'computer', label: 'Computer Use', icon: Monitor },
   { section: 'diagnostics', label: 'Diagnostics', icon: Activity }
 ]
-let lastSection: Section = 'appearance'
-
-function Group({ title, hint, action, children }: { title: string; hint?: string; action?: ReactNode; children: ReactNode }) {
-  return (
-    <section aria-label={title}>
-      <div className="mb-3 flex items-end gap-3">
-        <div className="flex-1">
-          <h2 className="text-settings-heading font-semibold">{title}</h2>
-          {hint ? <p className="text-settings-detail text-muted-foreground">{hint}</p> : null}
-        </div>
-        {action}
-      </div>
-      <div className="divide-y divide-border rounded-xl border border-border bg-card px-5">{children}</div>
-    </section>
-  )
-}
-
-function Row({ label, hint, children }: { label: ReactNode; hint?: ReactNode; children?: ReactNode }) {
-  return (
-    <div className="flex min-h-11 items-center gap-4 py-2">
-      <div className="min-w-0 flex-1">
-        <div className="text-sm">{label}</div>
-        {hint ? <div className="text-settings-detail break-all text-muted-foreground select-text">{hint}</div> : null}
-      </div>
-      {children}
-    </div>
-  )
-}
 
 function ComputerSettings() {
   const enabled = useLoad('computer-enabled', () => call<boolean>('computer_preferences'))
@@ -359,8 +333,7 @@ function DiagnosticsSection() {
 }
 
 export function SettingsPage() {
-  const [section, setSection] = useState(lastSection)
-  lastSection = section
+  const section = useApp((state) => state.settingsSection)
   return (
     <Frame
       sidebar={
@@ -371,7 +344,7 @@ export function SettingsPage() {
               key={id}
               active={section === id}
               icon={<Icon className="size-3.5 text-muted-foreground" />}
-              onClick={() => setSection(id)}
+              onClick={() => useApp.setState({ settingsSection: id })}
             >
               {label}
             </SideRow>
@@ -387,6 +360,7 @@ export function SettingsPage() {
       <div className="scrollbar-sleek min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto grid max-w-[720px] gap-8 px-8 py-8">
           {section === 'appearance' ? <Appearance /> : null}
+          {section === 'status' ? <StatusLineSettings /> : null}
           {section === 'agents' ? <Agents /> : null}
           {section === 'computer' && <ComputerSettings />}
           {section === 'diagnostics' ? <DiagnosticsSection /> : null}

@@ -78,6 +78,36 @@ export type Agent = {
   path: string | null
   version: string | null
   custom: boolean
+  mcp: McpSupport
+}
+/** What a CLI can be told about MCP servers for one session. */
+export type McpSupport = { stdio: boolean; http: boolean; sse: boolean; allowTools: boolean }
+/** What a CLI reported. Null is a number nobody gave, never a guess. */
+export type Usage = {
+  agentId: string | null
+  model: string | null
+  inputTokens: number | null
+  outputTokens: number | null
+  cacheReadTokens: number | null
+  cacheWriteTokens: number | null
+  contextTokens: number | null
+  contextWindow: number | null
+  contextPercent: number | null
+  costUsd: number | null
+}
+export type ThreadUsage = Pick<Usage, 'inputTokens' | 'outputTokens' | 'cacheReadTokens' | 'cacheWriteTokens' | 'costUsd'> & {
+  /** The latest reply that reported anything. */
+  last: Usage
+  replies: number
+  repliesWithCost: number
+}
+/** Something the agent of a turn does without. */
+export type Limit = {
+  code: 'no_sandbox' | 'transport_unsupported' | 'allow_tools_unsupported' | 'server_missing'
+  agentId: string
+  server: string | null
+  transport: string | null
+  message: string
 }
 export type ThreadKind = 'worktree' | 'bot'
 export type Thread = {
@@ -89,6 +119,7 @@ export type Thread = {
   mode: AccessMode
   sessionRef: string | null
   updatedAt: number
+  usage?: ThreadUsage | null
 }
 export type Message = {
   id: number
@@ -105,6 +136,7 @@ export type Message = {
   durationMs: number | null
   createdAt: number
   fallback?: FallbackTrace | null
+  usage?: Usage | null
 }
 /** An agent with the model and effort it should use; null leaves the CLI's own default. */
 export type ModelTarget = { agentId: string; model?: string | null; effort?: string | null }
@@ -115,14 +147,45 @@ export type FallbackTrace = {
   actual: ModelTarget | null
   category: string
   attempts: (ModelTarget & { category: string; error: string })[]
+  /** What the agent that took over had to do without. */
+  limits?: Limit[]
 }
+export type SkillPolicy = { mode: 'inherit' | 'allowlist'; allow?: string[]; overrides?: Record<string, boolean> }
+export type McpRule = { enabled?: boolean; allowTools?: boolean }
+/** Names servers only. How to start one, and its secrets, stay in the app's MCP list. */
+export type McpPolicy = { inherit: boolean; servers?: Record<string, McpRule> }
 export type BotMeta = ModelTarget & {
   name: string
   description: string
   mode: AccessMode
   fallbackModels?: ModelTarget[]
+  skills?: SkillPolicy
+  mcp?: McpPolicy
 }
-export type Bot = BotMeta & { slug: string; soul: string; memory: string }
+/** `workspace` is null while the bot works in its own folder. */
+export type Bot = BotMeta & { slug: string; soul: string; memory: string; workspace?: string | null }
+export type BotSkills = { bot: string; policy: SkillPolicy; skills: Omit<Skill, 'content' | 'assets'>[] }
+export type BotMcp = {
+  bot: string
+  agentId: string
+  policy: McpPolicy
+  servers: { name: string; transport: string; appEnabled: boolean; enabled: boolean; allowTools: boolean; rule: McpRule | null }[]
+  /** Servers the bot names that no longer exist. */
+  missing: string[]
+}
+export type StatusLineConfig = { command: string; shell: 'system' | 'powershell' | 'direct'; args: string[]; timeoutMs: number }
+export type StatusLineState = { config: StatusLineConfig | null; sha256: string | null; approved: boolean }
+export type StatusLineRun = {
+  approved: boolean
+  stdout: string
+  stderr: string
+  exitCode: number | null
+  timedOut: boolean
+  truncated: boolean
+  superseded: boolean
+  durationMs: number
+  error: string | null
+}
 export type ItemStatus = 'planned' | 'in_progress' | 'waiting' | 'needs_you' | 'done' | 'cancelled'
 export type BotItem = {
   id: number
@@ -178,7 +241,9 @@ export type Diagnostics = {
 type Events = {
   'app://quit': null
   'app://trust': number
-  'agent://limits': { thread: number; limits: string[] }
+  /** With `fallback`, of an agent that took over during the turn. */
+  'agent://limits': { thread: number; limits: string[]; details: Limit[]; messageId?: number; fallback?: boolean }
+  'agent://usage': { threadId: number; messageId: number; usage: Usage }
   'worktree://hook': { phase: 'setup' | 'archive'; workspace: string; status: string; output: string }
   'pty://data': { id: number; end: number; data: string }
   'pty://exit': { id: number; exit: Exit }

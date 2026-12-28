@@ -117,7 +117,7 @@ export function FormDialog({
 }) {
   return (
     <Dialog open onOpenChange={(open) => !open && !busy && onClose()}>
-      <DialogContent className={wide ? 'sm:max-w-2xl' : 'sm:max-w-md'}>
+      <DialogContent scrollable className={wide ? 'sm:max-w-2xl' : 'sm:max-w-md'}>
         <form
           className="grid min-w-0 gap-4"
           onSubmit={(event) => {

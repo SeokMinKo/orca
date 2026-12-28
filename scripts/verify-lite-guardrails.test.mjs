@@ -250,3 +250,63 @@ it('rejects a read-only literal in the review chat request', () => {
   const path = 'src/renderer/src/components/git/Review.tsx'
   expect(after(path, "call('thread_create', { mode: 'read' })")).toContain('use the selected review chat mode')
 })
+
+describe('phase 5', () => {
+  const core = 'crates/orca-lite-core/src/'
+  const components = 'src/renderer/src/components/'
+
+  it('shows no text as markup', () => {
+    for (const code of ['<b dangerouslySetInnerHTML={{ __html: line }} />', 'node.innerHTML = line', 'node.outerHTML = line', "node.insertAdjacentHTML('beforeend', line)"]) {
+      expect(after('src/renderer/src/lib/a.tsx', code)).toContain('never markup')
+    }
+    expect(after('src/renderer/src/lib/a.tsx', '<span>{line}</span>')).toBe('')
+  })
+
+  it('takes a status line command from no repository file', () => {
+    expect(edited(`${core}orca_yaml.rs`, 'use ', '// statusLine\nuse ')).toContain('must not bring a status line')
+    for (const path of [`${core}orca_yaml.rs`, `${core}skills.rs`, `${core}worktrees.rs`, 'src-tauri/src/setup.rs', 'native/orca-sidecar/src/main.rs']) {
+      expect(after(path, 'let line = yaml["status_line"].as_str();')).toContain('must not bring a status line')
+    }
+    expect(after('crates/orca-lite-cli/src/a.rs', 'statusline::command(cfg, db)')).toBe('')
+  })
+
+  it('keeps secrets out of bot.json', () => {
+    const path = `${core}bots.rs`
+    for (const field of ['env', 'headers', 'token', 'access_token', 'secret', 'client_secrets', 'api_key', 'apiKey', 'authorization']) {
+      expect(edited(path, 'pub inherit: bool,', `pub inherit: bool,\n    pub ${field}: Option<String>,`)).toContain(`McpPolicy would keep "${field}"`)
+    }
+    expect(edited(path, 'pub enabled: Option<bool>,', '#[serde(rename = "env")]\n    pub enabled: Option<bool>,')).toContain('McpRule would keep "env"')
+    expect(edited(path, 'pub agent_id: String,', 'pub agent_id: String,\n    pub token: String,')).toContain('BotMeta would keep "token"')
+    expect(edited(path, 'pub struct McpRule', 'pub struct BotMcpServer {\n    pub env: String,\n}\npub struct McpRule')).toContain('BotMcpServer would keep "env"')
+    expect(after(path, repo.get(path).replace(/default, deny_unknown_fields\)\]\npub struct McpRule/, 'default)]\npub struct McpRule'))).toContain('McpRule must refuse unknown fields')
+    expect(after(path, repo.get(path).replaceAll('McpPolicy', 'Servers'))).toContain('no struct McpPolicy')
+    // A comment and a harmless field are fine.
+    expect(edited(path, 'pub inherit: bool,', '/// Never a token.\n    pub inherit: bool,\n    pub environment_name: bool,')).toBe('')
+  })
+
+  it.each([
+    ['storage.rs', ", 'skills:bot:' || ?1", '', 'skill switches'],
+    ['context.rs', 'resumed: Resumed { prompt: message.to_owned()', 'resumed: Resumed { prompt: format!("{message}{}", history(messages))', 'only what changed'],
+    ['context.rs', 'known.get(name) != documents.get(name)', 'true', 'only what changed'],
+    ['context.rs', 'let prompt = if changes.is_empty() {\n        message.to_owned()', 'let prompt = if changes.is_empty() {\n        format!("{message}{}", history(messages))', 'only what changed'],
+    ['context.rs', 'let prompt = if changes.is_empty() {\n        message.to_owned()', 'let prompt = if changes.is_empty() {\n        bots::prompt(bot, items, "", &[], message)', 'only what changed'],
+    ['agents.rs', 'self.resumed.as_ref().filter(|_| session.is_some())', 'self.resumed.as_ref()', 'only what changed'],
+    ['statusline.rs', 'sha256.is_some() && db.setting(APPROVED)?.as_ref().and_then(Value::as_str) == sha256.as_deref()', 'sha256.is_some()', 'approved one'],
+    ['statusline.rs', 'state(db)?.sha256.as_deref() != Some(sha256)', 'sha256.is_empty()', 'approved one'],
+    ['statusline.rs', 'if !state.approved {', 'if false {', 'approved one'],
+    ['statusline.rs', 'before.kill();', 'drop(before);', 'leaves no process'],
+    ['statusline.rs', 'tree.kill();\n    child.wait()', 'child.wait()', 'leaves no process'],
+    ['statusline.rs', 'tree.kill();\n    child.wait()', '// tree.kill();\n    child.wait()', 'leaves no process'],
+    ['statusline.rs', 'finish(&mut child, &tree)?', 'child.wait().unwrap()', 'leaves no process'],
+    ['statusline.rs', 'lock(&self.current).take() {\n            tree.kill();', 'lock(&self.current).take() {\n            drop(tree);', 'leaves no process']
+  ])('in %s', (file, from, to, why) => expect(edited(core + file, from, to)).toContain(why))
+
+  it("shows a bot the skills of the bot's workspace", () => {
+    const own = "a bot's skills come from its own workspace"
+    expect(edited(`${components}skills/SkillsPage.tsx`, "skillContext('bot', scope.slice(4))", "skillContext('worktree', workspace)")).toContain(own)
+    expect(edited(`${components}chat/ChatPane.tsx`, 'local.skills(skillContext(kind, scope))', 'local.skills({ workspace: scope })')).toContain(own)
+    expect(edited('src/renderer/src/lib/local.ts', '{ bot: scope }', '{ workspace: scope }')).toContain(own)
+    expect(edited('src-tauri/src/commands.rs', 'bots::workspace(config, db, slug).map(Some)', 'Ok(open)')).toContain(own)
+    expect(edited('src-tauri/src/commands.rs', 'skill_root(&app.config, &app.db, open, bot.as_deref())?', 'open')).toContain(own)
+  })
+})

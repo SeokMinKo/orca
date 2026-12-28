@@ -14,7 +14,7 @@ mod sidecar_watch;
 mod sidecar_window;
 use orca_lite_core::skills as skills_mcp;
 
-use orca_lite_core::{child_env, config, storage};
+use orca_lite_core::{child_env, config, statusline, storage};
 use serde_json::{json, Value};
 use std::sync::atomic::AtomicI64;
 use std::sync::Arc;
@@ -32,6 +32,8 @@ pub(crate) struct App {
     pub agents: Arc<agents::AgentRunner>,
     pub watch: fs_watch::WatchManager,
     pub sidecar: sidecar_window::SidecarWindow,
+    /// One for the whole app, so a new run ends the one before.
+    pub status_line: Arc<statusline::Runner>,
     pub emit: Emit,
     pub cold_start_ms: AtomicI64,
     qa_scene: Option<u8>,
@@ -39,6 +41,7 @@ pub(crate) struct App {
 
 impl App {
     fn shutdown(&self) {
+        self.status_line.stop();
         self.agents.shutdown();
         self.ptys.shutdown();
     }
@@ -155,6 +158,7 @@ pub fn run() {
                 agents: Arc::default(),
                 watch: fs_watch::WatchManager::default(),
                 sidecar: sidecar_window::SidecarWindow::default(),
+                status_line: Arc::default(),
                 emit,
                 cold_start_ms: AtomicI64::new(-1),
                 qa_scene: scene,

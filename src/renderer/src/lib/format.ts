@@ -30,6 +30,14 @@ export function duration(ms: number): string {
 
 export const megabytes = (bytes: number): string => `${(bytes / 1024 / 1024).toFixed(1)} MB`
 
+/** 950, 12.3k, 1.2M. */
+export function compact(n: number): string {
+  const short = (value: number, unit: string): string => `${value.toFixed(1).replace(/\.0$/, '')}${unit}`
+  return n < 1000 ? String(n) : n < 999_950 ? short(n / 1000, 'k') : short(n / 1_000_000, 'M')
+}
+
+export const dollars = (usd: number): string => (usd > 0 && usd < 0.01 ? '<$0.01' : `$${usd.toFixed(2)}`)
+
 /** Splits a command line the way a shell would, without expanding anything. */
 export function splitArgs(text: string): string[] {
   const args: string[] = []

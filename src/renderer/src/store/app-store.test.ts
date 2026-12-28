@@ -45,7 +45,7 @@ it('runs once more when a refresh is asked for during another', async () => {
 
 it('prefers the chosen agent only while it is installed', () => {
   const agent = (id: string, path: string | null): Agent => ({
-    id, path, name: id, command: id, args: [], version: null, custom: false
+    id, path, name: id, command: id, args: [], version: null, custom: false, mcp: { stdio: false, http: false, sse: false, allowTools: false }
   })
   const agents = [agent('claude', null), agent('codex', '/bin/codex'), agent('gemini', '/bin/gemini')]
   expect(preferredAgent(agents, 'gemini')?.id).toBe('gemini')

@@ -70,11 +70,43 @@ const BANNED_CODE = [
   [/^src\/renderer\/src\/(?:App\.tsx|components\/(?!ui\/))/, /\bmetaKey\b|⌘|this Mac\b|\bFinder\b/, 'other systems have other keys and names; ask lib/keyboard/shortcut-platform'],
   [/^src\/renderer\/src\/components\/git\/Review\.tsx$/, /\bmode\s*:\s*(['"])\s*read\s*\1/, 'use the selected review chat mode'],
   [/^src\/renderer\//, /<iframe(?![^>]*\bsandbox="")/, 'a sidecar page runs nothing; keep its sandbox empty'],
+  [/^src\/renderer\//, /dangerouslySetInnerHTML|\b(?:inner|outer)HTML\b|\binsertAdjacentHTML\b/, 'text from a command, an agent or a file is never markup; render elements'],
+  [/^(?!crates\/orca-lite-(?:daemon|cli)\/|crates\/orca-lite-core\/src\/(?:lib|statusline)\.rs$|src-tauri\/src\/(?:lib|commands)\.rs$)(?:crates|src-tauri|native)\/.*\.rs$/, /status_?line/i, 'a repository must not bring a status line command; it comes only from the settings of the app'],
   [/^src\/renderer\//, /\bMap\.groupBy|Object\.groupBy/, 'missing before Safari 17.4; macOS 13 has 16'],
   [/^src\/renderer\//, /\bfetch\s*\(|XMLHttpRequest|WebSocket\s*\(|sendBeacon|EventSource\s*\(/, 'the page never talks to a network'],
   [/^(?!crates\/orca-lite-core\/src\/mcp_http\.rs$)(src-tauri|crates\/[^/]+|native\/(?:orca-terminal-host|orca-sidecar))\/src\//, /\breqwest|\bhyper::|\bureq\b|TcpStream|TcpListener|UdpSocket/, 'the core never talks to a network'],
   [/^crates\/orca-lite-daemon\//, /\bumask\(/, "the mask belongs to the whole process, so two threads changing it leave it wrong; give each file its mode"],
   [/^native\/computer-use-macos\//, /stablyai|github\.electron|isElectronSidecar|isBunSidecar/i, 'the helper trusts only the programs of this app']
+]
+
+/** Rust that ships: without whole-line comments and the tests at the end. */
+const shipped = (source) => source.split(/^#\[cfg\((?:all\()?test\b/m)[0].replace(/^\s*\/\/.*\n/gm, '')
+/** The function named `name`, up to the brace that closes it at its own indentation. */
+const rustFn = (source, name) => new RegExp(`^( *)(?:pub(?:\\([^)]*\\))? )?(?:async )?fn ${name}\\b[\\s\\S]*?\\n\\1}`, 'm').exec(shipped(source))?.[0] ?? ''
+
+const CORE = 'crates/orca-lite-core/src/'
+const COMPONENTS = 'src/renderer/src/components/'
+const SKILL_ROOT = "a bot's skills come from its own workspace, whatever else is open"
+const RESUME = 'a resumed session remembers the chat; tell it only what changed'
+const APPROVAL = 'a status line runs only while its hash is the approved one'
+const KILL = 'a status line that ends, hangs or is replaced leaves no process behind'
+/** Lines that once were missing. A function is looked at alone; without one the whole file counts. */
+const REQUIRED_CODE = [
+  [`${CORE}storage.rs`, 'forget_bot_rows', /DELETE FROM settings[^"]*'skills:bot:' \|\| \?1/, 'a new bot with the name of a deleted one would get its skill switches'],
+  [`${COMPONENTS}skills/SkillsPage.tsx`, null, /\bskillContext\('bot', /, SKILL_ROOT],
+  [`${COMPONENTS}chat/ChatPane.tsx`, null, /\blocal\.skills\(skillContext\(kind, scope\)\)/, SKILL_ROOT],
+  ['src/renderer/src/lib/local.ts', null, /\bskillContext = [^\n]*kind === 'bot' \? \{ bot: scope \}/, SKILL_ROOT],
+  ['src-tauri/src/commands.rs', 'skill_root', /\bbots::workspace\(/, SKILL_ROOT],
+  ['src-tauri/src/commands.rs', 'skill_catalog', /\bskill_root\([^\n]*\bbot\b/, SKILL_ROOT],
+  [`${CORE}context.rs`, 'for_workspace', /\bresumed: Resumed \{ prompt: message\.to_owned\(\),/, RESUME],
+  [`${CORE}context.rs`, 'for_bot', /\bknown\.get\(name\) != documents\.get\(name\)/, RESUME],
+  [`${CORE}agents.rs`, null, /\bself\.resumed\.as_ref\(\)\.filter\(\|_\| session\.is_some\(\)\)/, RESUME],
+  [`${CORE}statusline.rs`, 'state', /\bapproved = sha256\.is_some\(\) && db\.setting\(APPROVED\)[^;]* == sha256\.as_deref\(\);/, APPROVAL],
+  [`${CORE}statusline.rs`, 'approve', /\bstate\(db\)\?\.sha256\.as_deref\(\) != Some\(sha256\)/, APPROVAL],
+  [`${CORE}statusline.rs`, 'run', /\bif !state\.approved \{\s*return\b[\s\S]*\bCommand::new\(/, APPROVAL],
+  [`${CORE}statusline.rs`, 'execute', /\bbefore\.kill\(\);[\s\S]*\bProcessTree::spawn\([\s\S]*\bfinish\(&mut child, &tree\)/, KILL],
+  [`${CORE}statusline.rs`, 'finish', /\btree\.kill\(\);[\s\S]*\bchild\.wait\(\)/, KILL],
+  [`${CORE}statusline.rs`, 'stop', /\btree\.kill\(\);/, KILL]
 ]
 
 const importsOf = (path, text) => {
@@ -225,6 +257,23 @@ export function check(files) {
   const rust = [...files].filter(([path]) => /\.rs$/.test(path)).map(([, source]) => source).join('\n')
   for (const [, name] of text('README.md').matchAll(/`([a-z0-9]+(?:_[a-z0-9]+){2,})`/g)) {
     if (!rust.includes(`fn ${name}(`)) fail('README.md', `names the test "${name}", which does not exist`)
+  }
+
+  for (const [path, name, pattern, why] of REQUIRED_CODE) {
+    if (!pattern.test(name ? rustFn(text(path), name) : text(path).replace(/^\s*\/\/.*\n/gm, ''))) fail(path, `${name ?? 'the file'} lost a check: ${why}`)
+  }
+  // Only the prompt of a new session, the last expression, may hold the conversation.
+  const [resumed] = rustFn(text(`${CORE}context.rs`), 'for_bot').replace(/^[^{]*/, '').split('Context { full:')
+  if (/\bmessages\b|\bhistory\(|\bbots::prompt\(/.test(resumed)) fail(`${CORE}context.rs`, RESUME)
+
+  // bot.json is plain text that a person may share.
+  const bots = `${CORE}bots.rs`
+  const kept = [...shipped(text(bots)).matchAll(/((?:^#\[.*\]\n)*)^pub struct (BotMeta|(?:Bot)?Mcp\w*) \{([\s\S]*?)^\}/gm)]
+  for (const name of ['BotMeta', 'McpPolicy', 'McpRule']) if (!kept.some((m) => m[2] === name)) fail(bots, `has no struct ${name} to check for secrets`)
+  for (const [, attributes, name, fields] of kept) {
+    const secret = /\b(?:env|headers?|authorization|password|\w*(?:tokens?|secrets?|api_?keys?))\b/i.exec(fields)?.[0]
+    if (secret) fail(bots, `${name} would keep "${secret}" as plain text in bot.json; name the server and leave its secrets in the registry`)
+    if (name !== 'BotMeta' && !attributes.includes('deny_unknown_fields')) fail(bots, `${name} must refuse unknown fields, or a secret in bot.json goes unnoticed`)
   }
 
   // A button that calls a missing command is dead, and a command nobody calls is leftover.

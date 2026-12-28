@@ -6,6 +6,7 @@ import { AppRail, PAGE_LABELS } from './AppRail'
 import { SIDECAR_KEYS, SidecarDock } from '../sidecar/SidecarDock'
 import { IconButton } from './common'
 import { ResizeHandle } from './ResizeHandle'
+import { StatusBar } from './StatusBar'
 
 /** Every page is the same three columns: rail, its own sidebar, and one content card. The sidecar is a fourth. */
 export function Frame({ sidebar, children }: { sidebar: ReactNode; children: ReactNode }) {
@@ -13,9 +14,10 @@ export function Frame({ sidebar, children }: { sidebar: ReactNode; children: Rea
   const restored = useApp((state) => state.reconnected)
   const page = useApp((state) => state.settings.page)
   const sidecarOpen = useApp((state) => state.settings.sidecarOpen)
+  const statusBar = useApp((state) => state.settings.statusBar)
   return (
     <div className="app-layout flex h-screen flex-col overflow-hidden bg-background text-foreground">
-      <div className="app-shell-frame flex min-h-0 flex-1" data-shell-card data-shell-card-no-status-bar>
+      <div className="app-shell-frame flex min-h-0 flex-1" data-shell-card data-shell-card-no-status-bar={statusBar ? undefined : ''}>
         <div className="relative flex shrink-0 flex-col bg-worktree-sidebar text-worktree-sidebar-foreground" style={{ width: width + 40 }}>
           <div className="titlebar-left" data-tauri-drag-region>
             <div className="titlebar-traffic-light-pad" data-tauri-drag-region />
@@ -62,6 +64,7 @@ export function Frame({ sidebar, children }: { sidebar: ReactNode; children: Rea
         </main>
         {sidecarOpen ? <SidecarDock /> : null}
       </div>
+      {statusBar ? <StatusBar /> : null}
     </div>
   )
 }

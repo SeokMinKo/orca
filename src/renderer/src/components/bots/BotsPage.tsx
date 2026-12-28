@@ -25,14 +25,16 @@ import { ContentHeader, Empty, ErrorNote, FormDialog, IconButton, PillTab, SideH
 import { Frame } from '../shell/Frame'
 import { BotAvatar } from './BotAvatar'
 import { useBotForm } from './BotForm'
+import { BotTools, PolicyFields } from './BotTools'
 import { HandoffDialog, ItemBoard, STATUSES } from './ItemBoard'
 
-type View = 'chat' | 'items' | 'soul' | 'memory' | 'details'
+type View = 'chat' | 'items' | 'soul' | 'memory' | 'tools' | 'details'
 const VIEWS: { view: View; label: string }[] = [
   { view: 'chat', label: 'Chat' },
   { view: 'items', label: 'Items' },
   { view: 'soul', label: 'Soul' },
   { view: 'memory', label: 'Memory' },
+  { view: 'tools', label: 'Skills & MCP' },
   { view: 'details', label: 'Details' }
 ]
 const HANDOFFS = ':handoffs'
@@ -41,7 +43,7 @@ let lastOpen: { bot: string | null; view: View } = { bot: null, view: 'chat' }
 
 function NewBot({ onClose, onCreated }: { onClose: () => void; onCreated: (bot: Bot) => void }) {
   const { agents, settings } = useApp.getState()
-  const { meta, fields } = useBotForm({
+  const { meta, set, fields } = useBotForm({
     name: '',
     description: '',
     agentId: preferredAgent(agents, settings.agentId)?.id ?? '',
@@ -64,6 +66,7 @@ function NewBot({ onClose, onCreated }: { onClose: () => void; onCreated: (bot: 
       }}
     >
       {fields}
+      <PolicyFields meta={meta} set={set} />
     </FormDialog>
   )
 }
@@ -295,6 +298,9 @@ function BotView({
         />
       ) : null}
       {view === 'soul' || view === 'memory' ? <DocEditor key={view} bot={bot} doc={view} onSaved={reloadBots} /> : null}
+      {view === 'tools' ? (
+        <div className="scrollbar-sleek min-h-0 flex-1 overflow-y-auto"><BotTools bot={bot} /></div>
+      ) : null}
       {view === 'details' ? (
         <div className="scrollbar-sleek min-h-0 flex-1 overflow-y-auto">
           <BotDetails key={JSON.stringify(bot)} bot={bot} onSaved={reloadBots} onDeleted={onDeleted} />
@@ -326,6 +332,10 @@ export function BotsPage() {
     useApp.setState({ activeBot: shown })
     return () => useApp.setState({ activeBot: null })
   }, [shown])
+  // The status bar names it, also after another page took over.
+  useEffect(() => {
+    if (bot) useApp.setState({ shownBot: bot })
+  }, [bot])
   const { reload } = bots
   const reloadBots = useCallback(() => void reload(), [reload])
 
@@ -389,6 +399,7 @@ export function BotsPage() {
           setView={setView}
           reloadBots={reloadBots}
           onDeleted={() => {
+            useApp.setState({ chat: null, shownBot: null })
             setSelected(null)
             reloadBots()
           }}

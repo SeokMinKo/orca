@@ -12,21 +12,23 @@ import {
 } from '@/components/ui/select'
 import { thisComputer } from '@/lib/keyboard/shortcut-platform'
 import { ImeTextarea } from '@/lib/text-input/ime/ime-text-field'
-import { duration, timeAgo } from '@/lib/format'
+import { compact, dollars, duration, timeAgo } from '@/lib/format'
 import {
   call,
   on,
   report,
   type AccessMode,
   type FallbackTrace,
+  type Limit,
   type Message,
   type ModelTarget,
   type Thread,
-  type ThreadKind
+  type ThreadKind,
+  type Usage
 } from '@/lib/ipc'
-import { local } from '@/lib/local'
+import { local, skillContext } from '@/lib/local'
 import { useLoad } from '@/lib/use-load'
-import { goTo, installedAgents, preferredAgent, updateSettings, useApp } from '@/store/app-store'
+import { goTo, installedAgents, preferredAgent, updateSettings, useApp, type ActiveChat } from '@/store/app-store'
 import { ContentHeader, Empty, ErrorNote, FormDialog, IconButton } from '../shell/common'
 import { AgentPicker, ModePicker } from './AgentPicker'
 import { Markdown } from './Markdown'
@@ -79,6 +81,34 @@ function FallbackBadge({ trace, actual, answered }: { trace: FallbackTrace; actu
       </ol>
     </details>
   )
+}
+
+/** Says what an agent does without, so no tool goes missing unnoticed. */
+function LimitNote({ limits, className }: { limits: Limit[]; className?: string }) {
+  if (limits.length === 0) {
+    return null
+  }
+  return (
+    <aside role="status" aria-label="Limits of this agent" className={`flex items-start gap-2 text-xs text-chat-warning ${className ?? ''}`}>
+      <TriangleAlert className="mt-px size-3.5 shrink-0" aria-hidden="true" />
+      <ul className="min-w-0 break-words select-text">
+        {[...new Set(limits.map((limit) => limit.message))].map((message) => <li key={message}>{message}</li>)}
+      </ul>
+    </aside>
+  )
+}
+
+/** Only what the CLI reported. */
+function UsageText({ usage }: { usage: Usage }) {
+  const { inputTokens, outputTokens, cacheReadTokens, contextPercent, costUsd } = usage
+  const parts = [
+    inputTokens === null ? null : `${compact(inputTokens)} in`,
+    outputTokens === null ? null : `${compact(outputTokens)} out`,
+    cacheReadTokens === null ? null : `${compact(cacheReadTokens)} cached`,
+    contextPercent === null ? null : `${contextPercent}% context`,
+    costUsd === null ? null : dollars(costUsd)
+  ].filter((part) => part !== null)
+  return parts.length > 0 ? <span title={usage.model ?? undefined}>{parts.join(' · ')}</span> : null
 }
 
 const ENDED: Partial<Record<Message['status'], string>> = {
@@ -147,6 +177,7 @@ function MessageRow({ message, agent, root, actions }: { message: Message; agent
       {message.fallback?.fellBack && message.fallback.actual ? (
         <FallbackBadge trace={message.fallback} actual={message.fallback.actual} answered={message.status === 'done'} />
       ) : null}
+      <LimitNote limits={message.fallback?.limits ?? []} className="mt-1.5" />
       <footer className="mt-1.5 flex h-6 items-center gap-2 text-xs text-chat-foreground-faint">
         {running ? (
           <>
@@ -158,6 +189,7 @@ function MessageRow({ message, agent, root, actions }: { message: Message; agent
             <span>{agent}</span>
             {ENDED[message.status] ? <span className="text-chat-warning">{ENDED[message.status]}</span> : null}
             {message.durationMs !== null ? <span>{duration(message.durationMs)}</span> : null}
+            {message.usage ? <UsageText usage={message.usage} /> : null}
             {message.content ? (
               <IconButton
                 label="Copy reply"
@@ -247,7 +279,7 @@ export function ChatPane({
   const mode = defaults?.mode ?? thread?.mode ?? fresh?.mode ?? settings.mode
   const nameOf = (id: string): string => agents?.find((a) => a.id === id)?.name ?? id
   const agentName = nameOf(agentId)
-  const [switched, setSwitched] = useState<{ messageId: number; agentId: string } | null>(null)
+  const [switched, setSwitched] = useState<{ messageId: number; agentId: string; model?: string | null; category: string } | null>(null)
   const answering = (message: Message): string =>
     nameOf(message.fallback?.actual?.agentId ?? (switched?.messageId === message.id ? switched.agentId : agentId))
   const draftKey = `${kind}:${scope}`
@@ -272,7 +304,7 @@ export function ChatPane({
     // The next agent starts over, so what the failed one wrote goes away at once.
     const stopFallback = on('agent://fallback', (next) => {
       if (next.threadId === threadId) {
-        setSwitched({ messageId: next.messageId, agentId: next.to.agentId })
+        setSwitched({ messageId: next.messageId, agentId: next.to.agentId, model: next.to.model, category: next.category })
         void reloadMessages()
       }
     })
@@ -327,6 +359,7 @@ export function ChatPane({
         setConfirm(message)
         return
       }
+      forgetLimits(target.id)
       await call('chat_send', { threadId: target.id, message })
       if (text === draft) type('')
       await Promise.all([messages.reload(), threads.reload()])
@@ -340,13 +373,6 @@ export function ChatPane({
   }
 
   const [confirm, setConfirm] = useState('')
-  const [limits, setLimits] = useState<string[]>([])
-  useEffect(() => {
-    setLimits([])
-    return on('agent://limits', (event) => {
-      if (event.thread === threadId) setLimits(event.limits)
-    })
-  }, [threadId])
   useEffect(() => {
     if (kind !== 'bot') return
     const timer = setInterval(() => { void reloadThreads(); void reloadMessages() }, 2200)
@@ -354,12 +380,15 @@ export function ChatPane({
   }, [kind, reloadThreads, reloadMessages])
   const native = ['claude', 'codex', 'agy', 'antigravity'].includes(agentId)
   const last = messages.data?.at(-1)
+  const said = last?.fallback?.limits?.map((limit) => limit.message) ?? []
+  const limits = useApp((state) => (threadId === undefined ? undefined : state.limits[threadId]))?.filter((limit) => !said.includes(limit.message))
   const pending = mode === 'ask' && last?.role === 'assistant' && last.status === 'done'
     && last.permissionMode === 'ask' && !last.decided && last.sessionId && last.sessionId === thread?.sessionRef
   const decide = async (accept: boolean) => {
     if (!thread || sending) return
     setSending(true)
     try {
+      forgetLimits(thread.id)
       await local.approve(thread.id, confirm ? 0 : last!.id, accept, confirm || undefined)
       if (accept && confirm === draft.trim()) type('')
       setConfirm('')
@@ -384,8 +413,21 @@ export function ChatPane({
       void send(asked)
     }
   })
-  const context = kind === 'bot' ? { bot: scope } : { workspace: scope }
-  const skills = useLoad('quick:' + draftKey, () => local.skills(context))
+  const skills = useLoad('quick:' + draftKey, () => local.skills(skillContext(kind, scope)))
+  const trace = last?.fallback
+  const fallback: ActiveChat['fallback'] = trace?.fellBack && trace.actual
+    ? { from: trace.primary.agentId, to: trace.actual, category: trace.category }
+    : switched && switched.messageId === last?.id
+      ? { from: agentId, to: { agentId: switched.agentId, model: switched.model }, category: switched.category } : null
+  // As text, so a poll that brings nothing new changes nothing.
+  const active = JSON.stringify({ kind, scope, threadId: threadId ?? null, agentId, fallback } satisfies ActiveChat)
+  useEffect(() => {
+    if (ready) useApp.setState({ chat: JSON.parse(active) })
+  }, [ready, active])
+  const used = JSON.stringify(thread?.usage ?? null)
+  useEffect(() => {
+    if (threadId !== undefined) useApp.setState(({ usage }) => ({ usage: { ...usage, [threadId]: JSON.parse(used) } }))
+  }, [threadId, used])
   const noAgents = agents !== null && installedAgents(agents).length === 0
 
   return (
@@ -430,7 +472,7 @@ export function ChatPane({
         <p className="px-5 py-1 text-xs text-muted-foreground">
           {!native ? 'This CLI has no native access controls or session switching. Read only is a prompt instruction.' : 'No resumable session ID yet.'}
         </p>}
-      {limits.map((reason) => <p key={reason} className="px-5 text-xs text-muted-foreground">{reason}</p>)}
+      <LimitNote limits={limits ?? []} className="px-5 py-1" />
       {messages.error ? <ErrorNote retry={messages.reload}>{messages.error}</ErrorNote> : null}
       {messages.data && messages.data.length > 0 ? (
         <Transcript key={threadId} messages={messages.data} agent={answering} root={scope} actions={{
@@ -559,6 +601,9 @@ export function ChatPane({
     </div>
   )
 }
+
+/** The next turn says again what it does without. */
+const forgetLimits = (threadId: number): void => useApp.setState(({ limits }) => ({ limits: { ...limits, [threadId]: [] } }))
 
 /** The terminal continues the chat's own session when the CLI supports it. */
 async function openInTerminal(workspace: string, agentId: string, thread: Thread | undefined, decisionId?: number): Promise<void> {

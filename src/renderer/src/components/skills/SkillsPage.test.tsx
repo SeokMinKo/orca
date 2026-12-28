@@ -1,27 +1,41 @@
+import { act } from 'react'
 import { expect, it } from 'vitest'
-import { button, mount, press, workspace } from '@/test-fixture'
+import { fill, mount, press, workspace } from '@/test-fixture'
 import { SkillsPage } from './SkillsPage'
 
-it('opts in to MCP tools per server and preserves the global grant on edit', async () => {
-  const server = { name: 'local-catalog', command: 'echo', args: [], env: {}, enabled: true, path: '/bin/echo', allowTools: false }
-  const calls: [string, unknown][] = []
+const own = { name: 'own', description: 'd', path: 'C:\\data\\bots\\rev\\skills\\folder\\SKILL.md', content: 'old', source: 'bot', enabled: true, assets: [] }
+const project = { name: 'ship', description: 'd', path: '/w/bot/skills/ship/SKILL.md', content: '', source: 'project', enabled: true, assets: [] }
+
+it('reads, edits and switches the skills of a bot in its own workspace, not in the open worktree', async () => {
+  const calls: [string, Record<string, unknown>][] = []
   await mount(<SkillsPage />, (command, args) => {
-    calls.push([command, args])
-    if (command === 'mcp_list') return [server]
-    if (command === 'mcp_put') server.allowTools = (args as { server: typeof server }).server.allowTools
-    if (command === 'project_mcp') return { sha256: 'hash', names: ['repo-catalog'], trusted: true, allowed: [] }
-    if (command === 'skill_catalog') return [{ name: 'example', description: 'Long skill summary', path: '/x', source: 'project', enabled: true }]
+    calls.push([command, args as Record<string, unknown>])
+    if (command === 'skill_catalog') return (args as { bot?: string }).bot ? [own, project] : []
+    if (command === 'bots_list') return [{ slug: 'rev', name: 'Reviewer', workspace: '/w/bot' }]
+    if (command === 'shared_skills_enabled') return true
   })
-  expect(document.querySelector('section[aria-label=Project]')?.classList.contains('min-w-0')).toBe(true)
-  await press('MCP servers')
-  const global = 'Allow tool calls for local-catalog'
-  expect(button(global).getAttribute('aria-checked')).toBe('false')
-  await press(global)
-  expect(button(global).getAttribute('aria-checked')).toBe('true')
-  await press('Allow tool calls for repo-catalog')
-  expect(calls).toContainEqual(['mcp_project_allow', { workspace, name: 'repo-catalog', allow: true }])
-  expect(button('Test / Inspect Tools').className).toContain('w-auto')
-  await press('Edit local-catalog')
+  const of = (command: string) => calls.filter(([name]) => name === command).map(([, args]) => args)
+  expect(of('skill_catalog')).toEqual([{ workspace }])
+  calls.length = 0
+  await fill('Apply skill changes to', 'bot:rev')
+  expect(of('skill_catalog')).toEqual([{ bot: 'rev' }])
+  expect(document.querySelector('section[aria-label=Project] p')!.textContent).toBe('/w/bot')
+  expect(document.body.textContent).not.toContain(workspace)
+  await act(async () => document.querySelector<HTMLElement>('[role=switch][aria-label="Use ship"]')!.click())
+  expect(of('skill_set_enabled')).toEqual([{ bot: 'rev', path: project.path, enabled: false }])
+  await act(async () => [...document.querySelectorAll<HTMLElement>('section[aria-label=Bot] button')][0].click())
+  await fill('Skill text', 'new')
   await press('Save')
-  expect(calls.filter(([method]) => method === 'mcp_put').at(-1)?.[1]).toMatchObject({ server: { allowTools: true } })
+  await press('New skill')
+  await fill('Name', 'triage')
+  await fill('When to use it', 'x')
+  await press('Create')
+  await press('Delete own')
+  await press('Delete')
+  expect(of('bot_skill')).toEqual([
+    { cmd: 'save', input: { bot: 'rev', name: 'folder', text: 'new' } },
+    { cmd: 'create', input: { bot: 'rev', name: 'triage', description: 'x' } },
+    { cmd: 'delete', input: { bot: 'rev', name: 'folder' } }
+  ])
+  expect(calls.some(([name]) => /^skill_(create|save|delete)$/.test(name)), 'an app skill was touched').toBe(false)
 })

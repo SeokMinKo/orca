@@ -4,7 +4,7 @@ use crate::storage::{BotItem, Draft, Handoff, Message, Thread};
 use crate::{agents, bots, child_env, diagnostics, fs_watch, git, sidecar_window, skills_mcp, App};
 use orca_lite_core::context;
 use orca_lite_core::fallback::ModelTarget;
-use orca_lite_core::sidecars;
+use orca_lite_core::{sidecars, statusline};
 use orca_lite_core::daemon_proto::{Attached, Launch, TerminalInfo};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -110,6 +110,14 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         orchestration_action,
         item_answer,
         bot_import,
+        bot_skill,
+        bot_mcp,
+        chat_usage,
+        statusline_get,
+        statusline_save,
+        statusline_clear,
+        statusline_approve,
+        statusline_run,
         sidecars_list,
         sidecar_read,
         sidecar_trust_approve,
@@ -791,8 +799,14 @@ fn chat_cancel(app: Ctx<'_>, thread_id: i64) -> Res<()> {
 // --- bots
 
 #[tauri::command(async)]
-fn bots_list(app: Ctx<'_>) -> Res<Vec<bots::Bot>> {
-    bots::list(&app.config)
+fn bots_list(app: Ctx<'_>) -> Res<Vec<Value>> {
+    let with_workspace = |bot: bots::Bot| {
+        let mut row = json!(bot);
+        // Null while the bot works in its own folder.
+        row["workspace"] = json!(app.db.setting(&format!("botWorkspace:{}", bot.slug))?);
+        Ok(row)
+    };
+    bots::list(&app.config)?.into_iter().map(with_workspace).collect()
 }
 
 #[tauri::command(async)]
@@ -1029,12 +1043,17 @@ async fn chat_decide(app: Ctx<'_>, thread_id: i64, message_id: i64, accept: bool
     }
     app.send(&thread, &prompt, true, |_| {}).await
 }
+/// A bot has a workspace of its own, whichever one is open.
+fn skill_root(config: &crate::config::Config, db: &crate::storage::Db, open: Option<PathBuf>, bot: Option<&str>) -> Res<Option<PathBuf>> {
+    bot.map_or(Ok(open), |slug| bots::workspace(config, db, slug).map(Some))
+}
 #[tauri::command]
 async fn skill_catalog(app: Ctx<'_>, workspace: Option<String>, bot: Option<String>) -> Res<Vec<skills_mcp::Skill>> {
-    let root = match workspace {
+    let open = match workspace {
         Some(p) => Some(app.workspace(&p).await?),
         None => None,
     };
+    let root = skill_root(&app.config, &app.db, open, bot.as_deref())?;
     skills_mcp::discover(&app.config, &app.db, root.as_deref(), bot.as_deref(), None)
 }
 #[tauri::command]
@@ -1061,7 +1080,7 @@ async fn skill_set_enabled(
     enabled: bool,
 ) -> Res<()> {
     let own = bot.clone();
-    let scope = if let Some(p) = &workspace {
+    let scope = if let Some(p) = workspace.as_ref().filter(|_| own.is_none()) {
         format!("project:{}", app.workspace(p).await?.display())
     } else {
         "global".into()
@@ -1137,6 +1156,63 @@ fn bot_import(app: Ctx<'_>, from: &str, agent: Option<String>, mode: Option<Stri
         app.known_agent(agent)?;
     }
     orca_lite_core::operations::bot(&app.config, &app.db, "import", &json!({"from":from,"agent":agent,"mode":mode}))
+}
+
+/// The commands of `orca-lite bot skill`; `input` names the bot.
+#[tauri::command(async)]
+fn bot_skill(app: Ctx<'_>, cmd: &str, input: Value) -> Res<Value> {
+    orca_lite_core::operations::bot(&app.config, &app.db, &format!("skill-{cmd}"), &input)
+}
+
+/// The commands of `orca-lite bot mcp`. They name servers and never take or return a secret.
+#[tauri::command(async)]
+fn bot_mcp(app: Ctx<'_>, cmd: &str, input: Value) -> Res<Value> {
+    orca_lite_core::operations::bot(&app.config, &app.db, &format!("mcp-{cmd}"), &input)
+}
+
+#[tauri::command(async)]
+fn chat_usage(app: Ctx<'_>, thread_id: i64) -> Res<Value> {
+    orca_lite_core::usage::of_chat(&app.db, Some(thread_id), None)
+}
+
+// --- status line
+
+#[tauri::command(async)]
+fn statusline_get(app: Ctx<'_>) -> Res<statusline::State> {
+    statusline::state(&app.db)
+}
+
+#[tauri::command(async)]
+fn statusline_save(app: Ctx<'_>, config: statusline::StatusLine) -> Res<statusline::State> {
+    statusline::save(&app.db, Some(&config))
+}
+
+#[tauri::command(async)]
+fn statusline_clear(app: Ctx<'_>) -> Res<statusline::State> {
+    statusline::save(&app.db, None)
+}
+
+#[tauri::command(async)]
+fn statusline_approve(app: Ctx<'_>, sha256: &str) -> Res<statusline::State> {
+    statusline::approve(&app.db, sha256)
+}
+
+#[tauri::command]
+async fn statusline_run(app: Ctx<'_>, thread: Option<i64>, bot: Option<String>, workspace: Option<String>) -> Res<Value> {
+    let workspace = match workspace {
+        Some(path) => Some(app.workspace(&path).await?),
+        None => None,
+    };
+    let params = json!({ "thread": thread, "bot": bot, "workspace": workspace });
+    run_status_line(app.config.clone(), Arc::clone(&app.db), Arc::clone(&app.env), Arc::clone(&app.status_line), params).await
+}
+
+/// It blocks until the command ends and runs Git in a runtime of its own, so it needs a thread for blocking work.
+async fn run_status_line(
+    config: crate::config::Config, db: Arc<crate::storage::Db>, env: Arc<child_env::ChildEnv>, runner: Arc<statusline::Runner>, params: Value,
+) -> Res<Value> {
+    let run = tauri::async_runtime::spawn_blocking(move || statusline::command(&config, &db, &env, &runner, "run", &params));
+    run.await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command(async)]
@@ -1254,4 +1330,61 @@ fn sidecar_ask_bot(app: Ctx<'_>, handle: tauri::AppHandle, bot: Option<String>, 
     }
     (app.emit)("sidecar://ask-bot", json!({ "bot": bot, "prompt": prompt }));
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_bot_gets_the_skills_of_its_own_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = crate::config::Config::at(&tmp.path().join("data")).unwrap();
+        let db = crate::storage::Db::open(&config.database()).unwrap();
+        let meta = serde_json::from_value(json!({ "name": "Ada", "agentId": "claude" })).unwrap();
+        let home = bots::create(&config, &meta, None).map(|bot| bots::dir(&config, &bot.slug).unwrap()).unwrap();
+        let root = orca_lite_core::platform::canonicalize(tmp.path()).unwrap();
+        let folder = |name: &str| {
+            let dir = root.join(name);
+            std::fs::create_dir_all(dir.join("skills").join(name)).unwrap();
+            std::fs::write(dir.join("skills").join(name).join("SKILL.md"), "---\ndescription: x\n---\n").unwrap();
+            dir
+        };
+        let (open, own) = (folder("open"), folder("own"));
+        assert_eq!(skill_root(&config, &db, Some(open.clone()), Some("ada")).unwrap(), Some(home));
+        db.set_setting("botWorkspace:ada", &json!(own)).unwrap();
+        let root = skill_root(&config, &db, Some(open.clone()), Some("ada")).unwrap();
+        let names: Vec<String> = skills_mcp::discover(&config, &db, root.as_deref(), Some("ada"), Some(tmp.path())).unwrap()
+            .into_iter().filter(|s| s.source == "project").map(|s| s.name).collect();
+        assert_eq!(names, ["own"]);
+        assert_eq!(skill_root(&config, &db, Some(open.clone()), None).unwrap(), Some(open));
+    }
+
+    /// The page's calls run inside the app's async runtime, where a nested one would panic.
+    #[test]
+    fn a_newer_status_line_run_ends_the_one_before_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = crate::config::Config::at(&tmp.path().join("data")).unwrap();
+        let db = Arc::new(crate::storage::Db::open(&config.database()).unwrap());
+        let started = tmp.path().join("started");
+        let command = format!("if [ -e '{0}' ]; then echo second; else : > '{0}'; sleep 60; fi", started.display());
+        let line: statusline::StatusLine = serde_json::from_value(json!({ "command": command, "timeoutMs": 10_000 })).unwrap();
+        let state = statusline::save(&db, Some(&line)).unwrap();
+        statusline::approve(&db, &state.sha256.unwrap()).unwrap();
+        let (env, runner) = (child_env::ChildEnv::with_path("/usr/bin:/bin"), Arc::<statusline::Runner>::default());
+        let run = || run_status_line(config.clone(), Arc::clone(&db), Arc::clone(&env), Arc::clone(&runner), json!({ "workspace": tmp.path() }));
+        let begun = Instant::now();
+        let (first, second) = tauri::async_runtime::block_on(async {
+            let first = tauri::async_runtime::spawn(run());
+            while !started.exists() {
+                assert!(begun.elapsed() < Duration::from_secs(8), "the first run never started");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let second = run().await.unwrap();
+            (first.await.unwrap().unwrap(), second)
+        });
+        assert_eq!((&first["superseded"], &first["timedOut"]), (&json!(true), &json!(false)));
+        assert_eq!((&second["superseded"], &second["stdout"]), (&json!(false), &json!("second\n")));
+    }
 }

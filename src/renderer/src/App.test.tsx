@@ -28,7 +28,7 @@ const cards = { mode: 'cards', cards: { summary: 'Two things', sections: [
 const ANSWERS: Record<string, unknown> = {
   bootstrap: { settings: { workspace: '/w/feature' }, dataDir: '/data', version: '0.1.0' },
   repos_list: [{ id: 1, path: '/w/main', name: 'shop', worktrees: [tree('main', true, 0), tree('feature', false, 2)], error: null }],
-  agents_list: [{ id: 'claude', name: 'Claude Code', command: 'claude', args: [], path: '/bin/claude', version: '1', custom: false }],
+  agents_list: [{ id: 'claude', name: 'Claude Code', command: 'claude', args: [], path: '/bin/claude', version: '1', custom: false, mcp: { stdio: true, http: true, sse: true, allowTools: true } }],
   threads_list: [thread],
   thread_messages: [message, { ...message, id: 2, role: 'assistant', content: 'Read `a.ts`', tools: ['Read /w/feature/a.ts'] }],
   pty_list: [],

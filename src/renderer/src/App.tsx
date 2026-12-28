@@ -5,6 +5,7 @@ import { FormDialog } from './components/shell/common'
 import { Button } from './components/ui/button'
 import { call, on, report, type TerminalInfo } from '@/lib/ipc'
 import { isPrimaryMod } from '@/lib/keyboard/shortcut-platform'
+import { useAgentReports, useStatusLine } from '@/lib/status-line'
 import { askInChat, goTo, refreshRepos, updateSettings, useApp } from '@/store/app-store'
 import { BotsPage } from './components/bots/BotsPage'
 import { CommandPalette } from './components/shell/CommandPalette'
@@ -77,6 +78,8 @@ export function App({ onReady }: { onReady?: () => void }) {
     const asked = on('sidecar://ask-bot', ({ bot, prompt }) => askInChat(bot, prompt))
     return () => { stop(); exited(); asked() }
   }, [])
+  useAgentReports()
+  useStatusLine()
   useEffect(() => onReady?.(), [onReady])
   useEffect(() => {
     // Capture, so the terminal and the editor do not see these first.
