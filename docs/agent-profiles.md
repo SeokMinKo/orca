@@ -50,3 +50,7 @@ Nobody can be asked during a chat turn. Claude refuses such a tool when it is ca
 `accounts::command`, `accounts::selected`, `cooldown::list` and `cooldown::reset` are shared with the desktop. The cooldown key consists of agent ID, requested model and account. Omitted model and account map to empty strings. Omit the reset key only to clear all circuits.
 
 Rate limits open immediately for five minutes by default. Two consecutive provider failures open the circuit for one minute by default. A provider retry interval or reset time overrides those durations within one second to seven days. Clock times, with or without a date, are local time. A wait in an unknown unit leaves the default. Success clears the failure streak while preserving an unexpired concurrent cooldown. A single target always runs. With multiple candidates the runner skips cooling targets and records the reason and remaining milliseconds. When all are cooling, the stored error includes the earliest retry and reset command. The user's original message stays in the chat.
+
+## In the app
+
+**Settings > Accounts** lists, adds, chooses and removes accounts, for every bot or for one, and shows what is cooling down with a button to end it. Removing an account keeps its folder and the login in it. The model fields of a bot suggest the names of `agent models` once you use them and take any other name; OrcaLite does not check them with the provider. The tools page of a bot names the MCP servers its chats go without and how to get them back, and a reply says the same about the agent that answered.

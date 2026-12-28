@@ -63,3 +63,9 @@ of a script. Debug builds, `CI` and `ORCA_BACKGROUND_LAUNCH=1` only record them.
 - Only the user adds, approves or removes a hook. A hook's own program cannot do that, cannot use the daemon, and what it
   changes calls no hook and wakes no bot. A hook that writes into a watched folder can still start that automation. Like for agents,
   this stops mistakes; it is no sandbox for a program that clears its environment.
+
+## In the app
+
+- The header of a worktree has a button for its ports and one to link an issue or a pull request. Ports are read when you open the list or press **Look again**. GitHub is asked only when you press the refresh button of a link.
+- **Settings > Notifications** switches notifications, shows the latest ones and manages hooks. **Review…** shows the event, the command, the real path and the SHA-256 before you approve a hook. *Changed since approval* and *Cannot run* mean that the hook does not run.
+- `orca-lite file open` and `file diff` use the tab that is open already and keep text you have not saved.
