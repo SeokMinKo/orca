@@ -20,15 +20,20 @@ pub fn scene(hidden: bool, data: &Path, value: &str) -> Option<u8> {
 
 #[cfg(target_os = "macos")]
 pub fn picture(image: &objc2_app_kit::NSImage) -> Result<(), String> {
-    use objc2_app_kit::{NSBitmapImageRep, NSBitmapImageFileType};
     use std::io::Write;
+    std::io::stdout().lock().write_all(&png(image)?).map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "macos")]
+pub fn png(image: &objc2_app_kit::NSImage) -> Result<Vec<u8>, String> {
+    use objc2_app_kit::{NSBitmapImageRep, NSBitmapImageFileType};
     let tiff = image.TIFFRepresentation().ok_or("Missing image data")?;
     let rep = NSBitmapImageRep::imageRepWithData(&tiff).ok_or("Invalid snapshot")?;
     let props = objc2_foundation::NSDictionary::new();
     // SAFETY: the empty properties dictionary contains no unsupported values.
     let bytes = unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props) }
         .ok_or("PNG conversion failed")?;
-    std::io::stdout().lock().write_all(&bytes.to_vec()).map_err(|e| e.to_string())
+    Ok(bytes.to_vec())
 }
 
 pub fn watch_probe(handle: tauri::AppHandle) {

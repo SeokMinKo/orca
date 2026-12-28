@@ -656,3 +656,30 @@ fn served_by_this_user(pipe: &Owned) -> io::Result<bool> {
     // SAFETY: the pseudo handle of this process is always valid.
     Ok(user_sid(server.0)? == user_sid(unsafe { GetCurrentProcess() })?)
 }
+
+pub(crate) fn browser_pipe(endpoint: &str, first: bool) -> io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    use tokio::net::windows::named_pipe::ServerOptions;
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+
+    // SAFETY: the pseudo handle is valid for the lifetime of this process.
+    let sid = user_sid(unsafe { GetCurrentProcess() })?;
+    let sddl = wide(format!("D:P(A;;GA;;;{sid})"));
+    let mut descriptor = ptr::null_mut();
+    // SAFETY: the descriptor stays alive through pipe creation and is freed once afterwards.
+    unsafe {
+        check(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(), SDDL_REVISION_1, &mut descriptor, ptr::null_mut(),
+        ))?;
+        let mut attrs = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor,
+            bInheritHandle: 0,
+        };
+        let result = ServerOptions::new()
+            .reject_remote_clients(true)
+            .first_pipe_instance(first)
+            .create_with_security_attributes_raw(endpoint, (&raw mut attrs).cast());
+        LocalFree(descriptor);
+        result
+    }
+}

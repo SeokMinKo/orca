@@ -1183,11 +1183,13 @@ fn app_pid_file(config: &Config) -> PathBuf {
     config.run_dir().join("app.pid")
 }
 /// What the command line asks the app for: `name` is the kind of request, one at a time of each.
-const REQUESTS: [&str; 2] = [WINDOW, FILE];
+const REQUESTS: [&str; 3] = [WINDOW, FILE, BROWSER];
+pub(crate) const BROWSER: &str = "browser";
 const WINDOW: &str = "sidecar-window";
 pub(crate) const FILE: &str = "file";
 
 fn request_file(config: &Config, name: &str) -> PathBuf {
+    if name == BROWSER { return config.run_dir().join("browser-request.json"); }
     config.run_dir().join(format!("{name}-cmd.json"))
 }
 fn answer_file(config: &Config, name: &str) -> PathBuf {

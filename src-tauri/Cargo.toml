@@ -18,6 +18,8 @@ path = "src/main.rs"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+wry = { version = "0.58.2", default-features = false, features = ["os-webview"] }
+base64 = "0.22"
 orca-lite-core = { path = "../crates/orca-lite-core" }
 orca-sidecar = { path = "../native/orca-sidecar" }
 orca-terminal-host = { path = "../native/orca-terminal-host" }
@@ -33,6 +35,8 @@ tokio = { version = "1", features = ["io-util", "macros", "process", "rt-multi-t
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+webview2-com = "0.39.1"
+windows = { version = "0.62.2", features = ["Win32_System_Com_StructuredStorage"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_System_Diagnostics_ToolHelp",
@@ -50,7 +54,6 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["NSImag
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSError", "NSValue"] }
 
 [dev-dependencies]
-base64 = "0.22"
 orca-lite-daemon = { path = "../crates/orca-lite-daemon" }
 tempfile = "3"
 

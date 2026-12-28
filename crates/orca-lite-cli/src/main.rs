@@ -1,6 +1,7 @@
 //! `orca-lite`: the command line next to the app. Every command prints one JSON object.
 
 mod args;
+mod browser;
 mod live;
 mod local;
 mod search;
@@ -23,6 +24,9 @@ type Res<T> = Result<T, Failure>;
 
 const USAGE: &str = "\
 orca-lite <command> [flags]        Every command prints one JSON object.
+  browser open URL | navigate URL | status | close | snapshot [--max-elements N] | screenshot --out FILE.png
+  browser click TARGET | type TARGET [TEXT | --value-stdin] [--clear] | scroll [--dx N] [--dy N] [--target TARGET]
+  browser annotations [--all]    TARGET is @e1 or a CSS selector. All commands accept --json.
   daemon schema
   daemon autostart status|enable|disable [--dir PATH]
   update check [--endpoint URL]
@@ -181,7 +185,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut out = std::io::stdout().lock();
     let area_help = matches!(args.as_slice(), [area, flag]
-        if matches!(area.as_str(), "account" | "cooldown" | "terminal" | "agent" | "search" | "update" | "daemon" | "worktree" | "bot" | "orchestration" | "orchestrate" | "automations" | "mcp" | "computer" | "sidecar" | "statusline" | "interrupted"
+        if matches!(area.as_str(), "browser" | "account" | "cooldown" | "terminal" | "agent" | "search" | "update" | "daemon" | "worktree" | "bot" | "orchestration" | "orchestrate" | "automations" | "mcp" | "computer" | "sidecar" | "statusline" | "interrupted"
             | "ports" | "file" | "reference" | "hook" | "notifications")
         && matches!(flag.as_str(), "--help" | "-h"));
     if area_help || matches!(args.first().map(String::as_str), None | Some("help" | "--help" | "-h")) {
@@ -215,6 +219,7 @@ fn only_the_user(what: &str) -> Res<()> {
 
 fn run(args: &[String]) -> Res<Value> {
     let (area, args) = args.split_first().ok_or_else(|| invalid("a command is missing"))?;
+    if area == "browser" { return browser::run(args); }
     if matches!(area.as_str(), "account" | "cooldown")
         || area == "agent" && matches!(args.first().map(String::as_str), Some("models" | "capabilities"))
     {

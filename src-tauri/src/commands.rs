@@ -1,5 +1,6 @@
 //! Everything the page can ask for. Paths and ids are checked here or in the module that owns them.
 
+use crate::sidecar_browser::*;
 use crate::storage::{BotItem, Draft, Handoff, Message, Thread};
 use crate::{agents, bots, child_env, diagnostics, fs_watch, git, sidecar_watch, sidecar_window, skills_mcp, App};
 use orca_lite_core::context;
@@ -22,6 +23,26 @@ const LOG_LINES: usize = 200;
 
 pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
     tauri::generate_handler![
+        browser_open,
+        browser_navigate,
+        browser_status,
+        browser_close,
+        browser_back,
+        browser_forward,
+        browser_reload,
+        browser_set_bounds,
+        browser_set_visible,
+        browser_screenshot,
+        browser_snapshot,
+        browser_click,
+        browser_type,
+        browser_scroll,
+        browser_picker_set,
+        browser_annotations_list,
+        browser_annotation_save,
+        browser_annotation_mark_sent,
+        browser_annotation_delete,
+        browser_annotation_clear,
         bootstrap,
         settings_save,
         ui_ready,

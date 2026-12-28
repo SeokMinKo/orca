@@ -7,6 +7,8 @@ pub mod models;
 pub mod autostart;
 pub mod agents;
 pub mod bots;
+pub mod browser_policy;
+pub mod browser_rpc;
 pub mod context;
 mod diff;
 pub mod events;

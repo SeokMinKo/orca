@@ -375,7 +375,7 @@ describe('interrupted work', () => {
     [`${core}agents.rs`, 'run.db.interrupt_message(run.message_id, interrupted::Reason::Shutdown)', 'Ok::<_, String>(false)', 'before it kills'],
     [`${core}config.rs`, '"ORCA_LITE_AGENT"', '"ORCA_LITE_ROBOT"', 'carries ORCA_LITE_AGENT'],
     [`${core}agents.rs`, '.env(AGENT_ENV, "1")', '', 'carries ORCA_LITE_AGENT'],
-    [`${core}agents.rs`, '.envs(self.extra_env.clone())\n            .env(AGENT_ENV, "1")', '.env(AGENT_ENV, "1")\n            .envs(self.extra_env.clone())', 'set last'],
+    [`${core}agents.rs`, '.envs(self.extra_env.clone())\n            .env("ORCA_LITE_ACCESS_MODE", self.access.as_str())\n            .env(AGENT_ENV, "1")', '.env(AGENT_ENV, "1")\n            .envs(self.extra_env.clone())', 'set last'],
     [`${core}orca_yaml.rs`, '.env(crate::config::AGENT_ENV, "1")', '', 'carries ORCA_LITE_AGENT'],
     [`${core}statusline.rs`, '.env(AGENT_ENV, "1")', '', 'carries ORCA_LITE_AGENT'],
     [`${core}mcp_http.rs`, '.env(crate::config::AGENT_ENV, "1")', '', 'carries ORCA_LITE_AGENT'],
@@ -832,4 +832,24 @@ it('checks a file before it is added to Git', () => {
   } finally {
     rmSync(root, { recursive: true })
   }
+})
+
+describe('Phase 9 browser boundaries', () => {
+  const child = 'src-tauri/src/sidecar_browser.rs'
+  const rpc = 'crates/orca-lite-core/src/browser_rpc.rs'
+  it.each([
+    [child, 'build_as_child(&parent_window)', 'add_child(&parent_window)'],
+    [child, 'browser_policy::validate_navigation_url(&url)', 'Ok(())'],
+    [child, 'wry::PermissionResponse::Deny', 'wry::PermissionResponse::Allow'],
+    [child, 'with_download_started_handler(|_, _| false)', 'with_download_started_handler(|_, _| true)'],
+    [child, 'untrusted_web_content(&self.url, &self.title, value, truncated)', 'value'],
+    [rpc, 'env.token != token', 'false'],
+    [rpc, 'env.request.validate(&env.mode)', 'Ok(())'],
+    [rpc, 'remove(&self.run.join("browser.token"));', ''],
+    ['src-tauri/src/lib.rs', 'sidecar_browser::shutdown();', ''],
+    ['src-tauri/src/lib.rs', '"sidecar_window_state",\n    ]', '"sidecar_window_state", "browser_open",\n    ]'],
+    ['crates/orca-lite-core/src/agents.rs', '.env("ORCA_LITE_ACCESS_MODE", self.access.as_str())', '']
+  ])('keeps browser isolation in %s', (path, from, to) => {
+    expect(edited(path, from, to)).toContain('Phase 9')
+  })
 })

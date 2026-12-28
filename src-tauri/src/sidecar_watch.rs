@@ -199,12 +199,14 @@ pub fn start(handle: &AppHandle) -> Res<()> {
     let mut followed = BTreeSet::new();
     follow_folders(&mut watcher, &app.config, &folder, &mut followed, &BTreeSet::new());
     // Clear stale files before publishing the PID. The native watch is already armed.
+    orca_lite_core::browser_rpc::cleanup_stale(&app.config);
     sidecars::announce_app(&app.config)?;
     *app.sidecar_watch.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
     let window_handle = handle.clone();
     std::thread::spawn(move || {
         let app = window_handle.state::<App>();
         let wake = |trust_changed| {
+            crate::sidecar_browser::wake(&window_handle);
             answer(&window_handle, &app.config);
             answer_file(&window_handle, &app.config);
             app.events.poll(&app.config, &app.db, &app.env);

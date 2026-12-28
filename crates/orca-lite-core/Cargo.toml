@@ -14,7 +14,7 @@ flate2 = { version = "1.1.11", default-features = false, features = ["rust_backe
 serde_yaml = "0.9"
 url = "2"
 ureq = { version = "3.6", default-features = false, features = ["rustls", "json"] }
-tokio = { version = "1", features = ["io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["net", "io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

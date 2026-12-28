@@ -1115,6 +1115,7 @@ impl Job {
             .env_clear()
             .envs(vars)
             .envs(self.extra_env.clone())
+            .env("ORCA_LITE_ACCESS_MODE", self.access.as_str())
             .env(AGENT_ENV, "1")
             .env("NO_COLOR", "1")
             .env("TERM", "dumb")
@@ -2587,7 +2588,7 @@ echo '{"type":"result","is_error":true,"result":"5-hour limit reached"}'; exit 1
     #[tokio::test]
     async fn every_agent_is_told_that_it_is_one_whatever_its_chat() {
         for (extra, sender) in [(vec![], ""), (vec![("ORCA_LITE_SENDER", "bot:a")], "bot:a"), (vec![("ORCA_LITE_SENDER", "dispatch:1"), (AGENT_ENV, "")], "dispatch:1")] {
-            let f = fixture("claude", r#"cat >/dev/null; printf '%s|%s' "$ORCA_LITE_AGENT" "$ORCA_LITE_SENDER" > who
+            let f = fixture("claude", r#"cat >/dev/null; printf '%s|%s|%s' "$ORCA_LITE_AGENT" "$ORCA_LITE_SENDER" "$ORCA_LITE_ACCESS_MODE" > who
 echo '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}'"#);
             let (tx, rx) = tokio::sync::oneshot::channel();
             let turn = Turn {
@@ -2596,7 +2597,7 @@ echo '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}'"
             };
             f.runner.start(&f.db, &f.env, &f.emit, &turn, |o| tx.send(o.status).unwrap()).unwrap();
             assert_eq!(rx.await.unwrap(), "done");
-            assert_eq!(fs::read_to_string(f.tmp.path().join("who")).unwrap(), format!("1|{sender}"));
+            assert_eq!(fs::read_to_string(f.tmp.path().join("who")).unwrap(), format!("1|{sender}|read"));
         }
     }
 

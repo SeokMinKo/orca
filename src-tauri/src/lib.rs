@@ -10,6 +10,8 @@ mod fs_watch;
 use orca_lite_core::git;
 mod pty;
 mod qa;
+mod browser_native;
+mod sidecar_browser;
 mod sidecar_watch;
 mod sidecar_window;
 use orca_lite_core::skills as skills_mcp;
@@ -43,6 +45,7 @@ pub(crate) struct App {
 
 impl App {
     fn shutdown(&self) {
+        sidecar_browser::shutdown();
         self.status_line.stop();
         self.events.stop();
         self.agents.shutdown();

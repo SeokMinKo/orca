@@ -271,6 +271,8 @@ export type FileRequest = {
 }
 
 type Events = {
+  'browser:state': import('./browser').BrowserState
+  'browser:pin-selected': import('./browser').BrowserPin
   'file://request': FileRequest
   'interrupted://changed': null
   'app://quit': null

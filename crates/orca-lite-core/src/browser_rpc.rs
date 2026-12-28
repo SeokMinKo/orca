@@ -1,0 +1,326 @@
+//! One authenticated, length-limited request per connection. No endpoint while the tab is closed.
+use crate::{
+    access::AccessMode,
+    browser_policy::*,
+    config::{self, Config},
+    log::log,
+    platform, sidecars,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    future::Future,
+    io::{self, Read, Write},
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+type Res<T> = Result<T, String>;
+const WAIT: Duration = Duration::from_secs(10);
+const MAX_FRAME: usize = 128 * 1024;
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Request {
+    Open { url: String },
+    Navigate { url: String },
+    Close,
+    Status,
+    Snapshot { max_elements: usize },
+    Screenshot,
+    Click { target: String },
+    Type { target: String, text: String, clear: bool },
+    Scroll { dx: f64, dy: f64, target: Option<String> },
+    Annotations { all: bool },
+    Back,
+    Forward,
+    Reload,
+}
+
+pub fn caller_mode() -> String {
+    if crate::require_user().is_ok() {
+        "full".into()
+    } else {
+        std::env::var("ORCA_LITE_ACCESS_MODE").unwrap_or_default()
+    }
+}
+
+impl Request {
+    pub fn validate(&self, mode: &str) -> Res<()> {
+        if !matches!(
+            self,
+            Self::Status | Self::Snapshot { .. } | Self::Screenshot | Self::Annotations { .. }
+        ) && !AccessMode::parse(mode).is_ok_and(|m| m.can_edit())
+        {
+            return Err("Browser is read-only for agents without edit or full access".into());
+        }
+        let valid = |s: &str| !s.trim().is_empty() && s.len() <= 1024 && !s.contains('\0');
+        match self {
+            Self::Open { url } | Self::Navigate { url } => destination(url).map(drop),
+            Self::Snapshot { max_elements } if !(1..=MAX_ELEMENTS).contains(max_elements) => {
+                Err("Use 1 to 200 elements".into())
+            }
+            Self::Click { target } | Self::Type { target, .. } if !valid(target) => {
+                Err("Invalid browser target".into())
+            }
+            Self::Type { text, .. } if text.len() > 16384 => Err("Browser text exceeds 16384 bytes".into()),
+            Self::Scroll { dx, dy, target }
+                if !dx.is_finite()
+                    || !dy.is_finite()
+                    || dx.abs() > 1e7
+                    || dy.abs() > 1e7
+                    || target.as_deref().is_some_and(|s| !valid(s)) =>
+            {
+                Err("Invalid scroll parameters".into())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Envelope {
+    token: String,
+    mode: String,
+    request: Request,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Wake {
+    id: String,
+    mode: String,
+    requested_at: i64,
+}
+
+pub fn take_wake(config: &Config) -> Option<String> {
+    let wake: Wake = sidecars::take_request(config, sidecars::BROWSER)?;
+    if wake.requested_at > crate::log::now_ms() || !AccessMode::parse(&wake.mode).is_ok_and(|m| m.can_edit()) {
+        log("warn", "browser_wake_denied", json!({}));
+        return None;
+    }
+    Some(wake.id)
+}
+pub fn answer_wake(config: &Config, id: &str, result: Res<()>) {
+    if let Err(e) = sidecars::answer_request(config, sidecars::BROWSER, id, result.map(|_| json!({}))) {
+        log("warn", "browser_wake_failed", json!({"error":e}));
+    }
+}
+
+fn endpoint(config: &Config) -> String {
+    #[cfg(unix)]
+    {
+        config.run_dir().join("browser.sock").to_string_lossy().into_owned()
+    }
+    #[cfg(windows)]
+    {
+        platform::pipe_name(&config.data_dir.to_string_lossy()).replace("orca-lite-daemon-", "orca-lite-browser-")
+    }
+}
+
+fn remove(path: &std::path::Path) {
+    if let Err(e) = fs::remove_file(path) {
+        if e.kind() != io::ErrorKind::NotFound {
+            log("warn", "browser_cleanup_failed", json!({"error":e.to_string()}));
+        }
+    }
+}
+
+pub fn cleanup_stale(config: &Config) {
+    remove(&config.run_dir().join("browser.token"));
+    #[cfg(unix)]
+    remove(&config.run_dir().join("browser.sock"));
+}
+
+pub struct Server {
+    task: tokio::task::JoinHandle<()>,
+    active: Arc<AtomicBool>,
+    run: PathBuf,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.active.store(false, Ordering::Release);
+        self.task.abort();
+        remove(&self.run.join("browser.token"));
+        #[cfg(unix)]
+        remove(&self.run.join("browser.sock"));
+        log("info", "browser_rpc_closed", json!({}));
+    }
+}
+
+fn error(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+impl Server {
+    pub fn bind<F, Fut>(config: &Config, dispatch: F) -> Res<Self>
+    where
+        F: Fn(Request) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Res<Value>> + Send + 'static,
+    {
+        let name = endpoint(config);
+        let token = crate::random_hex(32);
+        #[cfg(unix)]
+        let listener = tokio::net::UnixListener::bind(&name).map_err(error)?;
+        #[cfg(windows)]
+        let mut listener = platform::browser_pipe(&name, true).map_err(error)?;
+        let run = config.run_dir();
+        let active = Arc::new(AtomicBool::new(true));
+        let live = active.clone();
+        let dispatch = Arc::new(dispatch);
+        let session = token.clone();
+        let task = tokio::spawn(async move {
+            let serve = async {
+                let permits = Arc::new(tokio::sync::Semaphore::new(8));
+                while live.load(Ordering::Acquire) {
+                    let permit = permits.clone().acquire_owned().await.map_err(error)?;
+                    #[cfg(unix)]
+                    let stream = listener.accept().await.map_err(error)?.0;
+                    #[cfg(windows)]
+                    let stream = {
+                        listener.connect().await.map_err(error)?;
+                        std::mem::replace(&mut listener, platform::browser_pipe(&name, false).map_err(error)?)
+                    };
+                    let (token, live, dispatch) = (session.clone(), live.clone(), dispatch.clone());
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        let result = tokio::time::timeout(WAIT, exchange(stream, &token, &live, &*dispatch)).await;
+                        if !matches!(result, Ok(Ok(()))) {
+                            log("warn", "browser_rpc_rejected", json!({"timeout":result.is_err()}));
+                        }
+                    });
+                }
+                Ok::<(), String>(())
+            };
+            if let Err(e) = serve.await {
+                log("error", "browser_listener_failed", json!({"error":e}));
+            }
+        });
+        let server = Self { task, active, run };
+        #[cfg(unix)]
+        platform::make_private_file(&server.run.join("browser.sock")).map_err(error)?;
+        config::write_private(&server.run.join("browser.token"), token.as_bytes()).map_err(error)?;
+        log("info", "browser_rpc_ready", json!({}));
+        Ok(server)
+    }
+}
+
+async fn exchange<S, F, Fut>(mut stream: S, token: &str, live: &AtomicBool, dispatch: &F) -> Res<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: Fn(Request) -> Fut,
+    Fut: Future<Output = Res<Value>>,
+{
+    let size = stream.read_u32().await.map_err(error)? as usize;
+    if size > MAX_FRAME {
+        return Err("Request too large".into());
+    }
+    let mut bytes = vec![0; size];
+    stream.read_exact(&mut bytes).await.map_err(error)?;
+    let env: Envelope = serde_json::from_slice(&bytes).map_err(error)?;
+    if env.token != token || !live.load(Ordering::Acquire) {
+        return Err("Browser authentication failed".into());
+    }
+    let reply = match env.request.validate(&env.mode) {
+        Ok(()) => dispatch(env.request).await,
+        Err(e) => Err(e),
+    };
+    let bytes = serde_json::to_vec(&reply).map_err(error)?;
+    if bytes.len() > MAX_PNG * 2 {
+        return Err("Reply too large".into());
+    }
+    stream.write_u32(bytes.len() as u32).await.map_err(error)?;
+    stream.write_all(&bytes).await.map_err(error)?;
+    Ok(())
+}
+
+pub fn call(config: &Config, request: Request) -> Res<Value> {
+    let mode = caller_mode();
+    request.validate(&mode)?;
+    let token_path = config.run_dir().join("browser.token");
+    if !token_path.is_file() {
+        if matches!(request, Request::Status) {
+            return Ok(json!({"open":false,"rpcReady":false}));
+        }
+        if !matches!(request, Request::Open { .. }) {
+            return Err("Browser is closed".into());
+        }
+        sidecars::ask_app(config, sidecars::BROWSER, json!({"mode":mode}), WAIT)?;
+    }
+    let mut token = String::new();
+    platform::open_no_follow(&token_path)
+        .map_err(error)?
+        .take(65)
+        .read_to_string(&mut token)
+        .map_err(error)?;
+    if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Invalid browser token".into());
+    }
+    let bytes = serde_json::to_vec(&Envelope { token, mode, request }).map_err(error)?;
+    if bytes.len() > MAX_FRAME {
+        return Err("Request too large".into());
+    }
+    let mut conn = platform::PlatformClient::connect(&endpoint(config))
+        .map_err(error)?
+        .ok_or("Browser is closed")?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let response = (|| -> Res<Value> {
+            conn.writer
+                .write_all(&(bytes.len() as u32).to_be_bytes())
+                .map_err(error)?;
+            conn.writer.write_all(&bytes).map_err(error)?;
+            let mut header = [0; 4];
+            conn.reader.read_exact(&mut header).map_err(error)?;
+            let size = u32::from_be_bytes(header) as usize;
+            if size > MAX_PNG * 2 {
+                return Err("Reply too large".into());
+            }
+            let mut data = vec![0; size];
+            conn.reader.read_exact(&mut data).map_err(error)?;
+            serde_json::from_slice::<Res<Value>>(&data).map_err(error)?
+        })();
+        drop(tx.send(response));
+    });
+    let result = rx.recv_timeout(WAIT);
+    (conn.cancel)();
+    result.map_err(|_| "Browser reply timed out")?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn browser_wire_authenticates_and_authorizes_before_dispatch() {
+        let live = AtomicBool::new(true);
+        for (token, mode) in [("wrong", "edit"), ("session", "read"), ("session", "edit")] {
+            let (mut client, server) = tokio::io::duplex(1024);
+            let body = serde_json::to_vec(&json!({"token":token,"mode":mode,"request":{"action":"close"}})).unwrap();
+            client.write_u32(body.len() as u32).await.unwrap();
+            client.write_all(&body).await.unwrap();
+            let result = exchange(server, "session", &live, &|_| async { Ok(json!("closed")) }).await;
+            if token == "wrong" {
+                assert!(result.is_err());
+                continue;
+            }
+            result.unwrap();
+            let mut reply = vec![0; client.read_u32().await.unwrap() as usize];
+            client.read_exact(&mut reply).await.unwrap();
+            let response = serde_json::from_slice::<Res<Value>>(&reply).unwrap();
+            if mode == "read" {
+                assert!(response.unwrap_err().contains("read-only"));
+            } else {
+                assert_eq!(response.unwrap(), "closed");
+            }
+        }
+    }
+}
