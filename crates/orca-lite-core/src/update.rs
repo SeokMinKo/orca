@@ -30,37 +30,64 @@ fn safe_link(s: &str) -> Option<String> {
     .then(|| url.to_string())
 }
 
-fn compatible(name: &str, os: &str, arch: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    let platform = match os {
-        "macos" => {
-            ["macos", "darwin", "mac-"].iter().any(|s| name.contains(s))
-                && [".dmg", ".zip", ".tar.gz"].iter().any(|s| name.ends_with(s))
-        }
-        "windows" => {
-            (name.contains("windows") || name.ends_with(".exe")) && (name.ends_with(".exe") || name.ends_with(".zip"))
-        }
-        "linux" => name.contains("linux") && (name.ends_with(".appimage") || name.ends_with(".tar.gz")),
+fn asset_rank(name: &str, os: &str, arch: &str) -> Option<u8> {
+    let name = name
+        .to_ascii_lowercase()
+        .replace("x86_64", "x64")
+        .replace("x86-64", "x64");
+    let has = |tags: &[&str]| {
+        name.split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|t| tags.contains(&t))
+    };
+    let mac = has(&["macos", "darwin", "mac", "osx"]) || name.ends_with(".dmg") || name.ends_with(".app.tar.gz");
+    let win = has(&["windows", "win", "win64", "win32"])
+        || name.ends_with(".exe")
+        || name.ends_with(".msi")
+        || (has(&["portable"]) && name.ends_with(".zip"));
+    let linux = has(&["linux"]);
+    let supported = match os {
+        "macos" => mac && !win && !linux && [".dmg", ".zip", ".tar.gz"].iter().any(|s| name.ends_with(s)),
+        "windows" => win && !mac && !linux && [".exe", ".msi", ".zip"].iter().any(|s| name.ends_with(s)),
+        "linux" => linux && !mac && !win && (name.ends_with(".appimage") || name.ends_with(".tar.gz")),
         _ => false,
     };
-    platform
-        && (name.contains("universal")
-            || match arch {
-                "aarch64" => name.contains("arm64") || name.contains("aarch64"),
-                "x86_64" => name.contains("x64") || name.contains("x86_64") || name.contains("amd64"),
-                _ => false,
-            })
+    if !supported {
+        return None;
+    }
+    let arm = has(&["arm64", "aarch64"]);
+    let intel = has(&["x64", "amd64"]) || (!arm && has(&["win64"]));
+    if (arch == "aarch64" && arm) || (arch == "x86_64" && intel) {
+        Some(0)
+    } else if has(&["universal", "universal2"]) {
+        Some(1)
+    } else if os == "linux" || arm || intel
+        || has(&["x86", "i386", "i686", "win32", "ia32", "arm", "armv7", "riscv64"])
+    {
+        None
+    } else {
+        Some(2)
+    }
+}
+
+fn download_url(release: &Value, os: &str, arch: &str) -> Option<String> {
+    release["assets"]
+        .as_array()?
+        .iter()
+        .filter_map(|asset| {
+            let name = asset["name"].as_str()?;
+            let rank = asset_rank(name, os, arch)?;
+            let url = safe_link(asset["browser_download_url"].as_str()?)?;
+            (!url.contains(['?', '#']) && url.rsplit('/').next() == Some(name)).then_some((rank, url))
+        })
+        .min_by_key(|(rank, _)| *rank)
+        .map(|(_, url)| url)
 }
 
 fn parse(release: &Value) -> Result<Value, String> {
     let current = Version::parse(env!("CARGO_PKG_VERSION")).map_err(|e| e.to_string())?;
     let tag = release["tag_name"].as_str().ok_or("Missing release tag")?.trim();
     let latest = Version::parse(tag.strip_prefix(['v', 'V']).unwrap_or(tag)).map_err(|e| e.to_string())?;
-    let download = release["assets"].as_array().into_iter().flatten().find_map(|a| {
-        let url = safe_link(a["browser_download_url"].as_str()?)?;
-        let name = a["name"].as_str()?;
-        (compatible(name, std::env::consts::OS, std::env::consts::ARCH) && url.ends_with(name)).then_some(url)
-    });
+    let download = download_url(release, std::env::consts::OS, std::env::consts::ARCH);
     Ok(
         json!({"currentVersion":current.to_string(),"latestVersion":latest.to_string(),
         "updateAvailable": latest.cmp_precedence(&current).is_gt() && release["draft"]!=true,
@@ -182,13 +209,63 @@ mod phase7 {
     }
 
     #[test]
+    fn phase7_generic_installers_and_portable_archives() {
+        assert!(asset_rank("OrcaLite-win64-arm64.msi", "windows", "x86_64").is_none());
+        assert!(asset_rank("OrcaLite-linux.tar.gz", "linux", "x86_64").is_none());
+        assert!(asset_rank("OrcaLite-win32.exe", "windows", "x86_64").is_none());
+        for name in ["OrcaLite-9.9.9-macos.dmg", "OrcaLite.app.tar.gz", "OrcaLite-darwin.zip"] {
+            assert!(asset_rank(name, "macos", "aarch64").is_some(), "{name}");
+            assert!(asset_rank(name, "windows", "x86_64").is_none(), "{name}");
+        }
+        for name in [
+            "OrcaLite.msi",
+            "OrcaLite.exe",
+            "OrcaLite-portable.zip",
+            "OrcaLite-win64.zip",
+        ] {
+            assert!(asset_rank(name, "windows", "x86_64").is_some(), "{name}");
+            assert!(asset_rank(name, "macos", "aarch64").is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn phase7_prefer_native_assets_without_downgrading_link_safety() {
+        let base = "https://github.com/SeokMinKo/orca/releases/download/v9.9.9";
+        let asset = |name: &str| json!({"name":name,"browser_download_url":format!("{base}/{name}")});
+        let release = json!({"tag_name":"v9.9.9","assets":[
+            asset("OrcaLite-9.9.9-macos.dmg"), asset("OrcaLite-windows.msi"), asset("OrcaLite-universal.app.tar.gz"),
+            asset("OrcaLite-darwin-arm64.dmg"), asset("OrcaLite-macos-x86_64.zip"), asset("OrcaLite-win64-portable.zip"),
+            asset("OrcaLite-windows-aarch64.exe")
+        ]});
+        for (os, arch, file) in [
+            ("macos", "aarch64", "OrcaLite-darwin-arm64.dmg"),
+            ("macos", "x86_64", "OrcaLite-macos-x86_64.zip"),
+            ("windows", "x86_64", "OrcaLite-win64-portable.zip"),
+            ("windows", "aarch64", "OrcaLite-windows-aarch64.exe"),
+        ] {
+            assert_eq!(download_url(&release, os, arch), Some(format!("{base}/{file}")));
+        }
+        let mixed = json!({"assets":[
+            asset("OrcaLite-macos-amd64.dmg"), asset("OrcaLite-linux-arm64.tar.gz"),
+            {"name":"native-arm64.dmg","browser_download_url":"http://github.com/a/b/releases/native-arm64.dmg"},
+            {"name":"native-arm64.dmg","browser_download_url":format!("{base}/other-native-arm64.dmg")},
+            asset("OrcaLite-9.9.9-macos.dmg")
+        ]});
+        assert_eq!(
+            download_url(&mixed, "macos", "aarch64"),
+            Some(format!("{base}/OrcaLite-9.9.9-macos.dmg"))
+        );
+        assert_eq!(download_url(&mixed, "windows", "x86_64"), None);
+    }
+
+    #[test]
     fn release_precedence_and_links() {
         for (tag, available) in [("v0.1.0-rc.2", false), ("0.1.0+build", false), ("v0.10.0", true)] {
             assert_eq!(parse(&json!({"tag_name":tag})).unwrap()["updateAvailable"], available);
         }
         assert!(parse(&json!({"tag_name":"v01.0.0"})).is_err());
-        assert!(compatible("OrcaLite-windows-x64-portable.zip", "windows", "x86_64"));
-        assert!(!compatible("OrcaLite-windows-x64-portable.zip", "windows", "aarch64"));
+        assert!(asset_rank("OrcaLite-windows-x64-portable.zip", "windows", "x86_64").is_some());
+        assert!(asset_rank("OrcaLite-windows-x64-portable.zip", "windows", "aarch64").is_none());
         assert!(safe_link("https://github.com.example/a/releases/b").is_none());
         assert!(safe_link("http://github.com/a/releases/b").is_none());
         assert!(endpoint(Some("http://127.0.0.1:3456/test")).is_ok());

@@ -579,10 +579,17 @@ describe('sidecar window startup dependencies', () => {
   const window = root + 'sidecar/SidecarWindowApp.tsx'
   const content = root + 'sidecar/SidecarContent.tsx'
   const note = 'sidecar window eagerly loads'
+  it('rejects a temporary sidecar backing size before docking', () => {
+    const path = 'src-tauri/src/sidecar_window.rs'
+    expect(after(path, repo.get(path).replace(/\.inner_size\([^\n]+/, '.inner_size(prefs.width, 600.0)'))).toContain('docked size')
+  })
   it('allows type and deferred imports', () => {
     expect(after(content, repo.get(content) + "\nimport type { SidecarCards } from './SidecarCards'\nconst Cards = lazy(() => import('./SidecarCards'))\nvoid import('sonner')")).not.toContain(note)
   })
   it.each([
+    ['src/renderer/src/main.tsx', "import './assets/main.css'"],
+    [root + 'sidecar/SidecarCards.tsx', "import { Button } from '@/components/ui/button'"],
+    [root + 'sidecar/SidecarCards.tsx', "import { cn } from '@/lib/class-names'"],
     [window, "import { FormDialog } from '../shell/common'"],
     [content, "import { ErrorNote } from '@/components/shell/common'"],
     [content, "import { SidecarCards } from './SidecarCards'"],

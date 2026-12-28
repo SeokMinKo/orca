@@ -182,6 +182,31 @@ fn a_worker_keeps_its_conversation_without_a_session_and_across_a_fallback() {
 }
 
 #[test]
+fn phase7_worker_followup_after_fallback_delivers_current_message_last() {
+    let f = fixture();
+    let worker = f.worker("owner", json!({"agent":"claude","model":"opus","effort":"high","fallback":["codex,gpt-mock,high"]}));
+    f.busy("claude");
+    assert_eq!(f.turn(json!({"dispatch":worker,"body":"scenario=worker"})), "codex-reply-0");
+    let db = &f.daemon.db;
+    f.until("worker finished", || db.worker(worker).unwrap()["status"] == "done" && f.daemon.jobs.running() == 0);
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let sent = runtime.block_on(orchestration::execute(&f.daemon.config, db, "send",
+        &json!({"to":format!("dispatch:{worker}"),"body":"scenario=followup"}))).unwrap();
+    let ack = f.call("wake_mail", json!({"id":sent["id"]})).unwrap();
+    let reply = f.finished(&ack);
+    assert_eq!(reply.content, "codex-reply-1");
+    let fallback = reply.fallback.unwrap();
+    assert_eq!(fallback["attempts"][0]["agentId"], "claude");
+    assert_eq!(fallback["actual"]["agentId"], "codex");
+    for agent in ["claude", "codex"] {
+        let prompt = f.log(&format!("dispatch-{worker}.{agent}.1.prompt"));
+        assert!(prompt.contains("scenario=worker") && prompt.contains("codex-reply-0"), "{prompt}");
+        assert_eq!(prompt.matches("scenario=followup").count(), 1);
+        assert!(prompt.rfind("scenario=followup") > prompt.rfind("codex-reply-0"), "{prompt}");
+    }
+}
+
+#[test]
 fn each_bot_runs_with_its_own_servers_and_skills_on_every_path() {
     let f = fixture();
     f.servers();

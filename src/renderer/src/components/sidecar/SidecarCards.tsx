@@ -1,9 +1,9 @@
 import { useState } from 'react'
 import { ExternalLink, MessageCircleQuestion, TrendingDown, TrendingUp } from 'lucide-react'
-import { Badge } from '@/components/ui/badge'
-import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
-import { cn } from '@/lib/class-names'
+import { NativeButton as Button } from '@/components/ui/native-button'
+import { inputBase } from '@/components/ui/input-base'
+import { ImeInput } from '@/lib/text-input/ime/ime-text-field'
+import { clsx } from 'clsx'
 import { call, errorText, report } from '@/lib/ipc'
 import { allowedAction, askBot, botPrompt, httpAddress, runSidecarAction, sidecarBlocked,
   type Card, type Cards, type CardSection, type Cell, type Metric, type Sidecar } from '@/lib/sidecar'
@@ -12,12 +12,19 @@ import { SidecarIcon } from './SidecarIcon'
 const cell = (value: Cell): string => value == null ? '' : String(value)
 const words = (values: unknown[]): string => values.filter((value) => value != null).join(' ').toLowerCase()
 
+function CardBadge({ children }: { children: string }) {
+  return <span data-slot="badge" data-variant="compactMuted"
+    className="inline-flex w-fit shrink-0 items-center justify-center overflow-hidden rounded-full border border-border px-2 py-0.5 text-2xs font-medium whitespace-nowrap text-muted-foreground">
+    {children}
+  </span>
+}
+
 function Metrics({ items }: { items?: Metric[] }) {
   if (!items?.length) return null
   return <dl className="grid gap-1 text-xs">
     {items.map(({ label, value, unit, trend, tone }, index) => <div key={index} className="flex flex-wrap items-baseline gap-x-2">
       <dt className="text-muted-foreground">{label}</dt>
-      <dd className={cn('flex items-center gap-1 break-all font-medium tabular-nums',
+      <dd className={clsx('flex items-center gap-1 break-all font-medium tabular-nums',
         tone === 'warning' && 'text-status-warning-text', tone === 'error' && 'text-destructive')}>
         {cell(value)}{unit && <span>{unit}</span>}
         {trend === 'up' ? <TrendingUp aria-label="Up" className="size-3" /> :
@@ -79,13 +86,13 @@ function CardRow({ card, sidecar, onChanged }: { card: Card; sidecar: Sidecar; o
     <li className="group grid gap-1 rounded-md border border-border bg-card p-2.5 text-xs shadow-xs">
       <div className="flex items-start gap-2">
         <span className="min-w-0 flex-1 font-medium break-words select-text">{card.title}</span>
-        {card.badge && <Badge variant="compactMuted">{card.badge}</Badge>}
+        {card.badge && <CardBadge>{card.badge}</CardBadge>}
         {card.time && <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">{card.time}</span>}
       </div>
       {card.subtitle && <p className="break-words text-muted-foreground select-text">{card.subtitle}</p>}
       <Metrics items={card.fields} />
       {card.tags?.length ? <div className="flex flex-wrap gap-1">
-        {card.tags.map((tag) => <Badge key={tag} variant="compactMuted">{tag}</Badge>)}
+        {card.tags.map((tag) => <CardBadge key={tag}>{tag}</CardBadge>)}
       </div> : null}
       {(url || prompt) && <div className="flex flex-wrap gap-1">
         {prompt && <Button size="xs" variant="outline" title={prompt} onClick={() => void askBot(bot, prompt)}>
@@ -139,7 +146,7 @@ export function SidecarCards({ cards, sidecar, onChanged }: { cards: Cards; side
   const tags = cards.filters ? [...new Set(cards.sections.flatMap(({ items }) => items.flatMap((card) => card.tags ?? [])))].sort() : []
   return <div className="grid gap-4 p-3">
     {cards.summary && <p className="break-words text-xs text-muted-foreground select-text">{cards.summary}</p>}
-    {cards.search && <Input type="search" value={search} aria-label="Search cards" placeholder="Search cards"
+    {cards.search && <ImeInput data-slot="input" dir="auto" className={inputBase} type="search" value={search} aria-label="Search cards" placeholder="Search cards"
       onChange={(event) => setSearch(event.target.value)} />}
     {tags.length > 0 && <div role="group" aria-label="Card filters" className="flex flex-wrap gap-1">
       {tags.map((value) => <Button key={value} size="xs" variant={tag === value ? 'secondary' : 'outline'}

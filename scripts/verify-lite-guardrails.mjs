@@ -165,12 +165,13 @@ function checkSidecarStartup(files, fail) {
   const sidecar = COMPONENTS + 'sidecar/'
   const root = 'src/renderer/src/'
   const blocked = new Set([
+    root + 'assets/main.css',
     sidecar + 'SidecarCards.tsx', sidecar + 'SidecarPanelFrame.tsx', sidecar + 'SidecarTrustReview.tsx',
     COMPONENTS + 'chat/Markdown.tsx', COMPONENTS + 'ui/dialog.tsx',
     COMPONENTS + 'ui/tooltip.tsx', COMPONENTS + 'ui/sonner.tsx'
   ])
   const blockedPackage = /^(?:radix-ui\/(?:dialog|tooltip|popper)|@radix-ui\/react-(?:dialog|tooltip|popper)|sonner|tailwind-merge)(?:\/|$)|^@floating-ui\//
-  for (const entry of [root + 'main.tsx', sidecar + 'SidecarContent.tsx', sidecar + 'SidecarWindowApp.tsx']) {
+  for (const entry of [root + 'main.tsx', sidecar + 'SidecarContent.tsx', sidecar + 'SidecarWindowApp.tsx', sidecar + 'SidecarCards.tsx']) {
     const visited = new Set()
     const scan = (path) => {
       if (visited.has(path)) return
@@ -373,6 +374,7 @@ function checkPhase7(files, text, fail) {
   const requireRust = (path, name, pattern, reason) => {
     if (!pattern.test(rustFn(text(path), name))) fail(path, 'Phase 7 ' + reason)
   }
+  requireRust('src-tauri/src/sidecar_window.rs', 'build', /work_area\(\)\.size\.to_logical[\s\S]*\.inner_size\([^\n]*available\.height\)/, 'build the sidecar at its docked size')
   requireRust(CORE + 'search.rs', 'search', /let literal = format!\("\\"\{\}\\"", term\.replace\('"', "\\"\\""\)\);[\s\S]*MATCH \?1[\s\S]*params!\[literal,/, 'bind a quoted FTS literal')
   requireCode(CORE + 'storage.rs', /include_str!\("phase7\.sql"\)[\s\S]*fn phase7_v1_backfill_and_sync[\s\S]*phase1-v1\.sql[\s\S]*search_fts MATCH/, 'retain v1 migration coverage')
   const migration = text(CORE + 'phase7.sql')

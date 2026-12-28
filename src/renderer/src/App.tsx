@@ -1,3 +1,4 @@
+import './assets/main.css'
 import { lazy, Suspense, useEffect, useState } from 'react'
 import { Toaster } from '@/components/ui/sonner'
 import { TooltipProvider } from '@/components/ui/tooltip'

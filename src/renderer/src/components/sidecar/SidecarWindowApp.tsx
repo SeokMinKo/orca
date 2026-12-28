@@ -1,3 +1,4 @@
+import '../../assets/sidecar.css'
 import { useEffect, useState } from 'react'
 import { PanelLeft, PanelRight, Pin, PinOff, SendHorizontal, X } from 'lucide-react'
 import { NativeButton } from '@/components/ui/native-button'

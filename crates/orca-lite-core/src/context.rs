@@ -43,7 +43,7 @@ pub(crate) fn history(messages: &[Message]) -> String {
 /// A chat in a worktree, a worker's included. Its files are its documents.
 pub fn for_workspace(messages: &[Message], message: &str) -> Context {
     Context {
-        full: format!("{message}{}", history(messages)),
+        full: format!("{}{message}", history(messages)),
         resumed: Resumed { prompt: message.to_owned(), documents: BTreeMap::new() },
     }
 }

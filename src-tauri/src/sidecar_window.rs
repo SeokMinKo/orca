@@ -149,7 +149,7 @@ pub fn change(handle: &AppHandle, change: Change) -> Res<Value> {
         (visible, Some(window)) => {
             window.set_always_on_top(prefs.always_on_top).map_err(|e| e.to_string())?;
             if moved {
-                place(handle, &window, &prefs)?;
+                place(&monitor(handle)?, &window, &prefs)?;
             }
             if visible == Some(true) && !is_background() {
                 window.show().and_then(|()| window.set_focus()).map_err(|e| e.to_string())?;
@@ -166,9 +166,12 @@ pub fn toggle(handle: &AppHandle) -> Res<Value> {
 }
 
 fn build(handle: &AppHandle, prefs: &Prefs) -> Res<()> {
+    // Give the webview its docked size before it allocates the first backing surface.
+    let screen = monitor(handle)?;
+    let available = screen.work_area().size.to_logical::<f64>(screen.scale_factor());
     let mut window = WebviewWindowBuilder::new(handle, LABEL, WebviewUrl::App("index.html?window=sidecar".into()))
         .title("OrcaLite Sidecar")
-        .inner_size(prefs.width, 600.0)
+        .inner_size(prefs.width.min(available.width), available.height)
         .min_inner_size(MIN_WIDTH, 240.0)
         .max_inner_size(MAX_WIDTH, 100_000.0)
         .decorations(false)
@@ -184,7 +187,7 @@ fn build(handle: &AppHandle, prefs: &Prefs) -> Res<()> {
             .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled);
     }
     let window = window.build().map_err(|e| e.to_string())?;
-    place(handle, &window, prefs)?;
+    place(&screen, &window, prefs)?;
     if !is_background() {
         window.show().and_then(|()| window.set_focus()).map_err(|e| e.to_string())?;
     }
@@ -209,8 +212,7 @@ fn monitor(handle: &AppHandle) -> Res<Monitor> {
     }
 }
 
-fn place(handle: &AppHandle, window: &WebviewWindow, prefs: &Prefs) -> Res<()> {
-    let monitor = monitor(handle)?;
+fn place(monitor: &Monitor, window: &WebviewWindow, prefs: &Prefs) -> Res<()> {
     let (area, scale) = (monitor.work_area(), monitor.scale_factor());
     let area = (area.position.x, area.position.y, area.size.width, area.size.height);
     let (x, y, width, height) = docked(area, scale, &prefs.edge, prefs.width);

@@ -1,4 +1,3 @@
-import './assets/main.css'
 import { createRoot } from 'react-dom/client'
 import { bootstrap, useApp } from './store/app-store'
 import { call, errorText, log } from './lib/ipc'
