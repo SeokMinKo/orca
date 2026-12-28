@@ -180,12 +180,22 @@ def fallback(root, report):
         check(report, "no session crosses over", "resume" not in second["args"] and "claude-session" not in str(second["args"]))
         switch = stage.events("bot_fallback_switch")
         check(report, "the switch is logged", len(switch) == 1 and switch[0]["category"] == "rate_limit", switch)
+        cooling = cli("cooldown", "list")
+        check(report, "a 429 puts claude into cooldown",
+              any(c["agentId"] == "claude" and c["model"] == "opus" and c["reason"] == "rate_limit" and c["remainingMs"] > 0 for c in cooling),
+              cooling)
+        ask("keeper", "cooling")
+        row = stage.reply("cooling")
+        check(report, "a cooling primary skips straight to codex",
+              switched(row, "claude", "cooldown") and stage.agents_asked("cooling") == ["codex"] and row["content"] == "codex answered cooling",
+              row["fallback"])
 
         stage.bot("Absent", "--agent", "gemini", "--fallback", "codex")
         ask("absent", "missing")
         row = stage.reply("missing")
         check(report, "a CLI that is not installed moves to codex", switched(row, "gemini", "cli_unavailable"), row["fallback"])
 
+        cli("cooldown", "reset", "--all")
         for scenario in ("denied", "readonly"):
             ask("keeper", scenario)
             row = stage.reply(scenario)
@@ -198,12 +208,14 @@ def fallback(root, report):
         check(report, "after a change in edit mode nobody else is asked", row["status"] == "failed" and effect == "x"
               and stage.agents_asked("effect") == ["claude"], dict(effect=effect, error=row["error"]))
 
+        cli("cooldown", "reset", "--all")
         ask("keeper", "exhausted")
         row = stage.reply("exhausted")
         check(report, "when all fail every reason is told", row["status"] == "failed" and stage.agents_asked("exhausted") == ["claude", "codex"]
               and "5-hour limit" in row["error"] and "503" in row["error"], row["error"])
         check(report, "the end of the chain is logged", len(stage.events("bot_fallback_exhausted")) == 1, stage.events("bot_fallback_exhausted"))
 
+        cli("cooldown", "reset", "--all")
         ask("keeper", "fine")
         row = stage.reply("fine")
         check(report, "a first answer records no fallback", row["status"] == "done" and not (row["fallback"] or {}).get("fellBack")
@@ -215,11 +227,13 @@ def fallback(root, report):
         row = stage.reply("worker")
         check(report, "a worker moves to codex", switched(row), row["fallback"])
         wait_for(lambda: cli("orchestration", "worker-show", worker)["status"] == "done", 10, "the worker")
+        cli("cooldown", "reset", "--all")
         cli("orchestration", "send", "--to", f"dispatch:{worker}", "--body", "scenario=followup")
         row = stage.reply("followup")
         check(report, "so does a later message to it", switched(row) and stage.agents_asked("followup") == ["claude", "codex"], row["fallback"])
         wait_for(lambda: cli("orchestration", "worker-show", worker)["status"] == "done", 10, "the worker again")
 
+        cli("cooldown", "reset", "--all")
         slow = str(cli("orchestration", "worker-start", *CHAIN, "--spec", "scenario=slow")["id"])
         wait_for(lambda: stage.calls("slow"), 10, "the slow agent")
         cli("orchestration", "worker-stop", slow)
@@ -228,6 +242,7 @@ def fallback(root, report):
         check(report, "a stopped worker asks nobody else", stage.agents_asked("slow") == ["claude"])
 
         # Path 3: the daemon's own schedule.
+        cli("cooldown", "reset", "--all")
         cli("automations", "create", "--name", "later", "--once", "--by", "2s", "--bot", "keeper", "--prompt", "scenario=scheduled")
         row = stage.reply("scheduled")
         wait_for(lambda: stage.rows("SELECT 1 FROM automation_runs WHERE status='done'"), 10, "the scheduled run")
@@ -313,8 +328,9 @@ def sidecars(root, report):
         check(report, "Ask Bot sends through the app's chat, which moves to codex", row["scope"] == "atlas" and switched(row)
               and row["content"] == "codex answered asked", row["fallback"])
         shown = sees("main", lambda s: s["fallback"], "the badge")["fallback"][-1]
-        check(report, "the chat shows who answered", shown == "Fallback: claude → codex (rate_limit)", shown)
+        check(report, "the chat shows who answered", shown == "Fallback: claude → codex (usage limit reached)", shown)
 
+        cli("cooldown", "reset", "--all")
         push("Press sidecar: Ask Bot #2", prompt="scenario=slow")
         wait_for(lambda: stage.calls("slow"), 15, "the slow agent")
         push("Press main: Stop")
