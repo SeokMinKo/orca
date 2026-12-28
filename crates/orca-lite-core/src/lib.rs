@@ -2,6 +2,7 @@
 
 pub mod agents;
 pub mod bots;
+pub mod context;
 mod diff;
 pub mod fallback;
 pub mod git;
@@ -22,7 +23,9 @@ pub mod log;
 mod sidecar_html;
 pub mod sidecars;
 pub mod platform;
+pub mod statusline;
 pub mod storage;
+pub mod usage;
 
 /// The program shipped next to the running one. Only the directory of this executable counts, so
 /// neither PATH nor the environment can put another program in its place.

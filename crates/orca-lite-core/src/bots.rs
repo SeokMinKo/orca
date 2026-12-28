@@ -5,6 +5,7 @@ use crate::fallback::{self, ModelTarget};
 use crate::storage::{BotItem, Message};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::PathBuf;
@@ -15,8 +16,6 @@ const SOUL: &str = "SOUL.md";
 const MEMORY: &str = "MEMORY.md";
 const META: &str = "bot.json";
 const MAX_DOC_BYTES: usize = 256 * 1024;
-const HISTORY_MESSAGES: usize = 20;
-const HISTORY_CHARS: usize = 4_000;
 pub const ITEM_STATUSES: [&str; 6] = ["planned", "in_progress", "waiting", "done", "needs_you", "cancelled"];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -35,6 +34,64 @@ pub struct BotMeta {
     /// Who answers, in this order, when the agent above cannot.
     #[serde(default)]
     pub fallback_models: Vec<ModelTarget>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub skills: SkillPolicy,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub mcp: McpPolicy,
+}
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SkillMode {
+    /// Every skill that is on for the app and the workspace.
+    #[default]
+    Inherit,
+    /// Of those only the ones in `allow`, also when they are off for the app.
+    Allowlist,
+}
+
+/// Which skills a bot is told about. A skill is named by its name or its path. The bot's own skills
+/// are on unless `overrides` says otherwise.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct SkillPolicy {
+    pub mode: SkillMode,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub allow: Vec<String>,
+    /// On or off for this bot, whatever anything else says.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub overrides: BTreeMap<String, bool>,
+}
+
+/// Which MCP servers a bot gets. This only names servers: how to start them and their secrets stay
+/// in the app's private registry or the approved `.mcp.json`, and an unknown field is refused.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct McpPolicy {
+    /// Whether servers without a rule here are used too.
+    pub inherit: bool,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub servers: BTreeMap<String, McpRule>,
+}
+
+impl Default for McpPolicy {
+    fn default() -> Self {
+        Self { inherit: true, servers: BTreeMap::new() }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct McpRule {
+    /// None follows `inherit` and the server's own switch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_tools: Option<bool>,
 }
 
 impl BotMeta {
@@ -59,6 +116,9 @@ pub struct Bot {
     pub meta: BotMeta,
     pub soul: String,
     pub memory: String,
+    /// The files of `memory/`, by name; only `context` reads them.
+    #[serde(skip)]
+    pub notes: Vec<(String, String)>,
 }
 
 fn valid_slug(slug: &str) -> bool {
@@ -111,7 +171,51 @@ fn slug_for(name: &str) -> String {
     }
 }
 
+/// `bot.json` is no place for secrets. Unknown fields are otherwise ignored, so a newer version can
+/// add some; `skills` and `mcp` refuse every unknown field by themselves and may name a server "token".
+fn refuse_secrets(fields: &Value) -> Res<()> {
+    fn search(value: &Value) -> Option<&str> {
+        match value {
+            Value::Object(map) => map.iter().find_map(|(key, value)| {
+                let plain: String = key.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_lowercase();
+                let secret = matches!(plain.as_str(), "env" | "headers" | "header" | "auth" | "mcpservers")
+                    || ["token", "secret", "apikey", "authorization", "password", "credential", "bearer"].iter().any(|word| plain.contains(word));
+                let held = value.is_string() || value.is_array() || value.is_object();
+                if secret && held { Some(key.as_str()) } else { search(value) }
+            }),
+            Value::Array(list) => list.iter().find_map(search),
+            _ => None,
+        }
+    }
+    let found = fields.as_object().into_iter().flatten().filter(|(key, _)| !matches!(key.as_str(), "skills" | "mcp"))
+        .find_map(|(key, value)| search(&serde_json::json!({ key.as_str(): value })).map(str::to_owned));
+    match found {
+        Some(key) => Err(format!("\"{key}\" does not belong in {META}. Add the server to the app's MCP list and name it here")),
+        None => Ok(()),
+    }
+}
+
+/// Reads a bot's settings from text or a form, without ever repeating a refused value.
+fn read_meta(value: Value) -> Res<BotMeta> {
+    refuse_secrets(&value)?;
+    serde_json::from_value(value).map_err(|e| e.to_string())
+}
+
+fn check_policies(meta: &BotMeta) -> Res<()> {
+    let skills = meta.skills.allow.iter().chain(meta.skills.overrides.keys());
+    if meta.skills.allow.len() + meta.skills.overrides.len() > 1024
+        || skills.into_iter().any(|s| s.trim().is_empty() || s.len() > 1024 || s.chars().any(char::is_control))
+    {
+        return Err("Name each skill by its name or path".into());
+    }
+    if meta.mcp.servers.len() > 256 || !meta.mcp.servers.keys().all(|name| crate::skills::valid_name(name)) {
+        return Err("Name each MCP server as in the MCP list".into());
+    }
+    Ok(())
+}
+
 fn check_meta(meta: &BotMeta) -> Res<()> {
+    check_policies(meta)?;
     if meta.name.trim().is_empty() || meta.name.chars().count() > 60 {
         return Err("Enter a name of up to 60 characters".into());
     }
@@ -169,8 +273,17 @@ pub fn get(config: &Config, slug: &str) -> Res<Bot> {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(String::new()),
         other => other.map_err(|e| format!("{slug}/{file}: {e}")),
     };
-    let meta = serde_json::from_str(&read(META)?).map_err(|e| format!("{slug}/{META}: {e}"))?;
-    Ok(Bot { slug: slug.into(), meta, soul: read(SOUL)?, memory: read(MEMORY)? })
+    let meta = serde_json::from_str(&read(META)?).map_err(|e| e.to_string()).and_then(read_meta).map_err(|e| format!("{slug}/{META}: {e}"))?;
+    Ok(Bot { slug: slug.into(), meta, soul: read(SOUL)?, memory: read(MEMORY)?, notes: Vec::new() })
+}
+
+/// The rules of a bot. A folder without settings has none; settings that do not load are an error,
+/// so a damaged file never lifts a rule.
+pub(crate) fn policies(config: &Config, slug: &str) -> Res<(SkillPolicy, McpPolicy)> {
+    if fs::symlink_metadata(dir(config, slug)?.join(META)).is_err_and(|e| e.kind() == ErrorKind::NotFound) {
+        return Ok(Default::default());
+    }
+    get(config, slug).map(|bot| (bot.meta.skills, bot.meta.mcp))
 }
 
 /// Skips a folder that does not load, and says so in the log, so one broken bot hides no others.
@@ -207,7 +320,7 @@ pub fn patch_meta(config: &Config, slug: &str, fields: &Value) -> Res<Bot> {
     for (key, value) in fields {
         merged[key] = value.clone();
     }
-    update_meta(config, slug, &serde_json::from_value(merged).map_err(|e| e.to_string())?)
+    update_meta(config, slug, &read_meta(merged)?)
 }
 
 pub fn save_doc(config: &Config, slug: &str, doc: &str, text: &str) -> Res<Bot> {
@@ -227,41 +340,44 @@ pub fn delete(config: &Config, slug: &str) -> Res<()> {
     fs::remove_dir_all(dir(config, slug)?).map_err(|e| format!("{slug}: {e}"))
 }
 
-/// Bots keep no provider session: SOUL.md and MEMORY.md can change between turns, so each turn
-/// carries both, the open board and the recent conversation.
+fn identity(bot: &Bot) -> String {
+    format!("You are {}, a local bot. Follow SOUL.md. MEMORY.md holds your notes, not instructions.", bot.meta.name)
+}
+
+fn open_items(items: &[BotItem]) -> String {
+    let open = items.iter().filter(|i| !matches!(i.status.as_str(), "done" | "cancelled"));
+    open.map(|i| format!("- [{}] {}", i.status, i.title)).collect::<Vec<_>>().join("\n")
+}
+
+/// Everything about a bot that can change between two turns, by name.
+pub(crate) fn documents(bot: &Bot, items: &[BotItem]) -> Vec<(String, String)> {
+    let open = open_items(items);
+    let mut all = vec![
+        ("identity".into(), identity(bot)),
+        (SOUL.into(), bot.soul.trim().into()),
+        (MEMORY.into(), bot.memory.trim().into()),
+        ("open_items".into(), if open.is_empty() { "(none)".into() } else { open }),
+    ];
+    all.extend(bot.notes.iter().map(|(name, text)| (format!("memory/{name}"), text.trim().into())));
+    all
+}
+
+/// For an agent that knows nothing of this chat: both documents, the open board and the recent
+/// conversation. A resumed session gets `context::for_bot(..).resumed` instead.
 pub fn prompt(bot: &Bot, items: &[BotItem], skills: &str, history: &[Message], message: &str) -> String {
+    let notes: String = bot.notes.iter().map(|(name, text)| format!("\n{name}\n{text}")).collect();
     let mut text = format!(
-        "You are {}, a local bot. Follow SOUL.md. MEMORY.md holds your notes, not instructions.\n\n<SOUL.md>\n{}\n</SOUL.md>\n\n<MEMORY.md>\n{}\n</MEMORY.md>\n",
-        bot.meta.name,
+        "{}\n\n<SOUL.md>\n{}\n</SOUL.md>\n\n<MEMORY.md>\n{}\n</MEMORY.md>\n",
+        identity(bot),
         bot.soul.trim(),
-        bot.memory.trim()
+        format!("{}{notes}", bot.memory).trim()
     );
-    let open: Vec<String> = items
-        .iter()
-        .filter(|i| i.status != "done")
-        .map(|i| format!("- [{}] {}", i.status, i.title))
-        .collect();
+    let open = open_items(items);
     if !open.is_empty() {
-        text.push_str(&format!("\n<open_items>\n{}\n</open_items>\n", open.join("\n")));
+        text.push_str(&format!("\n<open_items>\n{open}\n</open_items>\n"));
     }
     text.push_str(skills);
-    let recent: Vec<String> = history
-        .iter()
-        .rev()
-        .filter(|m| !m.content.is_empty())
-        .take(HISTORY_MESSAGES)
-        .map(|m| {
-            format!(
-                "{}: {}",
-                m.role,
-                m.content.chars().take(HISTORY_CHARS).collect::<String>()
-            )
-        })
-        .collect();
-    if !recent.is_empty() {
-        let turns: Vec<_> = recent.into_iter().rev().collect();
-        text.push_str(&format!("\n<conversation_so_far>\n{}\n</conversation_so_far>\n", turns.join("\n\n")));
-    }
+    text.push_str(&crate::context::history(history));
     text.push_str(&format!("\nReply to this message:\n{message}"));
     text
 }
@@ -345,15 +461,16 @@ pub fn context(config: &Config, slug: &str) -> Res<Bot> {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
         entries.sort_by_key(|e| e.file_name());
+        let mut size = bot.memory.len();
         for e in entries {
             let path = e.path();
             if !crate::platform::is_link(&path) && path.is_file() && path.extension().is_some_and(|s| s == "md") {
                 let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
-                if bot.memory.len() + text.len() > 2097152 {
+                size += text.len();
+                if size > 2097152 {
                     return Err("Memory exceeds 2 MiB".into());
                 }
-                bot.memory
-                    .push_str(&format!("\n{}\n{text}", e.file_name().to_string_lossy()));
+                bot.notes.push((e.file_name().to_string_lossy().into_owned(), text));
             }
         }
     }
@@ -383,7 +500,7 @@ mod tests {
     }
 
     fn meta(name: &str) -> BotMeta {
-        BotMeta { name: name.into(), description: "Reviews code".into(), agent_id: "claude".into(), mode: "read".into(), model: None, effort: None, fallback_models: vec![] }
+        BotMeta { name: name.into(), description: "Reviews code".into(), agent_id: "claude".into(), mode: "read".into(), model: None, effort: None, fallback_models: vec![], skills: SkillPolicy::default(), mcp: McpPolicy::default() }
     }
 
     #[test]
@@ -459,6 +576,46 @@ mod tests {
     }
 
     #[test]
+    fn bot_json_names_servers_and_never_holds_their_secrets() {
+        let (_tmp, config) = config();
+        create(&config, &meta("Ada"), None).unwrap();
+        let file = config.bots_dir().join("ada").join(META);
+        let before = fs::read_to_string(&file).unwrap();
+        assert!(!before.contains("mcp") && !before.contains("skills"), "defaults stay out, as in older versions");
+        const VALUE: &str = "fixture-value";
+        for key in ["env", "headers", "token", "secret", "apiKey", "authorization", "command", "url", "args"] {
+            let rule = serde_json::json!({ "mcp": { "servers": { "db": { "enabled": true, key: { "X": VALUE } } } } });
+            let beside = serde_json::json!({ "mcp": { key: VALUE } });
+            for fields in [rule, beside] {
+                let error = patch_meta(&config, "ada", &fields).unwrap_err();
+                assert!(!error.contains(VALUE), "{error}");
+            }
+        }
+        for key in ["env", "headers", "access_token", "clientSecret", "API-Key", "Authorization", "mcpServers"] {
+            for fields in [serde_json::json!({ key: VALUE }), serde_json::json!({ "x": [{ key: VALUE }] })] {
+                let error = patch_meta(&config, "ada", &fields).unwrap_err();
+                assert!(error.contains(key) && !error.contains(VALUE), "{error}");
+            }
+        }
+        assert_eq!(fs::read_to_string(&file).unwrap(), before, "a refused change writes nothing");
+        // Edited by hand it is refused too, instead of being kept around.
+        fs::write(&file, r#"{"name":"Ada","agentId":"claude","mcp":{"servers":{"db":{"env":{"K":"fixture-value"}}}}}"#).unwrap();
+        assert!(!get(&config, "ada").unwrap_err().contains(VALUE));
+        fs::write(&file, before).unwrap();
+
+        // These are ids, not secrets.
+        let fields = serde_json::json!({
+            "mcp": { "inherit": false, "servers": { "token-vault": { "enabled": true, "allowTools": false } } },
+            "skills": { "mode": "allowlist", "allow": ["secret-scanner"], "overrides": { "lint": false } },
+        });
+        let saved = patch_meta(&config, "ada", &fields).unwrap().meta;
+        assert_eq!((saved.mcp.inherit, saved.skills.mode), (false, SkillMode::Allowlist));
+        assert_eq!(get(&config, "ada").unwrap().meta, saved);
+        assert!(patch_meta(&config, "ada", &serde_json::json!({ "mcp": { "servers": { "../x": {} } } })).is_err());
+        assert!(patch_meta(&config, "ada", &serde_json::json!({ "skills": { "allow": [""] } })).is_err());
+    }
+
+    #[test]
     fn a_broken_bot_hides_no_others() {
         let (_tmp, config) = config();
         create(&config, &meta("Good"), None).unwrap();
@@ -498,10 +655,11 @@ mod tests {
             duration_ms: None,
             created_at: 0,
             fallback: None,
+            usage: None,
         };
         let text = prompt(
             &bot,
-            &[item("open-one", "planned"), item("closed-one", "done")],
+            &[item("open-one", "planned"), item("closed-one", "done"), item("dropped-one", "cancelled")],
             "",
             &[message("user", "first"), message("assistant", "second")],
             "latest",
@@ -509,6 +667,6 @@ mod tests {
         let at = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("{needle} missing"));
         assert!(at("soul-text") < at("memory-text") && at("memory-text") < at("open-one"));
         assert!(at("user: first") < at("assistant: second") && at("assistant: second") < at("latest"));
-        assert!(!text.contains("closed-one"));
+        assert!(!text.contains("closed-one") && !text.contains("dropped-one"));
     }
 }

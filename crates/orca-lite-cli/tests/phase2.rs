@@ -144,6 +144,7 @@ fn area_help_never_opens_a_profile() {
         "mcp",
         "computer",
         "sidecar",
+        "statusline",
     ] {
         for flag in ["--help", "-h"] {
             let tmp = tempfile::tempdir().unwrap();
@@ -202,4 +203,71 @@ fn forget_normalizes_one_bullet_and_refuses_ambiguous_matches() {
         assert_eq!(v["ok"], false, "{v}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), dup);
     }
+}
+
+#[test]
+fn a_bots_skills_and_servers_are_set_from_the_command_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let run = |args: &[&str]| {
+        let out = cli(dir, args);
+        assert_eq!(out["ok"], true, "{args:?}: {out}");
+        out["result"].clone()
+    };
+    for name in ["a", "b"] {
+        run(&["bot", "create", "--name", name, "--agent", "claude"]);
+    }
+    for (name, extra) in [("files", ""), ("web", r#","allowTools":true"#)] {
+        std::fs::write(dir.join("server.json"), format!(r#"{{"name":"{name}","command":"echo","env":{{"KEY":"fixture-value"}}{extra}}}"#)).unwrap();
+        run(&["mcp", "put", "--file", "server.json"]);
+    }
+    run(&["mcp", "policy", "--bot", "a", "--mode", "select"]);
+    run(&["mcp", "set", "--bot", "a", "--name", "files", "--state", "on", "--allow-tools", "on"]);
+    run(&["bot", "mcp", "set", "--bot", "b", "--name", "web", "--state", "off"]);
+    let on = |bot: &str| -> Vec<String> {
+        let list = run(&["mcp", "list", "--bot", bot]);
+        assert!(!list.to_string().contains("fixture-value"));
+        list["servers"].as_array().unwrap().iter().filter(|s| s["enabled"] == true).map(|s| s["name"].as_str().unwrap().into()).collect()
+    };
+    assert_eq!((on("a"), on("b")), (vec!["files".to_string()], vec!["files".to_string()]));
+    assert_eq!(run(&["mcp", "list"]).as_array().unwrap().len(), 2, "without --bot it is the app's list");
+    assert_eq!(cli(dir, &["mcp", "set", "--bot", "a", "--name", "nope", "--state", "on"])["ok"], false);
+
+    run(&["bot", "skill", "create", "--bot", "a", "--name", "own", "--description", "d"]);
+    std::fs::write(dir.join("text"), "---\ndescription: new\n---\nbody").unwrap();
+    run(&["bot", "skill", "save", "--bot", "a", "--name", "own", "--body-file", "text"]);
+    assert!(run(&["bot", "skill", "show", "--bot", "a", "--name", "own"])["content"].as_str().unwrap().ends_with("body"));
+    run(&["bot", "skill", "policy", "--bot", "a", "--mode", "allowlist", "--allow", "orca-lite-computer"]);
+    let skills = |bot: &str| -> Vec<String> {
+        let list = run(&["bot", "skill", "list", "--bot", bot]);
+        list["skills"].as_array().unwrap().iter().filter(|s| s["enabled"] == true).map(|s| s["name"].as_str().unwrap().into()).collect()
+    };
+    assert_eq!(skills("a"), ["orca-lite-computer", "own"]);
+    assert_eq!(skills("b"), ["orca-lite-computer", "orca-lite-orchestration"]);
+    let bot = std::fs::read_to_string(dir.join("data/bots/a/bot.json")).unwrap();
+    assert!(bot.contains("files") && !bot.contains("fixture-value") && !bot.contains("env"));
+    assert_eq!(cli(dir, &["bot", "skill", "delete", "--bot", "a", "--name", "../../b"])["ok"], false);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_status_line_is_set_approved_and_tested_from_the_command_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let command = "printf 'v='; cat | tr -d '\\n' | cut -c1-1; echo why >&2; exit 4";
+    let set = cli(dir, &["statusline", "set", "--command", command, "--timeout-ms", "5000"])["result"].clone();
+    assert_eq!(set["approved"], false);
+    let blocked = cli(dir, &["statusline", "test"])["result"].clone();
+    assert_eq!((&blocked["approved"], &blocked["stdout"]), (&false.into(), &"".into()));
+    let hash = set["sha256"].as_str().unwrap();
+    let as_agent = Command::new(env!("CARGO_BIN_EXE_orca-lite"))
+        .env("ORCA_LITE_DATA_DIR", dir.join("data")).env("ORCA_LITE_SENDER", "bot:a")
+        .args(["statusline", "approve", "--sha256", hash]).output().unwrap();
+    assert!(!as_agent.status.success());
+    assert_eq!(cli(dir, &["statusline", "approve", "--sha256", hash])["result"]["approved"], true);
+    let run = cli(dir, &["statusline", "test"])["result"].clone();
+    assert_eq!((&run["stdout"], &run["stderr"], &run["exitCode"]), (&"v={\n".into(), &"why\n".into(), &4.into()), "{run}");
+    assert_eq!((&run["approved"], &run["timedOut"], &run["truncated"]), (&true.into(), &false.into(), &false.into()));
+    assert_eq!(cli(dir, &["statusline", "set", "--command", &format!("{command} ")])["result"]["approved"], false);
+    assert!(cli(dir, &["statusline", "clear"])["result"]["config"].is_null());
 }

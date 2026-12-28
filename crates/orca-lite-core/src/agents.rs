@@ -3,15 +3,17 @@
 
 use crate::child_env::ChildEnv;
 use crate::config::Config;
+use crate::context::Resumed;
 use crate::fallback::{self, ModelTarget, Reason};
 use crate::log as diagnostics;
 use crate::platform::ProcessTree;
-use crate::skills::McpServer;
+use crate::skills::{mcp_support, Limit, McpServer, McpSupport};
 use crate::storage::{CustomAgent, Db, FinishedMessage, Message};
+use crate::usage::Usage;
 use crate::Emit;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -68,6 +70,7 @@ pub struct AgentInfo {
     pub path: Option<String>,
     pub version: Option<String>,
     pub custom: bool,
+    pub mcp: McpSupport,
 }
 
 fn built_in(id: &str) -> Option<&'static BuiltIn> {
@@ -118,12 +121,14 @@ pub async fn detect(db: &Db, env: Arc<ChildEnv>) -> Res<Vec<AgentInfo>> {
                 path: found.map(|(_, path)| path.to_string_lossy().into_owned()),
                 version: None,
                 custom: false,
+                mcp: mcp_support(a.id),
             }
         })
         .collect();
     for agent in db.custom_agents()? {
         agents.push(AgentInfo {
             path: env.find(&agent.command).map(|p| p.to_string_lossy().into_owned()),
+            mcp: mcp_support(&agent.id),
             id: agent.id,
             name: agent.name,
             command: agent.command,
@@ -632,8 +637,12 @@ pub struct Turn<'a> {
     pub thread_id: i64,
     /// What the user typed; stored and shown.
     pub message: &'a str,
-    /// What the agent receives: the message plus any bot, skill and history context.
+    /// What an agent that knows nothing of the chat receives: the message plus any bot and history context.
     pub prompt: &'a str,
+    /// What the chat's own session receives instead when it is resumed; None sends it `prompt`.
+    pub resumed: Option<&'a Resumed>,
+    /// Whose MCP rules hold for the agents that take over.
+    pub bot: Option<&'a str>,
     pub skills_hash: Option<&'a str>,
     pub skills_prompt: &'a str,
     pub cwd: &'a Path,
@@ -662,6 +671,9 @@ struct Job {
     thread_id: i64,
     message_id: i64,
     prompt: String,
+    resumed: Option<String>,
+    documents: Option<BTreeMap<String, String>>,
+    bot: Option<String>,
     skills_hash: Option<String>,
     skills_prompt: String,
     knows_skills: bool,
@@ -682,6 +694,9 @@ struct Attempt {
     error: Option<String>,
     session: Option<String>,
     calls: Vec<Value>,
+    usage: Usage,
+    /// What an agent that took over does without.
+    limits: Vec<Limit>,
     /// The CLI is missing, did not start or stayed silent.
     unavailable: bool,
     /// Its process ran, so an agent without a readable stream may have done anything.
@@ -690,7 +705,7 @@ struct Attempt {
 
 impl Attempt {
     fn unavailable(error: String) -> Self {
-        Self { status: "failed", error: Some(error), session: None, calls: Vec::new(), unavailable: true, ran: false }
+        Self { status: "failed", error: Some(error), session: None, calls: Vec::new(), usage: Usage::default(), limits: Vec::new(), unavailable: true, ran: false }
     }
 
     /// Why another agent may take over, if it may.
@@ -715,20 +730,26 @@ impl Job {
             Err(e) => return Attempt::unavailable(e),
         };
         let own;
+        let mut limits = Vec::new();
         let mcp = match (&self.config, first) {
             (Some(config), false) => {
-                own = match crate::skills::session(config, &self.db, &self.cwd, &target.agent_id) {
+                own = match crate::skills::session_for_bot(config, &self.db, &self.cwd, &target.agent_id, self.bot.as_deref()) {
                     Ok(session) => session,
                     Err(e) => return Attempt { unavailable: false, ..Attempt::unavailable(e) },
                 };
+                limits.clone_from(&own.limits);
+                self.tell_limits(&own);
                 (own.servers.as_slice(), own.path.as_path())
             }
             _ => (self.mcp.0.as_slice(), self.mcp.1.as_path()),
         };
+        let session = self.session.as_deref().filter(|_| first);
+        // Only the session itself remembers the chat; whoever starts anew is told all of it.
+        let prompt = self.resumed.as_ref().filter(|_| session.is_some()).unwrap_or(&self.prompt);
         let context = if first && self.knows_skills {
-            self.prompt.clone()
+            prompt.clone()
         } else {
-            format!("{}{}", self.prompt, self.skills_prompt)
+            format!("{prompt}{}", self.skills_prompt)
         };
         let context = if !self.edit && matches!(kind, Kind::Custom | Kind::Gemini) {
             format!("Read only. Do not write files or run changes.\n{context}")
@@ -736,9 +757,10 @@ impl Job {
             context
         };
         let base = with_placeholders(base, target);
-        let session = self.session.as_deref().filter(|_| first);
         let mut call = invocation(kind, &base, &context, self.edit, session, mcp);
         choose_model(kind, target, &mut call);
+        // Allowed tools run without asking, so only a turn that may change things gets them. A chat that
+        // reads, or a plan nobody approved yet, leaves every tool to the CLI's own plan mode.
         if self.edit && kind == Kind::Claude {
             let verify = match self.db.setting("workspaceVerifyBash") {
                 Ok(value) => value != Some(json!(false)),
@@ -800,12 +822,17 @@ impl Job {
 
         let mut session_seen = None;
         let mut calls = crate::tool_calls::Calls::default();
+        let mut usage = Usage { agent_id: Some(target.agent_id.clone()), model: target.model.clone(), ..Usage::default() };
         let mut failure = None;
         let mut cancelled = false;
         let mut silent = false;
         let heard = AtomicBool::new(false);
         if let Some(stdout) = child.stdout.take() {
             let parser = Parser::new(kind);
+            let mut on_line = |value: &Value| {
+                calls.accept(value);
+                usage.accept(&target.agent_id, value);
+            };
             // A CLI that prints only its final answer is quiet while it works, which proves nothing.
             let timed = backup && parser.is_json();
             let mut on_event = |event| match event {
@@ -825,7 +852,7 @@ impl Job {
                 Event::Failed(reason) => failure = Some(reason),
             };
             tokio::select! {
-                () = read_reply(stdout, parser, &mut calls, &mut on_event) => {}
+                () = read_reply(stdout, parser, &mut on_line, &mut on_event) => {}
                 () = self.cancel.notified() => cancelled = true,
                 () = async {
                     tokio::time::sleep(STARTUP_TIMEOUT).await;
@@ -858,6 +885,11 @@ impl Job {
         feed.abort();
         let stderr = errors.await.unwrap_or_default();
 
+        if kind == Kind::Gemini {
+            if let Ok(value) = serde_json::from_str(lock(&self.partial).content.trim()) {
+                usage.accept(&target.agent_id, &value);
+            }
+        }
         let ok = status.as_ref().is_ok_and(|s| s.success());
         let (status, error) = if cancelled {
             ("cancelled", None)
@@ -874,7 +906,19 @@ impl Job {
             let code = status.map_or_else(|e| e.to_string(), |s| s.to_string());
             ("failed", Some(if stderr.is_empty() { format!("The agent stopped: {code}") } else { stderr }))
         };
-        Attempt { status, error, session: session_seen, calls: calls.rows, unavailable: silent, ran: true }
+        Attempt { status, error, session: session_seen, calls: calls.rows, usage, limits, unavailable: silent, ran: true }
+    }
+
+    /// Tools must not vanish without a word because another agent took over.
+    fn tell_limits(&self, session: &crate::skills::Session) {
+        if session.limits.is_empty() {
+            return;
+        }
+        diagnostics::log("warn", "agent_limits", json!({"thread":self.thread_id,"message":self.message_id,"fallback":true,"limits":session.limits}));
+        (self.emit)("agent://limits", json!({
+            "thread": self.thread_id, "messageId": self.message_id, "fallback": true,
+            "limits": session.limit_messages(), "details": session.limits,
+        }));
     }
 
     fn chunk(&self, mut part: Value) {
@@ -1027,6 +1071,9 @@ impl AgentRunner {
             thread_id: turn.thread_id,
             message_id,
             prompt: turn.prompt.to_owned(),
+            resumed: turn.resumed.map(|r| r.prompt.clone()),
+            documents: turn.resumed.map(|r| r.documents.clone()),
+            bot: turn.bot.map(str::to_owned),
             skills_hash: turn.skills_hash.map(str::to_owned),
             skills_prompt: turn.skills_prompt.to_owned(),
             knows_skills: session.is_some() && turn.skills_hash.is_some_and(|hash| thread.knows_skills(hash)),
@@ -1054,7 +1101,11 @@ impl AgentRunner {
             let (attempt, winner, attempts) = job.run(&targets, approval_needed).await;
             let (db, thread_id) = (&job.db, job.thread_id);
             let fallback = (!attempts.is_empty() && targets.len() > 1)
-                .then(|| fallback::record(&targets, &attempts, winner.as_ref()).to_string());
+                .then(|| {
+                    let mut record = fallback::record(&targets, &attempts, winner.as_ref());
+                    record["limits"] = json!(attempt.limits);
+                    record.to_string()
+                });
             let outcome = {
                 let partial = lock(&job.partial);
                 let done = FinishedMessage {
@@ -1078,6 +1129,7 @@ impl AgentRunner {
                 if let Err(e) = db.finish_message(message_id, &done) {
                     diagnostics::log("error", "agent_result_not_saved", json!({ "message": message_id, "error": e }));
                 }
+                attempt.usage.save(db, message_id);
                 Outcome { status: attempt.status, content: done.content.to_string(), error: attempt.error.clone() }
             };
             let issues = crate::tool_calls::classify_issues(&attempt.calls);
@@ -1094,9 +1146,16 @@ impl AgentRunner {
             if session.is_some() || (had_session && (outcome.status == "failed" || !own)) {
                 if let Err(error) = db.set_session_ref(thread_id, session) {
                     diagnostics::log("warn", "agent_session_not_saved", json!({"thread":thread_id,"error":error}));
-                } else if outcome.status == "done" && session.is_some() && job.skills_hash.is_some() {
-                    if let Err(error) = db.set_thread_skills_state(thread_id, session, job.skills_hash.as_deref()) {
-                        diagnostics::log("warn", "agent_skills_state_not_saved", json!({"thread":thread_id,"error":error}));
+                } else if let Some(session) = session.filter(|_| outcome.status == "done") {
+                    if job.skills_hash.is_some() {
+                        if let Err(error) = db.set_thread_skills_state(thread_id, Some(session), job.skills_hash.as_deref()) {
+                            diagnostics::log("warn", "agent_skills_state_not_saved", json!({"thread":thread_id,"error":error}));
+                        }
+                    }
+                    if let Some(documents) = &job.documents {
+                        if let Err(error) = db.set_thread_context(thread_id, session, documents) {
+                            diagnostics::log("warn", "agent_context_state_not_saved", json!({"thread":thread_id,"error":error}));
+                        }
                     }
                 }
             }
@@ -1109,6 +1168,7 @@ impl AgentRunner {
                 }),
             );
             finished(&outcome);
+            (job.emit)("agent://usage", json!({ "threadId": thread_id, "messageId": message_id, "usage": attempt.usage }));
             (job.emit)("agent://done", json!({
                 "threadId": thread_id, "messageId": message_id, "status": outcome.status, "error": outcome.error, "toolIssues": issues,
             }));
@@ -1120,7 +1180,7 @@ impl AgentRunner {
 async fn read_reply(
     mut stdout: tokio::process::ChildStdout,
     mut parser: Parser,
-    calls: &mut crate::tool_calls::Calls,
+    on_line: &mut (impl FnMut(&Value) + Send),
     on_event: &mut (impl FnMut(Event) + Send),
 ) {
     let mut pending = Vec::new();
@@ -1136,7 +1196,7 @@ async fn read_reply(
             let rest = pending.split_off(complete);
             for line in String::from_utf8_lossy(&pending).lines() {
                 if let Ok(value) = serde_json::from_str::<Value>(line) {
-                    calls.accept(&value);
+                    on_line(&value);
                 }
                 parser.line(line).into_iter().for_each(&mut *on_event);
             }
@@ -1208,6 +1268,8 @@ mod tests {
                 thread_id: thread,
                 message: prompt,
                 prompt,
+                resumed: None,
+                bot: None,
                 skills_hash: None,
                 skills_prompt: "",
                 cwd: self.tmp.path(),
@@ -1261,6 +1323,8 @@ echo '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}'"
                 thread_id: id,
                 message: "test",
                 prompt: "test",
+                resumed: None,
+                bot: None,
                 skills_hash: None,
                 skills_prompt: "",
                 cwd: f.tmp.path(),
@@ -1314,6 +1378,34 @@ echo '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}'"
         }
     }
 
+    /// `allowTools` lets a server's tools run without asking, so it holds only while changes are allowed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_gets_allowed_mcp_tools_only_in_a_turn_that_may_edit() {
+        for (mode, approved, granted) in [("edit", false, true), ("ask", true, true), ("ask", false, false), ("read", false, false), ("read", true, false)] {
+            let f = fixture("claude", r#"printf '%s\n' "$@" > args
+cat >/dev/null
+echo '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}'"#);
+            let id = f.db.create_thread("worktree", "/w", "claude", mode).unwrap().id;
+            let servers: Vec<McpServer> = [("on", true), ("off", false)].map(|(name, allow)| {
+                serde_json::from_value(json!({ "name": name, "command": "echo", "allowTools": allow })).unwrap()
+            }).into();
+            let turn = Turn {
+                thread_id: id, message: "x", prompt: "x", resumed: None, bot: None, cwd: f.tmp.path(), approved,
+                extra_env: vec![], mcp: (&servers, Path::new("/unused")), skills_hash: None, skills_prompt: "",
+            };
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            f.runner.start(&f.db, &f.env, &f.emit, &turn, |o| tx.send(o.status).unwrap()).unwrap();
+            assert_eq!(rx.await.unwrap(), "done");
+            let args = fs::read_to_string(f.tmp.path().join("args")).unwrap();
+            let lines: Vec<_> = args.lines().collect();
+            assert_eq!(lines.contains(&"mcp__on__*"), granted, "{mode} approved={approved}");
+            assert_eq!(lines.contains(&"--allowedTools"), granted, "{mode} approved={approved}");
+            assert!(!args.contains("mcp__off__"), "only what the owner allowed");
+            assert!(lines.contains(&"--mcp-config=/unused"), "the servers themselves are there in every mode");
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn claude_receives_the_index_once_per_session_after_the_user_message() {
@@ -1330,7 +1422,7 @@ echo '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}'
             ("hash2", "\n<available_skills>two</available_skills>", "Plan checkout\n<available_skills>two</available_skills>"),
         ] {
             let turn = Turn {
-                thread_id: id, message: "Plan checkout", prompt: "Plan checkout", cwd: f.tmp.path(),
+                thread_id: id, message: "Plan checkout", prompt: "Plan checkout", resumed: None, bot: None, cwd: f.tmp.path(),
                 approved: false, extra_env: vec![], mcp: (&[], Path::new("")),
                 skills_hash: Some(hash), skills_prompt: index,
             };
@@ -1645,7 +1737,7 @@ echo '{"type":"result","is_error":false}'"#,
         async fn chain_in(&self, thread: i64, targets: &[ModelTarget]) -> (Outcome, Message) {
             let (tx, rx) = tokio::sync::oneshot::channel();
             let turn = Turn {
-                thread_id: thread, message: "hi", prompt: "context and hi", cwd: self.tmp.path(), approved: false,
+                thread_id: thread, message: "hi", prompt: "context and hi", resumed: None, bot: None, cwd: self.tmp.path(), approved: false,
                 extra_env: vec![], mcp: (&[], Path::new("")), skills_hash: None, skills_prompt: "",
             };
             self.runner.start_chain(&self.db, &self.env, &self.emit, &turn, (targets, None), |o| {

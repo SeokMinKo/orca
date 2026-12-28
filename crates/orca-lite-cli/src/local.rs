@@ -1,7 +1,9 @@
 use orca_lite_core::{
+    child_env::ChildEnv,
     config::Config,
     operations::{self, required, Res},
     orchestration, skills,
+    statusline::{self, Runner},
     storage::Db,
     worktrees,
 };
@@ -79,12 +81,18 @@ fn parse(args: &[String]) -> Res<Value> {
                 | "worktree"
                 | "path"
                 | "sha256"
+                | "state"
+                | "allow"
+                | "allow-tools"
+                | "shell"
+                | "timeout-ms"
+                | "thread"
                 | "file"
         ) {
             return Err(format!("Unknown flag {key}"));
         }
         let val = args.next().ok_or_else(|| format!("{key} requires a value"))?;
-        if matches!(name, "option" | "fallback" | "arg" | "deps" | "depends-on") {
+        if matches!(name, "option" | "fallback" | "arg" | "deps" | "depends-on" | "allow") {
             if params[name].is_null() {
                 params[name] = json!([])
             }
@@ -103,9 +111,40 @@ fn parse(args: &[String]) -> Res<Value> {
     }
     Ok(params)
 }
+fn status_line(cfg: &Config, db: &Db, cmd: &str, p: &Value) -> Res<Value> {
+    let call = |name: &str, params: &Value| {
+        let env = ChildEnv::start();
+        statusline::command(cfg, db, &env, &Runner::default(), name, params)
+    };
+    match cmd {
+        "show" => call("get", p),
+        "set" => {
+            let mut config = json!({"command":required(p, "command")?});
+            if let Some(shell) = p["shell"].as_str() {
+                config["shell"] = json!(shell);
+            }
+            if !p["arg"].is_null() {
+                config["args"] = p["arg"].clone();
+            }
+            if let Some(ms) = p["timeout-ms"].as_str() {
+                config["timeoutMs"] = json!(ms.parse::<u64>().map_err(|_| "--timeout-ms is a number")?);
+            }
+            call("save", &json!({"config":config}))
+        }
+        "clear" => call("clear", p),
+        // Approving is for the person at the keyboard; an agent only gets this far by mistake.
+        "approve" if std::env::var_os("ORCA_LITE_SENDER").is_some() => {
+            Err("Only the user can approve a status line, not an agent".into())
+        }
+        "approve" => call("approve", p),
+        "test" => call("run", p),
+        _ => Err("Unknown statusline command".into()),
+    }
+}
+
 pub fn run(area: &str, args: &[String]) -> Res<Value> {
     let (cmd, tail) = args.split_first().ok_or("Missing command")?;
-    let (cmd, tail) = if area == "bot" && matches!(cmd.as_str(), "memory" | "work" | "item") {
+    let (cmd, tail) = if area == "bot" && matches!(cmd.as_str(), "memory" | "work" | "item" | "skill" | "mcp") {
         let (verb, tail) = tail.split_first().ok_or("Missing action")?;
         (format!("{cmd}-{verb}"), tail)
     } else {
@@ -115,6 +154,8 @@ pub fn run(area: &str, args: &[String]) -> Res<Value> {
     let cfg = Config::from_env()?;
     orca_lite_core::log::init(&cfg.runtime_log());
     let db = Db::open(&cfg.database())?;
+    // `mcp` without --bot is about the app, also when a bot runs it.
+    let own_mcp = area == "mcp" && !p["bot"].is_null();
     for (key, var) in [
         ("bot", "ORCA_LITE_BOT"),
         ("from", "ORCA_LITE_SENDER"),
@@ -130,6 +171,11 @@ pub fn run(area: &str, args: &[String]) -> Res<Value> {
     }
     match area {
         "bot" => operations::bot(&cfg, &db, &cmd, &p),
+        "mcp" if own_mcp => match cmd.as_str() {
+            "list" | "set" | "policy" => operations::bot(&cfg, &db, &format!("mcp-{cmd}"), &p),
+            _ => Err("With --bot use mcp list, set or policy".into()),
+        },
+        "statusline" => status_line(&cfg, &db, &cmd, &p),
         "mcp" => {
             let root = Path::new(p["repo"].as_str().unwrap_or("."));
             match cmd.as_str() {

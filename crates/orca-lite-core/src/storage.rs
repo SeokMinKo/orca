@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
-const MIGRATIONS: [&str; 4] = ["
+const MIGRATIONS: [&str; 5] = ["
 CREATE TABLE repos (
   id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL, added_at INTEGER NOT NULL
 );
@@ -164,6 +164,12 @@ ALTER TABLE orch_messages ADD COLUMN wake_attempts INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE orch_messages ADD COLUMN wake_claimed_at INTEGER;
 ALTER TABLE orch_messages ADD COLUMN wake_error TEXT;
 CREATE INDEX orch_messages_outbox ON orch_messages(wake_pending, id);
+", "
+-- What a reply used, as its CLI reported it, and the same added up over the chat.
+ALTER TABLE messages ADD COLUMN usage_json TEXT;
+ALTER TABLE threads ADD COLUMN usage_json TEXT;
+-- Which documents a provider session already has, so a resumed one gets only what changed.
+ALTER TABLE threads ADD COLUMN context_json TEXT;
 "];
 
 pub struct Db {
@@ -192,9 +198,19 @@ pub struct Thread {
     /// The skill index that `skills_session_ref` was given.
     pub skills_hash: Option<String>,
     pub skills_session_ref: Option<String>,
+    /// `usage::ThreadUsage`; None until a reply ended.
+    pub usage: Option<Value>,
+    #[serde(skip)]
+    pub(crate) context: Option<Value>,
 }
 
 impl Thread {
+    /// Hashes of the documents the session that would be resumed was given; empty for any other session.
+    pub fn known_context(&self) -> std::collections::BTreeMap<String, String> {
+        let known = self.context.as_ref().filter(|c| self.session_ref.is_some() && c["session"].as_str() == self.session_ref.as_deref());
+        known.and_then(|c| serde_json::from_value(c["documents"].clone()).ok()).unwrap_or_default()
+    }
+
     /// Whether the session that would be resumed already has exactly this skill index.
     pub fn knows_skills(&self, fingerprint: &str) -> bool {
         self.session_ref.is_some()
@@ -221,6 +237,8 @@ pub struct Message {
     pub created_at: i64,
     /// Set when the chosen agent could not answer: who was asked and who did.
     pub fallback: Option<Value>,
+    /// `usage::Usage`; None for messages from before it was recorded and for the user's own.
+    pub usage: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -337,6 +355,10 @@ type Res<T> = Result<T, String>;
 
 fn db_err(e: rusqlite::Error) -> String {
     format!("Database error: {e}")
+}
+
+fn json_value(text: Option<String>) -> Option<Value> {
+    serde_json::from_str(&text?).ok()
 }
 
 fn json_list(text: String) -> Vec<String> {
@@ -545,7 +567,7 @@ impl Db {
 
     pub fn threads(&self, kind: &str, scope: &str) -> Res<Vec<Thread>> {
         self.list(
-            "SELECT id, kind, scope, title, agent_id, mode, session_ref, updated_at, skills_hash, skills_session_ref FROM threads
+            "SELECT id, kind, scope, title, agent_id, mode, session_ref, updated_at, skills_hash, skills_session_ref, usage_json, context_json FROM threads
              WHERE kind = ?1 AND scope = ?2 ORDER BY updated_at DESC, id DESC",
             [kind, scope],
             thread_from_row,
@@ -555,7 +577,7 @@ impl Db {
     pub fn thread(&self, id: i64) -> Res<Thread> {
         self.conn()
             .query_row(
-                "SELECT id, kind, scope, title, agent_id, mode, session_ref, updated_at, skills_hash, skills_session_ref
+                "SELECT id, kind, scope, title, agent_id, mode, session_ref, updated_at, skills_hash, skills_session_ref, usage_json, context_json
                  FROM threads WHERE id = ?1",
                 [id],
                 thread_from_row,
@@ -611,6 +633,32 @@ impl Db {
         )
     }
 
+    /// Remembers which documents a session was given. It counts only while that session is the chat's.
+    pub fn set_thread_context(&self, id: i64, session: &str, documents: &std::collections::BTreeMap<String, String>) -> Res<()> {
+        let context = serde_json::json!({ "session": session, "documents": documents }).to_string();
+        self.change_one("UPDATE threads SET context_json = ?2 WHERE id = ?1", params![id, context], "Chat not found")
+    }
+
+    /// Stores what a reply used and adds it to its chat.
+    pub fn save_usage(&self, message: i64, usage: &crate::usage::Usage) -> Res<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_err)?;
+        let (thread, before): (i64, Option<String>) = tx
+            .query_row(
+                "SELECT t.id, t.usage_json FROM threads t JOIN messages m ON m.thread_id = t.id WHERE m.id = ?1",
+                [message],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(db_err)?;
+        let mut total: crate::usage::ThreadUsage =
+            before.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+        total.add(usage);
+        let text = |value: serde_json::Result<String>| value.map_err(|e| e.to_string());
+        tx.execute("UPDATE messages SET usage_json = ?2 WHERE id = ?1", params![message, text(serde_json::to_string(usage))?]).map_err(db_err)?;
+        tx.execute("UPDATE threads SET usage_json = ?2 WHERE id = ?1", params![thread, text(serde_json::to_string(&total))?]).map_err(db_err)?;
+        tx.commit().map_err(db_err)
+    }
+
     pub fn delete_thread(&self, id: i64) -> Res<()> {
         self.change_one("DELETE FROM threads WHERE id = ?1", [id], "Chat not found")
     }
@@ -618,7 +666,7 @@ impl Db {
     pub fn messages(&self, thread_id: i64) -> Res<Vec<Message>> {
         self.list(
             "SELECT id, thread_id, role, content, tools, status, error, duration_ms, created_at,tool_calls_json,session_id,permission_mode,
-             EXISTS(SELECT 1 FROM settings WHERE key='approval:' || messages.id),fallback_json
+             EXISTS(SELECT 1 FROM settings WHERE key='approval:' || messages.id),fallback_json,usage_json
              FROM messages WHERE thread_id = ?1 ORDER BY id",
             [thread_id],
             |r| {
@@ -636,7 +684,8 @@ impl Db {
                     error: r.get(6)?,
                     duration_ms: r.get(7)?,
                     created_at: r.get(8)?,
-                    fallback: r.get::<_, Option<String>>(13)?.and_then(|t| serde_json::from_str(&t).ok()),
+                    fallback: json_value(r.get(13)?),
+                    usage: json_value(r.get(14)?),
                 })
             },
         )
@@ -866,9 +915,11 @@ impl Db {
     }
 
     pub(crate) fn forget_bot_rows(tx: &rusqlite::Transaction<'_>, slug: &str) -> Res<()> {
+        // Item ids can be used again, and a new bot can take this name.
+        tx.execute("DELETE FROM settings WHERE key IN (SELECT 'itemChat:' || id FROM bot_items WHERE bot = ?1)", [slug]).map_err(db_err)?;
         tx.execute("DELETE FROM bot_items WHERE bot = ?1", [slug]).map_err(db_err)?;
         tx.execute("DELETE FROM threads WHERE kind = 'bot' AND scope = ?1", [slug]).map_err(db_err)?;
-        tx.execute("DELETE FROM settings WHERE key = 'botWorkspace:' || ?1", [slug]).map_err(db_err)?;
+        tx.execute("DELETE FROM settings WHERE key IN ('botWorkspace:' || ?1, 'skills:bot:' || ?1)", [slug]).map_err(db_err)?;
         Ok(())
     }
 
@@ -1093,6 +1144,8 @@ fn thread_from_row(r: &Row<'_>) -> rusqlite::Result<Thread> {
         updated_at: r.get(7)?,
         skills_hash: r.get(8)?,
         skills_session_ref: r.get(9)?,
+        usage: json_value(r.get(10)?),
+        context: json_value(r.get(11)?),
     })
 }
 
@@ -1231,7 +1284,7 @@ mod tests {
             for (table, rows) in PHASE_1_TABLES[..10].iter().zip(&before) {
                 assert_eq!(&read(&conn, table), rows, "{}", table.0);
             }
-            assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(4)"]);
+            assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(5)"]);
             assert_eq!(dump(&conn, "PRAGMA foreign_keys"), ["Integer(1)"]);
             assert!(dump(&conn, "PRAGMA foreign_key_check").is_empty());
             let names = read(&conn, &PHASE_1_TABLES[10]).join(" ");
@@ -1488,6 +1541,24 @@ mod tests {
         db.delete_item(item).unwrap();
         assert_eq!(db.handoffs().unwrap()[0].item_id, None);
         assert!(db.set_item_status(item, "done").is_err());
+    }
+
+    #[test]
+    fn a_deleted_bot_leaves_no_settings_for_the_next_one_of_its_name() {
+        let (_tmp, db) = open();
+        let item = db.create_item("ada", "t", "").unwrap();
+        let own = ["skills:bot:ada".to_string(), "botWorkspace:ada".into(), format!("itemChat:{item}")];
+        let other = ["skills:bot:ada-2", "botWorkspace:ada-2", "skills:global"];
+        for key in own.iter().map(String::as_str).chain(other) {
+            db.set_setting(key, &serde_json::json!({ "x": false })).unwrap();
+        }
+        db.forget_bot("ada").unwrap();
+        for key in &own {
+            assert_eq!(db.setting(key).unwrap(), None, "{key}");
+        }
+        for key in other {
+            assert!(db.setting(key).unwrap().is_some(), "{key}");
+        }
     }
 
     #[test]

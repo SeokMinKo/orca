@@ -6,11 +6,13 @@ mod jobs;
 mod outbox;
 mod scheduler;
 mod terminals;
+#[cfg(all(test, unix))]
+mod tests;
 
 use orca_lite_core::config::Config;
 use orca_lite_core::daemon_proto::{endpoint, pid_path, token_path, Launch, Role, Status, PROTOCOL};
 use orca_lite_core::storage::{Db, NewAutomation};
-use orca_lite_core::{child_env::ChildEnv, log, platform, random_hex, write_new_secret};
+use orca_lite_core::{child_env::ChildEnv, log, operations, platform, random_hex, statusline, write_new_secret};
 use orca_terminal_host::server::{constant_time_eq, AcceptedConnection, PlatformListener};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -67,6 +69,7 @@ pub(crate) struct Daemon {
     pub(crate) env: Arc<ChildEnv>,
     pub(crate) jobs: jobs::Jobs,
     terminals: Terminals,
+    status_line: statusline::Runner,
     token: String,
     clients: Mutex<HashMap<ClientId, Connected>>,
     next_client: AtomicU64,
@@ -95,22 +98,7 @@ pub fn run(config: Config, options: Options) -> Res<()> {
     let _ = std::fs::remove_file(pid_path(&config));
     write_new_secret(&pid_path(&config), &std::process::id().to_string()).map_err(|e| format!("Could not write the PID: {e}"))?;
 
-    let daemon = Arc::new(Daemon {
-        config,
-        db: Arc::new(db),
-        runner: Arc::default(),
-        chat_locks: Mutex::default(),
-        delivery_locks: Mutex::default(),
-        env: ChildEnv::start(),
-        jobs: jobs::Jobs::default(),
-        terminals: Terminals::default(),
-        token,
-        clients: Mutex::default(),
-        next_client: AtomicU64::new(1),
-        stopping: AtomicBool::new(false),
-        stop_requests: Mutex::default(),
-        wake: Default::default(),
-    });
+    let daemon = Arc::new(Daemon::new(config, db, ChildEnv::start(), token));
     if let Err(e) = stop_on_signal(&daemon) {
         log::log("warn", "signal_handler_failed", json!({ "error": e.to_string() }));
     }
@@ -139,6 +127,7 @@ pub fn run(config: Config, options: Options) -> Res<()> {
     daemon.runner.shutdown();
     daemon.jobs.stop_all();
     daemon.terminals.stop_all();
+    daemon.status_line.stop();
     for path in [endpoint(&daemon.config).into(), token_path(&daemon.config), pid_path(&daemon.config)] {
         let _ = std::fs::remove_file(path);
     }
@@ -216,6 +205,26 @@ fn to_json(value: impl Serialize) -> Res<Value> {
 }
 
 impl Daemon {
+    fn new(config: Config, db: Db, env: Arc<ChildEnv>, token: String) -> Self {
+        Self {
+            config,
+            db: Arc::new(db),
+            runner: Arc::default(),
+            chat_locks: Mutex::default(),
+            delivery_locks: Mutex::default(),
+            env,
+            jobs: jobs::Jobs::default(),
+            terminals: Terminals::default(),
+            status_line: Default::default(),
+            token,
+            clients: Mutex::default(),
+            next_client: AtomicU64::new(1),
+            stopping: AtomicBool::new(false),
+            stop_requests: Mutex::default(),
+            wake: Default::default(),
+        }
+    }
+
     pub(crate) fn is_stopping(&self) -> bool {
         self.stopping.load(Ordering::SeqCst)
     }
@@ -349,6 +358,15 @@ impl Daemon {
                 }
                 continue;
             }
+            // It can take seconds, and typing in a terminal comes over the same connection. A newer run
+            // must also be able to arrive and end this one.
+            if method == "statusline_run" {
+                let (daemon, outbox) = (Arc::clone(self), outbox.clone());
+                std::thread::spawn(move || {
+                    answer(&outbox, &request["id"], daemon.handle(id, role, "statusline_run", &request["params"]));
+                });
+                continue;
+            }
             answer(&outbox, &request["id"], self.handle(id, role, method, &request["params"]));
         }
         self.disconnected(id);
@@ -412,6 +430,15 @@ impl Daemon {
                 self.terminals.stop_owned_by_app();
                 Ok(Value::Null)
             }
+            // `statusline_get`, `_save`, `_clear`, `_approve` and `_run`.
+            _ if method.starts_with("statusline_") => {
+                statusline::command(&self.config, &self.db, &self.env, &self.status_line, &method[11..], params)
+            }
+            // The same commands as `orca-lite bot skill <cmd>` and `bot mcp <cmd>`.
+            "bot_skill" | "bot_mcp" => {
+                operations::bot(&self.config, &self.db, &format!("{}-{}", &method[4..], text(params, "cmd")?), params)
+            }
+            "chat_usage" => operations::bot(&self.config, &self.db, "usage", params),
             "agent_start" => self.submit(params.clone()).map(|(v, _)| v),
             "wake_mail" => outbox::deliver(self, params["id"].as_i64().ok_or("Missing message id")?, None),
             "worker_read" => {

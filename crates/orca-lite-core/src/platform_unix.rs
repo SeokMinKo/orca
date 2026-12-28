@@ -68,8 +68,14 @@ pub fn canonicalize(path: &Path) -> io::Result<PathBuf> {
 pub(crate) struct Script(String);
 
 impl Script {
+    /// Errors come out between the other output, in the order they were written.
     pub fn new(script: &str) -> io::Result<Self> {
         Ok(Self(format!("exec 2>&1\n{script}")))
+    }
+
+    /// Errors stay on stderr.
+    pub fn separate(script: &str) -> io::Result<Self> {
+        Ok(Self(script.into()))
     }
 
     pub fn program(&self) -> &str {
@@ -144,6 +150,16 @@ impl ProcessTree {
         // SAFETY: the child was started as the leader of its own process group.
         self.0 > 1 && unsafe { libc::kill(-self.0, signal) } == 0
     }
+}
+
+/// Whether a child has ended. It stays uncollected, so its group can still be killed safely.
+pub(crate) fn has_exited(child: &mut Child) -> bool {
+    // SAFETY: siginfo_t is a plain C struct valid when zero-initialized.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is valid for writes and the child was not collected yet.
+    let result = unsafe { libc::waitid(libc::P_PID, child.id(), &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
+    // Without a change the call succeeds and leaves the struct empty.
+    result == 0 && info.si_signo != 0
 }
 
 /// One end of a connection to the daemon. Reading and writing work at the same time.

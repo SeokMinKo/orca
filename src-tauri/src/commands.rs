@@ -2,6 +2,7 @@
 
 use crate::storage::{BotItem, Draft, Handoff, Message, Thread};
 use crate::{agents, bots, child_env, diagnostics, fs_watch, git, sidecar_window, skills_mcp, App};
+use orca_lite_core::context;
 use orca_lite_core::fallback::ModelTarget;
 use orca_lite_core::sidecars;
 use orca_lite_core::daemon_proto::{Attached, Launch, TerminalInfo};
@@ -701,14 +702,11 @@ impl App {
         let skills = skills_mcp::discover(&self.config, &self.db, Some(&cwd), slug, None)?;
         let skills = skills_mcp::skills_prompt(&skills);
         let history = self.db.messages(thread.id)?;
-        let prompt = if let Some(bot) = &bot {
-            bots::prompt(bot, &self.db.items(Some(&thread.scope))?, "", &history, message)
-        } else if thread.session_ref.is_some() {
-            message.to_owned()
-        } else {
-            workspace_prompt(&history, message)
+        let context = match &bot {
+            Some(bot) => context::for_bot(thread, bot, &self.db.items(Some(&thread.scope))?, &history, message),
+            None => context::for_workspace(&history, message),
         };
-        let session = Arc::new(skills_mcp::session(&self.config, &self.db, &cwd, &thread.agent_id)?);
+        let session = Arc::new(skills_mcp::session_for_bot(&self.config, &self.db, &cwd, &thread.agent_id, slug)?);
         let cleanup = Arc::clone(&session);
         let mut extra_env = vec![(
             crate::config::DATA_DIR_ENV.into(),
@@ -720,13 +718,15 @@ impl App {
             extra_env.push(("ORCA_LITE_CHAT".into(), thread.id.to_string()));
         }
         if !session.limits.is_empty() {
-            (self.emit)("agent://limits", json!({"thread":thread.id,"limits":session.limits}));
+            (self.emit)("agent://limits", json!({"thread":thread.id,"limits":session.limit_messages(),"details":session.limits}));
         }
         let skills_hash = skills_mcp::skills_fingerprint_of(&skills);
         let turn = agents::Turn {
             thread_id: thread.id,
             message,
-            prompt: &prompt,
+            prompt: &context.full,
+            resumed: Some(&context.resumed),
+            bot: slug,
             skills_hash: Some(&skills_hash),
             skills_prompt: &skills,
             cwd: &cwd,
@@ -739,20 +739,6 @@ impl App {
             finished(v)
         })
     }
-}
-
-/// Without a provider session to resume, the recent conversation goes along with the message.
-fn workspace_prompt(history: &[Message], message: &str) -> String {
-    let recent: Vec<String> = history
-        .iter()
-        .filter(|m| !m.content.is_empty())
-        .map(|m| format!("{}: {}", m.role, m.content.chars().take(4_000).collect::<String>()))
-        .collect();
-    let recent = &recent[recent.len().saturating_sub(20)..];
-    if recent.is_empty() {
-        return message.to_string();
-    }
-    format!("{message}\n<conversation_so_far>\n{}\n</conversation_so_far>\n", recent.join("\n\n"))
 }
 
 #[tauri::command(async)]
@@ -949,17 +935,17 @@ fn handoff_create(app: Ctx<'_>, from: &str, to: &str, title: &str, body: &str) -
 
 #[tauri::command(async)]
 fn skill_create(app: Ctx<'_>, name: &str, description: &str) -> Res<()> {
-    skills_mcp::create_skill(&app.config, name.trim(), description)
+    skills_mcp::create_skill(&app.config, None, name.trim(), description)
 }
 
 #[tauri::command(async)]
 fn skill_save(app: Ctx<'_>, name: &str, content: &str) -> Res<()> {
-    skills_mcp::save_skill(&app.config, name, content)
+    skills_mcp::save_skill(&app.config, None, name, content)
 }
 
 #[tauri::command(async)]
 fn skill_delete(app: Ctx<'_>, name: &str) -> Res<()> {
-    skills_mcp::delete_skill(&app.config, name)
+    skills_mcp::delete_skill(&app.config, None, name)
 }
 
 #[tauri::command(async)]
@@ -1074,9 +1060,8 @@ async fn skill_set_enabled(
     path: String,
     enabled: bool,
 ) -> Res<()> {
-    let scope = if let Some(slug) = &bot {
-        format!("bot:{slug}")
-    } else if let Some(p) = &workspace {
+    let own = bot.clone();
+    let scope = if let Some(p) = &workspace {
         format!("project:{}", app.workspace(p).await?.display())
     } else {
         "global".into()
@@ -1087,6 +1072,9 @@ async fn skill_set_enabled(
         .any(|s| s.path == path)
     {
         return Err("Unknown skill".into());
+    }
+    if let Some(slug) = own {
+        return skills_mcp::set_bot_skill(&app.config, &app.db, &slug, &path, Some(enabled));
     }
     let key = format!("skills:{scope}");
     let mut flags = app.db.setting(&key)?.unwrap_or(json!({}));

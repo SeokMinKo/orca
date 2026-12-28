@@ -5,6 +5,7 @@ use crate::{
     daemon_proto::{Client, LaunchError, Role},
     fallback,
     log::now_ms,
+    skills,
     storage::Db,
 };
 use rusqlite::params;
@@ -69,6 +70,98 @@ pub fn delete_bot(config: &Config, db: &Db, slug: &str) -> Res<()> {
     Ok(())
 }
 
+/// `on`, `off`, or `inherit` for None. A missing flag keeps `before`.
+fn switch(p: &Value, key: &str, before: Option<bool>) -> Res<Option<bool>> {
+    match &p[key] {
+        Value::Null => Ok(before),
+        Value::Bool(on) => Ok(Some(*on)),
+        Value::String(s) if s == "on" => Ok(Some(true)),
+        Value::String(s) if s == "off" => Ok(Some(false)),
+        Value::String(s) if s == "inherit" => Ok(None),
+        _ => Err(format!("--{key} is on, off or inherit")),
+    }
+}
+
+/// The skills of one bot: which it is told about, and those only it has.
+fn bot_skill(config: &Config, db: &Db, slug: &str, cmd: &str, p: &Value) -> Res<Value> {
+    let bot = bots::get(config, slug)?;
+    let own = Some(slug);
+    let list = || skills::discover(config, db, Some(&bots::workspace(config, db, slug)?), own, None);
+    match cmd {
+        "create" => skills::create_skill(config, own, required(p, "name")?, required(p, "description")?)?,
+        "save" => skills::save_skill(config, own, required(p, "name")?, p["body"].as_str().or(p["text"].as_str()).ok_or("--body or --body-file required")?)?,
+        "delete" => skills::delete_skill(config, own, required(p, "name")?)?,
+        "show" => {
+            let name = required(p, "name")?;
+            let skill = list()?.into_iter().find(|s| s.path == name || s.name == name).ok_or("Skill not found")?;
+            return Ok(json!(skill));
+        }
+        "set" => {
+            let name = required(p, "name")?;
+            let state = switch(p, "state", None)?;
+            let known = list()?;
+            let mut found = known.iter().filter(|s| s.path == name || s.name == name);
+            let skill = found.next();
+            if found.next().is_some() {
+                return Err("Several skills have this name. Use the path of one".into());
+            }
+            if state.is_some() && skill.is_none() {
+                return Err("Skill not found".into());
+            }
+            // One rule per skill, by its path; one by its name could otherwise be left to disagree.
+            if let Some(skill) = skill.filter(|s| bot.meta.skills.overrides.contains_key(&s.name)) {
+                skills::set_bot_skill(config, db, slug, &skill.name, None)?;
+            }
+            skills::set_bot_skill(config, db, slug, skill.map_or(name, |s| &s.path), state)?;
+        }
+        "policy" => {
+            let mut meta = bot.meta;
+            if !p["mode"].is_null() {
+                meta.skills.mode = serde_json::from_value(p["mode"].clone()).map_err(|_| "--mode is inherit or allowlist")?;
+            }
+            if !p["allow"].is_null() {
+                // An empty name is how the command line says "none".
+                let allow: Vec<String> = serde_json::from_value(p["allow"].clone()).map_err(|_| "Expected skill names")?;
+                meta.skills.allow = allow.into_iter().filter(|name| !name.is_empty()).collect();
+            }
+            bots::update_meta(config, slug, &meta)?;
+        }
+        "list" => {}
+        _ => return Err("Unknown bot skill command".into()),
+    }
+    let skills: Vec<Value> = list()?.iter().map(|s| json!({
+        "name": s.name, "description": s.description, "source": s.source, "path": s.path, "enabled": s.enabled,
+    })).collect();
+    Ok(json!({ "bot": slug, "policy": bots::get(config, slug)?.meta.skills, "skills": skills }))
+}
+
+/// Which MCP servers one bot gets. Their definitions are changed with `mcp put`, never here.
+fn bot_mcp(config: &Config, db: &Db, slug: &str, cmd: &str, p: &Value) -> Res<Value> {
+    let mut meta = bots::get(config, slug)?.meta;
+    match cmd {
+        "list" => {}
+        "set" => {
+            let name = required(p, "name")?;
+            let before = meta.mcp.servers.get(name).cloned().unwrap_or_default();
+            let rule = bots::McpRule {
+                enabled: switch(p, "state", before.enabled)?,
+                allow_tools: switch(p, "allow-tools", before.allow_tools)?,
+            };
+            return skills::set_bot_mcp(config, db, slug, name, rule);
+        }
+        "policy" => {
+            meta.mcp.inherit = match p["mode"].as_str() {
+                Some("inherit") => true,
+                Some("select") => false,
+                _ => return Err("--mode is inherit or select".into()),
+            };
+            bots::update_meta(config, slug, &meta)?;
+        }
+        _ => return Err("Unknown bot MCP command".into()),
+    }
+    skills::bot_mcp(config, db, slug)
+}
+
 pub fn bot(config: &Config, db: &Db, cmd: &str, p: &Value) -> Res<Value> {
     let slug = p["bot"].as_str().unwrap_or_default();
     match cmd {
@@ -98,6 +191,8 @@ pub fn bot(config: &Config, db: &Db, cmd: &str, p: &Value) -> Res<Value> {
                 fallback_models: chain[1..].to_vec(),
                 description: p["description"].as_str().unwrap_or_default().into(),
                 mode: p["mode"].as_str().unwrap_or("read").into(),
+                skills: Default::default(),
+                mcp: Default::default(),
             };
             let bot = if cmd == "import" {
                 required(p, "from")?;
@@ -174,6 +269,12 @@ pub fn bot(config: &Config, db: &Db, cmd: &str, p: &Value) -> Res<Value> {
             bots::save_doc(config, slug, "memory", &remaining)?;
             Ok(json!({"forgotten":true}))
         }
+        "usage" => {
+            let chat = if p["chat"].is_null() { None } else { Some(number(p, "chat")?) };
+            crate::usage::of_chat(db, chat, (!slug.is_empty()).then_some(slug))
+        }
+        _ if cmd.starts_with("skill-") => bot_skill(config, db, slug, &cmd[6..], p),
+        _ if cmd.starts_with("mcp-") => bot_mcp(config, db, slug, &cmd[4..], p),
         "work-list" => Ok(json!(db.rows(
             "SELECT * FROM orch_dispatches WHERE ?1='' OR coordinator='bot:'||?1 ORDER BY id DESC",
             [slug]

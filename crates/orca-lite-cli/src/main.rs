@@ -55,7 +55,12 @@ orca-lite <command> [flags]        Every command prints one JSON object.
       [--fallback '<agent>[,<model>[,<effort>]]']...   Asked in this order when the agent cannot answer.
       [--fallback-json '[{\"agentId\":\"codex\",\"model\":\"m\",\"effort\":\"high\"}]']
   bot item add|list|show|set|comment|link|done|cancel|answer [id] [--bot slug]
-  bot memory forget --fact text | bot work list
+  bot memory forget --fact text | bot work list | bot usage [--bot slug | --chat id]
+  bot skill list|policy|set|show|create|save|delete --bot slug
+    policy --mode inherit|allowlist [--allow <name>]...    set --name <name> --state on|off|inherit
+    create --name <n> --description <d>    save --name <n> --body-file <file>    Only this bot has these.
+  bot mcp (or: mcp ... --bot slug) list|policy|set --bot slug
+    policy --mode inherit|select    set --name <server> [--state on|off|inherit] [--allow-tools on|off|inherit]
   orchestration (alias orchestrate)
     run-create|run-use|run-current|run-list|run-show, task-create|task-list|task-update
     worker-start|worker-show|worker-read|worker-stop|worker-release|worker-list
@@ -69,6 +74,10 @@ orca-lite <command> [flags]        Every command prints one JSON object.
 
   mcp list|put --file json|remove --name name|inspect --name name|project|trust --sha256 hash
   mcp allow --name name [--repo path] [--disable]
+
+  statusline show | clear | approve --sha256 <hash> | test [--thread <id> | --bot <slug> | --workspace <path>]
+  statusline set --command <c> [--shell system|powershell|direct] [--arg <a>]... [--timeout-ms <n>]
+    The command gets JSON on stdin and runs only after its hash was approved.
 ";
 
 const COMPUTER_FLAGS: [Flag; 33] = [
@@ -120,7 +129,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut out = std::io::stdout().lock();
     let area_help = matches!(args.as_slice(), [area, flag]
-        if matches!(area.as_str(), "daemon" | "worktree" | "bot" | "orchestration" | "orchestrate" | "automations" | "mcp" | "computer" | "sidecar")
+        if matches!(area.as_str(), "daemon" | "worktree" | "bot" | "orchestration" | "orchestrate" | "automations" | "mcp" | "computer" | "sidecar" | "statusline")
         && matches!(flag.as_str(), "--help" | "-h"));
     if area_help || matches!(args.first().map(String::as_str), None | Some("help" | "--help" | "-h")) {
         let _ = out.write_all(USAGE.as_bytes());
@@ -147,7 +156,7 @@ fn run(args: &[String]) -> Res<Value> {
     let (area, args) = args.split_first().ok_or_else(|| invalid("a command is missing"))?;
     if matches!(
         area.as_str(),
-        "worktree" | "bot" | "orchestration" | "orchestrate" | "mcp"
+        "worktree" | "bot" | "orchestration" | "orchestrate" | "mcp" | "statusline"
     ) {
         return local::run(area, args).map_err(failed);
     }

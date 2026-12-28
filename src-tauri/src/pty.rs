@@ -146,6 +146,12 @@ fn forward(emit: &Emit, running: &Running, event: Event) {
             emit("pty://exit", json!({ "id": id, "exit": exit }));
         }
         Event::Automation { .. } => {}
+        // Only these two: the page follows the replies it started itself through the app's own events.
+        Event::Agent { name, payload } => {
+            if matches!(name.as_str(), "agent://usage" | "agent://limits") {
+                emit(&name, payload);
+            }
+        }
         Event::Closed => {
             // Terminals end with the daemon that held them; say so instead of leaving them frozen.
             let lost: Vec<u32> = lock(running).drain().collect();

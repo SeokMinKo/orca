@@ -107,6 +107,8 @@ pub enum Event {
     Exit { id: u32, exit: Exit },
     /// A scheduled run ended; the database has its result.
     Automation { automation: i64, run: i64 },
+    /// What a chat the daemon runs reported: `agent://usage` or `agent://limits`, as the app's own do.
+    Agent { name: String, payload: Value },
     /// The connection is gone; nothing more will arrive.
     #[serde(skip)]
     Closed,

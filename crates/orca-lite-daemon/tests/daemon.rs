@@ -379,7 +379,7 @@ fn scheduled_bot_records_chat_without_app() {
             name: "Test".into(),
             agent_id: agent.id,
             description: String::new(),
-            mode: "read".into(), model: None, effort: None, fallback_models: vec![] },
+            mode: "read".into(), model: None, effort: None, fallback_models: vec![], skills: Default::default(), mcp: Default::default() },
         Some("soul-fixture"),
     )
     .unwrap();
@@ -447,6 +447,8 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
                 thread_id: thread.id,
                 message: "request",
                 prompt: "request",
+                resumed: None,
+                bot: None,
                 cwd: root,
                 approved,
                 extra_env: vec![],

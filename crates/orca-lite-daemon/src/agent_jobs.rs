@@ -4,6 +4,7 @@ use orca_lite_core::{
     agents::{Outcome, Turn},
     bots,
     config::DATA_DIR_ENV,
+    context,
     fallback::ModelTarget,
     log::log,
     skills,
@@ -76,8 +77,12 @@ impl Daemon {
         let accepted = ack.recv().map_err(|_| "Job stopped before launch")??;
         Ok((accepted, result))
     }
+    fn tell_agent(&self, name: &str, payload: Value) {
+        self.tell_apps(&json!({"event":"agent","name":name,"payload":payload}));
+    }
+
     fn execute_turn(
-        &self,
+        self: &Arc<Self>,
         p: &Value,
         ready: &std::sync::mpsc::Sender<Res<Value>>,
         claimed: &mut Option<i64>,
@@ -87,7 +92,7 @@ impl Daemon {
             (DATA_DIR_ENV.into(), self.config.data_dir.to_string_lossy().into_owned()),
             ("ORCA_BACKGROUND_LAUNCH".into(), "1".into()),
         ];
-        let (thread, cwd, bot, chain) = if let Some(id) = p["dispatch"].as_i64() {
+        let (thread, cwd, bot, rules, chain) = if let Some(id) = p["dispatch"].as_i64() {
             let worker = self.db.worker(id)?;
             let path = worker["worktree"].as_str().ok_or("Missing worktree")?;
             let cwd = orca_lite_core::platform::canonicalize(Path::new(path)).map_err(|e| e.to_string())?;
@@ -110,7 +115,10 @@ impl Daemon {
                 Some(text) => serde_json::from_str(text).map_err(|e| format!("The worker's agents: {e}"))?,
                 None => vec![ModelTarget::agent(agent)],
             };
-            (thread, cwd, None, chain)
+            // A worker gets the skills and servers of the bot it works for. A bot that is gone has none.
+            let rules = worker["coordinator"].as_str().and_then(|c| c.strip_prefix("bot:"))
+                .filter(|slug| bots::dir(&self.config, slug).is_ok()).map(str::to_owned);
+            (thread, cwd, None, rules, chain)
         } else {
             let slug = p["bot"].as_str().ok_or("Missing bot")?;
             let bot = bots::context(&self.config, slug)?;
@@ -132,7 +140,7 @@ impl Daemon {
             extra_env.push(("ORCA_LITE_BOT".into(), slug.into()));
             extra_env.push(("ORCA_LITE_CHAT".into(), thread.id.to_string()));
             let chain = bot.meta.chain();
-            (thread, cwd, Some(bot), chain)
+            (thread, cwd, Some(bot), Some(slug.to_owned()), chain)
         };
         // A bot can synchronously call the CLI to reply to a bot that is still sending.
         // Acknowledge queued mail before waiting, otherwise the two processes deadlock.
@@ -168,27 +176,27 @@ impl Daemon {
             &self.config,
             &self.db,
             Some(&cwd),
-            bot.as_ref().map(|b| b.slug.as_str()),
+            rules.as_deref(),
             None,
         )?;
         let skills = skills::skills_prompt(&list);
-        let prompt = if let Some(bot) = bot {
-            bots::prompt(
-                &bot,
-                &self.db.items(Some(&bot.slug))?,
-                "",
-                &self.db.messages(thread.id)?,
-                message,
-            )
-        } else {
-            message.to_owned()
+        let history = self.db.messages(thread.id)?;
+        let context = match &bot {
+            Some(bot) => context::for_bot(&thread, bot, &self.db.items(Some(&bot.slug))?, &history, message),
+            None => context::for_workspace(&history, message),
         };
-        let session = skills::session(&self.config, &self.db, &cwd, &thread.agent_id)?;
+        let session = skills::session_for_bot(&self.config, &self.db, &cwd, &thread.agent_id, rules.as_deref())?;
+        if !session.limits.is_empty() {
+            log("warn", "agent_limits", json!({"thread":thread.id,"limits":session.limits}));
+            self.tell_agent("agent://limits", json!({"thread":thread.id,"limits":session.limit_messages(),"details":session.limits}));
+        }
         let skills_hash = skills::skills_fingerprint_of(&skills);
         let turn = Turn {
             thread_id: thread.id,
             message,
-            prompt: &prompt,
+            prompt: &context.full,
+            resumed: Some(&context.resumed),
+            bot: rules.as_deref(),
             skills_hash: Some(&skills_hash),
             skills_prompt: &skills,
             cwd: &cwd,
@@ -196,7 +204,14 @@ impl Daemon {
             approved: false,
             extra_env,
         };
-        let emit: Emit = Arc::new(|_, _| {});
+        let emit: Emit = {
+            let daemon = Arc::downgrade(self);
+            Arc::new(move |name: &str, payload| {
+                if let (Some(daemon), "agent://usage" | "agent://limits") = (daemon.upgrade(), name) {
+                    daemon.tell_agent(name, payload);
+                }
+            })
+        };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -213,7 +228,7 @@ impl Daemon {
                 let _ = self.runner.cancel(thread.id);
             }
             let _ = ready.send(Ok(
-                json!({"threadId":thread.id,"messageId":msg,"limits":session.limits}),
+                json!({"threadId":thread.id,"messageId":msg,"limits":session.limit_messages()}),
             ));
             rx.await.map_err(|_| "Agent stopped before recording a result".into())
         })

@@ -1,6 +1,7 @@
 //! Scoped skill catalogs, project trust and per-agent MCP settings.
 
 use crate::child_env::ChildEnv;
+use crate::bots::{McpPolicy, SkillMode};
 use crate::config::{create_private_dir, write_atomic, Config};
 use crate::storage::Db;
 use serde::{Deserialize, Serialize};
@@ -30,7 +31,13 @@ pub struct Skill {
     pub assets: Vec<String>,
 }
 
-fn valid_name(name: &str) -> bool {
+impl Skill {
+    fn is(&self, key: &str) -> bool {
+        self.path == key || self.name == key
+    }
+}
+
+pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && !name.starts_with(['-', '_'])
@@ -93,23 +100,54 @@ pub fn discover(
         all.retain(|s| s.source != "project" || !Path::new(&s.path).starts_with(dir.join("skills")));
         all.extend(read_skills(&dir.join("skills"), Some(&dir), "bot", &disabled));
     }
-    let mut scopes = vec!["global".to_string()];
-    if let Some(p) = root {
-        scopes.push(format!("project:{}", p.display()));
-    }
-    if let Some(slug) = bot {
-        scopes.push(format!("bot:{slug}"));
-    }
-    for scope in scopes {
+    let apply = |scope: String, all: &mut Vec<Skill>| -> Res<()> {
         if let Some(toggles) = db.setting(&format!("skills:{scope}"))? {
-            for s in &mut all {
+            for s in all {
                 if let Some(on) = toggles[&s.path].as_bool() {
                     s.enabled = on;
                 }
             }
         }
+        Ok(())
+    };
+    apply("global".into(), &mut all)?;
+    if let Some(p) = root {
+        apply(format!("project:{}", p.display()), &mut all)?;
+    }
+    if let Some(slug) = bot {
+        let (policy, _) = crate::bots::policies(config, slug)?;
+        if policy.mode == SkillMode::Allowlist {
+            for s in all.iter_mut().filter(|s| s.source != "bot") {
+                s.enabled = policy.allow.iter().any(|key| s.is(key));
+            }
+        }
+        // Switches from before `bot.json` had them.
+        apply(format!("bot:{slug}"), &mut all)?;
+        for s in &mut all {
+            // The path says which one is meant when two share a name.
+            let own = policy.overrides.get(&s.path).or_else(|| policy.overrides.get(&s.name));
+            s.enabled = own.copied().unwrap_or(s.enabled);
+        }
     }
     Ok(all)
+}
+
+/// Turns one skill on or off for one bot; None lets the bot's policy decide again.
+pub fn set_bot_skill(config: &Config, db: &Db, slug: &str, key: &str, on: Option<bool>) -> Res<()> {
+    let mut meta = crate::bots::get(config, slug)?.meta;
+    match on {
+        Some(on) => meta.skills.overrides.insert(key.into(), on),
+        None => meta.skills.overrides.remove(key),
+    };
+    crate::bots::update_meta(config, slug, &meta)?;
+    let old = format!("skills:bot:{slug}");
+    if let Some(Value::Object(mut toggles)) = db.setting(&old)? {
+        if toggles.remove(key).is_some() {
+            db.set_setting(&old, &Value::Object(toggles))?;
+        }
+    }
+    crate::log::log("info", "bot_skill_changed", json!({"bot":slug,"skill":key,"enabled":on}));
+    Ok(())
 }
 /// The Windows installer puts the built-in skills beside the program. The compiled-in ones win.
 #[cfg(any(windows, test))]
@@ -224,19 +262,27 @@ pub fn list_skills(config: &Config, workspace: Option<&Path>, disabled: &[String
     skills
 }
 
-fn skill_dir(config: &Config, name: &str) -> Res<PathBuf> {
+/// The folder of one of the app's skills, or with `bot` of one of that bot's own.
+fn skill_dir(config: &Config, bot: Option<&str>, name: &str) -> Res<PathBuf> {
     if !valid_name(name) {
         return Err("Use letters, digits, - and _ in a skill name".into());
     }
-    let dir = config.skills_dir().join(name);
-    if fs::symlink_metadata(&dir).is_ok_and(|m| !m.is_dir()) {
+    let skills = match bot {
+        Some(slug) => crate::bots::dir(config, slug)?.join("skills"),
+        None => config.skills_dir(),
+    };
+    if fs::symlink_metadata(&skills).is_ok_and(|m| !m.is_dir()) || crate::platform::is_link(&skills) {
+        return Err("The skills folder is a link or a file".into());
+    }
+    let dir = skills.join(name);
+    if fs::symlink_metadata(&dir).is_ok_and(|m| !m.is_dir()) || crate::platform::is_link(&dir) {
         return Err(format!("{name} is not a skill folder"));
     }
     Ok(dir)
 }
 
-pub fn create_skill(config: &Config, name: &str, description: &str) -> Res<()> {
-    let dir = skill_dir(config, name)?;
+pub fn create_skill(config: &Config, bot: Option<&str>, name: &str, description: &str) -> Res<()> {
+    let dir = skill_dir(config, bot, name)?;
     if dir.exists() {
         return Err(format!("{name} already exists"));
     }
@@ -245,11 +291,11 @@ pub fn create_skill(config: &Config, name: &str, description: &str) -> Res<()> {
         return Err("Describe when an agent should use this skill".into());
     }
     create_private_dir(&dir).map_err(|e| format!("{name}: {e}"))?;
-    save_skill(config, name, &format!("---\nname: {name}\ndescription: {}\n---\n\n# {name}\n\n1. \n", json!(description)))
+    save_skill(config, bot, name, &format!("---\nname: {name}\ndescription: {}\n---\n\n# {name}\n\n1. \n", json!(description)))
 }
 
-pub fn save_skill(config: &Config, name: &str, content: &str) -> Res<()> {
-    let dir = skill_dir(config, name)?;
+pub fn save_skill(config: &Config, bot: Option<&str>, name: &str, content: &str) -> Res<()> {
+    let dir = skill_dir(config, bot, name)?;
     if !dir.is_dir() {
         return Err(format!("{name} was not found"));
     }
@@ -259,8 +305,8 @@ pub fn save_skill(config: &Config, name: &str, content: &str) -> Res<()> {
     write_atomic(&dir.join("SKILL.md"), content.as_bytes()).map_err(|e| format!("{name}: {e}"))
 }
 
-pub fn delete_skill(config: &Config, name: &str) -> Res<()> {
-    let dir = skill_dir(config, name)?;
+pub fn delete_skill(config: &Config, bot: Option<&str>, name: &str) -> Res<()> {
+    let dir = skill_dir(config, bot, name)?;
     fs::remove_dir_all(dir).map_err(|e| format!("{name}: {e}"))
 }
 
@@ -562,7 +608,8 @@ pub fn set_mcp_allow(config: &Config, db: &Db, root: Option<&Path>, name: &str, 
     Ok(json!({"name":name,"allowTools":allow}))
 }
 
-pub fn active(config: &Config, db: &Db, root: &Path) -> Res<Vec<McpServer>> {
+/// The app's servers and those of an approved `.mcp.json`, also the ones that are off.
+fn available(config: &Config, db: &Db, root: &Path) -> Res<Vec<McpServer>> {
     let root = crate::platform::canonicalize(root).map_err(|e| e.to_string())?;
     let mut servers = mcp_servers(config)?;
     if let Some(data) = crate::orca_yaml::input(&root, ".mcp.json")? {
@@ -578,8 +625,54 @@ pub fn active(config: &Config, db: &Db, root: &Path) -> Res<Vec<McpServer>> {
             }
         }
     }
+    Ok(servers)
+}
+
+pub fn active(config: &Config, db: &Db, root: &Path) -> Res<Vec<McpServer>> {
+    let mut servers = available(config, db, root)?;
     servers.retain(|s| s.enabled);
     Ok(servers)
+}
+
+fn apply_policy(policy: &McpPolicy, servers: &mut [McpServer]) {
+    for s in servers {
+        let rule = policy.servers.get(&s.name);
+        s.enabled = rule.and_then(|r| r.enabled).unwrap_or(policy.inherit && s.enabled);
+        s.allow_tools = rule.and_then(|r| r.allow_tools).unwrap_or(s.allow_tools);
+    }
+}
+
+/// What a bot gets of every known server, without commands, addresses or secrets.
+pub fn bot_mcp(config: &Config, db: &Db, slug: &str) -> Res<Value> {
+    let bot = crate::bots::get(config, slug)?;
+    let before = available(config, db, &crate::bots::workspace(config, db, slug)?)?;
+    let mut after = before.clone();
+    apply_policy(&bot.meta.mcp, &mut after);
+    let support = mcp_support(&bot.meta.agent_id);
+    let servers: Vec<Value> = before.iter().zip(&after).map(|(app, own)| json!({
+        "name": app.name, "transport": app.transport, "appEnabled": app.enabled,
+        "enabled": own.enabled, "allowTools": own.allow_tools, "supported": support.takes(&app.transport),
+        "rule": bot.meta.mcp.servers.get(&app.name),
+    })).collect();
+    let missing: Vec<&String> = bot.meta.mcp.servers.keys().filter(|name| !before.iter().any(|s| s.name == **name)).collect();
+    Ok(json!({"bot":slug,"agentId":bot.meta.agent_id,"policy":bot.meta.mcp,"servers":servers,"missing":missing,"support":support}))
+}
+
+/// Changes the rule for one server; None for a part lets the policy and the server decide it.
+pub fn set_bot_mcp(config: &Config, db: &Db, slug: &str, name: &str, rule: crate::bots::McpRule) -> Res<Value> {
+    let mut meta = crate::bots::get(config, slug)?.meta;
+    if rule == Default::default() {
+        meta.mcp.servers.remove(name);
+    } else {
+        let known = available(config, db, &crate::bots::workspace(config, db, slug)?)?;
+        if !known.iter().any(|s| s.name == name) {
+            return Err(format!("{name} is not in the MCP list or an approved .mcp.json"));
+        }
+        meta.mcp.servers.insert(name.into(), rule);
+    }
+    crate::bots::update_meta(config, slug, &meta)?;
+    crate::log::log("info", "bot_mcp_changed", json!({"bot":slug,"server":name}));
+    bot_mcp(config, db, slug)
 }
 pub fn inspect_mcp_server(config: &Config, db: &Db, root: &Path, name: &str) -> Res<Value> {
     let s = active(config, db, root)?
@@ -588,11 +681,61 @@ pub fn inspect_mcp_server(config: &Config, db: &Db, root: &Path, name: &str) -> 
         .ok_or("Server disabled, untrusted or missing")?;
     crate::mcp_http::inspect(&s)
 }
+/// What a CLI can be told about MCP servers for one session, without touching its own settings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpSupport {
+    pub stdio: bool,
+    pub http: bool,
+    pub sse: bool,
+    /// Whether `allowTools` can be passed on. Claude gets it only in turns that may edit.
+    pub allow_tools: bool,
+}
+
+impl McpSupport {
+    pub fn takes(&self, transport: &str) -> bool {
+        match transport {
+            "stdio" => self.stdio,
+            "http" => self.http,
+            "sse" => self.sse,
+            _ => false,
+        }
+    }
+}
+
+pub fn mcp_support(agent: &str) -> McpSupport {
+    match agent {
+        "claude" => McpSupport { stdio: true, http: true, sse: true, allow_tools: true },
+        "codex" => McpSupport { stdio: true, http: true, ..McpSupport::default() },
+        // Antigravity, Gemini and custom programs only read settings files of their own.
+        _ => McpSupport::default(),
+    }
+}
+
+/// Something the agent of this turn does without. `code` is for programs, `message` for people.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Limit {
+    /// `no_sandbox`, `transport_unsupported`, `allow_tools_unsupported` or `server_missing`.
+    pub code: &'static str,
+    pub agent_id: String,
+    pub server: Option<String>,
+    pub transport: Option<String>,
+    pub message: String,
+}
+
 pub struct Session {
     pub servers: Vec<McpServer>,
     pub path: PathBuf,
-    pub limits: Vec<String>,
+    pub limits: Vec<Limit>,
 }
+
+impl Session {
+    pub fn limit_messages(&self) -> Vec<&str> {
+        self.limits.iter().map(|l| l.message.as_str()).collect()
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         if !self.path.as_os_str().is_empty() {
@@ -603,17 +746,38 @@ impl Drop for Session {
     }
 }
 pub fn session(config: &Config, db: &Db, root: &Path, agent: &str) -> Res<Session> {
-    let mut servers = active(config, db, root)?;
+    session_for_bot(config, db, root, agent, None)
+}
+
+/// The servers for one turn of `agent`, by the rules of `bot` when one is given.
+pub fn session_for_bot(config: &Config, db: &Db, root: &Path, agent: &str, bot: Option<&str>) -> Res<Session> {
+    let policy = bot.map(|slug| crate::bots::policies(config, slug)).transpose()?.unwrap_or_default().1;
+    let mut servers = available(config, db, root)?;
+    apply_policy(&policy, &mut servers);
     let mut limits = vec![];
+    let mut limit = |code, server: Option<(&str, Option<&str>)>, message| limits.push(Limit {
+        code, agent_id: agent.into(), server: server.map(|(name, _)| name.into()),
+        transport: server.and_then(|(_, transport)| transport).map(str::to_owned), message,
+    });
     if !matches!(agent, "codex" | "claude" | "antigravity" | "agy") {
-        limits.push(format!(
-            "{agent}: read-only is a prompt instruction; no native sandbox or session resume"
-        ));
+        limit("no_sandbox", None, format!("{agent}: read-only is a prompt instruction; no native sandbox or session resume"));
     }
+    for (name, _) in policy.servers.iter().filter(|(_, rule)| rule.enabled == Some(true)) {
+        if !servers.iter().any(|s| s.name == *name) {
+            limit("server_missing", Some((name, None)), format!("{agent}: {name} is not in the MCP list or an approved .mcp.json"));
+        }
+    }
+    let support = mcp_support(agent);
     servers.retain(|s| {
-        let ok = agent == "claude" || agent == "codex" && s.transport != "sse";
+        if !s.enabled {
+            return false;
+        }
+        let server = Some((s.name.as_str(), Some(s.transport.as_str())));
+        let ok = support.takes(&s.transport);
         if !ok {
-            limits.push(format!("{agent}: no session override for {} ({})", s.name, s.transport));
+            limit("transport_unsupported", server, format!("{agent}: no session override for {} ({})", s.name, s.transport));
+        } else if s.allow_tools && !support.allow_tools {
+            limit("allow_tools_unsupported", server, format!("{agent}: decides by itself which tools of {} may run", s.name));
         }
         ok
     });
@@ -640,8 +804,8 @@ mod tests {
         let (tmp, config) = config();
         let db = Db::open(&config.database()).unwrap();
         for n in 0..100 {
-            create_skill(&config, &format!("skill-{n:02}"), &"설명".repeat(100)).unwrap();
-            save_skill(&config, &format!("skill-{n:02}"), &format!("---\ndescription: {}\n---\n{}",
+            create_skill(&config, None, &format!("skill-{n:02}"), &"설명".repeat(100)).unwrap();
+            save_skill(&config, None, &format!("skill-{n:02}"), &format!("---\ndescription: {}\n---\n{}",
                 "설명".repeat(100), "PRIVATE SKILL BODY".repeat(200))).unwrap();
         }
         let skills = discover(&config, &db, None, None, Some(tmp.path())).unwrap();
@@ -651,6 +815,149 @@ mod tests {
         assert!(prompt.contains("(+ ") && prompt.ends_with("</available_skills>\n"));
         assert!(prompt.find("[builtin]").unwrap() < prompt.find("[local]").unwrap());
         assert!(prompt.contains("prefer built-in orca-lite-* commands"));
+    }
+
+    fn bot(config: &Config, name: &str, agent: &str) -> String {
+        let meta = serde_json::from_value(json!({ "name": name, "agentId": agent })).unwrap();
+        crate::bots::create(config, &meta, None).unwrap().slug
+    }
+
+    fn servers(config: &Config, list: Value) {
+        for server in list.as_array().unwrap() {
+            put_mcp(config, serde_json::from_value(server.clone()).unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn two_bots_get_different_skills_and_servers() {
+        let (tmp, config) = config();
+        let db = Db::open(&config.database()).unwrap();
+        db.set_setting("sharedSkills", &json!(false)).unwrap();
+        let (a, b) = (bot(&config, "a", "claude"), bot(&config, "b", "claude"));
+        for name in ["lint", "docs"] {
+            create_skill(&config, None, name, "x").unwrap();
+        }
+        create_skill(&config, Some(&a), "own", "x").unwrap();
+        servers(&config, json!([
+            {"name":"files","command":"echo","allowTools":true}, {"name":"web","type":"http","url":"http://localhost:1/"},
+            {"name":"off","command":"echo","enabled":false},
+        ]));
+        crate::bots::patch_meta(&config, &a, &json!({
+            "skills": { "mode": "allowlist", "allow": ["lint"] },
+            "mcp": { "inherit": false, "servers": { "off": { "enabled": true, "allowTools": true } } },
+        })).unwrap();
+        crate::bots::patch_meta(&config, &b, &json!({ "mcp": { "servers": { "files": { "allowTools": false }, "web": { "enabled": false } } } })).unwrap();
+        set_bot_skill(&config, &db, &b, "docs", Some(false)).unwrap();
+
+        let skills = |slug: Option<&str>| -> Vec<String> {
+            discover(&config, &db, None, slug, None).unwrap().into_iter().filter(|s| s.enabled && s.source != "builtin").map(|s| s.name).collect()
+        };
+        assert_eq!((skills(Some(&a)), skills(Some(&b)), skills(None)), (vec!["lint".into(), "own".into()], vec!["lint".into()], vec!["docs".into(), "lint".into()]));
+        let names = |slug: Option<&str>| -> Vec<(String, bool)> {
+            session_for_bot(&config, &db, tmp.path(), "claude", slug).unwrap().servers.iter().map(|s| (s.name.clone(), s.allow_tools)).collect()
+        };
+        assert_eq!(names(Some(&a)), [("off".to_string(), true)]);
+        assert_eq!(names(Some(&b)), [("files".to_string(), false)]);
+        assert_eq!(names(None), [("files".to_string(), true), ("web".to_string(), false)]);
+        // What a session file tells a CLI is the bot's set too.
+        let session = session_for_bot(&config, &db, tmp.path(), "claude", Some(&a)).unwrap();
+        let file = fs::read_to_string(&session.path).unwrap();
+        assert!(file.contains("off") && !file.contains("files") && !file.contains("web"), "{file}");
+    }
+
+    #[test]
+    fn older_switches_count_until_bot_json_has_its_own() {
+        let (_tmp, config) = config();
+        let db = Db::open(&config.database()).unwrap();
+        let slug = bot(&config, "a", "claude");
+        create_skill(&config, None, "lint", "x").unwrap();
+        let find = || discover(&config, &db, None, Some(&slug), None).unwrap().into_iter().find(|s| s.name == "lint").unwrap();
+        let path = find().path;
+        db.set_setting(&format!("skills:bot:{slug}"), &json!({ &path: false })).unwrap();
+        assert!(!find().enabled);
+        set_bot_skill(&config, &db, &slug, &path, Some(true)).unwrap();
+        assert!(find().enabled);
+        set_bot_skill(&config, &db, &slug, &path, None).unwrap();
+        assert!(find().enabled, "the older switch is gone as well");
+    }
+
+    #[test]
+    fn a_bots_own_skills_stay_in_its_folder() {
+        let (tmp, config) = config();
+        let slug = bot(&config, "a", "claude");
+        let own = Some(slug.as_str());
+        create_skill(&config, own, "notes", "Take notes").unwrap();
+        save_skill(&config, own, "notes", "---\ndescription: d\n---\nbody").unwrap();
+        let file = config.bots_dir().join(&slug).join("skills/notes/SKILL.md");
+        assert!(fs::read_to_string(&file).unwrap().ends_with("body"));
+        assert!(!config.skills_dir().join("notes").exists());
+        for name in ["..", "../x", "a/b", "", ".", "/tmp/x", "a\\b"] {
+            assert!(create_skill(&config, own, name, "d").is_err(), "{name:?}");
+            assert!(delete_skill(&config, own, name).is_err(), "{name:?}");
+        }
+        assert!(create_skill(&config, Some("../a"), "x", "d").is_err() && create_skill(&config, Some("nobody"), "x", "d").is_err());
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside");
+            fs::create_dir(&outside).unwrap();
+            fs::write(outside.join("SKILL.md"), "keep").unwrap();
+            let link = config.bots_dir().join(&slug).join("skills/linked");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(save_skill(&config, own, "linked", "changed").is_err() && delete_skill(&config, own, "linked").is_err());
+            // A linked file is replaced, never written through.
+            fs::remove_file(&file).unwrap();
+            std::os::unix::fs::symlink(outside.join("SKILL.md"), &file).unwrap();
+            save_skill(&config, own, "notes", "new").unwrap();
+            let other = bot(&config, "b", "claude");
+            std::os::unix::fs::symlink(&outside, config.bots_dir().join(&other).join("skills")).unwrap();
+            assert!(create_skill(&config, Some(&other), "x", "d").is_err());
+            assert_eq!(fs::read_to_string(outside.join("SKILL.md")).unwrap(), "keep");
+            assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+        }
+        #[cfg(not(unix))]
+        let _ = tmp;
+        delete_skill(&config, own, "notes").unwrap();
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn every_agent_says_what_it_cannot_use() {
+        let (tmp, config) = config();
+        let db = Db::open(&config.database()).unwrap();
+        servers(&config, json!([
+            {"name":"files","command":"echo","allowTools":true}, {"name":"web","type":"http","url":"http://localhost:1/"},
+            {"name":"stream","type":"sse","url":"http://localhost:1/"},
+        ]));
+        let slug = bot(&config, "a", "claude");
+        crate::bots::patch_meta(&config, &slug, &json!({ "mcp": { "servers": { "gone": { "enabled": true } } } })).unwrap();
+        for (agent, kept, codes) in [
+            ("claude", 3, vec!["server_missing"]),
+            ("codex", 2, vec!["server_missing", "allow_tools_unsupported", "transport_unsupported"]),
+            ("antigravity", 0, vec!["server_missing", "transport_unsupported", "transport_unsupported", "transport_unsupported"]),
+            ("gemini", 0, vec!["no_sandbox", "server_missing", "transport_unsupported", "transport_unsupported", "transport_unsupported"]),
+            ("custom-x", 0, vec!["no_sandbox", "server_missing", "transport_unsupported", "transport_unsupported", "transport_unsupported"]),
+        ] {
+            let session = session_for_bot(&config, &db, tmp.path(), agent, Some(&slug)).unwrap();
+            assert_eq!(session.servers.len(), kept, "{agent}");
+            assert_eq!(session.limits.iter().map(|l| l.code).collect::<Vec<_>>(), codes, "{agent}");
+            assert!(session.limits.iter().all(|l| l.agent_id == agent && l.message.starts_with(agent)));
+        }
+    }
+
+    #[test]
+    fn a_bot_rule_needs_a_known_server_and_shows_no_secret() {
+        let (_tmp, config) = config();
+        let db = Db::open(&config.database()).unwrap();
+        let slug = bot(&config, "a", "codex");
+        servers(&config, json!([{"name":"files","command":"echo","env":{"KEY":"fixture-value"},"args":["fixture-value"]}]));
+        let on = crate::bots::McpRule { enabled: Some(true), allow_tools: None };
+        assert!(set_bot_mcp(&config, &db, &slug, "nope", on.clone()).is_err());
+        let view = set_bot_mcp(&config, &db, &slug, "files", on).unwrap();
+        assert_eq!((&view["servers"][0]["enabled"], &view["support"]["sse"]), (&json!(true), &json!(false)));
+        assert!(!view.to_string().contains("fixture-value"));
+        assert!(!fs::read_to_string(config.bots_dir().join(&slug).join("bot.json")).unwrap().contains("fixture-value"));
+        set_bot_mcp(&config, &db, &slug, "files", Default::default()).unwrap();
+        assert!(crate::bots::get(&config, &slug).unwrap().meta.mcp.servers.is_empty());
     }
 
     #[cfg(unix)]
@@ -699,8 +1006,8 @@ mod tests {
     #[test]
     fn local_skills_can_change_and_project_skills_cannot() {
         let (tmp, config) = config();
-        create_skill(&config, "release-notes", "Use for: \"release\" notes").unwrap();
-        assert!(create_skill(&config, "release-notes", "again").is_err());
+        create_skill(&config, None, "release-notes", "Use for: \"release\" notes").unwrap();
+        assert!(create_skill(&config, None, "release-notes", "again").is_err());
         let project = tmp.path().join("repo");
         fs::create_dir_all(project.join(".agents/skills/lint")).unwrap();
         fs::write(project.join(".agents/skills/lint/SKILL.md"), "---\nname: lint\ndescription: Lints\n---\n").unwrap();
@@ -708,12 +1015,12 @@ mod tests {
         assert_eq!(skills.len(), 2);
         assert!(!skills[0].enabled && skills[1].enabled);
         assert_eq!((skills[1].source, skills[1].description.as_str()), ("project", "Lints"));
-        assert!(save_skill(&config, "lint", "x").is_err());
+        assert!(save_skill(&config, None, "lint", "x").is_err());
         assert!(skills_prompt(&skills).contains("Lints"));
         let on = skills_prompt(&list_skills(&config, None, &[]));
         assert!(on.contains("release-notes") && on.contains("SKILL.md"), "{on}");
         assert!(on.contains("Use for: \"release\" notes"), "{on}");
-        delete_skill(&config, "release-notes").unwrap();
+        delete_skill(&config, None, "release-notes").unwrap();
         assert!(list_skills(&config, None, &[]).is_empty());
     }
 
@@ -743,8 +1050,8 @@ mod tests {
         let (tmp, config) = config();
         fs::write(tmp.path().join("keep"), "").unwrap();
         for name in ["..", "../x", "a/b", "", ".hidden"] {
-            assert!(create_skill(&config, name, "d").is_err(), "{name:?}");
-            assert!(delete_skill(&config, name).is_err(), "{name:?}");
+            assert!(create_skill(&config, None, name, "d").is_err(), "{name:?}");
+            assert!(delete_skill(&config, None, name).is_err(), "{name:?}");
         }
         assert!(tmp.path().join("keep").exists());
     }

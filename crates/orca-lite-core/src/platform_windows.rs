@@ -232,6 +232,11 @@ impl Script {
         Ok(Self(path))
     }
 
+    /// Windows never mixes the two outputs, so this is the same.
+    pub fn separate(script: &str) -> io::Result<Self> {
+        Self::new(script)
+    }
+
     pub fn program(&self) -> String {
         std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into())
     }
@@ -415,6 +420,11 @@ fn resume(pid: u32) -> io::Result<()> {
         more = unsafe { Thread32Next(threads.0, &mut entry) };
     }
     if resumed { Ok(()) } else { Err(io::Error::other("the new program has no thread to resume")) }
+}
+
+/// Whether a child has ended. A handle, unlike a PID, never comes to mean another process.
+pub(crate) fn has_exited(child: &mut Child) -> bool {
+    matches!(child.try_wait(), Ok(Some(_)))
 }
 
 /// Without this a console window flashes up for every program the app starts.
