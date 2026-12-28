@@ -41,6 +41,23 @@ export function button(name: string, within: ParentNode = document): HTMLButtonE
 
 export const press = (name: string, within?: ParentNode) => act(async () => button(name, within).click())
 
+const key = (node: Element, name: string) => act(async () => {
+  node.dispatchEvent(new KeyboardEvent('keydown', { key: name, bubbles: true, cancelable: true }))
+})
+
+/** Opens the list with this label by keyboard and returns what it offers. */
+export async function options(label: string): Promise<HTMLElement[]> {
+  await key(document.querySelector(`[role=combobox][aria-label="${label}"]`)!, 'Enter')
+  return [...document.querySelectorAll<HTMLElement>('[role=option]')]
+}
+
+/** Chooses from such a list. */
+export async function pickOption(label: string, name: string): Promise<void> {
+  const option = (await options(label)).find((node) => node.textContent?.startsWith(name))
+  if (!option) throw new Error('Missing option ' + name)
+  await key(option, 'Enter')
+}
+
 /** Sets the control with this label, as typing or choosing would. */
 export async function fill(label: string, value: string): Promise<void> {
   const byName = (node: HTMLInputElement): boolean =>

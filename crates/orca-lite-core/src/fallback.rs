@@ -108,9 +108,11 @@ pub enum Reason {
 }
 
 /// The user or a safety rule said no. Another agent must not be asked to do it instead.
-const REFUSED: [&str; 12] = [
+const REFUSED: [&str; 15] = [
     "permission denied", "read-only", "read only", "approval required", "confirm execution first", "sandbox",
     "disallowed", "outside the workspace", "tool not allowed", "policy", "unknown flag", "invalid session id",
+    // As OpenCode says it.
+    "rejected permission", "auto-rejecting", "rule which prevents",
 ];
 const RATE_LIMIT: [&str; 14] = [
     "5-hour limit", "5 hour limit", "weekly limit", "usage limit", "rate_limit", "rate limit", "too many requests",
@@ -153,7 +155,7 @@ pub fn reason(error: &str) -> Option<Reason> {
 
 /// Whether anything but looking has started. A second agent would then repeat or contradict it.
 pub fn changed_something(calls: &[Value], names_are_commands: bool) -> bool {
-    const LOOKING: [&str; 5] = ["Read", "Glob", "Grep", "LS", "View"];
+    const LOOKING: [&str; 6] = ["Read", "Glob", "Grep", "LS", "List", "View"];
     calls.iter().any(|call| {
         names_are_commands || !call["name"].as_str().is_some_and(|n| LOOKING.iter().any(|l| l.eq_ignore_ascii_case(n)))
     })
@@ -198,6 +200,8 @@ mod tests {
             ("Permission denied: usage limit file", None),
             ("the sandbox timed out", None),
             ("Blocked by policy (429)", None),
+            ("The user rejected permission to use this specific tool call. (status 429)", None),
+            ("permission requested: bash (ls); auto-rejecting", None),
             ("panicked at line 5021", None),
             ("took 1429ms", None),
             ("something else", None),
@@ -212,6 +216,8 @@ mod tests {
         assert!(!changed_something(&[json!({"name":"Read"}), json!({"name":"Grep"})], false));
         assert!(changed_something(&[json!({"name":"Read"}), json!({"name":"Edit"})], false));
         assert!(changed_something(&[json!({"name":"Read"})], true));
+        assert!(!changed_something(&[json!({"name":"read"}), json!({"name":"list"})], false), "as OpenCode names them");
+        assert!(changed_something(&[json!({"name":"bash"})], false) && changed_something(&[json!({"name":"write"})], false));
         assert!(changed_something(&[json!({})], false), "a tool without a name could be anything");
         assert!(!changed_something(&[], true));
     }

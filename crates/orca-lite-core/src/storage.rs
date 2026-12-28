@@ -8,7 +8,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
-const MIGRATIONS: [&str; 6] = ["
+const MIGRATIONS: [&str; 7] = ["
 CREATE TABLE repos (
   id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL, added_at INTEGER NOT NULL
 );
@@ -191,6 +191,39 @@ CREATE TABLE queued_turns (
   request TEXT NOT NULL, instance TEXT NOT NULL, created_at INTEGER NOT NULL
 );
 CREATE INDEX queued_turns_thread ON queued_turns(thread_id);
+", "
+-- Full access as a fourth mode. Both tables are rebuilt because of their CHECK; every column is copied.
+CREATE TABLE threads_v7 (
+  id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('worktree','bot')), scope TEXT NOT NULL,
+  title TEXT NOT NULL, agent_id TEXT NOT NULL, mode TEXT NOT NULL CHECK (mode IN ('read','ask','edit','full')),
+  session_ref TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+  skills_hash TEXT, skills_session_ref TEXT, usage_json TEXT, context_json TEXT
+);
+INSERT INTO threads_v7 (id, kind, scope, title, agent_id, mode, session_ref, created_at, updated_at,
+    skills_hash, skills_session_ref, usage_json, context_json)
+  SELECT id, kind, scope, title, agent_id, mode, session_ref, created_at, updated_at,
+    skills_hash, skills_session_ref, usage_json, context_json FROM threads;
+DROP TABLE threads;
+ALTER TABLE threads_v7 RENAME TO threads;
+CREATE INDEX threads_scope ON threads(kind, scope, updated_at DESC);
+
+CREATE TABLE messages_v7 (
+  id INTEGER PRIMARY KEY, thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+  role TEXT NOT NULL CHECK (role IN ('user','assistant')), content TEXT NOT NULL,
+  tools TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL CHECK (status IN ('done','running','failed','cancelled','interrupted')),
+  error TEXT, duration_ms INTEGER, created_at INTEGER NOT NULL, session_id TEXT,
+  permission_mode TEXT CHECK (permission_mode IN ('read','ask','edit','full')),
+  tool_calls_json TEXT NOT NULL DEFAULT '[]', fallback_json TEXT, usage_json TEXT, instance TEXT
+);
+INSERT INTO messages_v7 (id, thread_id, role, content, tools, status, error, duration_ms, created_at,
+    session_id, permission_mode, tool_calls_json, fallback_json, usage_json, instance)
+  SELECT id, thread_id, role, content, tools, status, error, duration_ms, created_at,
+    session_id, permission_mode, tool_calls_json, fallback_json, usage_json, instance FROM messages;
+-- Takes the trigger along; opening the database makes it again.
+DROP TABLE messages;
+ALTER TABLE messages_v7 RENAME TO messages;
+CREATE INDEX messages_thread ON messages(thread_id, id);
 "];
 
 pub struct Db {
@@ -635,6 +668,11 @@ impl Db {
             "Chat not found",
         )?;
         self.thread(id)
+    }
+
+    /// What the agent of this reply may do; stays as it was when the chat changes its mode.
+    pub fn record_access(&self, message: i64, access: crate::access::AccessMode) -> Res<()> {
+        self.change_one("UPDATE messages SET permission_mode = ?2 WHERE id = ?1", params![message, access.as_str()], "Message not found")
     }
 
     pub fn set_session_ref(&self, id: i64, session: Option<&str>) -> Res<()> {
@@ -1298,7 +1336,7 @@ mod tests {
             for (table, rows) in PHASE_1_TABLES[..10].iter().zip(&before) {
                 assert_eq!(&read(&conn, table), rows, "{}", table.0);
             }
-            assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(6)"]);
+            assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(7)"]);
             assert_eq!(dump(&conn, "PRAGMA foreign_keys"), ["Integer(1)"]);
             assert!(dump(&conn, "PRAGMA foreign_key_check").is_empty());
             let names = read(&conn, &PHASE_1_TABLES[10]).join(" ");
@@ -1309,7 +1347,7 @@ mod tests {
             ] {
                 assert!(names.contains(table), "{table}");
             }
-            assert!(!names.contains("_v2"), "no temporary table stays");
+            assert!(!names.contains("_v2") && !names.contains("_v7"), "no temporary table stays");
         }
         // The states Phase 1 could not store.
         let thread = db.threads("worktree", "/w/feature").unwrap().remove(0);
@@ -1325,6 +1363,72 @@ mod tests {
         assert_eq!(db.handoffs().unwrap()[0].item_id, None);
         db.delete_thread(thread.id).unwrap();
         assert!(dump(&db.conn(), &format!("SELECT id FROM messages WHERE thread_id = {}", thread.id)).is_empty());
+    }
+
+    #[test]
+    fn full_access_comes_to_a_phase_5_5_database_without_losing_anything() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("orca-lite.db");
+        const TABLES: [(&str, &str); 6] = [
+            ("threads", "id,kind,scope,title,agent_id,mode,session_ref,created_at,updated_at,skills_hash,skills_session_ref,usage_json,context_json"),
+            ("messages", "id,thread_id,role,content,tools,status,error,duration_ms,created_at,session_id,permission_mode,tool_calls_json,fallback_json,usage_json,instance"),
+            ("interruptions", "message_id,thread_id,reason,state,request,resumed_message_id,instance,created_at,decided_at"),
+            ("queued_turns", "id,thread_id,request,instance,created_at"),
+            ("message_owners", "message_id,pid"),
+            ("process_instances", "id,role,pid,started_at"),
+        ];
+        let read = |conn: &Connection| TABLES.map(|(table, columns)| dump(conn, &format!("SELECT {columns} FROM {table} ORDER BY 1")));
+        let columns = |conn: &Connection| ["threads", "messages"].map(|t| dump(conn, &format!("SELECT name,type,\"notnull\",dflt_value,pk FROM pragma_table_info('{t}') ORDER BY cid")));
+        let (before, shape) = {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&MIGRATIONS[..6].concat()).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE message_owners (message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, pid INTEGER NOT NULL);
+                 CREATE TRIGGER clear_message_owner AFTER UPDATE OF status ON messages
+                 WHEN NEW.status != 'running' BEGIN DELETE FROM message_owners WHERE message_id=NEW.id; END;
+                 INSERT INTO threads VALUES (3,'worktree','/w','T','claude','ask','s1',1,2,'h','s1','{\"replies\":1}','{\"session\":\"s1\"}'),
+                   (9,'bot','ada','B','codex','edit',NULL,3,4,NULL,NULL,NULL,NULL);
+                 INSERT INTO messages VALUES (5,3,'user','hi','[]','done',NULL,NULL,1,NULL,NULL,'[]',NULL,NULL,NULL),
+                   (6,3,'assistant','plan','[\"Read a\"]','done',NULL,12,2,'s1','ask','[{\"id\":\"1\"}]','{\"fellBack\":true}','{\"inputTokens\":7}','i1'),
+                   (8,9,'assistant','half','[]','interrupted','e',NULL,3,NULL,'edit','[]',NULL,NULL,'i1'),
+                   (11,9,'assistant','now','[]','running',NULL,NULL,5,NULL,NULL,'[]',NULL,NULL,'i2');
+                 INSERT INTO interruptions VALUES (8,9,'crash','interrupted','do it',NULL,'i1',4,NULL);
+                 INSERT INTO queued_turns VALUES (2,9,'next','i2',5);
+                 INSERT INTO message_owners VALUES (11,77);
+                 INSERT INTO process_instances VALUES ('i2','daemon',77,1);
+                 PRAGMA user_version = 6;",
+            ).unwrap();
+            (read(&conn), columns(&conn))
+        };
+        assert!(before.iter().all(|rows| !rows.is_empty()));
+        // Once to upgrade, and once more to find it done.
+        for _ in 0..2 {
+            let db = Db::open(&path).unwrap();
+            let conn = db.conn();
+            assert_eq!(read(&conn), before);
+            assert_eq!(columns(&conn), shape, "the same columns in the same order");
+            assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(7)"]);
+            assert!(dump(&conn, "PRAGMA foreign_key_check").is_empty());
+            let names = dump(&conn, "SELECT name FROM sqlite_master").join(" ");
+            for name in ["threads_scope", "messages_thread", "clear_message_owner", "interruptions_thread", "queued_turns_thread"] {
+                assert!(names.contains(name), "{name}");
+            }
+            assert!(!names.contains("_v7"));
+        }
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.update_thread(9, "codex", "full").unwrap().mode, "full");
+        assert!(db.update_thread(9, "codex", "everything").is_err() && db.create_thread("bot", "a", "codex", "").is_err());
+        db.record_access(11, crate::access::AccessMode::Full).unwrap();
+        assert_eq!(db.messages(9).unwrap()[1].permission_mode.as_deref(), Some("full"));
+        assert!(db.conn().execute("UPDATE messages SET permission_mode='root' WHERE id=11", []).is_err());
+        // References and the trigger work on the new tables.
+        db.conn().execute("UPDATE messages SET status='done' WHERE id=11", []).unwrap();
+        assert!(dump(&db.conn(), "SELECT * FROM message_owners").is_empty());
+        db.delete_thread(9).unwrap();
+        for table in ["interruptions", "queued_turns", "messages WHERE thread_id=9"] {
+            assert!(dump(&db.conn(), &format!("SELECT 1 FROM {table}")).is_empty(), "{table}");
+        }
+        assert_eq!(db.messages(3).unwrap().len(), 2);
     }
 
     #[test]

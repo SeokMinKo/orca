@@ -1,3 +1,5 @@
+import { useState } from 'react'
+import { ShieldAlert } from 'lucide-react'
 import {
   Select,
   SelectContent,
@@ -7,6 +9,7 @@ import {
 } from '@/components/ui/select'
 import type { AccessMode } from '@/lib/ipc'
 import { installedAgents, useApp } from '@/store/app-store'
+import { FormDialog } from '../shell/common'
 
 type Size = 'xs' | 'sm' | 'default'
 
@@ -47,31 +50,77 @@ export function AgentPicker({
   )
 }
 
+/** Marks every place that shows a chat, a reply or a bot without limits. */
+export function FullAccessBadge() {
+  return (
+    <span title="No sandbox and no questions: this agent can use every file and command your account can"
+      className="inline-flex shrink-0 items-center gap-1 rounded-md bg-destructive/10 px-1.5 py-0.5 text-2xs font-medium text-destructive">
+      <ShieldAlert className="size-3" aria-hidden="true" />
+      Full access
+    </span>
+  )
+}
+
+/** Passes a chosen mode on, but full access only once the user agreed to it. */
+export function useModeChoice(onChange: (mode: AccessMode) => void): { choose: (mode: AccessMode) => void; dialog: React.ReactNode } {
+  const [asking, setAsking] = useState(false)
+  return {
+    choose: (mode) => (mode === 'full' ? setAsking(true) : onChange(mode)),
+    dialog: asking ? (
+      <FormDialog
+        title="Allow full access?"
+        description="The agent runs without a sandbox and without asking. It can run any command, use the network, and read, change or delete every file your account can reach, not only this workspace."
+        submit="Allow full access"
+        destructive
+        onClose={() => setAsking(false)}
+        onSubmit={() => {
+          setAsking(false)
+          onChange('full')
+        }}
+      >
+        <p className="text-xs text-muted-foreground">It stays on until you choose another access. Use it only for work and content you trust.</p>
+      </FormDialog>
+    ) : null
+  }
+}
+
 export function ModePicker({
   value,
   onChange,
   size = 'xs',
-  disabled
+  disabled,
+  offerFull = true
 }: {
   value: AccessMode
   onChange: (mode: AccessMode) => void
   size?: Size
   disabled?: boolean
+  /** Off where the choice would become a default. */
+  offerFull?: boolean
 }) {
+  const { choose, dialog } = useModeChoice(onChange)
   return (
-    <Select value={value} onValueChange={(mode) => onChange(mode as AccessMode)} disabled={disabled}>
-      <SelectTrigger size={size} aria-label="Access">
-        <SelectValue />
-      </SelectTrigger>
-      <SelectContent>
-        <SelectItem value="read" description="The agent reads and answers">
-          Read only
-        </SelectItem>
-        <SelectItem value="ask" description="Review a plan before allowing edits">Ask</SelectItem>
-        <SelectItem value="edit" description="The agent may also change files">
-          Workspace Edit
-        </SelectItem>
-      </SelectContent>
-    </Select>
+    <>
+      <Select value={value} onValueChange={(mode) => choose(mode as AccessMode)} disabled={disabled}>
+        <SelectTrigger size={size} aria-label="Access">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value="read" description="The agent reads and answers">
+            Read only
+          </SelectItem>
+          <SelectItem value="ask" description="Review a plan before allowing edits">Ask</SelectItem>
+          <SelectItem value="edit" description="The agent may also change files">
+            Workspace Edit
+          </SelectItem>
+          {offerFull ? (
+            <SelectItem value="full" description="No sandbox and no questions, on this whole computer">
+              Full access
+            </SelectItem>
+          ) : null}
+        </SelectContent>
+      </Select>
+      {dialog}
+    </>
   )
 }

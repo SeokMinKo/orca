@@ -20,6 +20,7 @@ import {
 } from '@/lib/ipc'
 import { useLoad } from '@/lib/use-load'
 import { preferredAgent, useApp } from '@/store/app-store'
+import { FullAccessBadge } from '../chat/AgentPicker'
 import { ChatPane } from '../chat/ChatPane'
 import { ContentHeader, Empty, ErrorNote, FormDialog, IconButton, PillTab, SideHeading, SideRow } from '../shell/common'
 import { Frame } from '../shell/Frame'
@@ -272,6 +273,7 @@ function BotView({
           ))}
         </div>
         <div className="flex-1 self-stretch" data-tauri-drag-region />
+        {bot.mode === 'full' ? <FullAccessBadge /> : null}
         <span className="truncate px-2 text-xs text-muted-foreground">{bot.name}</span>
       </ContentHeader>
       {view === 'chat' ? (

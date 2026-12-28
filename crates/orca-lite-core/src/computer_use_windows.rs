@@ -190,6 +190,7 @@ impl Runtime {
                 command.env_remove(&key);
             }
         }
+        crate::child_env::drop_stale_dirs(command);
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         let (mut child, tree) = ProcessTree::spawn(command).map_err(|e| failed(format!("PowerShell: {e}")))?;
         let (sender, lines) = channel();

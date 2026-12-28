@@ -1,6 +1,6 @@
 import { act } from 'react'
 import { expect, it } from 'vitest'
-import { mount, press, workspace } from '@/test-fixture'
+import { fill, mount, press, workspace } from '@/test-fixture'
 import { useApp } from '@/store/app-store'
 import { useReview } from './Review'
 
@@ -44,4 +44,27 @@ it('opens the confirmation flow for Ask with a CLI that has no native planning m
   expect(useApp.getState()).toMatchObject({
     openChat: { workspace, id: 9 }, ask: { kind: 'worktree', scope: workspace, prompt: 'Review this change' }
   })
+})
+
+it('sends a review with full access only after the warning, and only once', async () => {
+  const modes: string[] = []
+  await mount(<Review />, (command, args) => {
+    if (command === 'diff_comments') return (args as { action: string }).action === 'prompt'
+      ? 'Review' : [{ id: 1, path: 'price.ts', side: 'new', line_start: 1, status: 'open', body: 'Fix' }]
+    if (command === 'thread_create') {
+      modes.push((args as { mode: string }).mode)
+      return { id: 7 }
+    }
+  })
+  const picker = () => document.querySelector<HTMLSelectElement>('[aria-label="Review chat mode"]')!.value
+  await fill('Review chat mode', 'full')
+  expect(picker()).toBe('ask')
+  await press('Cancel')
+  expect(picker()).toBe('ask')
+  await fill('Review chat mode', 'full')
+  await press('Allow full access')
+  expect(picker()).toBe('full')
+  await press('Send open comments to Agent Chat')
+  await press('Send open comments to Agent Chat')
+  expect(modes).toEqual(['full', 'ask'])
 })

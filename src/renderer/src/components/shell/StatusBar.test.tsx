@@ -12,7 +12,7 @@ const usage = (last: Partial<Usage>, sum: Partial<ThreadUsage> = {}): ThreadUsag
   last: { agentId: 'claude', model: null, inputTokens: null, outputTokens: null, cacheReadTokens: null, cacheWriteTokens: null,
     contextTokens: null, contextWindow: null, contextPercent: null, costUsd: null, ...last }
 })
-const chat = { kind: 'worktree' as const, scope: workspace, threadId: 7, agentId: 'claude', fallback: null }
+const chat = { kind: 'worktree' as const, scope: workspace, threadId: 7, agentId: 'claude', mode: 'read' as const, fallback: null }
 const ran: StatusLineRun = {
   approved: true, stdout: '\x1b[32mmine\x1b[0m', stderr: '', exitCode: 0, timedOut: false, truncated: false, superseded: false, durationMs: 5, error: null
 }
@@ -173,4 +173,17 @@ it('lets a slow command finish instead of starting it over at every tick', async
   expect(runs).toHaveLength(1)
   await act(async () => finish(ran))
   expect(bar()).toBe('mine')
+})
+
+it('marks full access next to any status line, and only there', async () => {
+  line = approved
+  await show()
+  await pass(400)
+  await act(async () => useApp.setState({ chat: { ...chat, mode: 'full' } }))
+  await pass(400)
+  expect(bar()).toBe('mineFull access')
+  for (const mode of ['read', 'ask', 'edit'] as const) {
+    await act(async () => useApp.setState({ chat: { ...chat, mode } }))
+    expect(bar()).not.toContain('Full access')
+  }
 })

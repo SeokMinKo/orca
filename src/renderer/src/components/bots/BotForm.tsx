@@ -5,7 +5,7 @@ import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import type { BotMeta, ModelTarget } from '@/lib/ipc'
 import { preferredAgent, useApp } from '@/store/app-store'
-import { AgentPicker, ModePicker } from '../chat/AgentPicker'
+import { AgentPicker, FullAccessBadge, ModePicker } from '../chat/AgentPicker'
 import { Field, IconButton } from '../shell/common'
 
 const EFFORTS = ['none', 'low', 'medium', 'high', 'xhigh', 'max']
@@ -108,7 +108,8 @@ export function useBotForm(initial: BotMeta): { meta: BotMeta; set: (patch: Part
           </div>
         </section>
         <Fallbacks value={meta.fallbackModels ?? []} onChange={(fallbackModels) => set({ fallbackModels })} />
-        <Field label="Access">
+        <Field label="Access" action={meta.mode === 'full' ? <FullAccessBadge /> : null}
+          hint={meta.mode === 'full' ? 'Also when a schedule or another bot starts it, without anybody watching.' : undefined}>
           <ModePicker size="sm" value={meta.mode} onChange={(mode) => set({ mode })} />
         </Field>
       </>

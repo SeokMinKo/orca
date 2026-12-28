@@ -145,6 +145,7 @@ fn git_paths(root: &Path, args: &[String], input: &[String]) -> Res<Vec<String>>
     use std::io::{Read, Write};
     let mut git = Command::new("git");
     platform::hide_window(&mut git);
+    crate::child_env::drop_stale_dirs(&mut git);
     let mut child = git
         .current_dir(root)
         .args(["-c", "core.fsmonitor=false"])

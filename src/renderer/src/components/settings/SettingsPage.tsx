@@ -203,8 +203,8 @@ function Agents() {
         <Row label="Agent">
           <AgentPicker value={preferredAgent(agents, agentId)?.id ?? ''} onChange={(id) => updateSettings({ agentId: id })} />
         </Row>
-        <Row label="Access" hint="Each chat can change this">
-          <ModePicker value={mode} onChange={(next) => updateSettings({ mode: next })} />
+        <Row label="Access" hint="Each chat can change this. Full access is chosen in the chat itself.">
+          <ModePicker offerFull={false} value={mode} onChange={(next) => updateSettings({ mode: next })} />
         </Row>
       </Group>
       <Group title="Workspace Edit permissions">

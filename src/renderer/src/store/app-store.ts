@@ -66,6 +66,7 @@ export type ActiveChat = {
   scope: string
   threadId: number | null
   agentId: string
+  mode: AccessMode
   fallback: { from: string; to: ModelTarget; category: string } | null
 }
 export type SettingsSection = 'appearance' | 'status' | 'agents' | 'computer' | 'diagnostics'
@@ -164,6 +165,7 @@ export function readSettings(raw: Record<string, unknown>): Settings {
     tab: pick(raw.tab, TABS, d.tab),
     workspace: typeof raw.workspace === 'string' ? raw.workspace : null,
     agentId: typeof raw.agentId === 'string' ? raw.agentId : null,
+    // Full access belongs to one chat or bot; new chats never start with it.
     mode: pick(raw.mode, ['read', 'ask', 'edit'] as const, d.mode),
     terminalFontSize: clamp(raw.terminalFontSize, 9, 24, d.terminalFontSize),
     sidebarWidth: clamp(raw.sidebarWidth, 200, 420, d.sidebarWidth),

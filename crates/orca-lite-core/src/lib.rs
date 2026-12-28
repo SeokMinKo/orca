@@ -1,5 +1,6 @@
 //! What the Orca Lite app, its daemon and its command line share.
 
+pub mod access;
 pub mod agents;
 pub mod bots;
 pub mod context;

@@ -219,9 +219,7 @@ fn check_meta(meta: &BotMeta) -> Res<()> {
     if meta.name.trim().is_empty() || meta.name.chars().count() > 60 {
         return Err("Enter a name of up to 60 characters".into());
     }
-    if !matches!(meta.mode.as_str(), "read" | "ask" | "edit") {
-        return Err("Unknown permission mode".into());
-    }
+    crate::access::AccessMode::parse(&meta.mode)?;
     meta.primary().check()?;
     fallback::check_all(&meta.fallback_models)
 }

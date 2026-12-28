@@ -688,7 +688,7 @@ pub struct McpSupport {
     pub stdio: bool,
     pub http: bool,
     pub sse: bool,
-    /// Whether `allowTools` can be passed on. Claude gets it only in turns that may edit.
+    /// Whether `allowTools` can be passed on. Claude and OpenCode get it only in turns that may edit.
     pub allow_tools: bool,
 }
 
@@ -707,7 +707,10 @@ pub fn mcp_support(agent: &str) -> McpSupport {
     match agent {
         "claude" => McpSupport { stdio: true, http: true, sse: true, allow_tools: true },
         "codex" => McpSupport { stdio: true, http: true, ..McpSupport::default() },
-        // Antigravity, Gemini and custom programs only read settings files of their own.
+        // Its own settings stay loaded beside these, but outside full access their tools are refused.
+        "opencode" => McpSupport { stdio: true, http: true, sse: true, allow_tools: true },
+        // These and custom programs only read settings files of their own.
+        "antigravity" | "agy" | "gemini" => McpSupport::default(),
         _ => McpSupport::default(),
     }
 }
@@ -759,7 +762,7 @@ pub fn session_for_bot(config: &Config, db: &Db, root: &Path, agent: &str, bot: 
         code, agent_id: agent.into(), server: server.map(|(name, _)| name.into()),
         transport: server.and_then(|(_, transport)| transport).map(str::to_owned), message,
     });
-    if !matches!(agent, "codex" | "claude" | "antigravity" | "agy") {
+    if !crate::agents::asks_natively(agent) {
         limit("no_sandbox", None, format!("{agent}: read-only is a prompt instruction; no native sandbox or session resume"));
     }
     for (name, _) in policy.servers.iter().filter(|(_, rule)| rule.enabled == Some(true)) {
@@ -933,6 +936,7 @@ mod tests {
         for (agent, kept, codes) in [
             ("claude", 3, vec!["server_missing"]),
             ("codex", 2, vec!["server_missing", "allow_tools_unsupported", "transport_unsupported"]),
+            ("opencode", 3, vec!["server_missing"]),
             ("antigravity", 0, vec!["server_missing", "transport_unsupported", "transport_unsupported", "transport_unsupported"]),
             ("gemini", 0, vec!["no_sandbox", "server_missing", "transport_unsupported", "transport_unsupported", "transport_unsupported"]),
             ("custom-x", 0, vec!["no_sandbox", "server_missing", "transport_unsupported", "transport_unsupported", "transport_unsupported"]),

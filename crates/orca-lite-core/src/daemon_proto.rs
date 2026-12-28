@@ -285,6 +285,8 @@ fn spawn_daemon(config: &Config, program: &Path) -> Res<()> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    // It lives on, and would hand this folder to everything it starts.
+    crate::child_env::drop_stale_dirs(&mut command);
     platform::detach(&mut command);
     let mut child = command.spawn().map_err(|e| format!("{}: {e}", program.display()))?;
     // It is our child until this program ends, so collect it if it stops first.

@@ -617,3 +617,28 @@ fn an_app_that_comes_back_finds_the_live_reply_of_a_detached_daemon() {
     assert_eq!(again.call("interrupted_list", json!({})).unwrap(), json!([]));
     assert_eq!((db.messages(thread).unwrap()[1].status.as_str(), status(&again).running_jobs), ("running", 1));
 }
+
+/// The whole way from Git Bash to a terminal. Needs a socket and a terminal, so it runs outside a sandbox only.
+#[test]
+fn a_daemon_started_from_git_bash_gives_no_terminal_its_folder() {
+    const INNER: &str = "ORCA_LITE_STALE_DAEMON_TEST";
+    let stale = [("PWD", concat!("/c/Users", "/test/target/release/bundle/nsis")), ("Pwd", "/c/stale"), ("OLDPWD", "/c/Users/test"), ("oldpwd", "/c/stale")];
+    if std::env::var_os(INNER).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["a_daemon_started_from_git_bash_gives_no_terminal_its_folder", "--exact", "--nocapture"])
+            .env(INNER, "1").envs(stale).output().unwrap();
+        assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        return;
+    }
+    let setup = setup();
+    let (client, _) = start(&setup.config, Role::App);
+    // Also when the caller hands them on.
+    let env: Vec<_> = stale.iter().copied().chain([("PATH", "/usr/bin:/bin")]).collect();
+    let print = "$| = 1; print \"$_=$ENV{$_};\" for grep { /^(old)?pwd$/i } keys %ENV; print \"ended\"; <STDIN>";
+    let terminal: TerminalInfo = client.call_as("pty_create", json!({
+        "program": "/usr/bin/perl", "args": ["-e", print], "cwd": "/usr", "title": "test", "env": env, "cols": 200, "rows": 24,
+    })).unwrap();
+    wait_for("the variables", || output(&client, terminal.id).contains("ended"));
+    let seen = output(&client, terminal.id);
+    assert!(seen.contains("PWD=/usr;ended") && !seen.contains("/c/") && !seen.to_uppercase().contains("OLDPWD"), "{seen}");
+}

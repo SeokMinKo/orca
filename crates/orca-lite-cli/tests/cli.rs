@@ -73,6 +73,44 @@ fn interrupted_work_is_listed_and_dismissed_without_a_daemon_and_only_by_the_use
     assert_eq!(run(&["interrupted", "dismiss", "999"], None)["ok"], false);
 }
 
+#[test]
+fn full_access_is_given_only_by_the_user_and_never_by_default() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("source")).unwrap();
+    std::fs::write(dir.path().join("source/SOUL.md"), "Import me").unwrap();
+    std::fs::write(dir.path().join("source/bot.json"), r#"{"name":"x","mode":"full"}"#).unwrap();
+    let run = |args: &[&str], agent: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_orca-lite"));
+        command.args(args).current_dir(dir.path()).env("ORCA_LITE_DATA_DIR", dir.path().join("data"));
+        command.env_remove("ORCA_LITE_SENDER").env_remove("ORCA_LITE_AGENT");
+        if let Some(name) = agent {
+            command.env(name, "1");
+        }
+        serde_json::from_slice::<Value>(&command.output().unwrap().stdout).unwrap()
+    };
+    let create = ["bot", "create", "--name", "ada", "--agent", "claude"];
+    let import = ["bot", "import", "--from", "source", "--name", "eve", "--agent", "opencode"];
+    assert_eq!(run(&create, None)["result"]["mode"], "read");
+    let imported = run(&import, None);
+    assert_eq!((&imported["result"]["mode"], &imported["result"]["agentId"]), (&"read".into(), &"opencode".into()), "{imported}");
+    let full = |args: &[&str], agent| run(&[args, &["--mode", "full"]].concat(), agent);
+    let update = ["bot", "update", "ada"];
+    let worker = ["orchestration", "worker-start", "--spec", "x", "--agent", "claude"];
+    for agent in ["ORCA_LITE_SENDER", "ORCA_LITE_AGENT"] {
+        for args in [&create[..], &import, &update, &worker, &["orchestrate", "dispatch", "--spec", "x"]] {
+            let refused = full(args, Some(agent));
+            assert_eq!(refused["error"]["code"], "invalid_argument", "{refused}");
+            assert!(refused["error"]["message"].as_str().unwrap().contains("Only the user can give full access"), "{refused}");
+        }
+        assert_eq!(run(&["bot", "update", "ada", "--mode", "edit"], Some(agent))["result"]["mode"], "edit");
+    }
+    assert_eq!(full(&update, None)["result"]["mode"], "full");
+    for bad in ["FULL", "full ", "everything", ""] {
+        assert_eq!(run(&["bot", "update", "ada", "--mode", bad], None)["ok"], false, "{bad:?}");
+        assert_eq!(run(&[&worker[..], &["--mode", bad]].concat(), None)["ok"], false, "{bad:?}");
+    }
+}
+
 /// The agent of a plain worktree chat has no name of its own, so only what every agent is given can stop it.
 #[cfg(unix)]
 #[test]

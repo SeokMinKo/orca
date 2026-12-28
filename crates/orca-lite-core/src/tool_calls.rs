@@ -98,6 +98,27 @@ impl Calls {
                 }
             }
         }
+        // OpenCode tells of a tool once, when it has ended.
+        let part = &v["part"];
+        if let (Some("tool_use"), Some(name)) = (v["type"].as_str(), part["tool"].as_str()) {
+            let state = &part["state"];
+            let input = &state["input"];
+            let target = ["filePath", "command", "path", "pattern", "query", "url"].iter().find_map(|k| input.get(*k)).unwrap_or(input);
+            let id = part["callID"].as_str().or(part["id"].as_str()).map_or_else(|| format!("tool-{}", self.rows.len()), String::from);
+            let time = &state["time"];
+            self.record(
+                id,
+                name,
+                target,
+                match state["status"].as_str() {
+                    Some("pending" | "running") => "running",
+                    Some("error") => "failed",
+                    _ => "done",
+                },
+                state.get("output").unwrap_or(&state["error"]),
+                time["end"].as_u64().zip(time["start"].as_u64()).map(|(end, start)| end.saturating_sub(start)),
+            );
+        }
         let step = &v["step_update"];
         if step["step_type"] == "tool" {
             let id = step
@@ -125,7 +146,7 @@ pub fn classify_issues(rows: &[Value]) -> Vec<Value> {
         let kind = if ["hook error", "pretooluse", "posttooluse"].iter().any(|s| output.contains(s)) {
             "hook_blocked"
         } else if ["requires approval", "haven't granted", "requested permissions", "permission denied",
-                   "not allowed", "operation not permitted", "eperm"].iter().any(|s| output.contains(s)) {
+                   "not allowed", "operation not permitted", "eperm", "rejected permission", "rule which prevents"].iter().any(|s| output.contains(s)) {
             "permission_blocked"
         } else {
             "tool_failed"
@@ -163,6 +184,16 @@ mod tests {
         ] {
             c.accept(&v);
         }
+        let done = json!({"type":"tool_use","part":{"type":"tool","callID":"o","tool":"write","state":{"status":"completed","input":{"filePath":"a.rs","content":"x"},"output":"ok","time":{"start":10,"end":52}}}});
+        let failed = json!({"type":"tool_use","part":{"tool":"bash","state":{"status":"error","input":{"command":"rm x"},"error":"The user rejected permission to use this specific tool call."}}});
+        for v in [&done, &failed, &failed, &json!({"type":"tool_use"}), &json!({"type":"tool_use","part":{"tool":7}})] {
+            c.accept(v);
+        }
+        let rest = c.rows.split_off(3);
+        assert_eq!(rest.len(), 3, "calls without an id stay apart");
+        assert_eq!((&rest[0]["name"], &rest[0]["target"], &rest[0]["status"], &rest[0]["durationMs"]), (&json!("write"), &json!("a.rs"), &json!("done"), &json!(42)));
+        assert_eq!((&rest[1]["target"], &rest[1]["status"]), (&json!("rm x"), &json!("failed")));
+        assert_eq!(classify_issues(&rest)[0]["kind"], "permission_blocked");
         assert_eq!(c.rows.len(), 3);
         assert_eq!(c.rows[0]["durationMs"], 32);
         assert_eq!(c.rows[0]["output"], "out");

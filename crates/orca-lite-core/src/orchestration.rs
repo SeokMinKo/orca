@@ -456,6 +456,7 @@ fn gate(config: &Config, db: &Db, p: &Value, run: i64, create: bool) -> Res<Valu
 }
 
 async fn start(config: &Config, db: &Db, p: &Value, run: i64) -> Res<Value> {
+    let mode = crate::access::AccessMode::parse(p["mode"].as_str().unwrap_or("edit"))?;
     let owner = one(db, "orch_runs", run)?;
     let task = if p["task"].is_null() {
         task(
@@ -529,7 +530,7 @@ async fn start(config: &Config, db: &Db, p: &Value, run: i64) -> Res<Value> {
         .await?;
         launch(
             config,
-            json!({"dispatch":id,"body":preamble,"mode":p["mode"].as_str().unwrap_or("edit")}),
+            json!({"dispatch":id,"body":preamble,"mode":mode.as_str()}),
         )
     }
     .await;

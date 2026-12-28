@@ -373,3 +373,83 @@ describe('interrupted work', () => {
     ['src/renderer/src/test-fixture.tsx', '  toast.dismiss()\n', '', 'shows up in the next']
   ])('in %s', (path, from, to, why) => expect(edited(path, from, to)).toContain(why))
 })
+
+describe('phase 5.6', () => {
+  const core = 'crates/orca-lite-core/src/'
+  const host = 'native/orca-terminal-host/src/'
+  const page = 'src/renderer/src/'
+  const agents = `${core}agents.rs`
+  const noChild = 'reach no child'
+  const noDefault = 'never a default'
+
+  it.each([
+    [`${core}child_env.rs`, 'key.eq_ignore_ascii_case("PWD") || ', '', noChild],
+    [`${core}child_env.rs`, 'key.eq_ignore_ascii_case("OLDPWD")', 'key == "OLDPWD"', noChild],
+    [`${core}child_env.rs`, '            || is_stale_dir(k)\n', '', noChild],
+    [`${core}computer_use_windows.rs`, 'crate::child_env::drop_stale_dirs(command);', '', noChild],
+    [`${core}daemon_proto.rs`, 'crate::child_env::drop_stale_dirs(&mut command);', '', 'starts a program with our own environment'],
+    [`${core}git.rs`, 'crate::child_env::drop_stale_dirs(command.as_std_mut());', '', 'starts a program with our own environment'],
+    [`${core}orca_yaml.rs`, 'crate::child_env::drop_stale_dirs(&mut git);', '', 'starts a program with our own environment'],
+    [`${core}statusline.rs`, '.env_clear()', '', 'starts a program with our own environment'],
+    [`${core}mcp_http.rs`, '.env_clear()', '', 'starts a program with our own environment'],
+    [`${core}mcp_http.rs`, '.envs(env.vars())', '.envs(std::env::vars())', 'pass ChildEnv::vars'],
+    ['crates/orca-lite-daemon/src/scheduler.rs', '.env_clear()', '', 'starts a program with our own environment'],
+    ['src-tauri/src/commands.rs', 'child_env::drop_stale_dirs(&mut open);', '', 'starts a program with our own environment'],
+    [`${host}lib.rs`, 'key.eq_ignore_ascii_case("OLDPWD")', 'key == "OLDPWD"', noChild],
+    [`${host}unix_pty.rs`, 'pairs.retain(|(k, _)| !crate::is_stale_dir(k));', '', noChild],
+    [`${host}windows_conpty.rs`, '!crate::is_stale_dir(k) && ', '', noChild]
+  ])('keeps the folder of our parent from every child in %s', (path, from, to, why) => expect(edited(path, from, to)).toContain(why))
+
+  it('lets a new program start with a filtered environment only', () => {
+    const start = (more) => `pub fn run() {\n    let mut command = Command::new("x");\n    ${more}\n    command.spawn();\n}\n`
+    for (const path of [`${core}x.rs`, 'crates/orca-lite-cli/src/x.rs', `${host}x.rs`, 'src-tauri/src/x.rs']) {
+      expect(after(path, start(''))).toContain('starts a program with our own environment')
+      expect(after(path, start('// drop_stale_dirs(&mut command);'))).toContain('starts a program with our own environment')
+      expect(after(path, start('crate::child_env::drop_stale_dirs(&mut command);'))).toBe('')
+      expect(after(path, start('command.env_clear().envs(env.vars());'))).toBe('')
+      expect(after(path, `#[cfg(test)]\nmod tests {\n    ${start('')}}\n`)).toBe('')
+    }
+  })
+
+  it.each([
+    [agents, 'BuiltIn { id: "opencode"', 'BuiltIn { id: "open-code"', 'BUILT_IN lost the agent "opencode"'],
+    [agents, '    BuiltIn { id: "codex"', '    BuiltIn { id: "aider", name: "Aider", programs: &["aider"], kind: Kind::Aider },\n    BuiltIn { id: "codex"', 'does not say what "aider" supports'],
+    [agents, 'if built_in(id).is_some() || ', 'if ', 'exactly the agents of BUILT_IN'],
+    ['src-tauri/src/commands.rs', 'agents::known(&self.db, id)', 'matches!(id, "claude" | "codex").then_some(()).ok_or("Unknown agent".into())', 'exactly the agents of BUILT_IN'],
+    [`${core}skills.rs`, '"opencode" => McpSupport', '"open" => McpSupport', 'does not say what "opencode" supports'],
+    [`${core}skills.rs`, '"antigravity" | "agy" | "gemini" =>', '"antigravity" | "agy" =>', 'does not say what "gemini" supports'],
+    [`${page}components/chat/ChatPane.tsx`, "'antigravity', 'opencode']", "'antigravity']", 'disagrees with asks_natively about "opencode"'],
+    [agents, 'Kind::Gemini | Kind::Custom)\n}', 'Kind::Custom)\n}', 'disagrees with asks_natively about "gemini"'],
+    ['docs/access-modes.md', '| `opencode` |', '| OpenCode |', 'what full access means for "opencode"']
+  ])('knows each built-in agent in every layer: %s', (path, from, to, why) => expect(edited(path, from, to)).toContain(why))
+
+  it.each([
+    [`${core}bots.rs`, 'fn read_mode() -> String {\n    "read".into()', 'fn read_mode() -> String {\n    "full".into()'],
+    [`${core}operations.rs`, 'mode: p["mode"].as_str().unwrap_or("read")', 'mode: p["mode"].as_str().unwrap_or("full")'],
+    [`${core}orchestration.rs`, 'p["mode"].as_str().unwrap_or("edit")', 'p["mode"].as_str().unwrap_or("full")'],
+    ['crates/orca-lite-daemon/src/agent_jobs.rs', 'unwrap_or("edit")', 'unwrap_or("full")'],
+    [`${core}access.rs`, 'if approved && self == Self::Ask { Self::Edit }', 'if approved { Self::Full }'],
+    [`${core}access.rs`, '    Read,\n', '    Read,\n    #[default]\n    Full,\n'],
+    ['crates/orca-lite-cli/src/main.rs', 'only_the_user("give full access")?;', ''],
+    ['crates/orca-lite-cli/src/main.rs', '"bot" | "orchestration" | "orchestrate") && args', '"bot") && args'],
+    [`${page}store/app-store.ts`, "['read', 'ask', 'edit'] as const", "['read', 'ask', 'edit', 'full'] as const"],
+    [`${page}store/app-store.ts`, "mode: 'read'", "mode: 'full'"],
+    [`${page}components/settings/SettingsPage.tsx`, 'offerFull={false} ', ''],
+    [`${page}components/chat/ChatPane.tsx`, "updateSettings(next.mode === 'full' ? { agentId: next.agentId } : next)", 'updateSettings(next)'],
+    [`${page}components/chat/AgentPicker.tsx`, "(mode === 'full' ? setAsking(true) : onChange(mode))", 'onChange(mode)'],
+    [`${page}components/git/Review.tsx`, "useState<AccessMode>('ask')", "useState<AccessMode>('full')"],
+    [`${page}components/bots/Orchestration.tsx`, "useState<AccessMode>('read')", "useState<AccessMode>('full')"]
+  ])('never makes full access a default: %s', (path, from, to) => expect(edited(path, from, to)).toContain(noDefault))
+
+  it.each([
+    [agents, 'Kind::Claude => strings(&["--resume", id, "--strict-mcp-config"])', 'Kind::Claude => strings(&["--dangerously-skip-permissions"])', 'permission checks'],
+    [`${core}fallback.rs`, 'use ', '// x\nconst FLAG: &str = "bypassPermissions";\nuse ', 'permission checks'],
+    [agents, 'Kind::Gemini if full => full_access(kind)', 'Kind::Gemini if can_edit => full_access(kind)', 'only full access'],
+    [agents, 'let (full, can_edit) = (access == AccessMode::Full, access.can_edit());', 'let (full, can_edit) = (access.can_edit(), access.can_edit());', 'only full access'],
+    [agents, '    if access == AccessMode::Full {\n        let mut args = match kind {', '    if edit {\n        let mut args = match kind {', 'only full access'],
+    [agents, '&["--dangerously-bypass-approvals-and-sandbox"]', '&["--dangerously-bypass-approvals-and-sandbox", "--sandbox", "read-only"]', 'stands alone'],
+    [agents, 'let mut args = strings(&["exec", "--json", "--skip-git-repo-check"]);', 'let mut args = strings(&["exec", "--json", "--skip-git-repo-check", "--sandbox", "workspace-write"]);', 'together with --sandbox'],
+    [agents, 'Kind::Codex => strings(&["resume", id]),', 'Kind::Codex => strings(&["resume", id, "-a", "never"]),', 'together with --sandbox'],
+    [agents, 'db.record_access(message_id, access)', 'Ok::<(), String>(())', 'what its agent was allowed']
+  ])('gives the bypass flags to full access alone: %s', (path, from, to, why) => expect(edited(path, from, to)).toContain(why))
+})

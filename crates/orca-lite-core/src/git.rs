@@ -41,6 +41,7 @@ async fn run_raw(cwd: &Path, args: &[&str], stdin: Option<&[u8]>) -> Res<GitOutp
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     crate::platform::hide_window(command.as_std_mut());
+    crate::child_env::drop_stale_dirs(command.as_std_mut());
     let mut child = command.spawn().map_err(|e| format!("Could not start git: {e}"))?;
     if let (Some(bytes), Some(mut pipe)) = (stdin, child.stdin.take()) {
         pipe.write_all(bytes).await.map_err(|e| format!("git stdin: {e}"))?;

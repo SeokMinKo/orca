@@ -176,6 +176,16 @@ pub fn build_windows_command_line(program: &str, args: &[String]) -> String {
     cmd
 }
 
+/// The environment of a child: the given one or our own, without the folder of our parent.
+#[cfg(any(windows, test))]
+pub fn build_windows_env_pairs(env_pairs: Option<&[(String, String)]>, name: Option<&str>) -> Vec<(String, String)> {
+    let mut pairs = env_pairs.map_or_else(|| std::env::vars().collect(), <[_]>::to_vec);
+    let term = name.filter(|n| !n.is_empty());
+    pairs.retain(|(k, _)| !crate::is_stale_dir(k) && !(term.is_some() && k.eq_ignore_ascii_case("TERM")));
+    pairs.extend(term.map(|t| ("TERM".to_string(), t.to_string())));
+    pairs
+}
+
 /// Encodes a case-insensitively sorted UTF-16 NUL-delimited Windows environment block.
 #[cfg(any(windows, test))]
 pub fn build_windows_env_block(env_pairs: &[(String, String)]) -> Vec<u16> {
@@ -918,26 +928,9 @@ mod win32 {
         let cwd_wide = cfg.cwd.filter(|c| !c.is_empty()).map(to_wide_nul);
         let cwd_ptr = cwd_wide.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
 
-        let effective_env: Option<Vec<(String, String)>> = match (cfg.env_pairs, cfg.name.filter(|n| !n.is_empty())) {
-            (Some(pairs), Some(term_name)) => {
-                let mut v = pairs.to_vec();
-                v.retain(|(k, _)| !k.eq_ignore_ascii_case("TERM"));
-                v.push(("TERM".to_string(), term_name.to_string()));
-                Some(v)
-            }
-            (Some(pairs), None) => Some(pairs.to_vec()),
-            (None, Some(term_name)) => {
-                let mut v: Vec<(String, String)> = std::env::vars().collect();
-                v.retain(|(k, _)| !k.eq_ignore_ascii_case("TERM"));
-                v.push(("TERM".to_string(), term_name.to_string()));
-                Some(v)
-            }
-            (None, None) => None,
-        };
-        let mut env_block = effective_env.as_deref().map(build_windows_env_block);
-        let env_ptr = env_block
-            .as_mut()
-            .map_or(std::ptr::null_mut(), |v| v.as_mut_ptr().cast::<c_void>());
+        // Never null: that would hand down the host's own environment as it is.
+        let mut env_block = build_windows_env_block(&build_windows_env_pairs(cfg.env_pairs, cfg.name));
+        let env_ptr = env_block.as_mut_ptr().cast::<c_void>();
 
         // SAFETY: StartupInfoExW is a plain Win32 C struct valid when zero-initialized.
         let mut si: StartupInfoExW = unsafe { std::mem::zeroed() };
@@ -950,10 +943,7 @@ mod win32 {
         // SAFETY: ProcessInformation is a plain Win32 C struct filled by CreateProcessW.
         let mut pi: ProcessInformation = unsafe { std::mem::zeroed() };
         // Start suspended so we assign the per-PTY Job Object before the child can fork any descendants.
-        let mut flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED;
-        if env_block.is_some() {
-            flags |= CREATE_UNICODE_ENVIRONMENT;
-        }
+        let flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
 
         // Orca launches the host detached (CREATE_NEW_PROCESS_GROUP), which makes it ignore Ctrl+C,
         // and children inherit that flag. Restore default handling so ^C stops shell commands.
@@ -1098,6 +1088,17 @@ mod tests {
         ]);
         let decoded = String::from_utf16(&block).unwrap();
         assert_eq!(decoded, "alpha=1\0PATH=C:\\b\0TERM=xterm\0\0");
+    }
+
+    #[test]
+    fn a_windows_child_never_sees_the_folder_of_git_bash() {
+        let given = [("PWD", "/c/x/bundle/nsis"), ("Pwd", "/c/x"), ("OldPwd", "/c/y"), ("OLDPWD", "/c/y"), ("Term", "dumb"), ("A", "1")]
+            .map(|(k, v)| (k.to_string(), v.to_string()));
+        let block = |name| String::from_utf16(&build_windows_env_block(&build_windows_env_pairs(Some(&given), name))).unwrap();
+        assert_eq!(block(Some("xterm")), "A=1\0TERM=xterm\0\0");
+        assert_eq!(block(None), "A=1\0Term=dumb\0\0");
+        // Without an environment of its own the child gets ours, cleaned the same way.
+        assert!(build_windows_env_pairs(None, None).iter().all(|(k, _)| !crate::is_stale_dir(k)));
     }
 
     #[test]

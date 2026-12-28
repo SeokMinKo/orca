@@ -6,6 +6,7 @@ import { call, errorText, report, type AccessMode, type Thread } from '@/lib/ipc
 import { local } from '@/lib/local'
 import { useLoad } from '@/lib/use-load'
 import { goTo, preferredAgent, useApp } from '@/store/app-store'
+import { FullAccessBadge, useModeChoice } from '../chat/AgentPicker'
 import { ErrorNote, FormDialog } from '../shell/common'
 
 export type ReviewNote = {
@@ -18,6 +19,7 @@ export function useReview(workspace: string) {
   const [body, setBody] = useState('')
   const [busy, setBusy] = useState(false)
   const [mode, setMode] = useState<AccessMode>('ask')
+  const { choose, dialog } = useModeChoice(setMode)
   const [error, setError] = useState('')
   const { data, reload, error: loadError } = useLoad('review:' + workspace, () =>
     local.diff(workspace, 'list') as Promise<ReviewNote[]>)
@@ -60,6 +62,8 @@ export function useReview(workspace: string) {
         ...(needsConfirmation ? { ask: { kind: 'worktree', scope: workspace, prompt: String(message) } } : {})
       })
       goTo({ page: 'workspaces', workspace, tab: 'chat' })
+      // It was for this one chat.
+      if (mode === 'full') setMode('ask')
     } catch (e) { report('Could not send review', e) } finally { setBusy(false) }
   }
   const panel = <>
@@ -75,16 +79,19 @@ export function useReview(workspace: string) {
       <div className="flex flex-wrap items-center justify-end gap-2">
         <select aria-label="Review chat mode" disabled={busy} value={mode}
           className="rounded-md border bg-background px-2 py-1 text-xs"
-          onChange={(event) => setMode(event.target.value as AccessMode)}>
+          onChange={(event) => choose(event.target.value as AccessMode)}>
           <option value="ask">Ask</option>
           <option value="edit">Workspace Edit</option>
           <option value="read">Read only</option>
+          <option value="full">Full access</option>
         </select>
+        {mode === 'full' && <FullAccessBadge />}
         <Button size="xs" variant="outline" disabled={!count || busy} onClick={() => void send()}>
           Send open comments to Agent Chat
         </Button>
       </div>
     </div>}
+    {dialog}
     {edit && <FormDialog title={edit.path + ' · ' + edit.side + ' line ' + edit.line_start}
       busy={busy} error={error} disabled={!body.trim()} onClose={() => setEdit(null)}
       submit={edit.id ? 'Save' : 'Add comment'} onSubmit={() => void save(edit.id ? 'update' : 'create')}>

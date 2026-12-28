@@ -3,8 +3,8 @@ import { emit } from '@tauri-apps/api/event'
 import { expect, it } from 'vitest'
 import type { Limit } from '@/lib/ipc'
 import { useAgentReports } from '@/lib/status-line'
-import { useApp } from '@/store/app-store'
-import { button, mount, press, workspace } from '@/test-fixture'
+import { DEFAULT_SETTINGS, useApp } from '@/store/app-store'
+import { button, mount, pickOption, press, workspace } from '@/test-fixture'
 import { ChatPane } from './ChatPane'
 
 it('shows tool failures and actions, then opens and approves a linked Ask chat', async () => {
@@ -84,7 +84,7 @@ it('says which tools an agent goes without, during the turn and afterwards', asy
   expect(notes()).toEqual([first.message, second.message])
   expect(document.querySelector('article [aria-label="Limits of this agent"]')!.textContent).toBe(second.message)
   expect(useApp.getState().chat).toEqual({
-    kind: 'bot', scope: 'rev', threadId: 4, agentId: 'claude', fallback: { from: 'claude', to: { agentId: 'codex' }, category: 'rate_limit' }
+    kind: 'bot', scope: 'rev', threadId: 4, agentId: 'claude', mode: 'read', fallback: { from: 'claude', to: { agentId: 'codex' }, category: 'rate_limit' }
   })
 })
 
@@ -103,4 +103,59 @@ it('shows only the numbers a reply came with', async () => {
     'Claude Code1.2s12.3k in · 0 out · 900 cached · 25% context · <$0.01', 'Claude Code1.2s900 in', 'Claude Code1.2s', 'Claude Code1.2s'
   ])
   expect(useApp.getState().usage[4]).toEqual(total)
+})
+
+const badges = (within: ParentNode = document): number =>
+  [...within.querySelectorAll('span')].filter((node) => node.textContent === 'Full access' && node.title).length
+
+it('gives a chat full access only after a warning, marks it, and forgets it for the next chat', async () => {
+  const calls: [string, unknown][] = []
+  let threads: object[] = []
+  await mount(<ChatPane kind="worktree" scope={workspace} placeholder="Ask" />, (command, args) => {
+    calls.push([command, args])
+    if (command === 'threads_list') return threads
+    if (command === 'thread_create') {
+      const made = { ...thread, ...(args as object), id: 8, title: 'Full chat', scope: workspace }
+      threads = [made]
+      return made
+    }
+    if (command === 'thread_messages') return threads.length === 0 ? [] : [{ ...row, id: 1, permissionMode: 'full' }, { ...row, id: 2, permissionMode: 'edit' }]
+  })
+  const created = () => calls.filter(([command]) => command === 'thread_create').map(([, args]) => (args as { mode: string }).mode)
+  expect(badges()).toBe(0)
+
+  await pickOption('Access', 'Full access')
+  const dialog = document.querySelector('[role=dialog]')!
+  expect(dialog.textContent).toMatch(/without a sandbox and without asking.*any command.*every file/)
+  await press('Cancel', dialog)
+  expect(badges()).toBe(0)
+
+  await pickOption('Access', 'Full access')
+  await press('Allow full access')
+  expect(badges()).toBe(1)
+  expect(useApp.getState().chat?.mode).toBe('full')
+  expect(useApp.getState().settings.mode).not.toBe('full')
+  await act(async () => useApp.setState({ ask: { kind: 'worktree', scope: workspace, prompt: 'go' } }))
+  expect(created()).toEqual(['full'])
+  // The reply says what it ran with, whatever the chat is set to now.
+  expect([...document.querySelectorAll('article footer')].map((node) => badges(node))).toEqual([1, 0])
+
+  await press('New chat')
+  expect(badges()).toBe(0)
+  await act(async () => useApp.setState({ ask: { kind: 'worktree', scope: workspace, prompt: 'again' } }))
+  expect(created()).toEqual(['full', DEFAULT_SETTINGS.mode])
+})
+
+it('gives OpenCode the approval and the terminal of an agent with modes of its own', async () => {
+  await mount(<ChatPane kind="worktree" scope={workspace} placeholder="Ask" />, (command) => {
+    if (command === 'threads_list') return [{ ...thread, kind: 'worktree', scope: workspace, agentId: 'opencode', mode: 'ask', sessionRef: 'ses_1' }]
+    if (command === 'thread_messages') return [{
+      ...row, content: 'Plan', permissionMode: 'ask', sessionId: 'ses_1',
+      toolCalls: [{ name: 'bash', status: 'failed', output: 'The user has specified a rule which prevents you from using this specific tool call.' }]
+    }]
+  })
+  expect(document.body.textContent).toContain('bash · Permission blocked')
+  expect(document.body.textContent).not.toContain('no native access controls')
+  expect(button('Approve & Apply').disabled).toBe(false)
+  expect(button('Open in Terminal').disabled).toBe(false)
 })

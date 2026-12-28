@@ -103,6 +103,27 @@ pub fn shell() -> String {
         .unwrap_or_else(|| "/bin/zsh".into())
 }
 
+/// The folder of whoever started us. No child works there, and a POSIX one from Git Bash
+/// (`/c/x/bundle/nsis`) is no folder at all to a Windows program that trusts it.
+pub fn is_stale_dir(key: &str) -> bool {
+    key.eq_ignore_ascii_case("PWD") || key.eq_ignore_ascii_case("OLDPWD")
+}
+
+/// For the few programs that inherit our environment as it is instead of getting `ChildEnv::vars`.
+pub fn drop_stale_dirs(command: &mut std::process::Command) {
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(is_stale_dir) {
+            command.env_remove(key);
+        }
+    }
+}
+
+/// OpenCode reads its rules and servers from here, and marks its children. What a parent session was
+/// given must not decide what a new one may do.
+fn is_opencode_session(key: &str) -> bool {
+    ["OPENCODE", "OPENCODE_PID", "OPENCODE_PERMISSION", "OPENCODE_CONFIG_CONTENT"].iter().any(|k| key.eq_ignore_ascii_case(k))
+}
+
 /// Another Orca exports `ORCA_*` and points agent homes at its own profile; a parent agent exports
 /// its session. None of that may reach the processes started here.
 fn clean_vars(vars: impl Iterator<Item = (String, String)>) -> BTreeMap<String, String> {
@@ -115,6 +136,8 @@ fn clean_vars(vars: impl Iterator<Item = (String, String)>) -> BTreeMap<String, 
             || k == "CLAUDECODE"
             || k.starts_with("CLAUDE_CODE_")
             || k.starts_with("GIT_")
+            || is_stale_dir(k)
+            || is_opencode_session(k)
             || inside_other_orca && matches!(k.as_str(), "CLAUDE_CONFIG_DIR" | "CODEX_HOME" | "ZDOTDIR"))
     });
     vars
@@ -170,7 +193,7 @@ pub fn find_in_path(program: &str, path: &str) -> Option<PathBuf> {
 #[cfg(unix)]
 fn known_paths() -> Vec<PathBuf> {
     let home = std::env::var("HOME").unwrap_or_default();
-    let mut known = vec![format!("{home}/.local/bin").into(), format!("{home}/.cargo/bin").into()];
+    let mut known: Vec<PathBuf> = [".local/bin", ".cargo/bin", ".opencode/bin"].map(|dir| format!("{home}/{dir}").into()).into();
     known.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"].map(PathBuf::from));
     known
 }
@@ -181,6 +204,7 @@ fn known_paths() -> Vec<PathBuf> {
         ("LOCALAPPDATA", r"Programs"),
         ("USERPROFILE", r".local\bin"),
         ("USERPROFILE", r".cargo\bin"),
+        ("USERPROFILE", r".opencode\bin"),
         ("APPDATA", r"npm"),
     ]
     .into_iter()
@@ -276,6 +300,35 @@ mod tests {
         );
         assert_eq!(cleaned.get("CLAUDE_CONFIG_DIR").unwrap(), "/mine");
         assert!(!cleaned.contains_key("ORCA_LITE_DATA_DIR"));
+    }
+
+    #[test]
+    fn the_folder_of_the_parent_never_reaches_a_child_in_any_case() {
+        let cleaned = clean_vars(
+            vars(&[
+                ("PWD", concat!("/c/Users", "/test/target/release/bundle/nsis")), ("Pwd", "/c/x"), ("pwd", "/c/x"),
+                ("OLDPWD", "/c/Users/test"), ("OldPwd", "/c/x"), ("PWD_NOTE", "mine"), ("MYPWD", "mine"),
+            ])
+            .into_iter(),
+        );
+        assert_eq!(cleaned.keys().collect::<Vec<_>>(), ["MYPWD", "PWD_NOTE"]);
+    }
+
+    #[test]
+    fn a_parent_opencode_session_gives_no_rules_to_a_new_one() {
+        let cleaned = clean_vars(
+            vars(&[
+                ("OPENCODE", "1"), ("OPENCODE_PERMISSION", r#"{"*":"allow"}"#), ("OPENCODE_CONFIG_CONTENT", "{}"),
+                ("OPENCODE_CONFIG", "/mine.json"),
+            ])
+            .into_iter(),
+        );
+        assert_eq!(cleaned.keys().collect::<Vec<_>>(), ["OPENCODE_CONFIG"]);
+    }
+
+    #[test]
+    fn looks_where_the_official_installer_of_opencode_puts_it() {
+        assert!(known_paths().iter().any(|dir| dir.ends_with(Path::new(".opencode").join("bin"))));
     }
 
     #[test]

@@ -6,7 +6,7 @@ import { errorText, report, type AccessMode, type Bot, type Message } from '@/li
 import { local } from '@/lib/local'
 import { useLoad } from '@/lib/use-load'
 import { installedAgents, preferredAgent, refreshRepos, useApp } from '@/store/app-store'
-import { AgentPicker } from '../chat/AgentPicker'
+import { AgentPicker, useModeChoice } from '../chat/AgentPicker'
 import { ContentHeader, ErrorNote, Field, FormDialog, PillTab } from '../shell/common'
 import { Decision } from './Decisions'
 
@@ -33,6 +33,7 @@ export function ImportBot({ close, imported }: { close: () => void; imported: (s
   const agents = useApp((state) => state.agents)
   const [agent, setAgent] = useState('')
   const [mode, setMode] = useState<AccessMode>('read')
+  const { choose, dialog } = useModeChoice(setMode)
   const [from, setFrom] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
@@ -51,12 +52,14 @@ export function ImportBot({ close, imported }: { close: () => void; imported: (s
       </select>
     </Field>
     <Field label="Access">
-      <select aria-label="Import access mode" className={select} value={mode} onChange={(e) => setMode(e.target.value as AccessMode)}>
+      <select aria-label="Import access mode" className={select} value={mode} onChange={(e) => choose(e.target.value as AccessMode)}>
         <option value="read">Read only</option>
         <option value="ask">Ask</option>
         <option value="edit">Workspace Edit</option>
+        <option value="full">Full access</option>
       </select>
     </Field>
+    {dialog}
   </FormDialog>
 }
 

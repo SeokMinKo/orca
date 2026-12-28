@@ -14,6 +14,10 @@ beforeEach(() => useApp.setState({ settings: DEFAULT_SETTINGS, repos: null }))
 
 describe('settings', () => {
   it('preserves the two-stage ask mode across restart', () => expect(readSettings({ mode: 'ask' }).mode).toBe('ask'))
+  it('never starts new chats with full access', () => {
+    expect(readSettings({ mode: 'full' }).mode).toBe('read')
+    expect(readSettings({}).mode).toBe('read')
+  })
   it('replaces unknown and out-of-range values', () => {
     expect(
       readSettings({ theme: 'neon', page: 'phone', tab: 'files', terminalFontSize: 900, sidebarWidth: 'x' })

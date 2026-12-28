@@ -53,8 +53,9 @@ orca-lite <command> [flags]        Every command prints one JSON object.
   worktree list|config|trust|create|remove [--repo path] [--branch branch] [--path dir] [--force]
   bot list | delete <slug> | update <slug>
   bot create --name name | import --from dir [--name name]
-    [--slug slug] [--agent CLI] [--mode read|ask|edit] [--workspace path]
-    Also for orchestration worker-start: [--model <m>] [--effort none|low|medium|high|xhigh|max]
+    [--slug slug] [--agent claude|codex|antigravity|gemini|opencode|<own>] [--workspace path]
+    [--mode read|ask|edit|full]    full: no sandbox and no questions, on the whole computer. Only you can give it.
+    Also for orchestration worker-start: [--mode ...] [--model <m>] [--effort none|low|medium|high|xhigh|max]
       [--fallback '<agent>[,<model>[,<effort>]]']...   Asked in this order when the agent cannot answer.
       [--fallback-json '[{\"agentId\":\"codex\",\"model\":\"m\",\"effort\":\"high\"}]']
   bot item add|list|show|set|comment|link|done|cancel|answer [id] [--bot slug]
@@ -167,6 +168,10 @@ fn run(args: &[String]) -> Res<Value> {
     let (area, args) = args.split_first().ok_or_else(|| invalid("a command is missing"))?;
     if area == "statusline" && args.first().is_some_and(|command| command == "approve") {
         only_the_user("approve a status line")?;
+    }
+    // An agent could otherwise lift its own limits, or start another one without any.
+    if matches!(area.as_str(), "bot" | "orchestration" | "orchestrate") && args.windows(2).any(|pair| pair == ["--mode", "full"]) {
+        only_the_user("give full access")?;
     }
     if matches!(
         area.as_str(),

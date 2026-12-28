@@ -1,6 +1,7 @@
 //! Bring-your-own-subscription agents: finds locally installed CLIs, runs them in a workspace,
 //! streams their replies and stores the conversation. Credentials stay with each CLI.
 
+use crate::access::AccessMode;
 use crate::child_env::ChildEnv;
 use crate::config::{Config, AGENT_ENV};
 use crate::context::Resumed;
@@ -42,6 +43,7 @@ enum Kind {
     Codex,
     Antigravity,
     Gemini,
+    OpenCode,
     Custom,
 }
 
@@ -52,11 +54,12 @@ struct BuiltIn {
     kind: Kind,
 }
 
-const BUILT_IN: [BuiltIn; 4] = [
+const BUILT_IN: [BuiltIn; 5] = [
     BuiltIn { id: "claude", name: "Claude Code", programs: &["claude"], kind: Kind::Claude },
     BuiltIn { id: "codex", name: "Codex", programs: &["codex"], kind: Kind::Codex },
     BuiltIn { id: "antigravity", name: "Antigravity", programs: &["agy", "antigravity"], kind: Kind::Antigravity },
     BuiltIn { id: "gemini", name: "Gemini CLI", programs: &["gemini"], kind: Kind::Gemini },
+    BuiltIn { id: "opencode", name: "OpenCode", programs: &["opencode"], kind: Kind::OpenCode },
 ];
 
 pub(crate) fn default_agent() -> &'static str {
@@ -84,6 +87,11 @@ fn built_in(id: &str) -> Option<&'static BuiltIn> {
 
 fn kind_of(id: &str) -> Kind {
     built_in(id).map_or(Kind::Custom, |a| a.kind)
+}
+
+/// Whether the CLI itself keeps a plan from changing anything, so a plan can be approved afterwards.
+pub fn asks_natively(id: &str) -> bool {
+    !matches!(kind_of(id), Kind::Gemini | Kind::Custom)
 }
 
 /// Whether an agent of this name exists here, installed or not.
@@ -237,8 +245,87 @@ pub fn configure_mcp(agent: &str, args: &mut Vec<String>, env: &mut Vec<(String,
                 env.extend(server.env.iter().map(|(k, v)| (k.clone(), v.clone())));
             }
         }
+        // Lives in the environment only: no argument, no file, and it ends with the session.
+        "opencode" if !mcp.0.is_empty() => {
+            let servers: serde_json::Map<String, Value> = mcp.0.iter().map(|s| (s.name.clone(), opencode_server(s))).collect();
+            env.push((OPENCODE_CONFIG.into(), json!({ "mcp": servers }).to_string()));
+        }
         _ => {}
     }
+}
+
+const OPENCODE_CONFIG: &str = "OPENCODE_CONFIG_CONTENT";
+const OPENCODE_RULES: &str = "OPENCODE_PERMISSION";
+
+fn opencode_server(server: &McpServer) -> Value {
+    if server.transport == "stdio" {
+        let command: Vec<&String> = std::iter::once(&server.command).chain(&server.args).collect();
+        return json!({ "type": "local", "command": command, "environment": server.env, "enabled": true });
+    }
+    let mut remote = json!({ "type": "remote", "url": server.url, "headers": server.headers, "enabled": true });
+    if !server.headers.is_empty() {
+        // The header is the login; nobody is there to answer another one.
+        remote["oauth"] = json!(false);
+    }
+    remote
+}
+
+/// What OpenCode may do. It has no sandbox, so everything not named here is refused, or asked about
+/// when somebody sits at its terminal. The last matching rule wins: the order counts.
+fn opencode_rules(access: AccessMode, interactive: bool, commands: &[String], mcp: &[McpServer], folders: &[String]) -> String {
+    if access == AccessMode::Full {
+        return r#"{"*":"allow","external_directory":"allow"}"#.into();
+    }
+    let other = json!(if interactive && access != AccessMode::Read { "ask" } else { "deny" }).to_string();
+    let object = |rules: Vec<(String, String)>| {
+        let rules: Vec<String> = rules.iter().map(|(key, value)| format!("{}:{value}", json!(key))).collect();
+        format!("{{{}}}", rules.join(","))
+    };
+    let (allow, deny) = (|| json!("allow").to_string(), || json!("deny").to_string());
+    let but_for = |allowed: &[String]| {
+        object(std::iter::once(("*".to_string(), other.clone())).chain(allowed.iter().map(|a| (a.clone(), allow()))).collect())
+    };
+    let edit = access == AccessMode::Edit;
+    let shell = if edit { but_for(commands) } else { other.clone() };
+    let mut rules = vec![("*".to_string(), other.clone())];
+    let mut rule = |key: &str, value: String| rules.push((key.into(), value));
+    rule("read", r#"{"*":"allow","*.env":"deny","*.env.*":"deny","*.env.example":"allow"}"#.into());
+    for looking in ["glob", "grep", "list", "lsp", "skill", "todoread", "todowrite"] {
+        rule(looking, allow());
+    }
+    rule("edit", if edit { r#"{"*":"allow","../*":"deny"}"#.into() } else { other.clone() });
+    // Both names of the shell and of helpers: older and newer versions differ.
+    for name in ["bash", "shell"] {
+        rule(name, shell.clone());
+    }
+    for name in ["task", "subagent", "webfetch", "websearch"] {
+        rule(name, other.clone());
+    }
+    rule("external_directory", but_for(folders));
+    if edit {
+        // Refusals last, or `a_*` would also allow the tools of a server named `a_b`.
+        for allowed in [true, false] {
+            for server in mcp.iter().filter(|s| s.enabled && s.allow_tools == allowed) {
+                rule(&format!("{}_*", server.name), if allowed { allow() } else if interactive { other.clone() } else { deny() });
+            }
+        }
+    }
+    object(rules)
+}
+
+/// Every way to switch off a CLI's own limits, for `AccessMode::Full` and nothing else.
+fn full_access(kind: Kind) -> Vec<String> {
+    strings(match kind {
+        Kind::Claude => &["--permission-mode", "bypassPermissions"],
+        // Replaces `--sandbox` and `-a`; the CLI refuses them together.
+        Kind::Codex => &["--dangerously-bypass-approvals-and-sandbox"],
+        Kind::Antigravity => &["--dangerously-skip-permissions"],
+        Kind::Gemini => &["--approval-mode", "yolo"],
+        // Its rules come from the environment.
+        Kind::OpenCode => &[],
+        // Runs as its own command line says.
+        Kind::Custom => &[],
+    })
 }
 
 // Only daemon jobs have a sender. The sibling CLI is first on the child PATH.
@@ -285,12 +372,13 @@ fn invocation(
     kind: Kind,
     base: &[String],
     prompt: &str,
-    can_edit: bool,
+    access: AccessMode,
     session: Option<&str>,
     mcp: (&[McpServer], &Path),
 ) -> Invocation {
     let mut env = Vec::new();
     let mut stdin = prompt.to_string();
+    let (full, can_edit) = (access == AccessMode::Full, access.can_edit());
     let args = match kind {
         Kind::Claude => {
             let mut args = strings(&[
@@ -301,10 +389,11 @@ fn invocation(
                 "--include-partial-messages",
                 "--verbose",
             ]);
-            args.extend(strings(&[
-                "--permission-mode",
-                if can_edit { "acceptEdits" } else { "plan" },
-            ]));
+            if full {
+                args.extend(full_access(kind));
+            } else {
+                args.extend(strings(&["--permission-mode", if can_edit { "acceptEdits" } else { "plan" }]));
+            }
             if !can_edit {
                 args.extend(strings(&["--permission-prompts", "none"]));
             }
@@ -315,8 +404,12 @@ fn invocation(
             args
         }
         Kind::Codex => {
-            let mut args = strings(&["exec", "--json", "--skip-git-repo-check", "--sandbox"]);
-            args.push(if can_edit { "workspace-write" } else { "read-only" }.into());
+            let mut args = strings(&["exec", "--json", "--skip-git-repo-check"]);
+            if full {
+                args.extend(full_access(kind));
+            } else {
+                args.extend(strings(&["--sandbox", if can_edit { "workspace-write" } else { "read-only" }]));
+            }
             configure_mcp("codex", &mut args, &mut env, mcp);
             if let Some(session) = session {
                 args.extend(strings(&["resume", session]));
@@ -327,12 +420,25 @@ fn invocation(
         Kind::Antigravity => {
             stdin = String::new();
             let mut args = strings(&["--output-format=stream-json"]);
-            args.push(format!("--mode={}", if can_edit { "accept-edits" } else { "plan" }));
+            if full {
+                args.extend(full_access(kind));
+            } else {
+                args.push(format!("--mode={}", if can_edit { "accept-edits" } else { "plan" }));
+            }
             args.extend(session.map(|s| format!("--conversation={s}")));
             args.push(format!("--print={prompt}"));
             args
         }
+        Kind::Gemini if full => full_access(kind),
         Kind::Gemini => strings(&["--approval-mode", if can_edit { "auto_edit" } else { "default" }]),
+        Kind::OpenCode => {
+            // Reads the prompt from standard input, where it cannot be taken for an option.
+            let mut args = strings(&["run", "--format", "json"]);
+            args.extend(opencode_session(session, access));
+            configure_mcp("opencode", &mut args, &mut env, mcp);
+            env.push((OPENCODE_RULES.into(), opencode_rules(access, false, &[], mcp.0, &[])));
+            args
+        }
         Kind::Custom => {
             if base.iter().any(|a| a.contains("{prompt}")) {
                 stdin = String::new();
@@ -341,6 +447,13 @@ fn invocation(
         }
     };
     Invocation { args, env, stdin }
+}
+
+/// The built-in plan agent refuses changes by itself, whatever agent the user made the default.
+fn opencode_session(session: Option<&str>, access: AccessMode) -> Vec<String> {
+    let mut args = if access.can_edit() { Vec::new() } else { strings(&["--agent", "plan"]) };
+    args.extend(session.into_iter().flat_map(|s| ["--session".into(), s.into()]));
+    args
 }
 
 /// A custom agent names the model where its own command line wants it.
@@ -371,15 +484,21 @@ fn choose_model(kind: Kind, target: &ModelTarget, call: &mut Invocation) {
             args.extend(some_effort.map(|e| format!("--effort={e}")));
         }
         Kind::Gemini => args.extend(model.into_iter().flat_map(|m| ["-m".into(), m.into()])),
+        Kind::OpenCode => {
+            args.extend(model.into_iter().flat_map(|m| ["--model".into(), m.into()]));
+            args.extend(some_effort.into_iter().flat_map(|e| ["--variant".into(), e.into()]));
+        }
         Kind::Custom => {
             call.env.extend(model.map(|m| ("ORCA_LITE_MODEL".into(), m.into())));
             call.env.extend(effort.map(|e| ("ORCA_LITE_EFFORT".into(), e.into())));
         }
     }
-    // Codex takes them after its subcommand.
-    let at = usize::from(kind == Kind::Codex);
+    // These two take them after their subcommand.
+    let at = usize::from(matches!(kind, Kind::Codex | Kind::OpenCode));
     call.args.splice(at..at, args);
 }
+
+const NO_RESUME: &str = "This agent does not expose a resumable session";
 
 pub fn resume_args(agent: &str, id: &str, mode: &str) -> Res<Vec<String>> {
     if id.is_empty()
@@ -391,9 +510,22 @@ pub fn resume_args(agent: &str, id: &str, mode: &str) -> Res<Vec<String>> {
     {
         return Err("Missing or invalid session id".into());
     }
-    let edit = mode == "edit";
-    Ok(match agent {
-        "codex" => strings(&[
+    let access = AccessMode::parse(mode)?;
+    let edit = access.can_edit();
+    let kind = kind_of(agent);
+    if access == AccessMode::Full {
+        let mut args = match kind {
+            Kind::Codex => strings(&["resume", id]),
+            Kind::Claude => strings(&["--resume", id, "--strict-mcp-config"]),
+            Kind::Antigravity => strings(&["--conversation", id]),
+            Kind::OpenCode => opencode_session(Some(id), access),
+            Kind::Gemini | Kind::Custom => return Err(NO_RESUME.into()),
+        };
+        args.extend(full_access(kind));
+        return Ok(args);
+    }
+    Ok(match kind {
+        Kind::Codex => strings(&[
             "resume",
             id,
             "-s",
@@ -401,20 +533,30 @@ pub fn resume_args(agent: &str, id: &str, mode: &str) -> Res<Vec<String>> {
             "-a",
             "on-request",
         ]),
-        "claude" => strings(&[
+        Kind::Claude => strings(&[
             "--resume",
             id,
             "--strict-mcp-config",
             "--permission-mode",
             if edit { "acceptEdits" } else { "plan" },
         ]),
-        "agy" | "antigravity" => strings(&[
+        Kind::Antigravity => strings(&[
             "--conversation",
             id,
             "--mode",
             if edit { "accept-edits" } else { "plan" },
         ]),
-        _ => return Err("This agent does not expose a resumable session".into()),
+        Kind::OpenCode => opencode_session(Some(id), access),
+        Kind::Gemini | Kind::Custom => return Err(NO_RESUME.into()),
+    })
+}
+
+/// What a resumed terminal needs besides its arguments to keep to the chat's mode.
+pub fn resume_env(agent: &str, mode: &str) -> Res<Vec<(String, String)>> {
+    let access = AccessMode::parse(mode)?;
+    Ok(match kind_of(agent) {
+        Kind::OpenCode => vec![(OPENCODE_RULES.into(), opencode_rules(access, true, &[], &[], &[]))],
+        _ => Vec::new(),
     })
 }
 
@@ -425,6 +567,7 @@ pub fn terminal_command(db: &Db, env: &ChildEnv, id: &str, session: Option<&str>
         (Kind::Claude, Some(session)) => strings(&["--resume", session]),
         (Kind::Codex, Some(session)) => strings(&["resume", session]),
         (Kind::Antigravity, Some(session)) => vec![format!("--conversation={session}")],
+        (Kind::OpenCode, Some(session)) => strings(&["--session", session]),
         (Kind::Custom, _) => base.into_iter().filter(|a| !a.contains("{prompt}")).collect(),
         _ => Vec::new(),
     };
@@ -449,15 +592,16 @@ struct Parser {
     streamed: bool,
     any_text: bool,
     in_block: bool,
+    session: Option<String>,
 }
 
 impl Parser {
     fn new(kind: Kind) -> Self {
-        Self { kind, streamed: false, any_text: false, in_block: false }
+        Self { kind, streamed: false, any_text: false, in_block: false, session: None }
     }
 
     fn is_json(&self) -> bool {
-        matches!(self.kind, Kind::Claude | Kind::Codex | Kind::Antigravity)
+        matches!(self.kind, Kind::Claude | Kind::Codex | Kind::Antigravity | Kind::OpenCode)
     }
 
     fn text(&mut self, text: &str, starts_block: bool) -> Option<Event> {
@@ -477,6 +621,7 @@ impl Parser {
             Kind::Claude => self.claude(&value),
             Kind::Codex => self.codex(&value),
             Kind::Antigravity => self.antigravity(&value),
+            Kind::OpenCode => self.opencode(&value),
             _ => Vec::new(),
         }
     }
@@ -587,6 +732,40 @@ impl Parser {
             _ => Vec::new(),
         }
     }
+
+    /// Every line may name the session. An event that is missing, renamed or odd is passed over.
+    fn opencode(&mut self, v: &Value) -> Vec<Event> {
+        let part = &v["part"];
+        let mut events = Vec::new();
+        let session = v["sessionID"].as_str().or(part["sessionID"].as_str()).filter(|s| !s.is_empty());
+        if session.is_some() && session != self.session.as_deref() {
+            self.session = session.map(str::to_owned);
+            events.extend(session.map(|s| Event::Session(s.into())));
+        }
+        match v["type"].as_str() {
+            Some("text") => events.extend(part["text"].as_str().and_then(|t| self.text(t, true))),
+            Some("tool_use") => {
+                events.push(Event::Tool(tool_label(&json!({ "name": part["tool"], "input": part["state"]["input"] }))));
+            }
+            Some("error") => events.push(Event::Failed(opencode_error(&v["error"]))),
+            _ => {}
+        }
+        events
+    }
+}
+
+/// The message, with the kind and status that say whether another agent may take over.
+fn opencode_error(error: &Value) -> String {
+    let data = &error["data"];
+    let said = [&data["message"], &error["message"], &error["name"], error].into_iter().find_map(Value::as_str);
+    let mut text = said.filter(|s| !s.trim().is_empty()).unwrap_or("The agent reported an error").to_string();
+    if error["name"] == "ProviderAuthError" {
+        text = format!("Unauthorized: {text}");
+    }
+    if let Some(status) = data["statusCode"].as_u64() {
+        text.push_str(&format!(" (status {status})"));
+    }
+    text
 }
 
 fn shorten(verb: &str, detail: &str) -> String {
@@ -597,7 +776,7 @@ fn shorten(verb: &str, detail: &str) -> String {
 
 fn tool_label(block: &Value) -> String {
     let input = &block["input"];
-    let detail = ["file_path", "command", "pattern", "path", "url", "description", "query"]
+    let detail = ["file_path", "filePath", "command", "pattern", "path", "url", "description", "query"]
         .iter()
         .find_map(|key| input[key].as_str())
         .unwrap_or_default();
@@ -699,7 +878,7 @@ struct Job {
     skills_prompt: String,
     knows_skills: bool,
     cwd: PathBuf,
-    edit: bool,
+    access: AccessMode,
     extra_env: Vec<(String, String)>,
     /// The session of the thread's own agent. No other agent ever sees it.
     session: Option<String>,
@@ -722,18 +901,20 @@ struct Attempt {
     unavailable: bool,
     /// Its process ran, so an agent without a readable stream may have done anything.
     ran: bool,
+    /// It stopped inside a step. OpenCode names a tool only once it has ended, so one may have run unseen.
+    midway: bool,
 }
 
 impl Attempt {
     fn unavailable(error: String) -> Self {
-        Self { status: "failed", error: Some(error), session: None, calls: Vec::new(), usage: Usage::default(), limits: Vec::new(), unavailable: true, ran: false }
+        Self { status: "failed", error: Some(error), session: None, calls: Vec::new(), usage: Usage::default(), limits: Vec::new(), unavailable: true, ran: false, midway: false }
     }
 
     /// Why another agent may take over, if it may.
     fn reason(&self, kind: Kind, edit: bool) -> Option<Reason> {
         let error = self.error.as_deref().filter(|_| self.status == "failed")?;
         let blind = matches!(kind, Kind::Custom | Kind::Gemini);
-        if edit && self.ran && (blind || fallback::changed_something(&self.calls, kind == Kind::Codex)) {
+        if edit && self.ran && (blind || self.midway || fallback::changed_something(&self.calls, kind == Kind::Codex)) {
             return None;
         }
         if self.unavailable {
@@ -772,17 +953,18 @@ impl Job {
         } else {
             format!("{prompt}{}", self.skills_prompt)
         };
-        let context = if !self.edit && matches!(kind, Kind::Custom | Kind::Gemini) {
+        let context = if !self.access.can_edit() && matches!(kind, Kind::Custom | Kind::Gemini) {
             format!("Read only. Do not write files or run changes.\n{context}")
         } else {
             context
         };
         let base = with_placeholders(base, target);
-        let mut call = invocation(kind, &base, &context, self.edit, session, mcp);
+        let mut call = invocation(kind, &base, &context, self.access, session, mcp);
         choose_model(kind, target, &mut call);
         // Allowed tools run without asking, so only a turn that may change things gets them. A chat that
-        // reads, or a plan nobody approved yet, leaves every tool to the CLI's own plan mode.
-        if self.edit && kind == Kind::Claude {
+        // reads, or a plan nobody approved yet, leaves every tool to the CLI's own plan mode. Full access
+        // needs no list, and one would only narrow it.
+        if self.access == AccessMode::Edit && matches!(kind, Kind::Claude | Kind::OpenCode) {
             let verify = match self.db.setting("workspaceVerifyBash") {
                 Ok(value) => value != Some(json!(false)),
                 Err(error) => {
@@ -795,7 +977,13 @@ impl Job {
             if verify {
                 rules.extend(WORKSPACE_VERIFY_BASH_TOOLS.iter().map(|&rule| rule.to_owned()));
             }
-            for server in mcp.0.iter().filter(|server| server.enabled && server.allow_tools) {
+            if kind == Kind::OpenCode {
+                let commands: Vec<String> = rules.iter().filter_map(|r| Some(r.strip_prefix("Bash(")?.strip_suffix(')')?.to_owned())).collect();
+                call.env.retain(|(key, _)| key != OPENCODE_RULES);
+                call.env.push((OPENCODE_RULES.into(), opencode_rules(self.access, false, &commands, mcp.0, &self.skill_folders())));
+                rules.clear();
+            }
+            for server in mcp.0.iter().filter(|server| kind == Kind::Claude && server.enabled && server.allow_tools) {
                 let namespace = format!("{}__", server.name);
                 if mcp.0.iter().any(|other| other.enabled && !other.allow_tools && other.name.starts_with(&namespace)) {
                     diagnostics::log("warn", "mcp_tool_namespace_overlap", json!({"thread":self.thread_id,"server":server.name}));
@@ -807,6 +995,11 @@ impl Job {
                 call.args.push("--allowedTools".into());
                 call.args.extend(rules);
             }
+        }
+
+        if kind == Kind::OpenCode && !self.access.can_edit() {
+            call.env.retain(|(key, _)| key != OPENCODE_RULES);
+            call.env.push((OPENCODE_RULES.into(), opencode_rules(self.access, false, &[], mcp.0, &self.skill_folders())));
         }
 
         let mut command = Command::new(&program);
@@ -829,7 +1022,7 @@ impl Job {
         };
         *lock(&self.tree) = Some(tree.clone());
         diagnostics::log("info", "agent_started", json!({
-            "thread": self.thread_id, "agent": target.agent_id, "edit": self.edit, "pid": child.id(), "resumed": session.is_some(),
+            "thread": self.thread_id, "agent": target.agent_id, "access": self.access.as_str(), "pid": child.id(), "resumed": session.is_some(),
         }));
 
         let mut stdin = child.stdin.take();
@@ -846,12 +1039,18 @@ impl Job {
         let mut calls = crate::tool_calls::Calls::default();
         let mut usage = Usage { agent_id: Some(target.agent_id.clone()), model: target.model.clone(), ..Usage::default() };
         let mut failure = None;
+        let mut midway = false;
         let mut cancelled = false;
         let mut silent = false;
         let heard = AtomicBool::new(false);
         if let Some(stdout) = child.stdout.take() {
             let parser = Parser::new(kind);
             let mut on_line = |value: &Value| {
+                match value["type"].as_str().filter(|_| kind == Kind::OpenCode) {
+                    Some("step_start") => midway = true,
+                    Some("step_finish") => midway = false,
+                    _ => {}
+                }
                 calls.accept(value);
                 usage.accept(&target.agent_id, value);
             };
@@ -945,7 +1144,15 @@ impl Job {
             let code = status.map_or_else(|e| e.to_string(), |s| s.to_string());
             ("failed", Some(if stderr.is_empty() { format!("The agent stopped: {code}") } else { stderr }))
         };
-        Attempt { status, error, session: session_seen, calls: calls.rows, usage, limits, unavailable: silent, ran: true }
+        Attempt { status, error, session: session_seen, calls: calls.rows, usage, limits, unavailable: silent, ran: true, midway }
+    }
+
+    /// The index names skills by a path outside the workspace; OpenCode would refuse to read them.
+    fn skill_folders(&self) -> Vec<String> {
+        let Some(config) = &self.config else { return Vec::new() };
+        let own = self.bot.iter().map(|slug| config.bots_dir().join(slug).join("skills"));
+        // It compares paths with `/` on every system.
+        std::iter::once(config.skills_dir()).chain(own).map(|dir| format!("{}/*", dir.display()).replace('\\', "/")).collect()
     }
 
     /// Tools must not vanish without a word because another agent took over.
@@ -990,7 +1197,7 @@ impl Job {
             if attempt.status != "failed" {
                 return (attempt, Some(target.clone()), attempts);
             }
-            let reason = attempt.reason(kind, self.edit);
+            let reason = attempt.reason(kind, self.access.can_edit());
             let mut record = json!(target);
             record["category"] = json!(reason);
             record["error"] = json!(attempt.error);
@@ -1124,13 +1331,16 @@ impl AgentRunner {
         if approval_needed && matches!(kind_of(&first.agent_id), Kind::Custom | Kind::Gemini) {
             return Err("Confirm execution first: this CLI has no native approval mode".into());
         }
-        let edit = thread.mode == "edit" || (turn.approved && thread.mode == "ask");
-        let mode = if edit { "edit" } else { thread.mode.as_str() }.to_owned();
+        let access = AccessMode::parse(&thread.mode)?.approved(turn.approved);
         let mut running = lock(&self.running);
         if self.stopping.load(Ordering::SeqCst) {
             return Err("Orca Lite is stopping".into());
         }
         let message_id = db.begin_owned_turn(turn.thread_id, turn.message, Some(std::process::id()), turn.origin)?;
+        // Written before the agent starts, so a crash cannot hide what it was allowed to do.
+        if let Err(error) = db.record_access(message_id, access) {
+            diagnostics::log("error", "agent_access_not_recorded", json!({"message":message_id,"access":access.as_str(),"error":error}));
+        }
         let started = Instant::now();
         let job = Job {
             db: Arc::clone(db),
@@ -1147,7 +1357,7 @@ impl AgentRunner {
             skills_prompt: turn.skills_prompt.to_owned(),
             knows_skills: session.is_some() && turn.skills_hash.is_some_and(|hash| thread.knows_skills(hash)),
             cwd: turn.cwd.to_owned(),
-            edit,
+            access,
             extra_env: turn.extra_env.clone(),
             session,
             mcp: (turn.mcp.0.to_vec(), turn.mcp.1.to_owned()),
@@ -1189,7 +1399,7 @@ impl AgentRunner {
                 let session = attempt.session.as_ref().or(job.session.as_ref().filter(|_| attempts.is_empty()));
                 if let Err(e) = db.conn().execute(
                     "UPDATE messages SET session_id=?2,permission_mode=?3,tool_calls_json=?4,fallback_json=?5 WHERE id=?1",
-                    rusqlite::params![message_id, session, mode, json!(attempt.calls).to_string(), fallback],
+                    rusqlite::params![message_id, session, access.as_str(), json!(attempt.calls).to_string(), fallback],
                 ) {
                     diagnostics::log(
                         "error",
@@ -1518,7 +1728,7 @@ echo '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}'
 
     #[test]
     fn read_and_ask_do_not_grant_write_access() {
-        let call = invocation(Kind::Claude, &[], "x", false, None, (&[], Path::new("/unused")));
+        let call = invocation(Kind::Claude, &[], "x", AccessMode::Read, None, (&[], Path::new("/unused")));
         assert!(call.args.windows(2).any(|p| p == ["--permission-mode", "plan"]));
     }
     #[test]
@@ -1557,7 +1767,7 @@ echo '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}'
         assert!(resume_args("codex", "--help", "ask").is_err());
         for kind in [Kind::Claude, Kind::Codex, Kind::Antigravity] {
             for edit in [false, true] {
-                let call = invocation(kind, &[], "task", edit, Some("abc"), (&[], Path::new("")));
+                let call = invocation(kind, &[], "task", if edit { AccessMode::Edit } else { AccessMode::Read }, Some("abc"), (&[], Path::new("")));
                 let flags = call.args.join(" ");
                 assert!(flags.contains(match (kind, edit) {
                     (Kind::Claude, true) => "acceptEdits",
@@ -1611,7 +1821,7 @@ echo '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}'
                 kind,
                 &[],
                 "request",
-                false,
+                AccessMode::Read,
                 None,
                 (std::slice::from_ref(&server), Path::new("mcp.json")),
             );
@@ -1640,13 +1850,13 @@ echo '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}'
             allow_tools: false,
         };
         for kind in [Kind::Claude, Kind::Codex, Kind::Antigravity, Kind::Gemini, Kind::Custom] {
-            let call = invocation(kind, &[], "--help", true, Some("sid"), (std::slice::from_ref(&server), Path::new("/m.json")));
+            let call = invocation(kind, &[], "--help", AccessMode::Edit, Some("sid"), (std::slice::from_ref(&server), Path::new("/m.json")));
             assert!(!call.args.contains(&"--help".to_string()), "{kind:?}: {:?}", call.args);
             assert!(!call.args.join(" ").contains("hunter2"), "{kind:?}");
         }
-        let read_only = invocation(Kind::Codex, &[], "x", false, None, (&[], Path::new("/m")));
+        let read_only = invocation(Kind::Codex, &[], "x", AccessMode::Read, None, (&[], Path::new("/m")));
         assert!(read_only.args.windows(2).any(|w| w == ["--sandbox", "read-only"]));
-        let custom = invocation(Kind::Custom, &["-m".into(), "{prompt}".into()], "hi", false, None, (&[], Path::new("/m")));
+        let custom = invocation(Kind::Custom, &["-m".into(), "{prompt}".into()], "hi", AccessMode::Read, None, (&[], Path::new("/m")));
         assert_eq!((custom.args, custom.stdin), (vec!["-m".to_string(), "hi".into()], String::new()));
     }
 
@@ -2047,14 +2257,291 @@ sleep 60 & echo $! > child; wait"#;
             (Kind::Antigravity, "--model=m1 --effort=low --output-format"),
             (Kind::Gemini, "-m m1 --approval-mode"),
         ] {
-            let mut call = invocation(kind, &[], "x", false, None, (&[], Path::new("")));
+            let mut call = invocation(kind, &[], "x", AccessMode::Read, None, (&[], Path::new("")));
             choose_model(kind, &target, &mut call);
             assert!(call.args.join(" ").starts_with(expected), "{:?}", call.args);
         }
         let base = with_placeholders(strings(&["-m", "{model}", "{prompt}"]), &target);
-        let mut call = invocation(Kind::Custom, &base, "say {model}", false, None, (&[], Path::new("")));
+        let mut call = invocation(Kind::Custom, &base, "say {model}", AccessMode::Read, None, (&[], Path::new("")));
         choose_model(Kind::Custom, &target, &mut call);
         assert_eq!(call.args, ["-m", "m1", "say {model}"], "the prompt stays as typed");
         assert_eq!(call.env, [("ORCA_LITE_MODEL".into(), "m1".into()), ("ORCA_LITE_EFFORT".into(), "low".into())]);
+    }
+
+    const KINDS: [(Kind, &str); 6] = [
+        (Kind::Claude, "claude"), (Kind::Codex, "codex"), (Kind::Antigravity, "antigravity"), (Kind::Gemini, "gemini"),
+        (Kind::OpenCode, "opencode"), (Kind::Custom, "custom-x"),
+    ];
+    const FULL_RULES: &str = r#"{"*":"allow","external_directory":"allow"}"#;
+
+    fn call(kind: Kind, access: AccessMode, session: Option<&str>) -> Invocation {
+        invocation(kind, &[], "task", access, session, (&[], Path::new("")))
+    }
+
+    fn rules_of(env: &[(String, String)]) -> Value {
+        serde_json::from_str(&env.iter().find(|(k, _)| k == OPENCODE_RULES).unwrap().1).unwrap()
+    }
+
+    #[test]
+    fn full_access_is_said_in_each_clis_own_words_and_only_once() {
+        for session in [None, Some("abc")] {
+            for (kind, expected) in [
+                (Kind::Claude, "--permission-mode bypassPermissions"),
+                (Kind::Codex, "exec --json --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox"),
+                (Kind::Gemini, "--approval-mode yolo"),
+                (Kind::Antigravity, "--dangerously-skip-permissions"),
+            ] {
+                let args = call(kind, AccessMode::Full, session).args;
+                let line = args.join(" ");
+                assert_eq!(line.matches(expected).count(), 1, "{line}");
+                for other in ["--sandbox", "--mode", "--yolo", "-y", "-a", "-s", "acceptEdits", "plan", "auto_edit", "workspace-write", "--permission-prompts"] {
+                    assert!(!args.iter().any(|a| a == other || a.starts_with(&format!("{other}="))), "{other} in {line}");
+                }
+            }
+            let open = call(Kind::OpenCode, AccessMode::Full, session);
+            assert_eq!(open.env, [(OPENCODE_RULES.to_string(), FULL_RULES.to_string())]);
+            assert!(!open.args.contains(&"plan".to_string()));
+        }
+        let custom = invocation(Kind::Custom, &strings(&["-p", "{prompt}"]), "hi", AccessMode::Full, None, (&[], Path::new("")));
+        assert_eq!((custom.args, custom.env), (strings(&["-p", "hi"]), vec![]));
+    }
+
+    #[test]
+    fn a_resumed_terminal_has_the_same_access_as_the_chat() {
+        let line = |agent: &str, mode: &str| resume_args(agent, "abc", mode).unwrap().join(" ");
+        assert_eq!(line("codex", "full"), "resume abc --dangerously-bypass-approvals-and-sandbox");
+        assert_eq!(line("claude", "full"), "--resume abc --strict-mcp-config --permission-mode bypassPermissions");
+        assert_eq!(line("agy", "full"), "--conversation abc --dangerously-skip-permissions");
+        assert_eq!(line("opencode", "full"), "--session abc");
+        assert_eq!(line("opencode", "edit"), "--session abc");
+        assert_eq!(line("opencode", "ask"), "--agent plan --session abc");
+        assert_eq!(line("codex", "edit"), "resume abc -s workspace-write -a on-request");
+        for agent in ["gemini", "custom-x"] {
+            assert!(resume_args(agent, "abc", "full").is_err() && resume_args(agent, "abc", "edit").is_err());
+        }
+        assert!(resume_args("claude", "abc", "everything").is_err());
+        assert_eq!(rules_of(&resume_env("opencode", "full").unwrap()).to_string(), FULL_RULES);
+        assert_eq!(rules_of(&resume_env("opencode", "read").unwrap())["edit"], "deny");
+        assert_eq!(rules_of(&resume_env("opencode", "ask").unwrap())["bash"], "ask");
+        assert!(resume_env("claude", "full").unwrap().is_empty());
+    }
+
+    /// Full access is an addition: nothing of it may show up in a lower mode.
+    #[test]
+    fn read_ask_and_edit_are_as_narrow_as_before() {
+        for access in [AccessMode::Read, AccessMode::Ask, AccessMode::Edit] {
+            let edit = access == AccessMode::Edit;
+            for (kind, agent) in KINDS {
+                let mut line = call(kind, access, Some("abc")).args.join(" ");
+                if let Ok(args) = resume_args(agent, "abc", access.as_str()) {
+                    line.push_str(&args.join(" "));
+                }
+                for word in ["dangerously", "bypass", "yolo", "danger-full-access"] {
+                    assert!(!line.contains(word), "{agent} {access:?}: {line}");
+                }
+                let expected = match kind {
+                    Kind::Claude if edit => "--permission-mode acceptEdits",
+                    Kind::Claude => "--permission-mode plan --permission-prompts none",
+                    Kind::Codex if edit => "--sandbox workspace-write",
+                    Kind::Codex => "--sandbox read-only",
+                    Kind::Antigravity if edit => "--mode=accept-edits",
+                    Kind::Antigravity => "--mode=plan",
+                    Kind::Gemini if edit => "--approval-mode auto_edit",
+                    Kind::Gemini => "--approval-mode default",
+                    Kind::OpenCode if edit => "run --format json --session abc",
+                    Kind::OpenCode => "run --format json --agent plan --session abc",
+                    Kind::Custom => "",
+                };
+                assert!(line.contains(expected), "{agent} {access:?}: {line}");
+            }
+            let rules = rules_of(&call(Kind::OpenCode, access, None).env);
+            assert_eq!((&rules["*"], &rules["task"], &rules["webfetch"]), (&json!("deny"), &json!("deny"), &json!("deny")));
+            assert_eq!(rules["external_directory"]["*"], "deny");
+            assert_eq!(rules["read"]["*.env"], "deny");
+            if edit {
+                assert_eq!(rules["edit"], json!({"*":"allow","../*":"deny"}));
+                assert_eq!(rules["bash"]["*"], "deny");
+            } else {
+                assert_eq!((&rules["edit"], &rules["bash"]), (&json!("deny"), &json!("deny")));
+            }
+        }
+    }
+
+    #[test]
+    fn opencode_rules_allow_only_what_the_owner_did_and_refusals_come_last() {
+        let servers: Vec<McpServer> = [("a", true), ("a_b", false)].map(|(name, allow)| {
+            serde_json::from_value(json!({ "name": name, "command": "echo", "allowTools": allow })).unwrap()
+        }).into();
+        let text = opencode_rules(AccessMode::Edit, false, &["npm test *".into()], &servers, &["/data/skills/*".into()]);
+        assert!(text.starts_with(r#"{"*":"deny","#), "a wide rule after a narrow one would win: {text}");
+        assert!(text.ends_with(r#""a_*":"allow","a_b_*":"deny"}"#), "{text}");
+        assert!(text.contains(r#""bash":{"*":"deny","npm test *":"allow"}"#), "{text}");
+        assert!(text.contains(r#""external_directory":{"*":"deny","/data/skills/*":"allow"}"#), "{text}");
+        let read = opencode_rules(AccessMode::Read, false, &["npm test *".into()], &servers, &[]);
+        assert!(!read.contains("a_*") && !read.contains("npm"), "{read}");
+    }
+
+    #[test]
+    fn opencode_gets_its_servers_for_one_session_through_the_environment() {
+        let servers: Vec<McpServer> = vec![
+            serde_json::from_value(json!({"name":"files","command":"npx","args":["-y","x"],"env":{"TOKEN":"hunter2"}})).unwrap(),
+            serde_json::from_value(json!({"type":"http","name":"web","url":"http://127.0.0.1:1/","headers":{"Authorization":"fixture-value"}})).unwrap(),
+        ];
+        let call = invocation(Kind::OpenCode, &[], "x", AccessMode::Read, None, (&servers, Path::new("/m.json")));
+        assert!(!call.args.join(" ").contains("hunter2") && !call.args.join(" ").contains("fixture-value"));
+        let config: Value = serde_json::from_str(&call.env.iter().find(|(k, _)| k == OPENCODE_CONFIG).unwrap().1).unwrap();
+        assert_eq!(config, json!({"mcp":{
+            "files":{"type":"local","command":["npx","-y","x"],"environment":{"TOKEN":"hunter2"},"enabled":true},
+            "web":{"type":"remote","url":"http://127.0.0.1:1/","headers":{"Authorization":"fixture-value"},"enabled":true,"oauth":false},
+        }}));
+        assert!(!self::call(Kind::OpenCode, AccessMode::Read, None).env.iter().any(|(k, _)| k == OPENCODE_CONFIG));
+    }
+
+    #[test]
+    fn reads_an_opencode_stream() {
+        let mut parser = Parser::new(Kind::OpenCode);
+        let lines = [
+            r#"{"type":"step_start","sessionID":"ses_1","part":{"type":"step-start"}}"#,
+            r#"{"type":"text","sessionID":"ses_1","part":{"type":"text","text":"Looking"}}"#,
+            r#"{"type":"tool_use","sessionID":"ses_1","part":{"type":"tool","callID":"c","tool":"read","state":{"status":"completed","input":{"filePath":"a.rs"},"output":"x"}}}"#,
+            r#"{"type":"text","sessionID":"ses_1","part":{"type":"text","text":"Done"}}"#,
+            r#"{"type":"error","sessionID":"ses_1","error":{"name":"APIError","data":{"message":"Too many requests","statusCode":429}}}"#,
+        ];
+        let events: Vec<Event> = lines.iter().flat_map(|l| parser.line(l)).collect();
+        assert_eq!(events, [
+            Event::Session("ses_1".into()),
+            Event::Text("Looking".into()),
+            Event::Tool("read a.rs".into()),
+            Event::Text("\n\nDone".into()),
+            Event::Failed("Too many requests (status 429)".into()),
+        ]);
+        assert_eq!(fallback::reason("Too many requests (status 429)"), Some(Reason::RateLimit));
+        let auth = opencode_error(&json!({"name":"ProviderAuthError","data":{"message":"no key"}}));
+        assert_eq!(fallback::reason(&auth), Some(Reason::AuthError));
+    }
+
+    #[test]
+    fn an_odd_opencode_event_loses_only_itself() {
+        let mut parser = Parser::new(Kind::OpenCode);
+        for line in [
+            "", "not json", "null", "7", "[]", "{}", r#"{"type":7}"#, r#"{"type":"text"}"#, r#"{"type":"text","part":"x"}"#,
+            r#"{"type":"text","part":{"text":{}}}"#, r#"{"type":"text","sessionID":9,"part":{"text":""}}"#, r#"{"type":"brand_new","part":{"text":"x"}}"#,
+        ] {
+            assert_eq!(parser.line(line), [], "{line}");
+        }
+        assert_eq!(parser.line(r#"{"type":"tool_use"}"#), [Event::Tool("Tool".into())]);
+        assert_eq!(parser.line(r#"{"type":"error"}"#), [Event::Failed("The agent reported an error".into())]);
+        assert_eq!(parser.line(r#"{"type":"error","error":"boom"}"#), [Event::Failed("boom".into())]);
+        assert_eq!(parser.line(r#"{"type":"text","part":{"sessionID":"s","text":"ok"}}"#), [Event::Session("s".into()), Event::Text("ok".into())]);
+    }
+
+    #[cfg(unix)]
+    const OPENCODE: &str = r#"printf '%s\n' "$*" >> calls; printf '%s' "$OPENCODE_PERMISSION" > rules; cat > prompt
+printf '%s' "$ORCA_LITE_AGENT" > who
+echo '{"type":"step_start","sessionID":"ses_1","part":{}}'
+echo '{"type":"tool_use","sessionID":"ses_1","part":{"callID":"c","tool":"read","state":{"status":"completed","input":{"filePath":"a.rs"},"output":"x"}}}'
+echo '{"type":"text","sessionID":"ses_1","part":{"text":"from opencode"}}'
+echo '{"type":"step_finish","sessionID":"ses_1","part":{"cost":0.5,"tokens":{"input":7,"output":3,"cache":{"read":1,"write":0}}}}'"#;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn opencode_answers_and_goes_on_with_its_session() {
+        let f = fixture("opencode", OPENCODE);
+        let read = |file: &str| fs::read_to_string(f.tmp.path().join(file)).unwrap();
+        let target = ModelTarget { agent_id: "opencode".into(), model: Some("anthropic/x".into()), effort: Some("high".into()) };
+        let thread = f.db.create_thread("worktree", "/w", "opencode", "edit").unwrap().id;
+        for _ in 0..2 {
+            let (outcome, message) = f.chain_in(thread, std::slice::from_ref(&target)).await;
+            assert_eq!((outcome.status, outcome.content.as_str()), ("done", "from opencode"));
+            assert_eq!((message.session_id.as_deref(), message.permission_mode.as_deref()), (Some("ses_1"), Some("edit")));
+            assert_eq!((&message.tool_calls[0]["name"], &message.tool_calls[0]["target"]), (&json!("read"), &json!("a.rs")));
+            let usage = message.usage.unwrap();
+            assert_eq!((&usage["inputTokens"], &usage["costUsd"], &usage["model"]), (&json!(7), &json!(0.5), &json!("anthropic/x")));
+        }
+        assert_eq!(read("calls"), "run --model anthropic/x --variant high --format json\nrun --model anthropic/x --variant high --format json --session ses_1\n");
+        assert_eq!((read("prompt"), read("who")), ("context and hi".into(), "1".into()));
+        let rules: Value = serde_json::from_str(&read("rules")).unwrap();
+        assert_eq!((&rules["edit"]["*"], &rules["bash"]["cargo test *"], &rules["bash"]["*"]), (&json!("allow"), &json!("allow"), &json!("deny")));
+        f.chain("read", std::slice::from_ref(&target)).await;
+        assert_eq!(serde_json::from_str::<Value>(&read("rules")).unwrap()["edit"], "deny");
+        f.chain("full", &[target]).await;
+        assert_eq!(read("rules"), FULL_RULES);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn opencode_hands_over_only_when_it_cannot_have_changed_anything() {
+        let limit = r#"cat >/dev/null; echo '{"type":"error","sessionID":"s","error":{"name":"APIError","data":{"message":"Rate limit","statusCode":429}}}'"#;
+        let step = r#"echo '{"type":"step_start","sessionID":"s","part":{}}'"#;
+        let tool = |name: &str| format!(r#"{step}; echo '{{"type":"tool_use","part":{{"tool":"{name}","state":{{"status":"completed"}}}}}}'; echo '{{"type":"step_finish"}}'"#);
+        for (mode, script, switches) in [
+            ("edit", limit.to_string(), true),
+            ("edit", format!("{}; {limit}", tool("grep")), true),
+            ("edit", format!("{}; {limit}", tool("write")), false),
+            ("full", format!("{}; {limit}", tool("bash")), false),
+            ("edit", format!("{step}; {limit}"), false),
+            ("read", format!("{step}; {limit}"), true),
+        ] {
+            let f = fixture("opencode", &script);
+            f.install("codex", CODEX);
+            let (outcome, message) = f.chain(mode, &[ModelTarget::agent("opencode"), ModelTarget::agent("codex")]).await;
+            assert_eq!(outcome.status == "done", switches, "{mode}: {script}");
+            assert_eq!(message.fallback.unwrap()["fellBack"], switches);
+        }
+        // And the other way round.
+        let f = fixture("claude", BUSY);
+        f.install("opencode", OPENCODE);
+        let (outcome, _) = f.chain("ask", &[ModelTarget::agent("claude"), ModelTarget::agent("opencode")]).await;
+        assert_eq!(outcome.content, "from opencode", "its plan agent may take over an unapproved turn");
+        assert!(fs::read_to_string(f.tmp.path().join("calls")).unwrap().contains("--agent plan"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn full_access_is_recorded_before_the_agent_starts_and_gets_no_tool_list() {
+        let f = fixture("claude", r#"printf '%s\n' "$@" > args; cat >/dev/null
+while [ ! -e go ]; do sleep 0.05; done
+echo '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}'"#);
+        let thread = f.db.create_thread("worktree", "/w", "claude", "full").unwrap().id;
+        let (started, done) = f.start(thread, "x");
+        started.unwrap();
+        assert_eq!(f.db.messages(thread).unwrap()[1].permission_mode.as_deref(), Some("full"));
+        // A later change of the chat does not rewrite what this turn was.
+        f.db.update_thread(thread, "claude", "read").unwrap();
+        fs::write(f.tmp.path().join("go"), "").unwrap();
+        assert_eq!(done.await.unwrap().status, "done");
+        assert_eq!(f.db.messages(thread).unwrap()[1].permission_mode.as_deref(), Some("full"));
+        let args = fs::read_to_string(f.tmp.path().join("args")).unwrap();
+        assert!(args.contains("--permission-mode\nbypassPermissions\n") && !args.contains("--allowedTools"), "{args}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn interrupted_opencode_work_keeps_its_session_and_access() {
+        let f = fixture("opencode", r#"cat >/dev/null
+echo '{"type":"text","sessionID":"ses_9","part":{"text":"half"}}'
+sleep 60"#);
+        let thread = f.db.create_thread("worktree", "/w", "opencode", "full").unwrap().id;
+        let (started, done) = f.start(thread, "long work");
+        let id = started.unwrap();
+        until("a checkpoint", || f.db.messages(thread).unwrap()[1].content == "half").await;
+        f.runner.shutdown();
+        assert_eq!(done.await.unwrap().status, "interrupted");
+        let open = f.db.interruptions().unwrap();
+        assert_eq!((open.len(), open[0].id, open[0].native), (1, id, true));
+        let work = f.db.resumption(id).unwrap().unwrap();
+        assert_eq!((work.thread.mode.as_str(), work.thread.session_ref.as_deref()), ("full", Some("ses_9")));
+        assert_eq!(f.db.messages(thread).unwrap()[1].permission_mode.as_deref(), Some("full"));
+    }
+
+    #[test]
+    fn every_built_in_agent_is_known_everywhere() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Db::open(&tmp.path().join("db")).unwrap();
+        for agent in &BUILT_IN {
+            known(&db, agent.id).unwrap();
+            assert_eq!(asks_natively(agent.id), agent.kind != Kind::Gemini, "{}", agent.id);
+        }
+        assert!(known(&db, "nobody").is_err() && !asks_natively("nobody"));
     }
 }

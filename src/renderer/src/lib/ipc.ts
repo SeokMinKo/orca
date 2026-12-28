@@ -3,7 +3,8 @@ import { listen } from '@tauri-apps/api/event'
 import { toast } from 'sonner'
 
 export type Theme = 'system' | 'light' | 'dark'
-export type AccessMode = 'read' | 'ask' | 'edit'
+/** `full` has no sandbox and asks nothing, so the user agrees to it each time and it is never a default. */
+export type AccessMode = 'read' | 'ask' | 'edit' | 'full'
 
 export type Worktree = {
   path: string

@@ -138,6 +138,7 @@ mod helper {
                     command.env_remove(&key);
                 }
             }
+            crate::child_env::drop_stale_dirs(&mut command);
             let child = match command.spawn() {
                 Ok(child) => child,
                 Err(e) => {

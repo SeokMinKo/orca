@@ -152,6 +152,9 @@ fn build_unix_env_pairs(
         None => std::env::vars().collect(),
     };
 
+    // They name the folder of the host's own parent, not that of this child.
+    pairs.retain(|(k, _)| !crate::is_stale_dir(k));
+
     let set_var = |pairs: &mut Vec<(String, String)>, key: &str, value: String| {
         if let Some(existing) = pairs.iter_mut().rev().find(|(k, _)| k == key) {
             existing.1 = value;
@@ -721,6 +724,17 @@ mod tests {
             .iter()
             .any(|(k, v)| k == "TERM" && v == "xterm-kitty"));
         assert!(named_env.iter().any(|(k, v)| k == "PWD" && v == "/tmp"));
+    }
+
+    #[test]
+    fn only_the_childs_own_folder_is_its_pwd() {
+        let stale = [("PWD", "/c/x/bundle/nsis"), ("Pwd", "/c/x"), ("OLDPWD", "/c/y"), ("oldpwd", "/c/y"), ("A", "1")]
+            .map(|(k, v)| (k.to_string(), v.to_string()));
+        let dirs = |cwd| -> Vec<(String, String)> {
+            build_unix_env_pairs(Some(&stale), cwd, None).into_iter().filter(|(k, _)| crate::is_stale_dir(k)).collect()
+        };
+        assert_eq!(dirs(Some("/tmp")), [("PWD".to_string(), "/tmp".to_string())]);
+        assert_eq!(dirs(None), []);
     }
 
     #[test]

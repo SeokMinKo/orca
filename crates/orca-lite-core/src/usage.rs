@@ -92,6 +92,7 @@ impl Usage {
                 self.cache_write_tokens = usage["cache_write_input_tokens"].as_u64();
             }
             "gemini" => self.gemini(v),
+            "opencode" if v["type"] == "step_finish" => self.opencode(&v["part"]),
             _ => {}
         }
     }
@@ -143,6 +144,32 @@ impl Usage {
         });
         let own = own.or_else(|| models.values().next().filter(|_| models.len() == 1 && self.model.is_none()));
         own?["contextWindow"].as_u64().filter(|w| *w > 0)
+    }
+
+    /// Each step is one request and tells only its own numbers. Cached tokens count beside the input.
+    fn opencode(&mut self, part: &Value) {
+        let tokens = &part["tokens"];
+        let step = Request {
+            input_tokens: tokens["input"].as_u64(),
+            output_tokens: tokens["output"].as_u64(),
+            cache_read_tokens: tokens["cache"]["read"].as_u64(),
+            cache_write_tokens: tokens["cache"]["write"].as_u64(),
+        };
+        let add = |total: &mut Option<u64>, part: Option<u64>| {
+            *total = part.map(|n| total.unwrap_or(0).saturating_add(n)).or(*total);
+        };
+        add(&mut self.input_tokens, step.input_tokens);
+        add(&mut self.output_tokens, step.output_tokens);
+        add(&mut self.cache_read_tokens, step.cache_read_tokens);
+        add(&mut self.cache_write_tokens, step.cache_write_tokens);
+        if let Some(cost) = cost(&part["cost"]) {
+            self.cost_usd = Some(self.cost_usd.unwrap_or(0.0) + cost);
+        }
+        if let Some(input) = step.input_tokens {
+            let cached = step.cache_read_tokens.unwrap_or(0).saturating_add(step.cache_write_tokens.unwrap_or(0));
+            self.context_tokens = Some(input.saturating_add(cached)).filter(|n| *n > 0);
+            self.last_request = Some(step);
+        }
     }
 
     /// Only when the CLI is set to print JSON; its plain replies carry no numbers.
@@ -223,6 +250,16 @@ mod tests {
     }
 
     #[test]
+    fn opencode_adds_up_its_steps_and_the_last_one_is_the_context() {
+        let step = |cost: f64, input: u64, read: u64| json!({"type":"step_finish","sessionID":"ses_1","part":{"type":"step-finish","reason":"stop",
+            "cost":cost,"tokens":{"input":input,"output":5,"reasoning":2,"cache":{"read":read,"write":10}}}});
+        let usage = read("opencode", &[step(0.25, 100, 0), json!({"type":"step_finish","part":{"cost":0.25}}), step(0.5, 40, 100)]);
+        assert_eq!((usage.input_tokens, usage.output_tokens, usage.cache_read_tokens, usage.cache_write_tokens), (Some(140), Some(10), Some(100), Some(20)));
+        assert_eq!((usage.cost_usd, usage.context_tokens, usage.context_window, usage.context_percent), (Some(1.0), Some(150), None, None));
+        assert_eq!(usage.last_request.unwrap().input_tokens, Some(40));
+    }
+
+    #[test]
     fn a_changed_schema_only_loses_numbers() {
         let odd = [
             json!(null), json!([]), json!("text"), json!(7),
@@ -234,8 +271,10 @@ mod tests {
             json!({"type":"result","modelUsage":{"x":{"contextWindow":0}}}),
             json!({"type":"turn.completed","usage":{"input_tokens":-4,"output_tokens":1.5}}),
             json!({"stats":{"models":{"x":7},"input_tokens":{}}}),
+            json!({"type":"step_finish"}), json!({"type":"step_finish","part":[1]}),
+            json!({"type":"step_finish","part":{"cost":"free","tokens":{"input":"many","output":-1,"cache":7}}}),
         ];
-        for agent in ["claude", "codex", "gemini", "antigravity", "custom-x"] {
+        for agent in ["claude", "codex", "gemini", "antigravity", "opencode", "custom-x"] {
             let usage = read(agent, &odd);
             assert_eq!(Usage { model: None, ..usage }, Usage::default(), "{agent}");
         }

@@ -139,12 +139,7 @@ impl App {
     }
 
     fn known_agent(&self, id: &str) -> Res<()> {
-        let built_in = matches!(id, "claude" | "codex" | "antigravity" | "gemini");
-        if built_in || self.db.custom_agents()?.iter().any(|a| a.id == id) {
-            Ok(())
-        } else {
-            Err("Unknown agent".into())
-        }
+        agents::known(&self.db, id)
     }
 
     fn known_targets(&self, targets: &[ModelTarget]) -> Res<()> {
@@ -284,7 +279,9 @@ fn open_address(address: &str) -> Res<()> {
 fn show_in_folder(target: &Path) -> Res<()> {
     use std::os::windows::process::CommandExt;
     // Explorer reads its command line itself; a Windows path cannot contain a quote.
-    let shown = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", target.display())).spawn();
+    let mut explorer = std::process::Command::new("explorer.exe");
+    child_env::drop_stale_dirs(&mut explorer);
+    let shown = explorer.raw_arg(format!("/select,\"{}\"", target.display())).spawn();
     // Its exit code says nothing: it is 1 even when the window opened.
     shown.map(drop).map_err(|e| e.to_string())
 }
@@ -296,7 +293,9 @@ fn show_in_folder(target: &Path) -> Res<()> {
 
 #[cfg(unix)]
 fn open_with(args: &[&str]) -> Res<()> {
-    let status = std::process::Command::new("/usr/bin/open").args(args).status().map_err(|e| e.to_string())?;
+    let mut open = std::process::Command::new("/usr/bin/open");
+    child_env::drop_stale_dirs(&mut open);
+    let status = open.args(args).status().map_err(|e| e.to_string())?;
     status.success().then_some(()).ok_or_else(|| "macOS could not open it".into())
 }
 
@@ -548,6 +547,7 @@ async fn pty_create(
     if thread_id.is_some() && agent_id.is_none() {
         return Err("Select an agent to resume".into());
     }
+    let mut rules = Vec::new();
     let (program, args, title) = match agent_id.clone() {
         Some(id) => {
             let session = match thread_id {
@@ -568,6 +568,7 @@ async fn pty_create(
                     args = agents::resume_args(&id, &s, "edit")?;
                     app.db.decide(&thread, mid, true)?;
                 }
+                rules = agents::resume_env(&id, if decision_id.is_some() { "edit" } else { &thread.mode })?;
             }
             let title = program_title(&program);
             (program, args, title)
@@ -580,6 +581,7 @@ async fn pty_create(
         }
     };
     let mut env = app.env.vars();
+    env.extend(rules);
     env.push(("COLORTERM".into(), "truecolor".into()));
     env.push(("TERM_PROGRAM".into(), "OrcaLite".into()));
     env.push((
@@ -1071,7 +1073,7 @@ async fn chat_decide(app: Ctx<'_>, thread_id: i64, message_id: i64, accept: bool
     if thread.mode != "ask" || app.agents.is_running(thread.id) {
         return Err("No pending approval".into());
     }
-    let native = matches!(thread.agent_id.as_str(), "claude" | "codex" | "antigravity" | "agy");
+    let native = agents::asks_natively(&thread.agent_id);
     let prompt = if native {
         app.db.decide(&thread, message_id, accept)?;
         "Execute only the approved plan in this workspace.".into()

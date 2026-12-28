@@ -31,7 +31,7 @@ import { useLoad } from '@/lib/use-load'
 import { goTo, installedAgents, preferredAgent, updateSettings, useApp, type ActiveChat } from '@/store/app-store'
 import { ContentHeader, Empty, ErrorNote, FormDialog, IconButton } from '../shell/common'
 import { InterruptedBar } from '../shell/Interrupted'
-import { AgentPicker, ModePicker } from './AgentPicker'
+import { AgentPicker, FullAccessBadge, ModePicker } from './AgentPicker'
 import { Markdown } from './Markdown'
 
 // Text typed but not sent, kept while the user looks at another tab.
@@ -122,7 +122,7 @@ type ToolActions = { openTerminal?: () => void; manageMcp: () => void }
 
 function toolFailure(output = ''): string {
   if (/hook error|pretooluse|posttooluse/i.test(output)) return 'Hook blocked'
-  if (/requires approval|haven't granted|requested permissions|permission denied|not allowed|operation not permitted|eperm/i.test(output)) {
+  if (/requires approval|haven't granted|requested permissions|permission denied|rejected permission|rule which prevents|not allowed|operation not permitted|eperm/i.test(output)) {
     return 'Permission blocked'
   }
   return 'Tool failed'
@@ -184,11 +184,13 @@ function MessageRow({ message, agent, root, actions }: { message: Message; agent
           <>
             <LoadingSpinner className="size-3.5" />
             {agent} is working
+            {message.permissionMode === 'full' ? <FullAccessBadge /> : null}
           </>
         ) : (
           <>
             <span>{agent}</span>
             {ENDED[message.status] ? <span className="text-chat-warning">{ENDED[message.status]}</span> : null}
+            {message.permissionMode === 'full' ? <FullAccessBadge /> : null}
             {message.durationMs !== null ? <span>{duration(message.durationMs)}</span> : null}
             {message.usage ? <UsageText usage={message.usage} /> : null}
             {message.content ? (
@@ -336,7 +338,7 @@ export function ChatPane({
   }
 
   const configure = async (next: { agentId: string; mode: AccessMode }): Promise<void> => {
-    updateSettings(next)
+    updateSettings(next.mode === 'full' ? { agentId: next.agentId } : next)
     if (!thread) {
       setFresh(next)
       return
@@ -361,6 +363,8 @@ export function ChatPane({
         target = await call<Thread>('thread_create', { kind, scope, agentId, mode })
         await threads.reload()
         setChosen(target.id)
+        // What was chosen for this chat is not for the next one.
+        setFresh(null)
       }
       if (mode === 'ask' && !native) {
         setConfirm(message)
@@ -385,7 +389,7 @@ export function ChatPane({
     const timer = setInterval(() => { void reloadThreads(); void reloadMessages() }, 2200)
     return () => clearInterval(timer)
   }, [kind, reloadThreads, reloadMessages])
-  const native = ['claude', 'codex', 'agy', 'antigravity'].includes(agentId)
+  const native = ['claude', 'codex', 'agy', 'antigravity', 'opencode'].includes(agentId)
   const last = messages.data?.at(-1)
   const said = last?.fallback?.limits?.map((limit) => limit.message) ?? []
   const limits = useApp((state) => (threadId === undefined ? undefined : state.limits[threadId]))?.filter((limit) => !said.includes(limit.message))
@@ -427,7 +431,7 @@ export function ChatPane({
     : switched && switched.messageId === last?.id
       ? { from: agentId, to: { agentId: switched.agentId, model: switched.model }, category: switched.category } : null
   // As text, so a poll that brings nothing new changes nothing.
-  const active = JSON.stringify({ kind, scope, threadId: threadId ?? null, agentId, fallback } satisfies ActiveChat)
+  const active = JSON.stringify({ kind, scope, threadId: threadId ?? null, agentId, mode, fallback } satisfies ActiveChat)
   useEffect(() => {
     if (ready) useApp.setState({ chat: JSON.parse(active) })
   }, [ready, active])
@@ -459,13 +463,17 @@ export function ChatPane({
           <span className="px-2 text-xs text-muted-foreground">New chat</span>
         )}
         <div className="flex-1" data-tauri-drag-region />
+        {mode === 'full' ? <FullAccessBadge /> : null}
         {thread && kind === 'worktree' && (
           <Button size="xs" variant="ghost" disabled={running || !native || !thread.sessionRef}
             onClick={() => void openInTerminal(scope, agentId, thread)}>
             <SquareTerminal /> Open in Terminal
           </Button>
         )}
-        <IconButton label="New chat" side="bottom" disabled={!thread} onClick={() => setChosen('new')}>
+        <IconButton label="New chat" side="bottom" disabled={!thread} onClick={() => {
+          setFresh(null)
+          setChosen('new')
+        }}>
           <MessageSquarePlus />
         </IconButton>
         {thread ? (
@@ -494,7 +502,7 @@ export function ChatPane({
         <Empty title={noAgents ? 'No agent CLI found' : `Ask an agent on ${thisComputer()}`}>
           {noAgents ? (
             <div className="grid justify-items-center gap-3">
-              Install Claude Code, Codex, Antigravity or Gemini CLI and sign in, or add your own command.
+              Install Claude Code, Codex, Antigravity, Gemini CLI or OpenCode and sign in, or add your own command.
               <Button size="sm" variant="outline" onClick={() => goTo({ page: 'settings' })}>
                 Open settings
               </Button>

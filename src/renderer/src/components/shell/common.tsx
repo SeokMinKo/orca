@@ -122,6 +122,8 @@ export function FormDialog({
           className="grid min-w-0 gap-4"
           onSubmit={(event) => {
             event.preventDefault()
+            // React passes it on to a form this dialog was opened from.
+            event.stopPropagation()
             if (!busy && !disabled) {
               onSubmit()
             }

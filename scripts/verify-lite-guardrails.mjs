@@ -56,6 +56,8 @@ const CAPABILITIES = [
   'core:event:allow-listen', 'core:event:allow-unlisten', 'core:window:allow-start-dragging', 'core:window:allow-internal-toggle-maximize'
 ]
 const WINDOWS = ['main', 'sidecar']
+/** The flags that switch off a CLI's own limits. `full_access` in agents.rs is their only home. */
+const UNLIMITED = /dangerously|bypassPermissions|yolo|danger-full-access|--mode(?:=|["']\s*,\s*["'])auto\b/i
 /** Each one was a real defect or a promise the app makes; see the message. */
 const BANNED_CODE = [
   [/^src\/renderer\/src\/(?!components\/skills\/)/, /\blocal\s*\.\s*inspect\s*\(/, 'never invoke the inspector outside the explicit tools view'],
@@ -64,14 +66,17 @@ const BANNED_CODE = [
   [/^scripts\/.*\.ps1$/, /['"](?:npm|npx)(?:\.ps1)?['"]/, "the PowerShell wrapper of npm parses the caller's source again to find the arguments; call npm.cmd or npx.cmd"],
   [/\.css$/, /--app-layout-modal-blur/, 'an inherited custom property left the window blurred after a dialog closed; use the plain rule'],
   [/^(src-tauri|crates\/[^/]+|native\/(?:orca-terminal-host|orca-sidecar))\/src\//, /"-D"|"--delete", "--force"/, 'force-deleting a branch drops unmerged commits; use -d'],
-  [/^(src-tauri|crates\/[^/]+|native\/(?:orca-terminal-host|orca-sidecar))\/src\//, /dangerously|bypassPermissions|yolo|danger-full-access|--mode(?:=|["']\s*,\s*["'])auto\b/i, "never switch off an agent's own permission checks"],
+  [/^(src-tauri|crates\/[^/]+|native\/(?:orca-terminal-host|orca-sidecar))\/src\//, UNLIMITED, "never switch off an agent's own permission checks"],
+  [/^(src-tauri|crates\/[^/]+)\/src\//, /\bunwrap_or(?:_else)?\((?:\|\| ?)?"full"|#\[default\]\s*Full\b/, 'full access is chosen by the user, never a default'],
+  [/^src\/renderer\/src\/(?!.*\.test\.tsx?$)/, /useState(?:<[^>]*>)?\(\s*'full'|\bmode: 'full'|\?\? 'full'/, 'full access is chosen by the user, never a default'],
+  [/^(src-tauri|crates\/[^/]+|native\/(?:orca-terminal-host|orca-sidecar))\/src\//, /\.envs\(\s*(?:std::)?env::vars/, 'our own environment holds the folder of our parent; pass ChildEnv::vars'],
   [/^(src-tauri|crates\/[^/]+|native\/(?:orca-terminal-host|orca-sidecar))\/src\//, /RegexBuilder::new\((?![\s\S]{0,200}multi_line\(true\))/, 'without multi_line, ^ and $ miss every line but the first'],
   [/^(?!crates\/orca-lite-core\/src\/platform_(?:unix|windows)\.rs$)(?:crates|src-tauri)\/.*\.rs$/, /(?<!\bplatform::)\bcanonicalize\b/, 'on Windows the plain call gives \\\\?\\C:\\x, which matches no other path; use orca_lite_core::platform::canonicalize'],
   [/^src\/renderer\/src\/(?:App\.tsx|components\/(?!ui\/))/, /\bmetaKey\b|⌘|this Mac\b|\bFinder\b/, 'other systems have other keys and names; ask lib/keyboard/shortcut-platform'],
   [/^src\/renderer\/src\/components\/git\/Review\.tsx$/, /\bmode\s*:\s*(['"])\s*read\s*\1/, 'use the selected review chat mode'],
   [/^src\/renderer\//, /<iframe(?![^>]*\bsandbox="")/, 'a sidecar page runs nothing; keep its sandbox empty'],
   [/^src\/renderer\//, /dangerouslySetInnerHTML|\b(?:inner|outer)HTML\b|\binsertAdjacentHTML\b/, 'text from a command, an agent or a file is never markup; render elements'],
-  [/^(?!crates\/orca-lite-(?:daemon|cli)\/|crates\/orca-lite-core\/src\/(?:lib|statusline)\.rs$|src-tauri\/src\/(?:lib|commands)\.rs$)(?:crates|src-tauri|native)\/.*\.rs$/, /status_?line/i, 'a repository must not bring a status line command; it comes only from the settings of the app'],
+  [/^(?!crates\/orca-lite-(?:daemon|cli)\/|crates\/orca-lite-core\/(?:src\/(?:lib|statusline)|tests\/stale_dirs)\.rs$|src-tauri\/src\/(?:lib|commands)\.rs$)(?:crates|src-tauri|native)\/.*\.rs$/, /status_?line/i, 'a repository must not bring a status line command; it comes only from the settings of the app'],
   [/^src\/renderer\//, /\bMap\.groupBy|Object\.groupBy/, 'missing before Safari 17.4; macOS 13 has 16'],
   [/^src\/renderer\//, /\bfetch\s*\(|XMLHttpRequest|WebSocket\s*\(|sendBeacon|EventSource\s*\(/, 'the page never talks to a network'],
   [/^(?!crates\/orca-lite-core\/src\/mcp_http\.rs$)(src-tauri|crates\/[^/]+|native\/(?:orca-terminal-host|orca-sidecar))\/src\//, /\breqwest|\bhyper::|\bureq\b|TcpStream|TcpListener|UdpSocket/, 'the core never talks to a network'],
@@ -96,6 +101,11 @@ const LIVE = 'only work of a process that ended is interrupted, never that of a 
 const ALONE = 'whatever runs without the user carries ORCA_LITE_AGENT, set last so nothing overrides it'
 const USER = 'only the user resumes or dismisses work and approves a status line, never an agent'
 const KILL = 'a status line that ends, hangs or is replaced leaves no process behind'
+const STALE = 'PWD and OLDPWD of the shell that started the app reach no child, in any spelling'
+const STALE_NAMES = /\bkey\.eq_ignore_ascii_case\("PWD"\) \|\| key\.eq_ignore_ascii_case\("OLDPWD"\)/
+const FULL = 'full access is chosen by the user, never a default'
+const ONLY_FULL = 'only full access switches off the limits of a CLI'
+const RECORD = 'every reply records what its agent was allowed to do'
 /** Lines that once were missing. A function is looked at alone; without one the whole file counts. */
 const REQUIRED_CODE = [
   [`${CORE}storage.rs`, 'forget_bot_rows', /DELETE FROM settings[^"]*'skills:bot:' \|\| \?1/, 'a new bot with the name of a deleted one would get its skill switches'],
@@ -137,8 +147,32 @@ const REQUIRED_CODE = [
   [`${CORE}agents.rs`, 'run', /\bif self\.session\.is_some\(\) \|\| attempt\.session\.is_some\(\) \{[^}]*\bset_session_ref\(self\.thread_id, None\)/, 'the session of a failed attempt outlives no fallback'],
   ['src/renderer/src/test-fixture.tsx', null, /\bafterEach\(\(\) => \{[^}]*\btoast\.dismiss\(\)/, 'a toast of one test shows up in the next'],
   ['crates/orca-lite-daemon/src/lib.rs', 'run', /\bclaim\(&config\)[\s\S]*\bclaim_instance\("daemon"\)\?;[\s\S]*\binterrupt_stale_messages\(\)\?;/, LIVE],
-  ['src-tauri/src/lib.rs', 'open_core', /\bclaim_instance\("app"\)\?;[\s\S]*\binterrupt_stale_messages\(\)\?;/, LIVE]
+  ['src-tauri/src/lib.rs', 'open_core', /\bclaim_instance\("app"\)\?;[\s\S]*\binterrupt_stale_messages\(\)\?;/, LIVE],
+  [`${CORE}child_env.rs`, 'is_stale_dir', STALE_NAMES, STALE],
+  [`${CORE}child_env.rs`, 'clean_vars', /\bvars\.retain\(\|k, _\| \{\s*!\([^;]*\|\| is_stale_dir\(k\)/, STALE],
+  [`${CORE}child_env.rs`, 'drop_stale_dirs', /\bis_some_and\(is_stale_dir\) \{\s*command\.env_remove\(/, STALE],
+  [`${CORE}computer_use_windows.rs`, 'start', /\bdrop_stale_dirs\(command\);[\s\S]*\bProcessTree::spawn\(command\)/, STALE],
+  ['native/orca-terminal-host/src/lib.rs', 'is_stale_dir', STALE_NAMES, STALE],
+  ['native/orca-terminal-host/src/unix_pty.rs', 'build_unix_env_pairs', /\bpairs\.retain\(\|\(k, _\)\| !crate::is_stale_dir\(k\)\);/, STALE],
+  ['native/orca-terminal-host/src/windows_conpty.rs', 'build_windows_env_pairs', /\bpairs\.retain\(\|\(k, _\)\| !crate::is_stale_dir\(k\) &&/, STALE],
+  [`${CORE}access.rs`, 'approved', /\bif approved && self == Self::Ask \{ Self::Edit \} else \{ self \}/, FULL],
+  [`${CORE}bots.rs`, 'read_mode', /"read"\.into\(\)/, FULL],
+  [`${CORE}operations.rs`, null, /\bmode: p\["mode"\]\.as_str\(\)\.unwrap_or\("read"\)/, FULL],
+  [`${CORE}orchestration.rs`, 'start', /\bAccessMode::parse\(p\["mode"\]\.as_str\(\)\.unwrap_or\("edit"\)\)\?/, FULL],
+  ['crates/orca-lite-daemon/src/agent_jobs.rs', null, /\bp\["mode"\]\.as_str\(\)\.unwrap_or\("edit"\)/, FULL],
+  ['crates/orca-lite-cli/src/main.rs', 'run', /"bot" \| "orchestration" \| "orchestrate"\) && [^\n]*\["--mode", "full"\]\) \{\s*only_the_user\([^\n]*\)\?;[\s\S]*\blocal::run\(/, FULL],
+  ['src/renderer/src/store/app-store.ts', null, /\bmode: pick\(raw\.mode, \['read', 'ask', 'edit'\] as const, d\.mode\)/, FULL],
+  ['src/renderer/src/store/app-store.ts', null, /\bDEFAULT_SETTINGS\b[^}]*\bmode: 'read'/, FULL],
+  [`${COMPONENTS}settings/SettingsPage.tsx`, null, /<ModePicker offerFull=\{false\}/, FULL],
+  [`${COMPONENTS}chat/ChatPane.tsx`, null, /\bupdateSettings\(next\.mode === 'full' \? \{ agentId: next\.agentId \} : next\)/, FULL],
+  [`${COMPONENTS}chat/AgentPicker.tsx`, null, /\bchoose: \(mode\) => \(mode === 'full' \? setAsking\(true\) : onChange\(mode\)\)/, FULL],
+  [`${CORE}agents.rs`, 'full_access', /\bKind::Codex => &\["--dangerously-bypass-approvals-and-sandbox"\],/, 'Codex refuses this flag together with --sandbox or -a, so it stands alone'],
+  [`${CORE}agents.rs`, 'start_chain', /\brecord_access\(message_id, access\)[\s\S]*\bspawn\(/, RECORD]
 ]
+/** Starts a program for a caller that filters its environment; see REQUIRED_CODE. */
+const FILTERED_BY_CALLER = { [`${CORE}computer_use_windows.rs`]: ['powershell'] }
+/** Every shipped function, outer ones first. */
+const rustFns = (source) => [...source.matchAll(/^( *)(?:pub(?:\([^)]*\))? )?(?:async )?(?:unsafe )?fn (\w+)\b[\s\S]*?\n\1\}/gm)].map((m) => ({ name: m[2], body: m[0] }))
 
 /** Whatever goes on with interrupted work, and the only functions that may: each is a request of the user or part of one. */
 const RESUMES = /\binterrupted_resume\b|\bresumption\s*\(|\bOrigin::Resume\b|\bresume_worker\b|\.\s*resume\s*\(\s*[^)\s]|"resume"\s*(?::|\])/
@@ -233,8 +267,9 @@ export function check(files) {
     const code = path === 'native/orca-sidecar/src/filter.rs'
       ? text.replace(/RegexBuilder::new\(pattern\)\s*\.case_insensitive\(case_insensitive\)\s*\.build\(\)/, '')
       : text
+    const limited = path === `${CORE}agents.rs` ? shipped(code).replace(rustFn(code, 'full_access'), '') : code
     for (const [where, pattern, why] of BANNED_CODE) {
-      if (where.test(path) && pattern.test(code)) fail(path, why)
+      if (where.test(path) && pattern.test(pattern === UNLIMITED ? limited : code)) fail(path, why)
     }
   }
 
@@ -316,6 +351,11 @@ export function check(files) {
     if (/^(?:src-tauri|(?:crates|native)\/[^/]+)\/src\/.*\.rs$/.test(path) && !/\/tests\.rs$/.test(path)) {
       const rest = (MAY_RESUME[path] ?? []).reduce((left, name) => left.replace(rustFn(source, name), ''), shipped(source))
       if (RESUMES.test(rest)) fail(path, BY_ITSELF)
+      // A filtered environment, or our own without the stale names.
+      const bare = rustFns(shipped(source))
+        .filter(({ name, body }) => /\benv_clear\(\)|\bdrop_stale_dirs\(/.test(body) || FILTERED_BY_CALLER[path]?.includes(name))
+        .reduce((left, { body }) => left.replace(body, ''), shipped(source))
+      if (/\bCommand::new\(/.test(bare) && path !== 'src-tauri/src/bench.rs') fail(path, `starts a program with our own environment: ${STALE}`)
     }
     if (/^src\/renderer\/.*\.tsx?$/.test(path) && !/\.test\.tsx?$/.test(path)) {
       const home = path === 'src/renderer/src/lib/interrupted.ts'
@@ -324,6 +364,36 @@ export function check(files) {
       if (/\bresumeWork\b|\binterrupted_resume\b/.test(rest)) fail(path, BY_ITSELF)
     }
   }
+  // An agent that only some layers know is offered and then refused, or runs without its servers.
+  const agents = shipped(text(`${CORE}agents.rs`))
+  const builtIn = [.../\bconst BUILT_IN\b[^=]*= \[([\s\S]*?)\n\];/.exec(agents)?.[1].matchAll(/\bid: "([^"]+)", [^\n]*\bkind: Kind::(\w+)/g) ?? []].map(([, id, kind]) => ({ id, kind }))
+  for (const id of ['claude', 'codex', 'antigravity', 'gemini', 'opencode']) {
+    if (!builtIn.some((agent) => agent.id === id)) fail(`${CORE}agents.rs`, `BUILT_IN lost the agent "${id}"`)
+  }
+  const arms = new Set([...rustFn(text(`${CORE}skills.rs`), 'mcp_support').matchAll(/^ *((?:"\w+"(?: \| )?)+) =>/gm)].flatMap((m) => m[1].match(/\w+/g)))
+  const native = new Set(/\bconst native = \[([^\]]*)\]/.exec(text(`${COMPONENTS}chat/ChatPane.tsx`))?.[1].match(/\w+/g))
+  const guests = /!matches!\(kind_of\(id\), ([^)]*)\)/.exec(rustFn(agents, 'asks_natively'))?.[1].match(/(?<=Kind::)\w+/g) ?? []
+  const guide = text('docs/access-modes.md')
+  for (const { id, kind } of builtIn) {
+    if (!arms.has(id)) fail(`${CORE}skills.rs`, `mcp_support does not say what "${id}" supports`)
+    if (native.has(id) === guests.includes(kind)) fail(`${COMPONENTS}chat/ChatPane.tsx`, `disagrees with asks_natively about "${id}"`)
+    if (!guide.includes(`| \`${id}\` |`)) fail('docs/access-modes.md', `does not say what full access means for "${id}"`)
+  }
+  if (!/\bbuilt_in\(id\)\.is_some\(\)/.test(rustFn(agents, 'known')) || !/\{\s*agents::known\(&self\.db, id\)\s*\}/.test(rustFn(text('src-tauri/src/commands.rs'), 'known_agent'))) {
+    fail('src-tauri/src/commands.rs', 'known_agent must accept exactly the agents of BUILT_IN and the custom ones')
+  }
+
+  // Each use stands behind a check for full access, and Codex never gets both flags.
+  for (const { name, body } of rustFns(agents)) {
+    if (name === 'full_access') continue
+    const guarded = name === 'resume_args' && /\bif access == AccessMode::Full \{\n([\s\S]*?)\n    \}\n/.exec(body)?.[1]
+    const loose = body.replace(guarded || /\bif full \{\s*args\.extend\(full_access\(kind\)\);\s*\} else \{|\bif full => full_access\(kind\)/g, '')
+    if (/\bfull_access\(/.test(loose) || (name === 'invocation' && !/\bfull, can_edit\) = \(access == AccessMode::Full,/.test(body))) fail(`${CORE}agents.rs`, `${name}: ${ONLY_FULL}`)
+    const codex = [...body.matchAll(/\bKind::Codex => (?:\{[\s\S]*?\n        \}|[^\n]*)/g)].map((m) => m[0]).filter((arm) => /\bfull_access\(/.test(arm))
+    const both = codex.some((arm) => /"(?:--sandbox|-s|-a)"/.test(arm.replace(/\} else \{[^}]*\{[^}]*\}[^}]*\{[^}]*\}[^}]*\}/, '')))
+    if (both || (guarded && /"(?:--sandbox|-s|-a|--allowedTools)"/.test(guarded))) fail(`${CORE}agents.rs`, `${name}: Codex refuses its bypass flag together with --sandbox or -a`)
+  }
+
   // Only the prompt of a new session, the last expression, may hold the conversation.
   const [resumed] = rustFn(text(`${CORE}context.rs`), 'for_bot').replace(/^[^{]*/, '').split('Context { full:')
   if (/\bmessages\b|\bhistory\(|\bbots::prompt\(/.test(resumed)) fail(`${CORE}context.rs`, RESUME)
