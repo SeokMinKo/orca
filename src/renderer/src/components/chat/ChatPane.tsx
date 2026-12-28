@@ -20,6 +20,7 @@ import {
   type AccessMode,
   type FallbackTrace,
   type Limit,
+  type McpStatus,
   type Message,
   type ModelTarget,
   type Thread,
@@ -27,6 +28,7 @@ import {
   type Usage
 } from '@/lib/ipc'
 import { local, skillContext } from '@/lib/local'
+import { fromMcp } from '@/lib/mcp-support'
 import { useLoad } from '@/lib/use-load'
 import { goTo, installedAgents, preferredAgent, updateSettings, useApp, type ActiveChat } from '@/store/app-store'
 import { ContentHeader, Empty, ErrorNote, FormDialog, IconButton } from '../shell/common'
@@ -118,7 +120,7 @@ const ENDED: Partial<Record<Message['status'], string>> = {
   failed: 'Failed'
 }
 
-type ToolActions = { openTerminal?: () => void; manageMcp: () => void }
+type ToolActions = { openTerminal?: () => void; manageMcp: () => void; isMcp: (message: Message, tool: string) => boolean }
 
 function toolFailure(output = ''): string {
   if (/hook error|pretooluse|posttooluse/i.test(output)) return 'Hook blocked'
@@ -152,7 +154,7 @@ function MessageRow({ message, agent, root, actions }: { message: Message; agent
             {failed.map((tool, index) => <li key={tool.id ?? index}>{tool.name} · {toolFailure(tool.output)}</li>)}
           </ul>
           <div className="flex flex-wrap gap-2">
-            {failed.some((tool) => tool.name.startsWith('mcp__')) && (
+            {failed.some((tool) => actions.isMcp(message, tool.name)) && (
               <Button size="xs" variant="outline" onClick={actions.manageMcp}>Manage MCP Permissions</Button>
             )}
             {actions.openTerminal && (
@@ -283,8 +285,13 @@ export function ChatPane({
   const nameOf = (id: string): string => agents?.find((a) => a.id === id)?.name ?? id
   const agentName = nameOf(agentId)
   const [switched, setSwitched] = useState<{ messageId: number; agentId: string; model?: string | null; category: string } | null>(null)
-  const answering = (message: Message): string =>
-    nameOf(message.fallback?.actual?.agentId ?? (switched?.messageId === message.id ? switched.agentId : agentId))
+  const answererOf = (message: Message): string =>
+    message.fallback?.actual?.agentId ?? (switched?.messageId === message.id ? switched.agentId : agentId)
+  const answering = (message: Message): string => nameOf(answererOf(message))
+  // Read only once a tool failed that may belong to one of them.
+  const asksServers = messages.data?.some((message) => answererOf(message) === 'opencode'
+    && message.toolCalls?.some((tool) => tool.status === 'failed' && tool.name.includes('_'))) ?? false
+  const servers = useLoad(`mcp-names:${kind}:${scope}:${asksServers}`, () => (asksServers ? serverNames(kind, scope) : Promise.resolve([])))
   const draftKey = `${kind}:${scope}`
   const [draft, setDraft] = useState(unsent.get(draftKey) ?? '')
   const [sending, setSending] = useState(false)
@@ -491,6 +498,7 @@ export function ChatPane({
       {messages.error ? <ErrorNote retry={messages.reload}>{messages.error}</ErrorNote> : null}
       {messages.data && messages.data.length > 0 ? (
         <Transcript key={threadId} messages={messages.data} agent={answering} root={scope} actions={{
+          isMcp: (message, tool) => fromMcp(tool, answererOf(message), servers.data ?? []),
           manageMcp: () => {
             useApp.setState({ skillsSection: 'mcp' })
             goTo(kind === 'worktree' ? { page: 'skills', workspace: scope } : { page: 'skills' })
@@ -616,6 +624,13 @@ export function ChatPane({
       ) : null}
     </div>
   )
+}
+
+/** The servers this chat may have, also those that are off now. */
+async function serverNames(kind: ThreadKind, scope: string): Promise<string[]> {
+  if (kind === 'bot') return (await local.botMcp('list', scope)).servers.map(({ name }) => name)
+  const [own, project] = await Promise.all([call<McpStatus[]>('mcp_list'), local.projectMcp(scope)])
+  return [...own.map(({ name }) => name), ...(project?.names ?? [])]
 }
 
 /** The next turn says again what it does without. */

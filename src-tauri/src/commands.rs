@@ -568,7 +568,8 @@ async fn pty_create(
                     args = agents::resume_args(&id, &s, "edit")?;
                     app.db.decide(&thread, mid, true)?;
                 }
-                rules = agents::resume_env(&id, if decision_id.is_some() { "edit" } else { &thread.mode })?;
+                let skills = agents::SkillFolders::find(&app.config, &app.db, None, Path::new(&cwd), None);
+                rules = agents::resume_env(&id, if decision_id.is_some() { "edit" } else { &thread.mode }, &skills)?;
             }
             let title = program_title(&program);
             (program, args, title)

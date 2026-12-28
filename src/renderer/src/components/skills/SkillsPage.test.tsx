@@ -1,6 +1,7 @@
 import { act } from 'react'
 import { expect, it } from 'vitest'
 import { fill, mount, press, workspace } from '@/test-fixture'
+import { useApp } from '@/store/app-store'
 import { SkillsPage } from './SkillsPage'
 
 const own = { name: 'own', description: 'd', path: 'C:\\data\\bots\\rev\\skills\\folder\\SKILL.md', content: 'old', source: 'bot', enabled: true, assets: [] }
@@ -38,4 +39,10 @@ it('reads, edits and switches the skills of a bot in its own workspace, not in t
     { cmd: 'delete', input: { bot: 'rev', name: 'folder' } }
   ])
   expect(calls.some(([name]) => /^skill_(create|save|delete)$/.test(name)), 'an app skill was touched').toBe(false)
+})
+
+it('names every agent that follows the tool permissions of a server', async () => {
+  await mount(<SkillsPage />, (command) => (command === 'mcp_list' ? [] : undefined))
+  await act(async () => useApp.setState({ skillsSection: 'mcp' }))
+  expect(document.body.textContent).toMatch(/without a prompt in Claude or OpenCode Workspace Edit\. Tool access is off by default/)
 })

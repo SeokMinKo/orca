@@ -86,14 +86,8 @@ pub fn discover(
     if let Ok(own) = std::env::current_exe() {
         add_installed(&mut all, &own.with_file_name("builtin-skills"), &disabled);
     }
-    let shared = shared
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("ORCA_LITE_SHARED_SKILLS_DIR").map(PathBuf::from))
-        .or_else(|| crate::platform::home_dir().map(|home| home.join(".agents/skills")));
-    if let Some(dir) = shared.filter(|p| p.is_absolute() && !crate::platform::is_link(p)) {
-        if db.setting("sharedSkills")? != Some(json!(false)) {
-            all.extend(read_skills(&dir, None, "shared", &disabled));
-        }
+    if let Some(dir) = shared_dir(db, shared)? {
+        all.extend(read_skills(&dir, None, "shared", &disabled));
     }
     if let Some(slug) = bot {
         let dir = crate::bots::dir(config, slug)?;
@@ -130,6 +124,18 @@ pub fn discover(
         }
     }
     Ok(all)
+}
+
+/// The user's shared skills folder, unless it is switched off. `at` names another one.
+pub(crate) fn shared_dir(db: &Db, at: Option<&Path>) -> Res<Option<PathBuf>> {
+    if db.setting("sharedSkills")? == Some(json!(false)) {
+        return Ok(None);
+    }
+    Ok(at
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("ORCA_LITE_SHARED_SKILLS_DIR").map(PathBuf::from))
+        .or_else(|| crate::platform::home_dir().map(|home| home.join(".agents/skills")))
+        .filter(|p| p.is_absolute() && !crate::platform::is_link(p)))
 }
 
 /// Turns one skill on or off for one bot; None lets the bot's policy decide again.

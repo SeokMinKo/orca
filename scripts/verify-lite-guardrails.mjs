@@ -106,6 +106,7 @@ const STALE_NAMES = /\bkey\.eq_ignore_ascii_case\("PWD"\) \|\| key\.eq_ignore_as
 const FULL = 'full access is chosen by the user, never a default'
 const ONLY_FULL = 'only full access switches off the limits of a CLI'
 const RECORD = 'every reply records what its agent was allowed to do'
+const LOCKED = 'OpenCode may read the skills it is told about, also the shared ones, and never write them'
 /** Lines that once were missing. A function is looked at alone; without one the whole file counts. */
 const REQUIRED_CODE = [
   [`${CORE}storage.rs`, 'forget_bot_rows', /DELETE FROM settings[^"]*'skills:bot:' \|\| \?1/, 'a new bot with the name of a deleted one would get its skill switches'],
@@ -167,6 +168,15 @@ const REQUIRED_CODE = [
   [`${COMPONENTS}chat/ChatPane.tsx`, null, /\bupdateSettings\(next\.mode === 'full' \? \{ agentId: next\.agentId \} : next\)/, FULL],
   [`${COMPONENTS}chat/AgentPicker.tsx`, null, /\bchoose: \(mode\) => \(mode === 'full' \? setAsking\(true\) : onChange\(mode\)\)/, FULL],
   [`${CORE}agents.rs`, 'full_access', /\bKind::Codex => &\["--dangerously-bypass-approvals-and-sandbox"\],/, 'Codex refuses this flag together with --sandbox or -a, so it stands alone'],
+  [`${CORE}agents.rs`, 'opencode_rules', /\blocked = skills\.locked\(\)\.into_iter\(\)\.map\(\|path\| \(path, deny\(\)\)\);\s*rule\("edit", if edit \{ object\(writes\.into_iter\(\)\.chain\(locked\)\.collect\(\)\)/, LOCKED],
+  [`${CORE}agents.rs`, 'opencode_rules', /\brule\("external_directory", but_for\(&skills\.readable\(\)\)\)/, LOCKED],
+  [`${CORE}agents.rs`, 'locked', /\bself\.dirs\.iter\(\)\.flat_map\(\|dir\| \[Some\(dir\.clone\(\)\), inside\(dir\)\]\)[^\n]*\[format!\("\{dir\}\/\*"\), dir\]/, LOCKED],
+  [`${CORE}agents.rs`, 'find', /\bonce\(config\.skills_dir\(\)\)\.chain\(own\)\.chain\(shared\)/, LOCKED],
+  [`${CORE}agents.rs`, 'attempt', /^(?=[\s\S]*\bopencode_rules\()(?![\s\S]*\bopencode_rules\((?![^\n]*&self\.skill_folders\(\)\)))/, LOCKED],
+  ['src-tauri/src/commands.rs', null, /\bskills = agents::SkillFolders::find\([^\n]*\n[^\n]*\bagents::resume_env\([^\n]*, &skills\)/, LOCKED],
+  [`${CORE}skills.rs`, 'shared_dir', /\bif db\.setting\("sharedSkills"\)\? == Some\(json!\(false\)\) \{\s*return Ok\(None\);/, 'shared skills that are switched off are neither listed nor readable'],
+  [`${CORE}bots.rs`, 'import_with_slug', /\bfor name in \[SOUL, MEMORY, "memory", "skills"\] \{/, 'an import ignores the bot.json of its source, or a shared folder could bring full access along'],
+  [`${COMPONENTS}bots/Orchestration.tsx`, null, /<Field label="Access" action=\{mode === 'full' \? <FullAccessBadge \/> : null\}/, 'the import says when the copy gets full access'],
   [`${CORE}agents.rs`, 'start_chain', /\brecord_access\(message_id, access\)[\s\S]*\bspawn\(/, RECORD]
 ]
 /** Starts a program for a caller that filters its environment; see REQUIRED_CODE. */
@@ -382,6 +392,16 @@ export function check(files) {
   if (!/\bbuilt_in\(id\)\.is_some\(\)/.test(rustFn(agents, 'known')) || !/\{\s*agents::known\(&self\.db, id\)\s*\}/.test(rustFn(text('src-tauri/src/commands.rs'), 'known_agent'))) {
     fail('src-tauri/src/commands.rs', 'known_agent must accept exactly the agents of BUILT_IN and the custom ones')
   }
+
+  // A hint that names one agent of two makes the other one's permissions a surprise.
+  const named = (path, pattern, kinds) => {
+    const hint = pattern.exec(text(path))?.[1] ?? ''
+    for (const kind of kinds) if (!hint.includes(kind)) fail(path, `its hint about permissions does not name ${kind}`)
+  }
+  const allows = [...rustFn(text(`${CORE}skills.rs`), 'mcp_support').matchAll(/^ *"(\w+)" => [^\n]*\ballow_tools: true/gm)].map((m) => m[1])
+  named(`${COMPONENTS}skills/SkillsPage.tsx`, /without a prompt in ([^.<]*) Workspace Edit/, builtIn.filter(({ id }) => allows.includes(id)).map(({ kind }) => kind))
+  named(`${COMPONENTS}settings/SettingsPage.tsx`, /hint="([^"]*) can run common tests/,
+    /\bAccessMode::Edit && matches!\(kind, ([^)]*)\)/.exec(rustFn(agents, 'attempt'))?.[1].match(/(?<=Kind::)\w+/g) ?? [])
 
   // Each use stands behind a check for full access, and Codex never gets both flags.
   for (const { name, body } of rustFns(agents)) {

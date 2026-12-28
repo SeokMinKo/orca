@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
@@ -6,7 +7,7 @@ import { errorText, report, type AccessMode, type Bot, type Message } from '@/li
 import { local } from '@/lib/local'
 import { useLoad } from '@/lib/use-load'
 import { installedAgents, preferredAgent, refreshRepos, useApp } from '@/store/app-store'
-import { AgentPicker, useModeChoice } from '../chat/AgentPicker'
+import { AgentPicker, FullAccessBadge, useModeChoice } from '../chat/AgentPicker'
 import { ContentHeader, ErrorNote, Field, FormDialog, PillTab } from '../shell/common'
 import { Decision } from './Decisions'
 
@@ -29,6 +30,8 @@ function useLive<T>(key: string, read: () => Promise<T>) {
   return state
 }
 
+const ACCESS: Record<AccessMode, string> = { read: 'Read only', ask: 'Ask', edit: 'Workspace Edit', full: 'Full access' }
+
 export function ImportBot({ close, imported }: { close: () => void; imported: (slug: string) => void }) {
   const agents = useApp((state) => state.agents)
   const [agent, setAgent] = useState('')
@@ -41,7 +44,11 @@ export function ImportBot({ close, imported }: { close: () => void; imported: (s
     onClose={close} disabled={!/^(\/|[A-Za-z]:[\\/]|\\\\)/.test(from.trim())} submit="Import copy" error={error} busy={busy}
     onSubmit={() => {
       setBusy(true)
-      local.importBot(from.trim(), agent || undefined, mode).then((bot) => imported(String(bot.slug)))
+      local.importBot(from.trim(), agent || undefined, mode).then((bot) => {
+        // What the core saved, not what was chosen here.
+        toast.success(`Imported ${String(bot.name)}`, { description: `Access: ${ACCESS[bot.mode as AccessMode]}` })
+        imported(String(bot.slug))
+      })
         .catch((e) => setError(errorText(e))).finally(() => setBusy(false))
     }}>
     <Field label="Source folder"><Input autoFocus placeholder="Absolute folder path" value={from} onChange={(e) => setFrom(e.target.value)} /></Field>
@@ -51,12 +58,11 @@ export function ImportBot({ close, imported }: { close: () => void; imported: (s
         {installedAgents(agents).map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
       </select>
     </Field>
-    <Field label="Access">
+    <Field label="Access" action={mode === 'full' ? <FullAccessBadge /> : null}
+      hint={mode === 'full' ? 'You allowed this. Also when a schedule or another bot starts it, without anybody watching.'
+        : 'Access set in its bot.json is ignored. The copy gets only what you choose here.'}>
       <select aria-label="Import access mode" className={select} value={mode} onChange={(e) => choose(e.target.value as AccessMode)}>
-        <option value="read">Read only</option>
-        <option value="ask">Ask</option>
-        <option value="edit">Workspace Edit</option>
-        <option value="full">Full access</option>
+        {Object.entries(ACCESS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
       </select>
     </Field>
     {dialog}

@@ -209,7 +209,7 @@ function Agents() {
       </Group>
       <Group title="Workspace Edit permissions">
         <Row label="Allow workspace verification commands in Workspace Edit"
-          hint="Claude can run common tests, builds, lint checks, and read-only Git commands without another prompt.">
+          hint="Claude and OpenCode can run common tests, builds, lint checks, and read-only Git commands without another prompt.">
           <Switch aria-label="Allow workspace verification commands in Workspace Edit"
             checked={verify.data ?? true} disabled={verify.data == null || savingVerify}
             onCheckedChange={(enabled) => {

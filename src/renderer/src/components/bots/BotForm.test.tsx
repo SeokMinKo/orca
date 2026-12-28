@@ -1,3 +1,4 @@
+import { toast } from 'sonner'
 import { expect, it, vi } from 'vitest'
 import type { BotMeta } from '@/lib/ipc'
 import { fill, mount, options, pickOption, press } from '@/test-fixture'
@@ -49,4 +50,38 @@ it('imports a bot with full access only after the warning', async () => {
   expect(modes).toEqual(['read'])
   await press('Import copy')
   expect(modes).toEqual(['read', 'full'])
+})
+
+it('shows whether an imported bot has full access because of a choice, never because of its folder', async () => {
+  const sent: unknown[] = []
+  await mount(<ImportBot close={() => undefined} imported={() => undefined} />, (command, args) => {
+    if (command !== 'bot_import') return
+    const { mode } = args as { mode: string }
+    sent.push(mode)
+    return { slug: 'rev', name: 'Rev', mode }
+  })
+  const form = document.querySelector('form')!
+  const badge = () => [...form.querySelectorAll('span[title]')].some((node) => node.textContent === 'Full access')
+  const ignored = 'Access set in its bot.json is ignored.'
+  const told = () => toast.getToasts().map((t) => ('title' in t ? [t.title, t.description] : [])).at(-1)
+  await fill('Source folder', '/bots/rev')
+  expect([badge(), form.textContent!.includes(ignored)]).toEqual([false, true])
+
+  await fill('Import access mode', 'full')
+  expect(badge(), 'shown before the warning was accepted').toBe(false)
+  await press('Cancel', [...document.querySelectorAll('[role=dialog]')].at(-1))
+  expect(badge()).toBe(false)
+  await press('Import copy')
+  expect(told()).toEqual(['Imported Rev', 'Access: Read only'])
+
+  await fill('Import access mode', 'full')
+  await press('Allow full access')
+  expect([badge(), form.textContent!.includes(ignored)]).toEqual([true, false])
+  expect(form.textContent).toContain('Also when a schedule or another bot starts it')
+  await press('Import copy')
+  expect(told()).toEqual(['Imported Rev', 'Access: Full access'])
+
+  await fill('Import access mode', 'edit')
+  expect([badge(), form.textContent!.includes(ignored)]).toEqual([false, true])
+  expect(sent).toEqual(['read', 'full'])
 })

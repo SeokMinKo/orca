@@ -35,13 +35,17 @@ Found as `opencode` on the path, in `~/.opencode/bin` and in `%USERPROFILE%\.ope
 | --- | --- |
 | `read`, `ask` in a chat | Reading and searching in the workspace, no `.env`; everything else denied. Also `--agent plan` |
 | `ask` in a terminal | As above, but editing and commands ask |
-| `edit` | Also editing in the workspace, the verification commands from Settings and allowed MCP servers |
+| `edit` | Also editing in the workspace, except skill folders, the verification commands from Settings and allowed MCP servers |
 | `full` | See above |
+
+The skill folders of the app and of the bot, and the shared one (`~/.agents/skills`) while "User shared" is on, may be read in every mode. In `edit` its editing tools are refused there; `read` and `ask` change nothing without a question anyway. An `edit` rule sees a file by its path from the repository, or from `/` where there is none, so `SkillFolders::locked` names each folder that way too. A repository that lies inside a skill folder stays an ordinary workspace.
 
 The MCP servers of a chat or bot travel in `OPENCODE_CONFIG_CONTENT`, for that one process. `bot.json` holds only their names. Local, HTTP and SSE servers and "allow tools" are supported.
 
 Known limits:
 
+- A shared skill that is a link to a folder elsewhere is listed, but OpenCode may not read it there.
+- Without a repository, a workspace inside a skill folder cannot be edited by OpenCode.
 - OpenCode adds the servers of its own settings to these. Outside full access their tools are denied, but the servers still start.
 - Under full access a stricter rule in your own OpenCode settings may still apply.
 - Written for the V1 settings format (`permission`, `mcp.<name>`). The public documentation has begun to describe a V2 format (`permissions`, `mcp.servers`); a release that drops V1 needs another look at `opencode_rules` and `opencode_server`.

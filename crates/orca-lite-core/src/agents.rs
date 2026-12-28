@@ -270,9 +270,55 @@ fn opencode_server(server: &McpServer) -> Value {
     remote
 }
 
+/// The folders of the skills an agent is told about. OpenCode may read there, never write.
+#[derive(Debug, Default)]
+pub struct SkillFolders {
+    dirs: Vec<String>,
+    /// The repository around the workspace; empty without one.
+    root: String,
+}
+
+/// OpenCode compares paths with `/` on every system.
+fn slashed(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+impl SkillFolders {
+    /// `shared` names another folder than the user's own `~/.agents/skills`.
+    pub fn find(config: &Config, db: &Db, bot: Option<&str>, cwd: &Path, shared: Option<&Path>) -> Self {
+        // The index names skills by their real path.
+        let real = |path: &Path| crate::platform::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+        let own = bot.map(|slug| config.bots_dir().join(slug).join("skills"));
+        let shared = crate::skills::shared_dir(db, shared).unwrap_or_else(|error| {
+            diagnostics::log("warn", "shared_skills_setting_failed", json!({ "error": error }));
+            None
+        });
+        let cwd = real(cwd);
+        let root = cwd.ancestors().find(|dir| dir.join(".git").exists()).map(slashed).unwrap_or_default();
+        Self {
+            dirs: std::iter::once(config.skills_dir()).chain(own).chain(shared).map(|dir| slashed(&real(&dir))).collect(),
+            root: root.trim_end_matches('/').to_owned(),
+        }
+    }
+
+    fn readable(&self) -> Vec<String> {
+        self.dirs.iter().map(|dir| format!("{dir}/*")).collect()
+    }
+
+    /// `edit` rules see a file by its path from the repository, or from `/` without one, so an absolute pattern
+    /// alone would match nothing. Only a file on another Windows drive keeps its absolute path.
+    fn locked(&self) -> Vec<String> {
+        let inside = |dir: &str| match self.root.as_str() {
+            "" => dir.split_once('/').map(|(_, rest)| rest.to_owned()),
+            root => dir.strip_prefix(root)?.strip_prefix('/').map(str::to_owned),
+        };
+        self.dirs.iter().flat_map(|dir| [Some(dir.clone()), inside(dir)]).flatten().flat_map(|dir| [format!("{dir}/*"), dir]).collect()
+    }
+}
+
 /// What OpenCode may do. It has no sandbox, so everything not named here is refused, or asked about
 /// when somebody sits at its terminal. The last matching rule wins: the order counts.
-fn opencode_rules(access: AccessMode, interactive: bool, commands: &[String], mcp: &[McpServer], folders: &[String]) -> String {
+fn opencode_rules(access: AccessMode, interactive: bool, commands: &[String], mcp: &[McpServer], skills: &SkillFolders) -> String {
     if access == AccessMode::Full {
         return r#"{"*":"allow","external_directory":"allow"}"#.into();
     }
@@ -293,7 +339,10 @@ fn opencode_rules(access: AccessMode, interactive: bool, commands: &[String], mc
     for looking in ["glob", "grep", "list", "lsp", "skill", "todoread", "todowrite"] {
         rule(looking, allow());
     }
-    rule("edit", if edit { r#"{"*":"allow","../*":"deny"}"#.into() } else { other.clone() });
+    // Refusals last here too: whatever may be read as a skill must not be written.
+    let writes = [("*".to_string(), allow()), ("../*".to_string(), deny())];
+    let locked = skills.locked().into_iter().map(|path| (path, deny()));
+    rule("edit", if edit { object(writes.into_iter().chain(locked).collect()) } else { other.clone() });
     // Both names of the shell and of helpers: older and newer versions differ.
     for name in ["bash", "shell"] {
         rule(name, shell.clone());
@@ -301,7 +350,7 @@ fn opencode_rules(access: AccessMode, interactive: bool, commands: &[String], mc
     for name in ["task", "subagent", "webfetch", "websearch"] {
         rule(name, other.clone());
     }
-    rule("external_directory", but_for(folders));
+    rule("external_directory", but_for(&skills.readable()));
     if edit {
         // Refusals last, or `a_*` would also allow the tools of a server named `a_b`.
         for allowed in [true, false] {
@@ -436,7 +485,7 @@ fn invocation(
             let mut args = strings(&["run", "--format", "json"]);
             args.extend(opencode_session(session, access));
             configure_mcp("opencode", &mut args, &mut env, mcp);
-            env.push((OPENCODE_RULES.into(), opencode_rules(access, false, &[], mcp.0, &[])));
+            env.push((OPENCODE_RULES.into(), opencode_rules(access, false, &[], mcp.0, &SkillFolders::default())));
             args
         }
         Kind::Custom => {
@@ -552,10 +601,10 @@ pub fn resume_args(agent: &str, id: &str, mode: &str) -> Res<Vec<String>> {
 }
 
 /// What a resumed terminal needs besides its arguments to keep to the chat's mode.
-pub fn resume_env(agent: &str, mode: &str) -> Res<Vec<(String, String)>> {
+pub fn resume_env(agent: &str, mode: &str, skills: &SkillFolders) -> Res<Vec<(String, String)>> {
     let access = AccessMode::parse(mode)?;
     Ok(match kind_of(agent) {
-        Kind::OpenCode => vec![(OPENCODE_RULES.into(), opencode_rules(access, true, &[], &[], &[]))],
+        Kind::OpenCode => vec![(OPENCODE_RULES.into(), opencode_rules(access, true, &[], &[], skills))],
         _ => Vec::new(),
     })
 }
@@ -1148,11 +1197,8 @@ impl Job {
     }
 
     /// The index names skills by a path outside the workspace; OpenCode would refuse to read them.
-    fn skill_folders(&self) -> Vec<String> {
-        let Some(config) = &self.config else { return Vec::new() };
-        let own = self.bot.iter().map(|slug| config.bots_dir().join(slug).join("skills"));
-        // It compares paths with `/` on every system.
-        std::iter::once(config.skills_dir()).chain(own).map(|dir| format!("{}/*", dir.display()).replace('\\', "/")).collect()
+    fn skill_folders(&self) -> SkillFolders {
+        self.config.as_ref().map(|config| SkillFolders::find(config, &self.db, self.bot.as_deref(), &self.cwd, None)).unwrap_or_default()
     }
 
     /// Tools must not vanish without a word because another agent took over.
@@ -2320,10 +2366,10 @@ sleep 60 & echo $! > child; wait"#;
             assert!(resume_args(agent, "abc", "full").is_err() && resume_args(agent, "abc", "edit").is_err());
         }
         assert!(resume_args("claude", "abc", "everything").is_err());
-        assert_eq!(rules_of(&resume_env("opencode", "full").unwrap()).to_string(), FULL_RULES);
-        assert_eq!(rules_of(&resume_env("opencode", "read").unwrap())["edit"], "deny");
-        assert_eq!(rules_of(&resume_env("opencode", "ask").unwrap())["bash"], "ask");
-        assert!(resume_env("claude", "full").unwrap().is_empty());
+        assert_eq!(rules_of(&resume_env("opencode", "full", &SkillFolders::default()).unwrap()).to_string(), FULL_RULES);
+        assert_eq!(rules_of(&resume_env("opencode", "read", &SkillFolders::default()).unwrap())["edit"], "deny");
+        assert_eq!(rules_of(&resume_env("opencode", "ask", &SkillFolders::default()).unwrap())["bash"], "ask");
+        assert!(resume_env("claude", "full", &SkillFolders::default()).unwrap().is_empty());
     }
 
     /// Full access is an addition: nothing of it may show up in a lower mode.
@@ -2372,13 +2418,109 @@ sleep 60 & echo $! > child; wait"#;
         let servers: Vec<McpServer> = [("a", true), ("a_b", false)].map(|(name, allow)| {
             serde_json::from_value(json!({ "name": name, "command": "echo", "allowTools": allow })).unwrap()
         }).into();
-        let text = opencode_rules(AccessMode::Edit, false, &["npm test *".into()], &servers, &["/data/skills/*".into()]);
+        let text = opencode_rules(AccessMode::Edit, false, &["npm test *".into()], &servers, &SkillFolders { dirs: vec!["/data/skills".into()], root: String::new() });
         assert!(text.starts_with(r#"{"*":"deny","#), "a wide rule after a narrow one would win: {text}");
         assert!(text.ends_with(r#""a_*":"allow","a_b_*":"deny"}"#), "{text}");
         assert!(text.contains(r#""bash":{"*":"deny","npm test *":"allow"}"#), "{text}");
         assert!(text.contains(r#""external_directory":{"*":"deny","/data/skills/*":"allow"}"#), "{text}");
-        let read = opencode_rules(AccessMode::Read, false, &["npm test *".into()], &servers, &[]);
+        let read = opencode_rules(AccessMode::Read, false, &["npm test *".into()], &servers, &SkillFolders::default());
         assert!(!read.contains("a_*") && !read.contains("npm"), "{read}");
+    }
+
+    /// What OpenCode decides about `path`: the last rule that matches wins, `*` stands for anything, also `/`.
+    fn decides(rules: &str, key: &str, path: &str) -> String {
+        fn matches(path: &str, pattern: &str) -> bool {
+            match pattern.split_once('*') {
+                None => path == pattern,
+                Some((start, rest)) => path.strip_prefix(start).is_some_and(|left| {
+                    (0..=left.len()).filter(|&at| left.is_char_boundary(at)).any(|at| matches(&left[at..], rest))
+                }),
+            }
+        }
+        let start = rules.find(&format!("\"{key}\":")).unwrap() + key.len() + 3;
+        let Some(object) = rules[start..].strip_prefix('{') else { return rules[start + 1..].split('"').next().unwrap().into() };
+        // `Value` would sort the rules.
+        let words: Vec<&str> = object[..object.find('}').unwrap()].split('"').skip(1).step_by(2).collect();
+        words.chunks(2).rfind(|rule| matches(&path.replace('\\', "/"), rule[0])).unwrap()[1].into()
+    }
+
+    #[test]
+    fn opencode_never_writes_where_it_may_read_skills() {
+        let dirs = |list: &[&str]| -> Vec<String> { list.iter().map(|dir| slashed(Path::new(dir))).collect() };
+        // Each file as OpenCode names it: from the repository, or from `/` (on Windows the drive) without one.
+        for (root, folders, refused, allowed) in [
+            ("", &["/data/skills", "/data/bots/rev/skills", "/people/me/.agents/skills"][..],
+                &["data/skills/a/SKILL.md", "data/skills", "data/bots/rev/skills/a/b.sh", "people/me/.agents/skills/a/SKILL.md", "../x"][..],
+                &["data/bots/rev/MEMORY.md", "data/skills-of-mine/a.md", "people/me/src/skills/a.md", "skills/a.md"][..]),
+            ("/people/me", &["/data/skills", "/people/me/.agents/skills"],
+                &["../../data/skills/a/SKILL.md", ".agents/skills/a/SKILL.md", ".agents/skills"], &["src/main.rs", "skills/a.md", ".agents/notes.md"]),
+            // A repository of skills is a workspace like any other.
+            ("/people/me/.agents/skills", &["/data/skills", "/people/me/.agents/skills"], &["../../../../data/skills/a", "../x"], &["a/SKILL.md"]),
+            ("", &[r"C:\Data\skills", r"C:\Data\bots\rev\skills", r"D:\me\.agents\skills"],
+                &[r"Data\skills\a\SKILL.md", r"Data\bots\rev\skills\a", r"D:\me\.agents\skills\a\SKILL.md", r"..\x"], &[r"Data\bots\rev\MEMORY.md", r"D:\me\a.md"]),
+            (r"C:\me", &[r"D:\Data\skills", r"C:\me\.agents\skills"],
+                &[r"D:\Data\skills\a", r".agents\skills\a\SKILL.md", r"..\x"], &[r"src\main.rs", r"skills\a.md"]),
+        ] {
+            let skills = SkillFolders { dirs: dirs(folders), root: slashed(Path::new(root)) };
+            for interactive in [true, false] {
+                let rules = opencode_rules(AccessMode::Edit, interactive, &[], &[], &skills);
+                for file in refused {
+                    assert_eq!(decides(&rules, "edit", file), "deny", "{file}: {rules}");
+                }
+                for file in allowed {
+                    assert_eq!(decides(&rules, "edit", file), "allow", "{file}: {rules}");
+                }
+                for dir in folders {
+                    assert_eq!(decides(&rules, "external_directory", &format!("{dir}/a/*")), "allow", "{dir}: {rules}");
+                }
+                assert_eq!(decides(&rules, "external_directory", "/elsewhere/*"), if interactive { "ask" } else { "deny" });
+                assert_eq!(decides(&rules, "read", "/data/skills/a/SKILL.md"), "allow");
+            }
+            for (access, interactive, edit) in [(AccessMode::Read, false, "deny"), (AccessMode::Ask, false, "deny"), (AccessMode::Ask, true, "ask")] {
+                let rules = opencode_rules(access, interactive, &[], &[], &skills);
+                assert!(rules.contains(&format!(r#""edit":"{edit}""#)), "{rules}");
+                assert_eq!(decides(&rules, "external_directory", &format!("{}/a/*", folders[0])), "allow");
+            }
+            assert_eq!(opencode_rules(AccessMode::Full, false, &[], &[], &skills), FULL_RULES);
+        }
+    }
+
+    #[test]
+    fn shared_skills_are_readable_only_while_they_are_on_and_never_writable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = crate::platform::canonicalize(tmp.path()).unwrap();
+        let (shared, project) = (home.join(".agents/skills"), home.join("project"));
+        for dir in [&shared, &project.join("src")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let config = Config::at(&home.join("data")).unwrap();
+        let db = Db::open(&config.database()).unwrap();
+        let rules = |cwd: &Path| {
+            opencode_rules(AccessMode::Edit, false, &[], &[], &SkillFolders::find(&config, &db, Some("rev"), cwd, Some(&shared)))
+        };
+        let from = |root: &Path, dir: &Path| format!("{}/a/SKILL.md", dir.strip_prefix(root).unwrap().display());
+        let top = home.ancestors().last().unwrap();
+        let folders = [config.skills_dir(), config.bots_dir().join("rev/skills"), shared.clone()];
+        for repository in [None, Some(&home), Some(&project)] {
+            if let Some(dir) = repository {
+                std::fs::create_dir(dir.join(".git")).unwrap();
+            }
+            for on in [true, false] {
+                db.set_setting("sharedSkills", &json!(on)).unwrap();
+                let rules = rules(&project.join("src"));
+                for dir in &folders {
+                    let known = on || *dir != shared;
+                    let read = decides(&rules, "external_directory", &format!("{}/a/*", dir.display()));
+                    assert_eq!(read, if known { "allow" } else { "deny" }, "{on} {repository:?}: {rules}");
+                    if known && repository != Some(&project) {
+                        assert_eq!(decides(&rules, "edit", &from(repository.map_or(top, |dir| dir), dir)), "deny", "{repository:?}: {rules}");
+                    }
+                }
+                for file in ["src/main.rs", "skills/a.md", "project/src/main.rs"] {
+                    assert_eq!(decides(&rules, "edit", file), "allow", "{rules}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -2466,6 +2608,27 @@ echo '{"type":"step_finish","sessionID":"ses_1","part":{"cost":0.5,"tokens":{"in
         assert_eq!(serde_json::from_str::<Value>(&read("rules")).unwrap()["edit"], "deny");
         f.chain("full", &[target]).await;
         assert_eq!(read("rules"), FULL_RULES);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_running_opencode_is_told_where_the_skills_are() {
+        let f = fixture("opencode", OPENCODE);
+        let config = Config::at(&f.tmp.path().join("data")).unwrap();
+        let file = format!("{}/a/SKILL.md", config.skills_dir().strip_prefix("/").unwrap().display());
+        for (mode, edit, elsewhere) in [("edit", "deny", "allow"), ("read", "deny", "deny")] {
+            let id = f.db.create_thread("worktree", "/w", "opencode", mode).unwrap().id;
+            let turn = Turn {
+                thread_id: id, message: "hi", prompt: "hi", resumed: None, bot: None, cwd: f.tmp.path(), approved: false, origin: Origin::New,
+                extra_env: vec![], mcp: (&[], Path::new("")), skills_hash: None, skills_prompt: "",
+            };
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            f.runner.start_chain(&f.db, &f.env, &f.emit, &turn, (&[], Some(&config)), |o| tx.send(o.status).unwrap()).unwrap();
+            assert_eq!(rx.await.unwrap(), "done");
+            let rules = fs::read_to_string(f.tmp.path().join("rules")).unwrap();
+            assert_eq!(decides(&rules, "external_directory", &format!("{}/a/*", config.skills_dir().display())), "allow", "{rules}");
+            assert_eq!((decides(&rules, "edit", &file).as_str(), decides(&rules, "edit", "a.rs").as_str()), (edit, elsewhere), "{rules}");
+        }
     }
 
     #[cfg(unix)]

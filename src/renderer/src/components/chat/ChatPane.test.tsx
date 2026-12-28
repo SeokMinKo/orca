@@ -159,3 +159,27 @@ it('gives OpenCode the approval and the terminal of an agent with modes of its o
   expect(button('Approve & Apply').disabled).toBe(false)
   expect(button('Open in Terminal').disabled).toBe(false)
 })
+
+it.each([['worktree', workspace], ['bot', 'rev']] as const)('leads from a blocked MCP tool of OpenCode to its permissions in a %s chat, and from no other tool', async (kind, scope) => {
+  const failed = (id: number, name: string, extra: object = {}) =>
+    ({ ...row, id, toolCalls: [{ name, status: 'failed', output: 'The user has specified a rule which prevents you from using this specific tool call.' }], ...extra })
+  const byClaude = { fallback: { fellBack: true, primary: { agentId: 'opencode' }, actual: { agentId: 'claude' }, category: 'rate_limit', attempts: [] } }
+  const expected: [name: string, offered: boolean, extra?: object][] = [
+    ['my-files_read_file', true], ['a_b_list', true], ['team_search', true], ['mcp__catalog__read', true],
+    // Its own tools, those of others, and names that only begin like a server.
+    ['read_file', false], ['write_file', false], ['run_command', false], ['bash', false], ['apply_patch', false], ['plan_exit', false],
+    ['my-filesystem_read', false], ['team', false], ['team_', false], ['team_search', false, byClaude], ['mcp__catalog__read', true, byClaude]
+  ]
+  await mount(<ChatPane kind={kind} scope={scope} placeholder="Ask" />, (command) => {
+    if (command === 'threads_list') return [{ ...thread, kind, scope, agentId: 'opencode', mode: 'edit' }]
+    if (command === 'thread_messages') return expected.map(([name, , extra], id) => failed(id, name, extra))
+    // Servers named like the start of a tool that OpenCode brings itself.
+    if (command === 'mcp_list') return ['my-files', 'a_b', 'apply', 'plan'].map((name) => ({ name }))
+    if (command === 'project_mcp') return { sha256: 'x', trusted: true, names: ['team'] }
+    if (command === 'bot_mcp') return { servers: ['my-files', 'a_b', 'team', 'apply', 'plan'].map((name) => ({ name })), missing: [] }
+  })
+  const notes = [...document.querySelectorAll<HTMLElement>('article > [role=status]')]
+  expect(notes.map((note) => note.textContent!.includes('Manage MCP Permissions'))).toEqual(expected.map(([, offered]) => offered))
+  await press('Manage MCP Permissions', notes[0])
+  expect(useApp.getState()).toMatchObject({ skillsSection: 'mcp', settings: { page: 'skills' } })
+})

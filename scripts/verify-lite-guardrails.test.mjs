@@ -452,4 +452,33 @@ describe('phase 5.6', () => {
     [agents, 'Kind::Codex => strings(&["resume", id]),', 'Kind::Codex => strings(&["resume", id, "-a", "never"]),', 'together with --sandbox'],
     [agents, 'db.record_access(message_id, access)', 'Ok::<(), String>(())', 'what its agent was allowed']
   ])('gives the bypass flags to full access alone: %s', (path, from, to, why) => expect(edited(path, from, to)).toContain(why))
+
+  const locked = 'never write them'
+  it.each([
+    [agents, 'writes.into_iter().chain(locked).collect()', 'writes.into_iter().collect()', locked],
+    [agents, 'writes.into_iter().chain(locked).collect()', 'locked.chain(writes).collect()', locked],
+    [agents, 'map(|path| (path, deny()))', 'map(|path| (path, allow()))', locked],
+    [agents, 'but_for(&skills.readable())', 'but_for(&[])', locked],
+    [agents, '[Some(dir.clone()), inside(dir)]', '[Some(dir.clone()), None]', locked],
+    [agents, '[format!("{dir}/*"), dir]', '[dir]', locked],
+    [agents, '.chain(own).chain(shared)', '.chain(own)', locked],
+    [agents, 'opencode_rules(self.access, false, &commands, mcp.0, &self.skill_folders())', 'opencode_rules(self.access, false, &commands, mcp.0, &SkillFolders::default())', locked],
+    [agents, 'opencode_rules(self.access, false, &[], mcp.0, &self.skill_folders())', 'opencode_rules(self.access, false, &[], mcp.0, &SkillFolders::default())', locked],
+    ['src-tauri/src/commands.rs', '{ &thread.mode }, &skills)', '{ &thread.mode }, &Default::default())', locked],
+    [`${core}skills.rs`, 'if db.setting("sharedSkills")? == Some(json!(false)) {', 'if false {', 'neither listed nor readable'],
+    [`${core}bots.rs`, '[SOUL, MEMORY, "memory", "skills"] {', '[SOUL, MEMORY, "memory", "skills", "bot.json"] {', 'ignores the bot.json'],
+    [`${page}components/bots/Orchestration.tsx`, "action={mode === 'full' ? <FullAccessBadge /> : null}", '', 'when the copy gets full access'],
+    [`${page}components/skills/SkillsPage.tsx`, 'Claude or OpenCode Workspace Edit', 'Claude Workspace Edit', 'does not name OpenCode'],
+    [`${page}components/settings/SettingsPage.tsx`, 'Claude and OpenCode can run', 'Claude can run', 'does not name OpenCode'],
+    [agents, 'matches!(kind, Kind::Claude | Kind::OpenCode)', 'matches!(kind, Kind::Claude | Kind::OpenCode | Kind::Codex)', 'does not name Codex']
+  ])('keeps skills read-only for OpenCode and says who follows a permission: %s', (path, from, to, why) => expect(edited(path, from, to)).toContain(why))
+
+  it('accepts other words around the same protection', () => {
+    const says = [
+      edited(agents, "    // Refusals last here too: whatever may be read as a skill must not be written.\n", ''),
+      edited(`${page}components/skills/SkillsPage.tsx`, 'Claude or OpenCode Workspace Edit', 'OpenCode or Claude Workspace Edit'),
+      edited(`${page}components/settings/SettingsPage.tsx`, 'Claude and OpenCode can run', 'OpenCode and Claude can run')
+    ]
+    expect(says).toEqual(['', '', ''])
+  })
 })
