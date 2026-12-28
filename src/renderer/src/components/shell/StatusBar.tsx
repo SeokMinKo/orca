@@ -3,6 +3,7 @@ import { AnsiText } from '@/lib/ansi'
 import { baseName, compact, dollars } from '@/lib/format'
 import type { ThreadUsage } from '@/lib/ipc'
 import { activePlace, isUsable } from '@/lib/status-line'
+import { reasonText } from '@/lib/reasons'
 import { goTo, preferredAgent, useApp } from '@/store/app-store'
 import { FullAccessBadge } from '../chat/AgentPicker'
 
@@ -81,7 +82,7 @@ export function StatusBar() {
       {/* The user's own line cannot hide it. */}
       {full ? <FullAccessBadge /> : null}
       {fallback ? (
-        <span className="shrink-0 text-status-warning-text" title={`${fallback.from} could not answer (${fallback.category})`}>
+        <span className="shrink-0 text-status-warning-text" title={`${fallback.from} could not answer (${reasonText(fallback.category)})`}>
           Fallback: {fallback.from} → {fallback.to.agentId}{fallback.to.model ? ` (${fallback.to.model})` : ''}
         </span>
       ) : null}

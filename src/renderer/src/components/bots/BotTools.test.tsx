@@ -11,7 +11,7 @@ const none = { stdio: false, http: false, sse: false, allowTools: false }
 const agent = (id: string, name: string, mcp: Agent['mcp']): Agent => ({ id, name, command: id, args: [], path: '/bin/' + id, version: '1', custom: false, mcp })
 const agents = [
   agent('claude', 'Claude Code', { stdio: true, http: true, sse: true, allowTools: true }),
-  agent('codex', 'Codex', { ...none, stdio: true, http: true }),
+  agent('codex', 'Codex', { ...none, stdio: true, http: true, allowTools: true }),
   agent('gemini', 'Gemini', none)
 ]
 const bot: Bot = {
@@ -44,6 +44,10 @@ async function open(node = <BotTools bot={bot} />): Promise<Call[]> {
       { name: 'files', command: 'npx', args: [], env: { API_TOKEN: 'hidden-value' }, enabled: true, path: '/bin/npx' },
       { name: 'news', type: 'sse', url: 'http://localhost/news', command: '', args: [], env: {}, enabled: true, path: null }
     ]
+    if (command === 'capabilities_show') return { limits: (args as { agent: string }).agent !== 'codex' ? [] : [
+      { code: 'tools_disabled', agentId: 'codex', server: 'files', transport: 'stdio', message: 'codex: files is off, because a chat turn cannot ask. Use Workspace Edit.' },
+      { code: 'transport_unsupported', agentId: 'codex', server: 'news', transport: 'sse', message: 'codex: no' }
+    ] }
     if (command === 'bot_create') return { ...bot, slug: 'new' }
   })
   await act(async () => useApp.setState({ agents }))
@@ -109,12 +113,19 @@ it('shows what each agent of the chain takes, and what a fallback would lose', a
   await open()
   const support = region('Agent support')
   expect([...support.querySelectorAll('ul')[0].children].map((row) => row.textContent)).toEqual([
-    'Claude CodestdiohttpsseallowTools', 'Codexstdiohttp', 'Geminitakes no MCP servers from OrcaLite'
+    'Claude CodestdiohttpsseallowTools', 'CodexstdiohttpallowTools', 'Geminitakes no MCP servers from OrcaLite'
   ])
   expect([...support.querySelectorAll('[role=status] li')].map((row) => row.textContent)).toEqual([
-    'Codex cannot use news (sse).', 'Codex decides by itself which tools of files may run.',
+    'Codex cannot use news (sse).',
     'Gemini cannot use files (stdio).', 'Gemini cannot use news (sse).'
   ])
+})
+
+it('says before a chat which servers are off in it and how to get them back', async () => {
+  const calls = await open()
+  const limits = [...document.querySelectorAll('[aria-label="Limits in chats of this bot"] li')].map((row) => row.textContent)
+  expect(limits).toEqual(['Codex: files is off, because a chat turn cannot ask. Use Workspace Edit.'])
+  expect(sent(calls, 'capabilities_show')).toEqual(['claude', 'codex', 'gemini'].map((agent) => ({ agent, bot: 'rev' })))
 })
 
 it('gives a new bot its rules, by the name of a server and never its secrets', async () => {

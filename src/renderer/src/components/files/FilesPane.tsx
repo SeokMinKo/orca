@@ -28,7 +28,20 @@ const DRAFT_DELAY_MS = 300
 // What was open in each worktree, so coming back shows it again.
 const lastFile = new Map<string, string>()
 
-type Target = { path: string; line?: number; id: number }
+type Target = { path: string; line?: number; column?: number; id: number }
+
+// By file: the last write of its draft. The core answers in any order, so the next one waits for it.
+const drafts = new Map<string, Promise<unknown>>()
+
+function inTurn(workspace: string, path: string, write: () => Promise<unknown>): Promise<unknown> {
+  const key = `${workspace}\n${path}`
+  const done = (drafts.get(key) ?? Promise.resolve()).then(write)
+  const settled = done.catch(() => undefined).then(() => {
+    if (drafts.get(key) === settled) drafts.delete(key)
+  })
+  drafts.set(key, settled)
+  return done
+}
 
 export function Directory({
   workspace,
@@ -220,11 +233,12 @@ function SearchPanel({ workspace, onOpen }: { workspace: string; onOpen: (path: 
 function FileView({ workspace, target }: { workspace: string; target: Target }) {
   const { path } = target
   const file = useLoad(`file:${workspace}:${path}`, async () => {
-    const [content, drafts] = await Promise.all([
+    // The text of the view before this one may still be on its way.
+    const [content, kept] = await Promise.all([
       call<FileContent>('fs_read', { workspace, path }),
-      call<Draft[]>('drafts_list', { workspace })
+      (drafts.get(`${workspace}\n${path}`) ?? Promise.resolve()).then(() => call<Draft[]>('drafts_list', { workspace }))
     ])
-    return { ...content, draft: drafts.find((draft) => draft.path === path) ?? null }
+    return { ...content, draft: kept.find((draft) => draft.path === path) ?? null }
   })
   const [edit, setEdit] = useState<{ text: string; base: string } | null>(null)
   const [saved, setSaved] = useState<{ content: string; version: string } | null>(null)
@@ -238,19 +252,28 @@ function FileView({ workspace, target }: { workspace: string; target: Target }) 
   const draft = edit ?? (file.data?.draft && !saved ? { text: file.data.draft.content, base: file.data.draft.version } : null)
   const dirty = draft !== null && draft.text !== disk?.content
   const text = draft?.text ?? disk?.content ?? ''
+  // What is on screen now, for work that began before the latest key.
+  const now = useRef({ dirty, version: disk?.version })
+  now.current = { dirty, version: disk?.version }
+  const typed = useRef<string | null>(null)
+  const { line, id: jump } = target
+  useEffect(() => {
+    if (line) setPreview(false)
+  }, [line, jump])
 
   const flush = useCallback(() => {
     clearTimeout(timer.current)
     const next = pending.current
     pending.current = null
     if (next) {
-      call('draft_put', { workspace, draft: next }).catch((e) => report('Could not keep your unsaved text', e))
+      inTurn(workspace, next.path, () => call('draft_put', { workspace, draft: next })).catch((e) => report('Could not keep your unsaved text', e))
     }
   }, [workspace])
   useEffect(() => flush, [flush])
 
   const change = (next: string): void => {
     const base = draft?.base ?? disk!.version
+    typed.current = next
     setEdit({ text: next, base })
     clearTimeout(timer.current)
     if (next === disk?.content) {
@@ -263,7 +286,7 @@ function FileView({ workspace, target }: { workspace: string; target: Target }) 
   }
 
   const forget = (): Promise<void> =>
-    call('draft_delete', { workspace, path }).catch((e) => report('Could not clear the draft', e))
+    inTurn(workspace, path, () => call('draft_delete', { workspace, path })).then(() => undefined, (e) => report('Could not clear the draft', e))
 
   const save = async (overwrite = false): Promise<void> => {
     if (!dirty || !draft) {
@@ -271,6 +294,7 @@ function FileView({ workspace, target }: { workspace: string; target: Target }) 
     }
     clearTimeout(timer.current)
     pending.current = null
+    typed.current = draft.text
     try {
       const version = await call<string>('fs_write', {
         workspace,
@@ -281,10 +305,16 @@ function FileView({ workspace, target }: { workspace: string; target: Target }) 
       })
       setSaved({ content: draft.text, version })
       // Typing may have continued while the file was written.
-      setEdit((now) => (now && now.text !== draft.text ? { text: now.text, base: version } : null))
-      await forget()
+      const later: string = typed.current
+      setEdit(later !== draft.text ? { text: later, base: version } : null)
+      if (later === draft.text) {
+        await forget()
+      } else {
+        pending.current = { path, content: later, version }
+        flush()
+      }
     } catch (error) {
-      pending.current = { path, content: draft.text, version: draft.base }
+      pending.current = { path, content: typed.current, version: draft.base }
       flush()
       if (errorText(error).includes('changed on disk')) {
         setDialog('conflict')
@@ -306,13 +336,15 @@ function FileView({ workspace, target }: { workspace: string; target: Target }) 
   }
 
   // Another program changed the file: follow it, unless there is unsaved text here.
+  const reads = useRef(0)
   const follow = useRef<() => void>(() => undefined)
   follow.current = () => {
     if (!dirty) {
+      const run = ++reads.current
       call<FileContent>('fs_read', { workspace, path }).then(
-        (now) => {
-          if (now.version !== disk?.version && now.content !== null) {
-            setSaved({ content: now.content, version: now.version })
+        (file) => {
+          if (run === reads.current && !now.current.dirty && file.version !== now.current.version && file.content !== null) {
+            setSaved({ content: file.content, version: file.version })
             setEdit(null)
             setGeneration((n) => n + 1)
           }
@@ -392,6 +424,8 @@ function FileView({ workspace, target }: { workspace: string; target: Target }) 
                 path={path}
                 text={text}
                 line={target.line}
+                column={target.column}
+                jump={target.id}
                 onChange={change}
                 onSave={() => void save()}
               />
@@ -441,18 +475,18 @@ export function FilesPane({ workspace }: { workspace: string }) {
   const requested = useApp((state) => state.openFile)
 
   const open = useCallback(
-    (path: string, line?: number) => {
+    (path: string, line?: number, column?: number) => {
       lastFile.set(workspace, path)
-      setTarget((old) => ({ path, line, id: (old?.id ?? 0) + 1 }))
+      setTarget((old) => ({ path, line, column, id: (old?.id ?? 0) + 1 }))
     },
     [workspace]
   )
   useEffect(() => {
-    if (requested) {
+    if (requested && (requested.workspace ?? workspace) === workspace) {
       useApp.setState({ openFile: null })
-      open(requested.path, requested.line)
+      open(requested.path, requested.line, requested.column)
     }
-  }, [requested, open])
+  }, [requested, open, workspace])
   useEffect(
     () => on('fs://changed', (event) => event.root === workspace && setRevision((n) => n + 1)),
     [workspace]
@@ -487,7 +521,7 @@ export function FilesPane({ workspace }: { workspace: string }) {
       </div>
       <div className="flex min-w-0 flex-1 flex-col">
         {target ? (
-          <FileView key={`${target.path}:${target.line ? target.id : ''}`} workspace={workspace} target={target} />
+          <FileView key={target.path} workspace={workspace} target={target} />
         ) : (
           <Empty icon={<File />} title="No file open">
             Choose a file, or press {formatShortcut('CmdOrCtrl+P')} to find one by name.

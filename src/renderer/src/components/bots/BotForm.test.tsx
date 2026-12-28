@@ -1,3 +1,4 @@
+import { act } from 'react'
 import { toast } from 'sonner'
 import { expect, it, vi } from 'vitest'
 import type { BotMeta } from '@/lib/ipc'
@@ -84,4 +85,22 @@ it('shows whether an imported bot has full access because of a choice, never bec
   await fill('Import access mode', 'edit')
   expect([badge(), form.textContent!.includes(ignored)]).toEqual([false, true])
   expect(sent).toEqual(['read', 'full'])
+})
+
+it('suggests models only once the field is used, says they are unchecked, and takes any name', async () => {
+  const asked: unknown[] = []
+  await mount(<Form saved={() => undefined} />, (command, args) => {
+    if (command !== 'models_list') return
+    asked.push(args)
+    return { models: [{ model: 'opus', source: 'builtin' }], warnings: [] }
+  })
+  const input = document.querySelector<HTMLInputElement>('[aria-label="Primary model"]')!
+  expect(asked).toEqual([])
+  await act(async () => input.focus())
+  await act(async () => { input.blur(); input.focus() })
+  expect(asked).toEqual([{ agent: 'claude', bot: null }])
+  expect(document.getElementById(input.getAttribute('list')!)!.querySelector('option')!.value).toBe('opus')
+  expect(document.getElementById(input.getAttribute('aria-describedby')!)!.textContent).toContain('not checked with the provider')
+  await fill('Primary model', 'my-own-model')
+  expect(input.value).toBe('my-own-model')
 })

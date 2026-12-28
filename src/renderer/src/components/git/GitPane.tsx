@@ -9,13 +9,14 @@ import { baseName, dirName, timeAgo } from '@/lib/format'
 import { call, on, report, type Commit, type FileChange, type GitStatus } from '@/lib/ipc'
 import { ImeTextarea } from '@/lib/text-input/ime/ime-text-field'
 import { useLoad } from '@/lib/use-load'
-import { refreshRepos } from '@/store/app-store'
+import { refreshRepos, useApp } from '@/store/app-store'
 import { ContentHeader, Empty, ErrorNote, IconButton, PillTab } from '../shell/common'
 import { useReview } from './Review'
 import { DiffFileView } from './DiffView'
 
 type Scope = 'staged' | 'unstaged'
-type Selection = { scope: Scope; path: string } | null
+/** `asked`: chosen by the command line, which may name a file without such changes. */
+type Selection = { scope: Scope; path: string; asked?: boolean } | null
 
 const COLORS: Record<string, string> = {
   M: 'text-(--git-decoration-modified)',
@@ -129,6 +130,15 @@ export function GitPane({ workspace }: { workspace: string }) {
   const [revision, setRevision] = useState(0)
   const review = useReview(workspace)
   const status = useLoad(`status:${workspace}`, () => call<GitStatus>('git_status', { workspace }))
+  const requested = useApp((state) => state.openDiff)
+  useEffect(() => {
+    if (requested?.workspace === workspace) {
+      useApp.setState({ openDiff: null })
+      setView('changes')
+      setSelected({ scope: requested.staged ? 'staged' : 'unstaged', path: requested.path, asked: true })
+      setRevision((n) => n + 1)
+    }
+  }, [requested, workspace])
   const files = status.data?.files ?? []
   const staged = files.filter(isStaged)
   const unstaged = files.filter(isUnstaged)
@@ -251,6 +261,11 @@ export function GitPane({ workspace }: { workspace: string }) {
             </Button>
           ) : null}
         </ContentHeader>
+        {selected?.asked && !picked && status.data ? (
+          <p role="status" className="px-3 pt-2 text-xs text-status-warning-text">
+            {selected.path} has no {selected.scope} changes.
+          </p>
+        ) : null}
         {review.panel}
         {diff.error ? <ErrorNote retry={reloadDiff}>{diff.error}</ErrorNote> : null}
         {parsed && parsed.length === 0 ? (

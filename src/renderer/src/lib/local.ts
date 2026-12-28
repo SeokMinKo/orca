@@ -3,6 +3,7 @@ import {
   type AccessMode,
   type BotMcp,
   type BotSkills,
+  type Limit,
   type Skill,
   type StatusLineConfig,
   type StatusLineRun,
@@ -19,6 +20,47 @@ export type Context = { workspace?: string; bot?: undefined } | { bot: string; w
 /** A bot's skills belong to its own workspace (`botWorkspace:<slug>`), which the core looks up, never to the open worktree. */
 export const skillContext = (kind: ThreadKind, scope: string): Context => (kind === 'bot' ? { bot: scope } : { workspace: scope })
 type RecordData = Record<string, unknown>
+export type Account = { agentId: string; name: string; home: string; selected: boolean }
+export type Cooldown = { agentId: string; model: string; account: string; reason: string; remainingMs: number }
+export type Port = { port: number; address: string; pid: number; process: string; worktree: string | null; terminal: number | null }
+export type Ports = {
+  ports: Port[]
+  /** Programs whose sockets may not be read. */
+  unreadable: { pid: number; process: string }[]
+  /** How many programs do not tell their folder. */
+  hidden: number
+  daemonError: string | null
+  /** False where the system never tells the folder of a program. */
+  byFolder: boolean
+}
+export type Reference = {
+  id: number
+  url: string
+  kind: 'pull' | 'issues'
+  number: number
+  title: string | null
+  state: string | null
+  checks: string | null
+  fetchedAt: number | null
+  errorCode: string | null
+  error: string | null
+  attemptedAt: number | null
+}
+export type EventHook = {
+  id: number
+  event: string
+  command: string[]
+  state: 'trusted' | 'untrusted' | 'changed' | 'invalid'
+  path?: string
+  sha256?: string
+  error?: string
+}
+export type HookRun = {
+  eventId: number; event: string; title: string; hookId: number; status: string; exitCode: number | null; error: string | null
+  startedAt: number; finishedAt: number | null
+}
+export type HookTest = { status: string; error: string | null; exitCode: number | null; stdout: string; stderr: string; durationMs: number }
+export type Notice = { id: number; kind: string; title: string; bot: string | null; createdAt: number; notice: string | null }
 type ProjectMcp = { sha256: string; names: string[]; trusted: boolean; allowed?: string[] }
 export const local = {
   hooks: (repoId: number, approve?: string) => call<HookPlan>('repo_hooks', { repoId, approve }),
@@ -54,6 +96,32 @@ export const local = {
     approve: (sha256: string) => call<StatusLineState>('statusline_approve', { sha256 }),
     run: (place: { thread: number | null; bot: string | null; workspace: string | null }) =>
       call<StatusLineRun>('statusline_run', place)
+  },
+  accounts: (bot: string | null) => call<Account[]>('account_list', { bot }),
+  changeAccount: (action: 'add' | 'select' | 'unselect' | 'remove', input: RecordData) => call<unknown>('account_change', { action, input }),
+  cooldowns: () => call<Cooldown[]>('cooldown_list'),
+  /** One of them, or all without one. */
+  resetCooldown: (one?: Cooldown) =>
+    call<number>('cooldown_reset', { agent: one?.agentId ?? null, model: one?.model ?? '', account: one?.account ?? '' }),
+  models: (agent: string, bot: string | null) =>
+    call<{ models: { model: string; source: string }[]; warnings: { reason: string }[] }>('models_list', { agent, bot }),
+  capabilities: (agent: string, bot: string) => call<{ limits: Limit[] }>('capabilities_show', { agent, bot }),
+  ports: (workspace: string) => call<Ports>('ports_list', { workspace }),
+  references: {
+    list: (workspace: string) => call<Reference[]>('reference_list', { workspace }),
+    add: (workspace: string, url: string) => call<Reference>('reference_add', { workspace, url }),
+    remove: (id: number) => call<unknown>('reference_remove', { id }),
+    /** Runs `gh`. Only for a button. */
+    refresh: (id: number) => call<Reference[]>('reference_refresh', { id })
+  },
+  notifications: () => call<{ enabled: boolean; recent: Notice[] }>('notifications_get'),
+  notify: (enabled: boolean) => call('notifications_set', { enabled }),
+  eventHooks: {
+    list: () => call<{ events: string[]; hooks: EventHook[]; runs: HookRun[] }>('event_hook_list'),
+    add: (event: string, command: string[]) => call<EventHook>('event_hook_add', { event, command }),
+    remove: (id: number) => call<unknown>('event_hook_remove', { id }),
+    trust: (id: number, sha256: string) => call<EventHook>('event_hook_trust', { id, sha256 }),
+    test: (id: number) => call<HookTest>('event_hook_test', { id })
   },
   importBot: (from: string, agent?: string, mode?: AccessMode) => call<RecordData>('bot_import', { from, agent, mode })
 }

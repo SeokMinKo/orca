@@ -22,10 +22,10 @@ export function duration(ms: number): string {
   if (ms < 1000) {
     return `${ms} ms`
   }
-  const seconds = ms / 1000
-  return seconds < 60
-    ? `${seconds.toFixed(1)}s`
-    : `${Math.floor(seconds / 60)}m ${Math.round(seconds % 60)}s`
+  const seconds = Math.round(ms / 1000)
+  return ms < 59_950
+    ? `${(ms / 1000).toFixed(1)}s`
+    : `${Math.floor(seconds / 60)}m ${seconds % 60}s`
 }
 
 export const megabytes = (bytes: number): string => `${(bytes / 1024 / 1024).toFixed(1)} MB`

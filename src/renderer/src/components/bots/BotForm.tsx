@@ -1,9 +1,10 @@
-import { useState } from 'react'
+import { useId, useRef, useState } from 'react'
 import { ArrowDown, ArrowUp, Plus, Trash2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
-import type { BotMeta, ModelTarget } from '@/lib/ipc'
+import { errorText, log, type BotMeta, type ModelTarget } from '@/lib/ipc'
+import { local } from '@/lib/local'
 import { preferredAgent, useApp } from '@/store/app-store'
 import { AgentPicker, FullAccessBadge, ModePicker } from '../chat/AgentPicker'
 import { Field, IconButton } from '../shell/common'
@@ -12,22 +13,60 @@ const EFFORTS = ['none', 'low', 'medium', 'high', 'xhigh', 'max']
 const DEFAULT = 'default'
 const MAX_FALLBACKS = 8
 
-/** Agent, model and effort. A model belongs to its agent, so a new agent starts without one. */
-function Target({ name, value, onChange }: { name: string; value: ModelTarget; onChange: (next: ModelTarget) => void }) {
+/** Any name is fine. The suggestions come from files on this computer, read when the field is first used. */
+function ModelInput({ label, agentId, bot, value, onChange }: {
+  label: string
+  agentId: string
+  bot: string | null
+  value: string
+  onChange: (model: string) => void
+}) {
+  const id = useId()
+  const asked = useRef(false)
+  const [found, setFound] = useState<{ names: { model: string; source: string }[]; note: string } | null>(null)
+  const look = (): void => {
+    if (asked.current || !agentId) return
+    asked.current = true
+    local.models(agentId, bot).then(({ models, warnings }) => setFound({
+      names: models,
+      note: models.length > 0 ? 'Suggestions are not checked with the provider.' : (warnings[0]?.reason ?? 'No suggestions. Type a model name.')
+    }), (error) => {
+      asked.current = false
+      log('warn', 'models_not_listed', { agent: agentId, reason: errorText(error) })
+      setFound({ names: [], note: `No suggestions: ${errorText(error)}` })
+    })
+  }
   return (
-    <>
-      <AgentPicker size="sm" label={`${name} agent`} value={value.agentId} onChange={(agentId) => onChange({ agentId, model: null, effort: null })} />
+    <span className="grid min-w-24 flex-1 gap-0.5">
       <Input
-        aria-label={`${name} model`}
-        value={value.model ?? ''}
+        aria-label={label}
+        aria-describedby={found ? `${id}-note` : undefined}
+        list={`${id}-names`}
+        value={value}
         maxLength={128}
         placeholder="Default model"
         spellCheck={false}
         autoCapitalize="off"
         autoCorrect="off"
-        className="h-8 min-w-24 flex-1 font-mono text-xs"
-        onChange={(e) => onChange({ ...value, model: e.target.value.trim() || null })}
+        className="h-8 font-mono text-xs"
+        onFocus={look}
+        onChange={(e) => onChange(e.target.value)}
       />
+      <datalist id={`${id}-names`}>
+        {found?.names.map(({ model, source }) => <option key={model} value={model}>{`${source}, not verified`}</option>)}
+      </datalist>
+      {found ? <span id={`${id}-note`} role="status" className="text-2xs text-muted-foreground">{found.note}</span> : null}
+    </span>
+  )
+}
+
+/** Agent, model and effort. A model belongs to its agent, so a new agent starts without one. */
+function Target({ name, value, bot, onChange }: { name: string; value: ModelTarget; bot: string | null; onChange: (next: ModelTarget) => void }) {
+  return (
+    <>
+      <AgentPicker size="sm" label={`${name} agent`} value={value.agentId} onChange={(agentId) => onChange({ agentId, model: null, effort: null })} />
+      <ModelInput key={value.agentId} label={`${name} model`} agentId={value.agentId} bot={bot} value={value.model ?? ''}
+        onChange={(model) => onChange({ ...value, model: model.trim() || null })} />
       <Select value={value.effort ?? DEFAULT} onValueChange={(effort) => onChange({ ...value, effort: effort === DEFAULT ? null : effort })}>
         <SelectTrigger size="sm" aria-label={`${name} effort`}>
           <SelectValue />
@@ -45,7 +84,7 @@ function Target({ name, value, onChange }: { name: string; value: ModelTarget; o
   )
 }
 
-function Fallbacks({ value, onChange }: { value: ModelTarget[]; onChange: (next: ModelTarget[]) => void }) {
+function Fallbacks({ value, bot, onChange }: { value: ModelTarget[]; bot: string | null; onChange: (next: ModelTarget[]) => void }) {
   const swap = (index: number, other: number): void =>
     onChange(value.map((target, i) => (i === index ? value[other] : i === other ? value[index] : target)))
   const add = (): void => {
@@ -63,6 +102,7 @@ function Fallbacks({ value, onChange }: { value: ModelTarget[]; onChange: (next:
           <li key={index} className="flex items-center gap-1.5 *:data-[slot=select-trigger]:max-w-36">
             <Target
               name={`Fallback ${index + 1}`}
+              bot={bot}
               value={target}
               onChange={(next) => onChange(value.map((old, i) => (i === index ? next : old)))}
             />
@@ -86,8 +126,8 @@ function Fallbacks({ value, onChange }: { value: ModelTarget[]; onChange: (next:
   )
 }
 
-/** `set` is for fields that only some forms have. */
-export function useBotForm(initial: BotMeta): { meta: BotMeta; set: (patch: Partial<BotMeta>) => void; fields: React.ReactNode } {
+/** `set` is for fields that only some forms have. `bot` is the bot that exists already, whose account the suggestions follow. */
+export function useBotForm(initial: BotMeta, bot: string | null = null): { meta: BotMeta; set: (patch: Partial<BotMeta>) => void; fields: React.ReactNode } {
   const [meta, setMeta] = useState(initial)
   const set = (patch: Partial<BotMeta>): void => setMeta((old) => ({ ...old, ...patch }))
   return {
@@ -104,10 +144,10 @@ export function useBotForm(initial: BotMeta): { meta: BotMeta; set: (patch: Part
         <section aria-label="Agent" className="grid gap-1.5 text-sm">
           <h3 className="font-medium">Agent</h3>
           <div className="flex items-center gap-1.5 *:data-[slot=select-trigger]:max-w-48">
-            <Target name="Primary" value={meta} onChange={({ agentId, model, effort }) => set({ agentId, model, effort })} />
+            <Target name="Primary" bot={bot} value={meta} onChange={({ agentId, model, effort }) => set({ agentId, model, effort })} />
           </div>
         </section>
-        <Fallbacks value={meta.fallbackModels ?? []} onChange={(fallbackModels) => set({ fallbackModels })} />
+        <Fallbacks bot={bot} value={meta.fallbackModels ?? []} onChange={(fallbackModels) => set({ fallbackModels })} />
         <Field label="Access" action={meta.mode === 'full' ? <FullAccessBadge /> : null}
           hint={meta.mode === 'full' ? 'Also when a schedule or another bot starts it, without anybody watching.' : undefined}>
           <ModePicker size="sm" value={meta.mode} onChange={(mode) => set({ mode })} />

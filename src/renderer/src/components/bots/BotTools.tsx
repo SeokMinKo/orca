@@ -7,6 +7,7 @@ import { thisComputer } from '@/lib/keyboard/shortcut-platform'
 import { call, report, type Bot, type BotMeta, type BotSkills, type McpStatus, type McpSupport, type Skill } from '@/lib/ipc'
 import { local, skillContext } from '@/lib/local'
 import { mcpGaps } from '@/lib/mcp-support'
+import { limitText } from '@/lib/reasons'
 import { useLoad } from '@/lib/use-load'
 import { goTo, useApp } from '@/store/app-store'
 import { ErrorNote, FormDialog, IconButton } from '../shell/common'
@@ -123,6 +124,23 @@ function Rule({ label, value, words, disabled, onChange }: {
   )
 }
 
+/** What the core says each agent of the bot does without in its chats. Gaps by transport are named above it already. */
+function ChatLimits({ bot, rules }: { bot: Bot; rules: unknown }) {
+  const agents = useApp((state) => state.agents)
+  const ids = [...new Set(agentsOf(bot))]
+  const found = useLoad(`limits:${bot.slug}:${bot.mode}:${ids}:${JSON.stringify(rules)}`, async () =>
+    (await Promise.all(ids.map((id) => local.capabilities(id, bot.slug)))).flatMap((one) => one?.limits ?? []))
+  const limits = found.data?.filter(({ code }) => !['transport_unsupported', 'session_mcp_unsupported', 'server_missing'].includes(code)) ?? []
+  if (found.error) {
+    return <ErrorNote retry={found.reload}>{found.error}</ErrorNote>
+  }
+  return limits.length === 0 ? null : (
+    <ul role="status" aria-label="Limits in chats of this bot" className="grid gap-1 rounded-lg border bg-muted p-3 text-xs break-words text-status-warning-text">
+      {[...new Set(limits.map((limit) => limitText(limit, agents?.find((a) => a.id === limit.agentId)?.name)))].map((text) => <li key={text}>{text}</li>)}
+    </ul>
+  )
+}
+
 /** The skills and MCP servers of one bot. Each change is saved at once. */
 export function BotTools({ bot }: { bot: Bot }) {
   const skills = useLoad('bot-skills:' + bot.slug, () => local.botSkill('list', bot.slug))
@@ -209,6 +227,7 @@ export function BotTools({ bot }: { bot: Bot }) {
         </p>
         {mcp.error ? <ErrorNote retry={mcp.reload}>{mcp.error}</ErrorNote> : null}
         <Adapters agentIds={agentsOf(bot)} servers={mcp.data?.servers.filter((server) => server.enabled) ?? []} />
+        {mcp.data ? <ChatLimits bot={bot} rules={mcp.data.servers} /> : null}
         {mcp.data && mcp.data.servers.length + mcp.data.missing.length === 0 ? (
           <p className="text-xs text-muted-foreground">No servers yet. Add one in the MCP list.</p>
         ) : (

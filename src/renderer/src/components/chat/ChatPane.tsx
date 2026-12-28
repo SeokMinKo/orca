@@ -29,6 +29,7 @@ import {
 } from '@/lib/ipc'
 import { local, skillContext } from '@/lib/local'
 import { fromMcp } from '@/lib/mcp-support'
+import { limitText, reasonText, shortestWait, waitText } from '@/lib/reasons'
 import { useLoad } from '@/lib/use-load'
 import { goTo, installedAgents, preferredAgent, updateSettings, useApp, type ActiveChat } from '@/store/app-store'
 import { ContentHeader, Empty, ErrorNote, FormDialog, IconButton } from '../shell/common'
@@ -70,12 +71,12 @@ function FallbackBadge({ trace, actual, answered }: { trace: FallbackTrace; actu
   return (
     <details className="mt-1.5 text-xs">
       <summary className="inline-flex cursor-pointer list-none items-center gap-1 rounded-md bg-muted px-1.5 py-0.5 text-2xs text-chat-warning outline-none select-none focus-visible:ring-2 focus-visible:ring-ring">
-        Fallback: {trace.primary.agentId} → {actual.agentId} ({trace.category})
+        Fallback: {trace.primary.agentId} → {actual.agentId} ({reasonText(trace.category)})
       </summary>
       <ol className="mt-1 grid gap-1 border-l border-border pl-3 text-2xs text-muted-foreground select-text">
         {trace.attempts.map((attempt, index) => (
           <li key={index} className="break-words">
-            <span className="font-medium">{targetName(attempt)}</span> · {attempt.category} · {attempt.error}
+            <span className="font-medium">{targetName(attempt)}</span> · {reasonText(attempt.category)} · {attempt.error}
           </li>
         ))}
         <li>
@@ -86,8 +87,44 @@ function FallbackBadge({ trace, actual, answered }: { trace: FallbackTrace; actu
   )
 }
 
+/** Every candidate was cooling down, so nobody was asked. Ending that is up to the user. */
+function CoolingNote({ trace, wait, since }: { trace: FallbackTrace; wait: number; since: number }) {
+  const [state, setState] = useState<'idle' | 'busy' | 'ended'>('idle')
+  const left = since + wait - Date.now()
+  const end = async (): Promise<void> => {
+    setState('busy')
+    try {
+      const own = (await local.cooldowns()).filter((one) =>
+        trace.attempts.some((tried) => tried.agentId === one.agentId && (tried.model ?? '') === one.model))
+      for (const one of own) {
+        await local.resetCooldown(one)
+      }
+      setState('ended')
+    } catch (error) {
+      report('Could not end the cooldowns', error)
+      setState('idle')
+    }
+  }
+  return (
+    <aside role="status" aria-label="All agents are cooling down" className="mt-1.5 grid gap-1.5 rounded-lg border bg-card p-3 text-xs">
+      <p>{state === 'ended' ? 'The cooldowns are over. Send the message again.'
+        : left > 0 ? `No agent was asked: all are cooling down. The first is free again in ${waitText(left)}.`
+          : 'No agent was asked: all were cooling down. The first may be free again, so send the message again.'}</p>
+      <ul className="text-muted-foreground">
+        {trace.attempts.map((tried, index) => <li key={index}>{targetName(tried)} · {reasonText(tried.reason ?? tried.category)}</li>)}
+      </ul>
+      {state === 'ended' ? null : (
+        <Button size="xs" variant="outline" className="justify-self-start" disabled={state === 'busy'} onClick={() => void end()}>
+          End these cooldowns
+        </Button>
+      )}
+    </aside>
+  )
+}
+
 /** Says what an agent does without, so no tool goes missing unnoticed. */
 function LimitNote({ limits, className }: { limits: Limit[]; className?: string }) {
+  const agents = useApp((state) => state.agents)
   if (limits.length === 0) {
     return null
   }
@@ -95,7 +132,7 @@ function LimitNote({ limits, className }: { limits: Limit[]; className?: string 
     <aside role="status" aria-label="Limits of this agent" className={`flex items-start gap-2 text-xs text-chat-warning ${className ?? ''}`}>
       <TriangleAlert className="mt-px size-3.5 shrink-0" aria-hidden="true" />
       <ul className="min-w-0 break-words select-text">
-        {[...new Set(limits.map((limit) => limit.message))].map((message) => <li key={message}>{message}</li>)}
+        {[...new Set(limits.map((limit) => limitText(limit, agents?.find((a) => a.id === limit.agentId)?.name)))].map((message) => <li key={message}>{message}</li>)}
       </ul>
     </aside>
   )
@@ -142,6 +179,7 @@ function MessageRow({ message, agent, root, actions }: { message: Message; agent
   }
   const running = message.status === 'running'
   const failed = message.toolCalls?.filter((tool) => tool.status === 'failed') ?? []
+  const wait = message.status === 'failed' ? shortestWait(message.fallback) : null
   return (
     <article className="group/message min-w-0 text-chat-foreground" aria-busy={running}>
       {failed.length > 0 && (
@@ -174,12 +212,13 @@ function MessageRow({ message, agent, root, actions }: { message: Message; agent
           </summary>
           <pre className="scrollbar-sleek mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-all select-text">{tool.target}{'\n'}{tool.output}</pre>
         </details>
-      )) : <Tools tools={message.tools.map((tool) => tool.replaceAll(`${root}/`, ''))} />}
+      )) : <Tools tools={message.tools.map((tool) => tool.replaceAll(`${root}/`, '').replaceAll(`${root}\\`, ''))} />}
       {message.content ? <Markdown text={message.content} /> : null}
       {message.error ? <ErrorNote>{message.error}</ErrorNote> : null}
       {message.fallback?.fellBack && message.fallback.actual ? (
         <FallbackBadge trace={message.fallback} actual={message.fallback.actual} answered={message.status === 'done'} />
       ) : null}
+      {wait !== null ? <CoolingNote trace={message.fallback!} wait={wait} since={message.createdAt} /> : null}
       <LimitNote limits={message.fallback?.limits ?? []} className="mt-1.5" />
       <footer className="mt-1.5 flex h-6 items-center gap-2 text-xs text-chat-foreground-faint">
         {running ? (
@@ -379,7 +418,8 @@ export function ChatPane({
       }
       forgetLimits(target.id)
       await call('chat_send', { threadId: target.id, message })
-      if (text === draft) type('')
+      // What was typed while it was sent stays.
+      if (text === draft && (unsent.get(draftKey) ?? draft) === draft) type('')
       await Promise.all([messages.reload(), threads.reload()])
     } catch (error) {
       report('Could not send the message', error)

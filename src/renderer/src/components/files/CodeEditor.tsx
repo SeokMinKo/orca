@@ -87,12 +87,18 @@ export default function CodeEditor({
   path,
   text,
   line,
+  column,
+  jump,
   onChange,
   onSave
 }: {
   path: string
   text: string
   line?: number
+  /** Counted from 1 in UTF-16 units, as CodeMirror does. */
+  column?: number
+  /** Changes with each request, so asking for the same line again goes there again. */
+  jump?: number
   onChange: (text: string) => void
   onSave: () => void
 }) {
@@ -158,13 +164,14 @@ export default function CodeEditor({
     const view = editor.current
     if (view && line) {
       const target = view.state.doc.line(Math.min(line, view.state.doc.lines))
+      const anchor = Math.min(target.from + (column ?? 1) - 1, target.to)
       view.dispatch({
-        selection: { anchor: target.from },
-        effects: EditorView.scrollIntoView(target.from, { y: 'center' })
+        selection: { anchor },
+        effects: EditorView.scrollIntoView(anchor, { y: 'center' })
       })
       view.focus()
     }
-  }, [line])
+  }, [line, column, jump])
 
   return <div ref={host} className="h-full min-h-0 overflow-hidden" />
 }

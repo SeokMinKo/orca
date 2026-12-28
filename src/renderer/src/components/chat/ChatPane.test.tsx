@@ -4,7 +4,7 @@ import { expect, it } from 'vitest'
 import type { Limit } from '@/lib/ipc'
 import { useAgentReports } from '@/lib/status-line'
 import { DEFAULT_SETTINGS, useApp } from '@/store/app-store'
-import { button, mount, pickOption, press, workspace } from '@/test-fixture'
+import { button, fill, mount, pickOption, press, workspace } from '@/test-fixture'
 import { ChatPane } from './ChatPane'
 
 it('shows tool failures and actions, then opens and approves a linked Ask chat', async () => {
@@ -78,11 +78,11 @@ it('says which tools an agent goes without, during the turn and afterwards', asy
   await act(() => emit('agent://limits', { thread: 5, limits: ['x'], details: [limit('x', 'other chat')] }))
   await act(() => emit('agent://limits', { thread: 4, limits: [first.message], details: [first] }))
   await act(() => emit('agent://limits', { thread: 4, limits: [second.message], details: [second], messageId: 9, fallback: true }))
-  expect(notes()).toEqual([first.message, second.message])
+  expect(notes()).toEqual(['Claude Code cannot use news (sse).', 'codex cannot use mail (sse).'])
   messages = [{ ...row, fallback: { fellBack: true, primary: { agentId: 'claude' }, actual: { agentId: 'codex' }, category: 'rate_limit', attempts: [], limits: [second] } }]
   await act(() => emit('agent://done', { threadId: 4, messageId: 9, status: 'done', error: null }))
-  expect(notes()).toEqual([first.message, second.message])
-  expect(document.querySelector('article [aria-label="Limits of this agent"]')!.textContent).toBe(second.message)
+  expect(notes()).toEqual(['Claude Code cannot use news (sse).', 'codex cannot use mail (sse).'])
+  expect(document.querySelector('article [aria-label="Limits of this agent"]')!.textContent).toBe('codex cannot use mail (sse).')
   expect(useApp.getState().chat).toEqual({
     kind: 'bot', scope: 'rev', threadId: 4, agentId: 'claude', mode: 'read', fallback: { from: 'claude', to: { agentId: 'codex' }, category: 'rate_limit' }
   })
@@ -182,4 +182,55 @@ it.each([['worktree', workspace], ['bot', 'rev']] as const)('leads from a blocke
   expect(notes.map((note) => note.textContent!.includes('Manage MCP Permissions'))).toEqual(expected.map(([, offered]) => offered))
   await press('Manage MCP Permissions', notes[0])
   expect(useApp.getState()).toMatchObject({ skillsSection: 'mcp', settings: { page: 'skills' } })
+})
+
+it('names the reason of a fallback and everyone who was asked', async () => {
+  const attempts = [{ agentId: 'claude', model: 'opus', category: 'rate_limit', error: 'limit' }, { agentId: 'codex', category: 'overloaded', error: 'busy' }]
+  await mount(<BotChat />, (command) => {
+    if (command === 'threads_list') return [thread]
+    if (command === 'thread_messages') return [{ ...row, fallback: { fellBack: true, primary: attempts[0], actual: { agentId: 'gemini' }, category: 'rate_limit', attempts } }]
+  })
+  const badge = document.querySelector('article details')!
+  expect(badge.querySelector('summary')!.textContent).toContain('claude → gemini (usage limit reached)')
+  expect([...badge.querySelectorAll('li')].map((node) => node.textContent)).toEqual([
+    'claude (opus) · usage limit reached · limit', 'codex · provider overloaded · busy', 'gemini · answered'
+  ])
+  expect(document.querySelector('[aria-label="All agents are cooling down"]')).toBeNull()
+})
+
+it('offers to end the cooldowns of the candidates when all of them are waiting', async () => {
+  const calls: [string, unknown][] = []
+  const attempts = [
+    { agentId: 'claude', category: 'cooldown', reason: 'rate_limit', error: 'x', remainingMs: 7_200_000 },
+    { agentId: 'codex', model: 'gpt', category: 'cooldown', reason: 'overloaded', error: 'x', remainingMs: 300_000 }
+  ]
+  await mount(<BotChat />, (command, args) => {
+    calls.push([command, args])
+    if (command === 'threads_list') return [thread]
+    if (command === 'thread_messages') return [{ ...row, status: 'failed', content: '', createdAt: Date.now(), fallback: { fellBack: false, primary: attempts[0], actual: null, category: 'cooldown', attempts } }]
+    if (command === 'cooldown_list') return [
+      { agentId: 'claude', model: '', account: 'work', reason: 'rate_limit', remainingMs: 1 },
+      { agentId: 'codex', model: 'other', account: '', reason: 'rate_limit', remainingMs: 1 }
+    ]
+  })
+  const note = document.querySelector<HTMLElement>('[aria-label="All agents are cooling down"]')!
+  expect(note.textContent).toMatch(/free again in 5 min.*claude · usage limit reached.*codex \(gpt\) · provider overloaded/)
+  expect(calls.some(([command]) => command.startsWith('cooldown_'))).toBe(false)
+  await press('End these cooldowns', note)
+  expect(calls.filter(([command]) => command === 'cooldown_reset')).toEqual([['cooldown_reset', { agent: 'claude', model: '', account: 'work' }]])
+  expect(note.textContent).toContain('Send the message again')
+})
+
+it('keeps what is typed while a message is being sent', async () => {
+  let sent: (() => void) | undefined
+  await mount(<ChatPane kind="worktree" scope="/w/typing" placeholder="Ask" />, (command) => {
+    if (command === 'threads_list') return [{ ...thread, kind: 'worktree', scope: '/w/typing' }]
+    if (command === 'thread_messages') return []
+    if (command === 'chat_send') return new Promise<void>((resolve) => { sent = resolve })
+  })
+  await fill('Message', 'first')
+  await press('Send')
+  await fill('Message', 'first and second')
+  await act(async () => sent!())
+  expect(document.querySelector<HTMLTextAreaElement>('[aria-label="Message"]')!.value).toBe('first and second')
 })

@@ -376,7 +376,7 @@ function McpServers() {
       {servers.error ? <ErrorNote retry={reload}>{servers.error}</ErrorNote> : null}
       <div className="scrollbar-sleek max-h-[45%] overflow-auto border-b p-4">
         <div className="mx-auto grid max-w-3xl gap-2 text-xs text-muted-foreground">
-          <p>Allow tool calls only for servers you trust to run without a prompt in Claude or OpenCode Workspace Edit. Tool access is off by default; in chats, OpenCode then refuses the tools.</p>
+          <p>Allow tool calls only for servers you trust to run without a prompt in Claude, Codex or OpenCode Workspace Edit. Tool access is off by default: chats then go without the tools, and Claude and Codex ask for each one in a terminal.</p>
           {project.error && <ErrorNote retry={project.reload}>{project.error}</ErrorNote>}
           {workspace && spec && <section className="grid gap-2 rounded-lg border bg-card p-3">
             <strong className="text-foreground">.mcp.json · {spec.trusted ? 'Trusted' : 'Blocked until approved'}</strong>

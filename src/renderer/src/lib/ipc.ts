@@ -79,6 +79,8 @@ export type Agent = {
   version: string | null
   custom: boolean
   mcp: McpSupport
+  /** Why it cannot be started as it is set up, although it is installed. */
+  error?: string
 }
 /** What a CLI can be told about MCP servers for one session. */
 export type McpSupport = { stdio: boolean; http: boolean; sse: boolean; allowTools: boolean }
@@ -103,7 +105,8 @@ export type ThreadUsage = Pick<Usage, 'inputTokens' | 'outputTokens' | 'cacheRea
 }
 /** Something the agent of a turn does without. */
 export type Limit = {
-  code: 'no_sandbox' | 'transport_unsupported' | 'allow_tools_unsupported' | 'server_missing'
+  code: 'mcp_config_invalid' | 'no_sandbox' | 'session_mcp_unsupported' | 'transport_unsupported' | 'tools_disabled'
+    | 'allow_tools_unsupported' | 'server_missing'
   agentId: string
   server: string | null
   transport: string | null
@@ -147,7 +150,7 @@ export type FallbackTrace = {
   /** Null when no agent answered. */
   actual: ModelTarget | null
   category: string
-  attempts: (ModelTarget & { category: string; error: string })[]
+  attempts: (ModelTarget & { category: string; error: string; remainingMs?: number; reason?: string })[]
   /** What the agent that took over had to do without. */
   limits?: Limit[]
 }
@@ -257,7 +260,18 @@ export type Interruption = {
   createdAt: number
 }
 
+/** A file `orca-lite file` asks to show. The core has checked that it is in a registered worktree. */
+export type FileRequest = {
+  kind: 'open' | 'diff'
+  workspace: string
+  path: string
+  line: number | null
+  column: number | null
+  staged: boolean
+}
+
 type Events = {
+  'file://request': FileRequest
   'interrupted://changed': null
   'app://quit': null
   'app://trust': number

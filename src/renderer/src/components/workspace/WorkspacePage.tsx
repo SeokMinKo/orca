@@ -1,24 +1,28 @@
 import { HookHistory } from '../sidebar/HookReview'
 import { lazy, Suspense, useEffect, useState } from 'react'
-import { FolderGit2, GitBranch } from 'lucide-react'
+import { FolderGit2, GitBranch, Link, Network } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { formatShortcut } from '@/lib/keyboard/shortcut-platform'
 import { call, report } from '@/lib/ipc'
 import { findWorktree, goTo, updateSettings, useApp } from '@/store/app-store'
 import { ChatPane } from '../chat/ChatPane'
-import { ContentHeader, Empty, PillTab } from '../shell/common'
+import { ContentHeader, Empty, IconButton, PillTab } from '../shell/common'
 import { Frame } from '../shell/Frame'
 import { WorkspaceSidebar } from '../sidebar/WorkspaceSidebar'
 import { TAB_LABELS } from './tab-labels'
 
 const FilesPane = lazy(() => import('../files/FilesPane').then(({ FilesPane }) => ({ default: FilesPane })))
 const GitPane = lazy(() => import('../git/GitPane').then(({ GitPane }) => ({ default: GitPane })))
+const LinkDialog = lazy(() => import('./WorkspaceLinks').then(({ LinkDialog }) => ({ default: LinkDialog })))
+const ReferenceStrip = lazy(() => import('./WorkspaceLinks').then(({ ReferenceStrip }) => ({ default: ReferenceStrip })))
 const TerminalPane = lazy(() => import('../terminal/TerminalPane').then(({ TerminalPane }) => ({ default: TerminalPane })))
 
 function Workspace({ path, repo, branch, changes }: { path: string; repo: string; branch: string; changes: number }) {
   const tab = useApp((state) => state.settings.tab)
   // Kept once opened, so a running program keeps its screen while another tab shows.
   const [terminalUsed, setTerminalUsed] = useState(false)
+  const [linking, setLinking] = useState<'reference' | 'ports' | null>(null)
+  const [linked, setLinked] = useState(0)
   const restored = useApp((state) => state.reconnected.some((term) => term.cwd === path))
   if (tab === 'terminal' && !terminalUsed) {
     setTerminalUsed(true)
@@ -41,6 +45,8 @@ function Workspace({ path, repo, branch, changes }: { path: string; repo: string
           ))}
         </div>
         <div className="min-w-0 flex-1 self-stretch" data-tauri-drag-region />
+        <IconButton label="Link an issue or pull request" side="bottom" onClick={() => setLinking('reference')}><Link /></IconButton>
+        <IconButton label="Ports of this worktree" side="bottom" onClick={() => setLinking('ports')}><Network /></IconButton>
         <span className="flex min-w-0 items-center gap-1.5 px-2 text-xs text-muted-foreground" title={path}>
           <span className="truncate">{repo}</span>
           <GitBranch className="size-3.5 shrink-0" />
@@ -48,6 +54,15 @@ function Workspace({ path, repo, branch, changes }: { path: string; repo: string
         </span>
       </ContentHeader>
       <HookHistory workspace={path} />
+      <Suspense fallback={null}>
+        <ReferenceStrip workspace={path} revision={linked} />
+        {linking ? (
+          <LinkDialog kind={linking} workspace={path} onClose={() => setLinking(null)} onAdded={() => {
+            setLinking(null)
+            setLinked((n) => n + 1)
+          }} />
+        ) : null}
+      </Suspense>
       {tab === 'chat' ? <ChatPane kind="worktree" scope={path} placeholder={`Ask about ${repo} (${branch})`} /> : null}
       <Suspense fallback={tab === 'terminal' ? <p role="status" className="p-3 text-sm text-muted-foreground">Loading terminal…</p> : null}>
         {terminalUsed || restored ? <TerminalPane workspace={path} visible={tab === 'terminal'} /> : null}

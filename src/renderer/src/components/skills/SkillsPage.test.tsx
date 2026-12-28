@@ -44,5 +44,5 @@ it('reads, edits and switches the skills of a bot in its own workspace, not in t
 it('names every agent that follows the tool permissions of a server', async () => {
   await mount(<SkillsPage />, (command) => (command === 'mcp_list' ? [] : undefined))
   await act(async () => useApp.setState({ skillsSection: 'mcp' }))
-  expect(document.body.textContent).toMatch(/without a prompt in Claude or OpenCode Workspace Edit\. Tool access is off by default/)
+  expect(document.body.textContent).toMatch(/without a prompt in Claude, Codex or OpenCode Workspace Edit\. Tool access is off by default/)
 })

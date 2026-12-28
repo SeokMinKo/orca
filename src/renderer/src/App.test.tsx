@@ -577,7 +577,7 @@ it('says which agent really answered, and starts over when the next one takes ov
   } }]
   await act(() => emit('agent://done', { threadId: 7, messageId: 40, status: 'done', error: null }))
   const summary = await element('article summary')
-  expect(summary.textContent).toBe('Fallback: claude → codex (rate_limit)')
+  expect(summary.textContent).toBe('Fallback: claude → codex (usage limit reached)')
   expect(document.querySelector('article details')!.textContent).toContain('usage limit reached')
 })
 

@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react'
-import { Activity, Bot, Monitor, Moon, Palette, PanelBottom, Plus, RefreshCw, Sun, Trash2 } from 'lucide-react'
+import { lazy, Suspense, useEffect, useState } from 'react'
+import { Activity, Bell, Bot, KeyRound, Monitor, Moon, Palette, PanelBottom, Plus, RefreshCw, Sun, Trash2 } from 'lucide-react'
 import mark from '@/assets/app-icons/orca-blue-preview.webp'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -20,10 +20,15 @@ import { Group, Row } from './rows'
 import { StatusLineSettings } from './StatusLineSettings'
 import { SidecarPluginSettings } from './SidecarPluginSettings'
 
+const AccountSettings = lazy(() => import('./AccountSettings').then(({ AccountSettings }) => ({ default: AccountSettings })))
+const EventSettings = lazy(() => import('./EventSettings').then(({ EventSettings }) => ({ default: EventSettings })))
+
 const SECTIONS: { section: SettingsSection; label: string; icon: typeof Bot }[] = [
   { section: 'appearance', label: 'Appearance', icon: Palette },
   { section: 'status', label: 'Status bar', icon: PanelBottom },
   { section: 'agents', label: 'Agents', icon: Bot },
+  { section: 'accounts', label: 'Accounts', icon: KeyRound },
+  { section: 'events', label: 'Notifications', icon: Bell },
   { section: 'computer', label: 'Computer Use', icon: Monitor },
   { section: 'diagnostics', label: 'Diagnostics', icon: Activity }
 ]
@@ -117,22 +122,27 @@ type Release = {
 }
 
 function StartupSettings() {
-  const login = useLoad('autostart', () => call<{ enabled: boolean }>('daemon_autostart_status'))
+  const login = useLoad('autostart', () => call<{ enabled: boolean; state?: 'none' | 'current' | 'moved'; program?: string | null }>('daemon_autostart_status'))
   const [saving, setSaving] = useState(false)
   const [checking, setChecking] = useState(false)
   const [release, setRelease] = useState<Release>()
   const url = release?.downloadUrl ?? release?.releaseUrl
   const label = 'OS 로그인 시 경량 데몬 상주'
+  const moved = login.data?.state === 'moved'
+  const setLogin = async (enabled: boolean): Promise<void> => {
+    setSaving(true)
+    try {
+      await call('daemon_autostart_set', { enabled })
+      await login.reload()
+    } catch (error) { report('Could not change login settings', error) } finally { setSaving(false) }
+  }
   return <Group title="Startup and updates">
-    <Row label={label} hint={login.error ?? 'Keep the local daemon available after signing in.'}>
+    <Row label={label} hint={login.error ?? (moved
+      ? <span role="status" className="text-status-warning-text">이전 위치 · {login.data?.program} starts after signing in, not the daemon of this app. Replace the entry, or turn it off.</span>
+      : 'Keep the local daemon available after signing in.')}>
+      {moved ? <Button size="sm" variant="outline" disabled={saving} onClick={() => void setLogin(true)}>Use this app</Button> : null}
       <Switch aria-label={label} disabled={saving || !login.data} checked={login.data?.enabled ?? false}
-        onCheckedChange={async (enabled) => {
-          setSaving(true)
-          try {
-            await call('daemon_autostart_set', { enabled })
-            await login.reload()
-          } catch (error) { report('Could not change login settings', error) } finally { setSaving(false) }
-        }} />
+        onCheckedChange={(enabled) => void setLogin(enabled)} />
     </Row>
     <Row label="OrcaLite" hint={release ? <>
       Current {release.currentVersion} · Latest {release.latestVersion} · {release.updateAvailable ? 'Update available' : 'Up to date'}
@@ -286,7 +296,9 @@ function Agents() {
         }
       >
         {agents?.map((agent) => (
-          <Row key={agent.id} label={agent.name} hint={agent.path ?? `${agent.command} was not found on your PATH`}>
+          <Row key={agent.id} label={agent.name} hint={agent.error
+            ? <>{agent.path}<span role="alert" className="block text-status-warning-text">Cannot start: {agent.error}</span></>
+            : agent.path ?? `${agent.command} was not found on your PATH`}>
             {agent.custom ? (
               <span className="max-w-48 truncate font-mono text-xs text-muted-foreground">{joinArgs(agent.args)}</span>
             ) : null}
@@ -410,6 +422,10 @@ export function SettingsPage() {
           {section === 'appearance' ? <><Appearance /><StartupSettings /></> : null}
           {section === 'status' ? <StatusLineSettings /> : null}
           {section === 'agents' ? <Agents /> : null}
+          <Suspense fallback={<p role="status" className="text-sm text-muted-foreground">Loading settings…</p>}>
+            {section === 'accounts' ? <AccountSettings /> : null}
+            {section === 'events' ? <EventSettings /> : null}
+          </Suspense>
           {section === 'computer' && <ComputerSettings />}
           {section === 'diagnostics' ? <DiagnosticsSection /> : null}
         </div>

@@ -7,6 +7,7 @@ import {
   type AccessMode,
   type Agent,
   type Bot,
+  type FileRequest,
   type Interruption,
   type Limit,
   type ModelTarget,
@@ -69,7 +70,7 @@ export type ActiveChat = {
   mode: AccessMode
   fallback: { from: string; to: ModelTarget; category: string } | null
 }
-export type SettingsSection = 'appearance' | 'status' | 'agents' | 'computer' | 'diagnostics'
+export type SettingsSection = 'appearance' | 'status' | 'agents' | 'accounts' | 'events' | 'computer' | 'diagnostics'
 
 export type Dialog =
   | { kind: 'add-repo' }
@@ -87,7 +88,9 @@ type State = {
   paletteOpen: boolean
   dialog: Dialog
   /** A file another panel asked the editor to open. */
-  openFile: { path: string; line?: number } | null
+  openFile: { path: string; line?: number; column?: number; workspace?: string } | null
+  /** A file whose changes the command line asked to show. */
+  openDiff: { workspace: string; path: string; staged: boolean } | null
   /** A terminal another panel started and wants shown. */
   openTerminal: number | null
   skillsSection: 'skills' | 'mcp'
@@ -125,6 +128,7 @@ export const useApp = create<State>(() => ({
   paletteOpen: false,
   dialog: null,
   openFile: null,
+  openDiff: null,
   openTerminal: null,
   skillsSection: 'skills',
   openChat: null,
@@ -197,6 +201,22 @@ export const openInEditor = (path: string, line?: number): void => {
   goTo({ page: 'workspaces', tab: 'files' })
 }
 
+/** Shows what `orca-lite file` asked for, in the worktree the file is in. */
+export async function showFile({ kind, workspace, path, line, column, staged }: FileRequest): Promise<void> {
+  if (!findWorktree(useApp.getState().repos, workspace)) {
+    // Made a moment ago, perhaps by the command line itself.
+    await refreshRepos()
+  }
+  if (!findWorktree(useApp.getState().repos, workspace)) {
+    report('Could not show the file', `${workspace} is not in the list of worktrees`)
+    return
+  }
+  useApp.setState(kind === 'diff'
+    ? { openDiff: { workspace, path, staged } }
+    : { openFile: { workspace, path, line: line ?? undefined, column: column ?? undefined } })
+  goTo({ page: 'workspaces', tab: kind === 'diff' ? 'changes' : 'files', workspace })
+}
+
 export const openBot = (slug: string, view: 'chat' | 'items'): void => {
   useApp.setState({ showBot: { slug, view } })
   goTo({ page: 'bots' })
@@ -256,10 +276,16 @@ export function refreshRepos(): Promise<void> {
   return refreshing
 }
 
+let agentRun = 0
+
 export async function refreshAgents(): Promise<void> {
+  const run = ++agentRun
   try {
-    useApp.setState({ agents: await call<Agent[]>('agents_list') })
+    const agents = await call<Agent[]>('agents_list')
+    // Asking every CLI for its version takes a while; a slower, older answer counts for nothing.
+    if (run === agentRun) useApp.setState({ agents })
   } catch (error) {
+    if (run !== agentRun) return
     report('Could not look for agent CLIs', error)
     useApp.setState(({ agents }) => ({ agents: agents ?? [] }))
   }

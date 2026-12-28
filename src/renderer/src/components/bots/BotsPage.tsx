@@ -134,7 +134,7 @@ function BotDetails({ bot, onSaved, onDeleted }: { bot: Bot; onSaved: () => void
     fallbackModels: bot.fallbackModels ?? [],
     mode: bot.mode
   }
-  const { meta, fields } = useBotForm(initial)
+  const { meta, fields } = useBotForm(initial, bot.slug)
   const [confirm, setConfirm] = useState(false)
   const dirty = JSON.stringify(meta) !== JSON.stringify(initial)
   return (
