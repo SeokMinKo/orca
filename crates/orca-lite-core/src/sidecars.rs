@@ -33,7 +33,7 @@ pub const MAX_PROMPT_BYTES: usize = 8 * 1024;
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(60);
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MIN_INTERVAL_SEC: u32 = 10;
-const WINDOW_TIMEOUT: Duration = Duration::from_secs(3);
+pub(crate) const WINDOW_TIMEOUT: Duration = Duration::from_secs(3);
 const SAMPLE: &str = "briefing-sample";
 const SAMPLE_SEEDED: &str = "sampleBriefingSeeded";
 
@@ -1164,24 +1164,40 @@ fn run(config: &Config, env: &ChildEnv, sidecar: &Sidecar, exec: &Exec, timeout:
 fn app_pid_file(config: &Config) -> PathBuf {
     config.run_dir().join("app.pid")
 }
-pub fn window_request_file(config: &Config) -> PathBuf {
-    config.run_dir().join("sidecar-window-cmd.json")
+/// What the command line asks the app for: `name` is the kind of request, one at a time of each.
+const REQUESTS: [&str; 2] = [WINDOW, FILE];
+const WINDOW: &str = "sidecar-window";
+pub(crate) const FILE: &str = "file";
+
+fn request_file(config: &Config, name: &str) -> PathBuf {
+    config.run_dir().join(format!("{name}-cmd.json"))
 }
-pub fn window_answer_file(config: &Config) -> PathBuf {
-    config.run_dir().join("sidecar-window-ack.json")
+fn answer_file(config: &Config, name: &str) -> PathBuf {
+    config.run_dir().join(format!("{name}-ack.json"))
+}
+pub fn window_request_file(config: &Config) -> PathBuf {
+    request_file(config, WINDOW)
+}
+
+pub fn app_is_running(config: &Config) -> bool {
+    app_pid(config).is_some_and(platform::is_process_alive)
+}
+
+pub(crate) fn app_pid(config: &Config) -> Option<u32> {
+    fs::read_to_string(app_pid_file(config)).ok()?.trim().parse().ok()
 }
 
 /// The app calls this when it starts: it says who is running and drops requests nobody answered.
 pub fn announce_app(config: &Config) -> Res<()> {
-    clear_window_files(config);
+    REQUESTS.iter().for_each(|name| clear_request(config, name));
     write_private(&app_pid_file(config), std::process::id().to_string().as_bytes()).map_err(|e| format!("app.pid: {e}"))
 }
 
-pub fn clear_window_files(config: &Config) {
-    for file in [window_request_file(config), window_answer_file(config)] {
+fn clear_request(config: &Config, name: &str) {
+    for file in [request_file(config, name), answer_file(config, name)] {
         match fs::remove_file(&file) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                log("warn", "sidecar_window_file_left", json!({ "file": file, "error": e.to_string() }));
+                log("warn", "app_request_file_left", json!({ "file": file, "error": e.to_string() }));
             }
             _ => {}
         }
@@ -1198,33 +1214,47 @@ pub struct WindowRequest {
     pub requested_at: i64,
 }
 
-/// What `toggle_window` asks for. The app reads it once: a request that is answered is gone.
+/// What `toggle_window` asks for.
 pub fn take_window_request(config: &Config) -> Option<WindowRequest> {
-    let file = window_request_file(config);
-    let bytes = read_confined(&config.run_dir(), file.file_name()?.to_str()?, MAX_META_BYTES).ok()?;
-    if let Err(e) = fs::remove_file(&file) {
-        log("warn", "sidecar_window_file_left", json!({ "file": file, "error": e.to_string() }));
-    }
-    let request = serde_json::from_slice(&bytes);
-    if let Err(e) = &request {
-        log("warn", "sidecar_window_request_invalid", json!({ "error": e.to_string() }));
-    }
-    // Whoever asked has stopped waiting.
-    request.ok().filter(|r: &WindowRequest| now_ms() - r.requested_at <= WINDOW_TIMEOUT.as_millis() as i64)
+    take_request(config, WINDOW)
 }
 
 pub fn answer_window_request(config: &Config, id: &str, result: Res<Value>) -> Res<()> {
+    answer_request(config, WINDOW, id, result)
+}
+
+/// Whether whoever asked is still waiting.
+pub(crate) fn is_fresh(requested_at: i64) -> bool {
+    now_ms() - requested_at <= WINDOW_TIMEOUT.as_millis() as i64
+}
+
+/// The app reads a request once: one that is answered is gone.
+pub(crate) fn take_request<T: serde::de::DeserializeOwned>(config: &Config, name: &str) -> Option<T> {
+    let file = request_file(config, name);
+    let bytes = read_confined(&config.run_dir(), file.file_name()?.to_str()?, MAX_META_BYTES).ok()?;
+    if let Err(e) = fs::remove_file(&file) {
+        log("warn", "app_request_file_left", json!({ "file": file, "error": e.to_string() }));
+    }
+    let request = serde_json::from_slice::<Value>(&bytes);
+    let fresh = request.as_ref().is_ok_and(|r| r["requestedAt"].as_i64().is_some_and(is_fresh));
+    request.and_then(|r| if fresh { serde_json::from_value(r).map(Some) } else { Ok(None) }).unwrap_or_else(|e| {
+        log("warn", "app_request_invalid", json!({ "request": name, "error": e.to_string() }));
+        None
+    })
+}
+
+pub(crate) fn answer_request(config: &Config, name: &str, id: &str, result: Res<Value>) -> Res<()> {
     let mut answer = result.map_or_else(|error| json!({ "ok": false, "error": error }), |mut state| {
         state["ok"] = json!(true);
         state
     });
     answer["id"] = json!(id);
-    write_private(&window_answer_file(config), answer.to_string().as_bytes()).map_err(|e| format!("The window answer: {e}"))
+    write_private(&answer_file(config, name), answer.to_string().as_bytes()).map_err(|e| format!("The app's answer: {e}"))
 }
 
 /// The app calls this when it ends.
 pub fn retire_app(config: &Config) {
-    clear_window_files(config);
+    REQUESTS.iter().for_each(|name| clear_request(config, name));
     if let Err(e) = fs::remove_file(app_pid_file(config)) {
         log("warn", "app_pid_left", json!({ "error": e.to_string() }));
     }
@@ -1239,41 +1269,41 @@ fn toggle_window_within(config: &Config, action: &str, edge: Option<&str>, timeo
     if !matches!(action, "toggle" | "show" | "hide" | "edge") || edge.is_some_and(|e| !matches!(e, "left" | "right")) {
         return Err("Use --show, --hide or --edge left|right".into());
     }
-    let pid = fs::read_to_string(app_pid_file(config)).ok().and_then(|t| t.trim().parse().ok());
-    if !pid.is_some_and(platform::is_process_alive) {
+    ask_app(config, WINDOW, json!({ "action": action, "edge": edge }), timeout)
+}
+
+/// Hands a request to the running app and waits until it says what it did.
+pub(crate) fn ask_app(config: &Config, name: &str, mut request: Value, timeout: Duration) -> Res<Value> {
+    if !app_is_running(config) {
         return Err("OrcaLite app is not running".into());
     }
     // One request at a time: the answer has only one place.
     let deadline = Instant::now() + timeout;
     let _turn = loop {
-        let lock = platform::try_lock(&config.run_dir().join("sidecar-window.lock")).map_err(|e| e.to_string())?;
+        let lock = platform::try_lock(&config.run_dir().join(format!("{name}.lock"))).map_err(|e| e.to_string())?;
         match lock {
             Some(lock) => break lock,
-            None if Instant::now() > deadline => return Err("Another command is still using the sidecar window".into()),
+            None if Instant::now() > deadline => return Err("Another command is still waiting for the app".into()),
             None => std::thread::sleep(Duration::from_millis(20)),
         }
     };
-    clear_window_files(config);
-    let request = WindowRequest {
-        id: crate::random_hex(8),
-        action: action.into(),
-        edge: edge.map(Into::into),
-        requested_at: now_ms(),
-    };
-    let bytes = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
-    write_private(&window_request_file(config), &bytes).map_err(|e| format!("The window request: {e}"))?;
+    clear_request(config, name);
+    let id = crate::random_hex(8);
+    request["id"] = json!(id);
+    request["requestedAt"] = json!(now_ms());
+    write_private(&request_file(config, name), request.to_string().as_bytes()).map_err(|e| format!("The request to the app: {e}"))?;
     let deadline = Instant::now() + timeout;
     loop {
-        let answer = fs::read(window_answer_file(config)).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-        if let Some(answer) = answer.filter(|a| a["id"] == request.id.as_str()) {
-            clear_window_files(config);
+        let answer = fs::read(answer_file(config, name)).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        if let Some(answer) = answer.filter(|a| a["id"] == id.as_str()) {
+            clear_request(config, name);
             if answer["ok"] == true {
                 return Ok(answer);
             }
-            return Err(answer["error"].as_str().unwrap_or("The app could not change its sidecar window").into());
+            return Err(answer["error"].as_str().unwrap_or("The app could not do this").into());
         }
         if Instant::now() > deadline {
-            clear_window_files(config);
+            clear_request(config, name);
             return Err("The OrcaLite app did not answer in time".into());
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -1560,9 +1590,9 @@ mod tests {
                 };
                 assert_eq!((request.action.as_str(), request.edge.as_deref()), ("edge", Some("left")));
                 let answer = |id: &str| json!({ "id": id, "ok": true, "visible": true, "edge": "left", "alwaysOnTop": true });
-                write_private(&window_answer_file(&f.config), answer("other").to_string().as_bytes()).unwrap();
+                write_private(&answer_file(&f.config, WINDOW), answer("other").to_string().as_bytes()).unwrap();
                 std::thread::sleep(Duration::from_millis(60));
-                write_private(&window_answer_file(&f.config), answer(&request.id).to_string().as_bytes()).unwrap();
+                write_private(&answer_file(&f.config, WINDOW), answer(&request.id).to_string().as_bytes()).unwrap();
             });
             let answer = ask("edge", Some("left"), 3000).unwrap();
             assert_eq!((&answer["visible"], &answer["edge"]), (&json!(true), &json!("left")));

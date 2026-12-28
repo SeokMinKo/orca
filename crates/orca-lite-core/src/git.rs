@@ -140,6 +140,17 @@ impl Workspaces {
         Ok(())
     }
 
+    pub async fn roots(&self, db: &Db) -> Res<Vec<PathBuf>> {
+        self.refresh(db).await?;
+        Ok(self.roots.read().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect())
+    }
+
+    /// The innermost registered workspace around a real path.
+    pub async fn containing(&self, db: &Db, path: &Path) -> Res<Option<PathBuf>> {
+        let roots = self.roots(db).await?;
+        Ok(roots.into_iter().filter(|root| path.starts_with(root)).max_by_key(|root| root.components().count()))
+    }
+
     pub async fn authorize(&self, db: &Db, path: &str) -> Res<PathBuf> {
         let canonical = crate::platform::canonicalize(Path::new(path)).map_err(|e| format!("{path}: {e}"))?;
         if !self.knows(&canonical) {

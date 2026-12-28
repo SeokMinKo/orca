@@ -29,7 +29,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     SECURITY_SQOS_PRESENT,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, Thread32First, Thread32Next, PROCESSENTRY32W,
+    TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD, THREADENTRY32,
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
@@ -95,6 +96,27 @@ pub fn is_process_alive(pid: u32) -> bool {
         Ok(process) => unsafe { WaitForSingleObject(process.0, 0) == WAIT_TIMEOUT },
         Err(e) => e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32),
     }
+}
+
+/// PID, parent and program name of every process.
+pub(crate) fn processes() -> io::Result<Vec<(u32, u32, String)>> {
+    // SAFETY: takes no pointers; the handle is closed by `Owned`.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let snapshot = Owned(snapshot);
+    let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+    let mut all = Vec::new();
+    // SAFETY: the snapshot is open and `entry` has its size set.
+    let mut more = unsafe { Process32FirstW(snapshot.0, &mut entry) } != 0;
+    while more {
+        let end = entry.szExeFile.iter().position(|c| *c == 0).unwrap_or(entry.szExeFile.len());
+        all.push((entry.th32ProcessID, entry.th32ParentProcessID, String::from_utf16_lossy(&entry.szExeFile[..end])));
+        // SAFETY: as above.
+        more = unsafe { Process32NextW(snapshot.0, &mut entry) } != 0;
+    }
+    Ok(all)
 }
 
 pub(crate) fn random_bytes(buffer: &mut [u8]) {

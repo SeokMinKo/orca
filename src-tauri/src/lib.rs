@@ -35,6 +35,7 @@ pub(crate) struct App {
     pub sidecar_watch: sidecar_watch::Control,
     /// One for the whole app, so a new run ends the one before.
     pub status_line: Arc<statusline::Runner>,
+    pub events: Arc<orca_lite_core::events::Watcher>,
     pub emit: Emit,
     pub cold_start_ms: AtomicI64,
     qa_scene: Option<u8>,
@@ -43,6 +44,7 @@ pub(crate) struct App {
 impl App {
     fn shutdown(&self) {
         self.status_line.stop();
+        self.events.stop();
         self.agents.shutdown();
         self.ptys.shutdown();
     }
@@ -177,6 +179,7 @@ pub fn run() {
                 sidecar: sidecar_window::SidecarWindow::default(),
                 sidecar_watch: sidecar_watch::Control::default(),
                 status_line: Arc::default(),
+                events: Arc::default(),
                 emit,
                 cold_start_ms: AtomicI64::new(-1),
                 qa_scene: scene,

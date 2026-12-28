@@ -1010,7 +1010,7 @@ async fn item_run(app: Ctx<'_>, id: i64) -> Res<ItemRun> {
         })
         .await;
     if let Err(e) = started {
-        app.db.set_item_status(id, &item.status)?;
+        app.db.restore_item(&item)?;
         if app.db.messages(thread.id)?.is_empty() {
             app.db.delete_thread(thread.id)?;
         }
@@ -1430,9 +1430,7 @@ fn automation_approve(app: Ctx<'_>, id: i64, sha256: &str) -> Res<Value> {
     Ok(json!(app.db.approve_automation(id, sha256)?))
 }
 
-fn login_dir() -> Option<PathBuf> {
-    std::env::var_os("ORCA_LITE_AUTOSTART_DIR").map(PathBuf::from)
-}
+use orca_lite_core::autostart::login_dir;
 
 #[tauri::command(async)]
 fn daemon_autostart_status() -> Res<Value> {

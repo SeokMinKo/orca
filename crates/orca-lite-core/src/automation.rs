@@ -89,7 +89,15 @@ impl Db {
             a.git = old.git;
             a.watch = old.watch;
             a.cron = old.cron;
-            old.next_run_at
+            let on = a.enabled == Some(true) && !old.enabled;
+            match &a.cron {
+                // The times it was off for are not made up for.
+                Some(cron) if on => crate::cron::Cron::parse(cron)?.next_after(now_ms()),
+                None if on && old.next_run_at.is_none() && a.git.is_none() && a.watch.is_none() => {
+                    return Err("This automation has already run; give it a new time".into());
+                }
+                _ => old.next_run_at,
+            }
         };
         let invalidate = a.command != old.command || a.bot != old.bot || a.prompt != old.prompt;
         let reset = trigger || invalidate || a.enabled != Some(old.enabled);
@@ -217,36 +225,83 @@ fn scan(path: &Path, rows: &mut Vec<(std::path::PathBuf, u64, std::time::SystemT
     if rows.len() >= 10000 || depth > 32 {
         return Err(std::io::Error::other("Watch scope too large"));
     }
-    let m = fs::symlink_metadata(path)?;
+    // What vanishes while it is read is simply not there any more: a change, and no failure.
+    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    let m = match fs::symlink_metadata(path) {
+        Err(e) if gone(&e) => return Ok(()),
+        m => m?,
+    };
     if platform::is_link(path) {
         return Ok(());
     }
     rows.push((path.into(), m.len(), m.modified()?));
     if m.is_dir() {
-        for entry in fs::read_dir(path)? {
+        let entries = match fs::read_dir(path) {
+            Err(e) if gone(&e) => return Ok(()),
+            entries => entries?,
+        };
+        for entry in entries {
             scan(&entry?.path(), rows, depth + 1)?
         }
     }
     Ok(())
 }
 
-fn head(root: &Path) -> Res<String> {
-    let dir = root.join(".git");
-    let read = |name: &str| -> std::io::Result<String> {
-        let path = dir.join(name);
-        if !crate::local_unlinked(&path) || !path.is_file() {
-            return Err(std::io::Error::other("Invalid Git ref"));
+/// `path` below `base` without `.` and `..`. No link is followed: `read_git` refuses every one that is left.
+fn joined(base: &Path, path: &str) -> std::path::PathBuf {
+    let mut plain = std::path::PathBuf::new();
+    for part in base.join(path).components() {
+        match part {
+            std::path::Component::ParentDir => drop(plain.pop()),
+            std::path::Component::CurDir => {}
+            _ => plain.push(part),
         }
-        let mut s = String::new();
-        platform::open_no_follow(&path)?
-            .take(4 * 1024 * 1024 + 1)
-            .read_to_string(&mut s)?;
-        if s.len() > 4 * 1024 * 1024 {
-            return Err(std::io::Error::other("Git ref too large"));
-        }
-        Ok(s)
+    }
+    plain
+}
+
+/// None when there is no such file.
+fn read_git(path: &Path) -> Res<Option<String>> {
+    const MAX: u64 = 4 * 1024 * 1024;
+    if !crate::local_unlinked(path) {
+        return Err("Linked Git ref".into());
+    }
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+        Ok(m) if !m.is_file() => return Err("Invalid Git ref".into()),
+        Ok(_) => {}
+    }
+    let mut text = String::new();
+    match platform::open_no_follow(path) {
+        // Git packed the ref in between.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        file => file.and_then(|f| f.take(MAX + 1).read_to_string(&mut text)).map_err(|e| e.to_string())?,
     };
-    let h = read("HEAD").map_err(|e| e.to_string())?;
+    if text.len() as u64 > MAX {
+        return Err("Git ref too large".into());
+    }
+    Ok(Some(text))
+}
+
+/// The folder with the HEAD of this worktree, and the one with the branches it shares with the others.
+fn git_dirs(root: &Path) -> Res<(std::path::PathBuf, std::path::PathBuf)> {
+    let dot = root.join(".git");
+    if dot.is_dir() {
+        return Ok((dot.clone(), dot));
+    }
+    let pointer = read_git(&dot)?.ok_or("Not a Git worktree")?;
+    let own = joined(root, pointer.trim().strip_prefix("gitdir:").ok_or("Invalid .git file")?.trim());
+    let common = match read_git(&own.join("commondir"))? {
+        Some(path) => joined(&own, path.trim()),
+        None => own.clone(),
+    };
+    Ok((own, common))
+}
+
+fn head(root: &Path) -> Res<String> {
+    let (own, dir) = git_dirs(root)?;
+    let h = read_git(&own.join("HEAD"))?.ok_or("Missing Git HEAD")?;
     let branch = h.trim().strip_prefix("ref: ");
     let mut state = h.clone();
     if let Some(name) = branch {
@@ -256,13 +311,10 @@ fn head(root: &Path) -> Res<String> {
         {
             return Err("Invalid branch".into());
         }
-        if !crate::local_unlinked(&dir.join(name)) {
-            return Err("Linked Git ref".into());
-        }
-        if dir.join(name).try_exists().map_err(|e| e.to_string())? {
-            state.push_str(read(name).map_err(|e| e.to_string())?.trim());
-        } else if dir.join("packed-refs").try_exists().map_err(|e| e.to_string())? {
-            let packed = read("packed-refs").map_err(|e| e.to_string())?;
+        // Loose first: Git writes the packed file before it removes this one.
+        if let Some(hash) = read_git(&dir.join(name))? {
+            state.push_str(hash.trim());
+        } else if let Some(packed) = read_git(&dir.join("packed-refs"))? {
             if let Some((hash, _)) = packed.lines().filter_map(|l| l.split_once(' ')).find(|(_, r)| *r == name) {
                 state.push_str(hash)
             }
@@ -348,6 +400,73 @@ mod phase7 {
         assert!(db.claim_due_automations(10).unwrap().is_empty());
         assert!(!db.automation(3).unwrap().approved);
         assert_eq!(db.automation_runs(Some(3), 1).unwrap()[0].output, "old");
+    }
+
+    #[test]
+    fn phase8_linked_worktrees_follow_head_branches_and_packed_refs() {
+        for relative in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = platform::canonicalize(dir.path()).unwrap();
+            let common = root.join("main/.git");
+            let own = common.join("worktrees/wt");
+            let tree = root.join("wt");
+            fs::create_dir_all(&own).unwrap();
+            fs::create_dir_all(common.join("refs/heads")).unwrap();
+            fs::create_dir(&tree).unwrap();
+            fs::write(common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            fs::write(own.join("HEAD"), "ref: refs/heads/topic\n").unwrap();
+            fs::write(own.join("commondir"), "../..\n").unwrap();
+            let link = if relative { "../main/.git/worktrees/wt".into() } else { own.display().to_string() };
+            fs::write(tree.join(".git"), format!("gitdir: {link}\n")).unwrap();
+            let mut seen = vec![head(&tree).unwrap()];
+            let mut changed = |what: &str| {
+                let now = head(&tree).unwrap();
+                assert!(!seen.contains(&now), "{what}");
+                seen.push(now);
+            };
+            fs::write(common.join("packed-refs"), "# pack-refs with: peeled\n0001 refs/heads/topic\n").unwrap();
+            changed("packed ref");
+            fs::write(common.join("refs/heads/topic"), "0002\n").unwrap();
+            changed("commit");
+            fs::write(own.join("HEAD"), "ref: refs/heads/other\n").unwrap();
+            changed("branch");
+            fs::write(own.join("HEAD"), "0003\n").unwrap();
+            changed("detached");
+            let before = head(&tree).unwrap();
+            fs::write(common.join("HEAD"), "ref: refs/heads/elsewhere\n").unwrap();
+            assert_eq!(head(&tree).unwrap(), before, "the main worktree is another one");
+            fs::write(tree.join(".git"), "no pointer").unwrap();
+            assert!(head(&tree).is_err());
+        }
+    }
+
+    #[test]
+    fn phase8_a_file_that_vanishes_during_a_scan_is_no_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rows = Vec::new();
+        scan(&dir.path().join("gone"), &mut rows, 1).unwrap();
+        assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn phase8_switching_a_schedule_on_again_never_runs_the_missed_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("db")).unwrap();
+        let new = |cron: Option<&str>, at| NewAutomation {
+            name: "x".into(), bot: Some("test".into()), prompt: "go".into(), cron: cron.map(Into::into), at, ..Default::default()
+        };
+        let daily = db.create_automation(&new(Some("0 9 * * *"), None)).unwrap().id;
+        db.edit_automation(daily, json!({"enabled":false})).unwrap();
+        db.conn().execute("UPDATE automations SET next_run_at=5 WHERE id=?1", [daily]).unwrap();
+        assert_eq!(db.edit_automation(daily, json!({"name":"y"})).unwrap().next_run_at, Some(5), "still off");
+        assert!(db.edit_automation(daily, json!({"enabled":true})).unwrap().next_run_at.unwrap() > now_ms());
+        assert!(db.claim_due_automations(now_ms()).unwrap().is_empty());
+        // One that has run has no time left, so switching it on would promise a run that never comes.
+        let once = db.create_automation(&new(None, Some(5))).unwrap().id;
+        assert_eq!(db.claim_due_automations(10).unwrap().len(), 1);
+        db.interrupt_stale_runs().unwrap();
+        assert!(db.edit_automation(once, json!({"enabled":true})).unwrap_err().contains("time"));
+        assert!(db.edit_automation(once, json!({"enabled":true,"at":now_ms()+60000})).unwrap().enabled);
     }
 
     #[test]

@@ -78,6 +78,9 @@ pub struct AgentInfo {
     pub version: Option<String>,
     pub custom: bool,
     pub mcp: McpSupport,
+    /// Why it cannot be started as it is set up, although it is installed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 fn built_in(id: &str) -> Option<&'static BuiltIn> {
@@ -134,6 +137,7 @@ pub async fn detect(db: &Db, env: Arc<ChildEnv>) -> Res<Vec<AgentInfo>> {
                 version: None,
                 custom: false,
                 mcp: mcp_support(a.id),
+                error: None,
             }
         })
         .collect();
@@ -147,15 +151,22 @@ pub async fn detect(db: &Db, env: Arc<ChildEnv>) -> Res<Vec<AgentInfo>> {
             args: agent.args,
             version: None,
             custom: true,
+            error: None,
         });
     }
     let mut tasks = tokio::task::JoinSet::new();
-    for (index, agent) in agents.iter().enumerate().filter(|(_, a)| !a.custom) {
+    for (index, agent) in agents.iter_mut().enumerate().filter(|(_, a)| !a.custom) {
         if let Some(path) = agent.path.clone() {
             let mut vars = env.vars();
-            let profile = crate::accounts::selected(db, &agent.id, None)?;
-            crate::child_env::apply_profile(&mut vars, &agent.id, &profile)?;
-            tasks.spawn(async move { (index, version_of(&path, vars).await) });
+            let profile = crate::accounts::selected(db, &agent.id, None);
+            match profile.and_then(|profile| crate::child_env::apply_profile(&mut vars, &agent.id, &profile)) {
+                Ok(()) => drop(tasks.spawn(async move { (index, version_of(&path, vars).await) })),
+                // Asking for its version without the account would run it in another home.
+                Err(error) => {
+                    crate::log::log("warn", "agent_account_unusable", json!({ "agent": agent.id, "error": error }));
+                    agent.error = Some(error);
+                }
+            }
         }
     }
     while let Some(Ok((index, version))) = tasks.join_next().await {
@@ -2232,6 +2243,28 @@ echo '{"type":"result","is_error":false}'"#,
             let outcome = rx.await.unwrap();
             (outcome, self.db.messages(thread).unwrap().pop().unwrap())
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn phase8_a_lost_account_home_is_a_problem_of_that_agent_only() {
+        let f = fixture("codex", "echo ran >> probes; echo codex-cli 1.2.3");
+        f.install("claude", "echo 2.0.0");
+        let home = crate::platform::canonicalize(f.tmp.path()).unwrap().join("work");
+        fs::create_dir(&home).unwrap();
+        let account = json!({"agent":"codex","name":"work","home":home});
+        crate::accounts::command(&f.db, "add", &account).unwrap();
+        crate::accounts::command(&f.db, "select", &account).unwrap();
+        fs::remove_dir(&home).unwrap();
+        let agents = json!(detect(&f.db, Arc::clone(&f.env)).await.unwrap());
+        let find = |id: &str| agents.as_array().unwrap().iter().find(|a| a["id"] == id).unwrap().clone();
+        assert_eq!((&find("claude")["version"], &find("claude")["error"]), (&json!("2.0.0"), &Value::Null));
+        let codex = find("codex");
+        assert!(codex["path"].is_string() && codex["version"].is_null(), "{codex}");
+        assert!(codex["error"].as_str().unwrap().contains("missing or inaccessible"), "{codex}");
+        // Starting it still refuses instead of falling back to another account.
+        let (outcome, _) = f.chain("read", &[ModelTarget::agent("codex")]).await;
+        assert_eq!(outcome.status, "failed");
     }
 
     #[cfg(unix)]

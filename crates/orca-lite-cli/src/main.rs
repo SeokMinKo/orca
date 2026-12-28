@@ -6,6 +6,7 @@ mod local;
 mod search;
 mod sidecar;
 mod when;
+mod workspace;
 
 use args::{Args, Flag, Kind::*};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
@@ -37,6 +38,15 @@ orca-lite <command> [flags]        Every command prints one JSON object.
   worktree ps
   search QUERY [--scope all|messages|items|memory] [--bot SLUG] [--workspace PATH] [--since ISO|2h] [--limit N]
   search --index-status
+  ports [--worktree PATH | --all]
+    Local TCP ports that the programs of a worktree (by default this one) or its terminals listen on.
+  file open PATH [--line N] [--column N] | diff PATH [--staged]    Shows it in the running app.
+  reference list|refresh [--worktree PATH | --all] | add URL [--worktree PATH] | remove ID | refresh ID
+    GitHub pull requests and issues of a worktree. Only refresh asks GitHub, with your gh.
+  hook list | add --event EVENT -- PROGRAM ARGS... | trust ID --sha256 HASH | test ID | remove ID | runs [--limit N]
+    EVENT: item.needs_you, gate.created, worker.done, worker.failed or automation.failed.
+    The program gets JSON on stdin and runs only after its hash was approved. Any change asks again.
+  notifications status | on | off | list [--limit N]
   bot chats list|open|close [ID] --bot SLUG | bot asks list [--bot SLUG] [--status pending|answered|cancelled]
   orchestration worker-abandon|deny --dispatch ID --reason TEXT | worker-keep-open --dispatch ID [--enabled true|false]
   orchestration reset --run ID|--task ID|--worker ID|--bot SLUG
@@ -170,7 +180,8 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut out = std::io::stdout().lock();
     let area_help = matches!(args.as_slice(), [area, flag]
-        if matches!(area.as_str(), "account" | "cooldown" | "terminal" | "agent" | "search" | "update" | "daemon" | "worktree" | "bot" | "orchestration" | "orchestrate" | "automations" | "mcp" | "computer" | "sidecar" | "statusline" | "interrupted")
+        if matches!(area.as_str(), "account" | "cooldown" | "terminal" | "agent" | "search" | "update" | "daemon" | "worktree" | "bot" | "orchestration" | "orchestrate" | "automations" | "mcp" | "computer" | "sidecar" | "statusline" | "interrupted"
+            | "ports" | "file" | "reference" | "hook" | "notifications")
         && matches!(flag.as_str(), "--help" | "-h"));
     if area_help || matches!(args.first().map(String::as_str), None | Some("help" | "--help" | "-h")) {
         let _ = out.write_all(USAGE.as_bytes());
@@ -233,10 +244,14 @@ fn run(args: &[String]) -> Res<Value> {
         if action != "status" {
             only_the_user("change daemon autostart")?
         }
-        return orca_lite_core::autostart::configure(action, parsed.text("dir").map(std::path::Path::new)).map_err(failed);
+        let dir = parsed.text("dir").map(std::path::PathBuf::from).or_else(orca_lite_core::autostart::login_dir);
+        return orca_lite_core::autostart::configure(action, dir.as_deref()).map_err(failed);
     }
     if area == "automations" && args.first().is_some_and(|s| s == "approve") {
         only_the_user("approve an automation")?
+    }
+    if matches!(area.as_str(), "ports" | "file" | "reference" | "hook" | "notifications") {
+        return workspace::run(area, args);
     }
     if area == "search" {
         return search::run(args);

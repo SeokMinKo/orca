@@ -8,7 +8,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
-const MIGRATIONS: [&str; 10] = ["
+const MIGRATIONS: [&str; 11] = ["
 CREATE TABLE repos (
   id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL, added_at INTEGER NOT NULL
 );
@@ -224,7 +224,7 @@ INSERT INTO messages_v7 (id, thread_id, role, content, tools, status, error, dur
 DROP TABLE messages;
 ALTER TABLE messages_v7 RENAME TO messages;
 CREATE INDEX messages_thread ON messages(thread_id, id);
-", include_str!("phase7.sql"), include_str!("automation.sql"), include_str!("phase8.sql")];
+", include_str!("phase7.sql"), include_str!("automation.sql"), include_str!("phase8.sql"), include_str!("phase8_events.sql")];
 
 #[path = "automation.rs"]
 mod automation;
@@ -516,6 +516,9 @@ impl Db {
             WHEN NEW.status != 'running' BEGIN DELETE FROM message_owners WHERE message_id=NEW.id; END;",
         )
         .map_err(db_err)?;
+        if crate::hooks::in_hook() {
+            crate::hooks::mark_connection(&conn).map_err(db_err)?;
+        }
         Ok(Self { conn: Mutex::new(conn), path: path.to_owned(), instance: Default::default() })
     }
 
@@ -609,6 +612,8 @@ impl Db {
         tx.execute("DELETE FROM worktree_meta WHERE path = ?1", [path]).map_err(db_err)?;
         tx.execute("DELETE FROM threads WHERE kind = 'worktree' AND scope = ?1", [path]).map_err(db_err)?;
         tx.execute("DELETE FROM drafts WHERE workspace = ?1", [path]).map_err(db_err)?;
+        tx.execute("DELETE FROM diff_comments WHERE worktree = ?1", [path]).map_err(db_err)?;
+        tx.execute("DELETE FROM worktree_references WHERE worktree = ?1", [path]).map_err(db_err)?;
         tx.commit().map_err(db_err)
     }
 
@@ -947,8 +952,24 @@ impl Db {
         )
     }
 
+    /// Undoes a start that failed. The old time comes back too: nobody is told about the same question again.
+    pub fn restore_item(&self, item: &BotItem) -> Res<()> {
+        self.change_one(
+            "UPDATE bot_items SET status = ?2, updated_at = ?3 WHERE id = ?1",
+            params![item.id, item.status, item.updated_at],
+            "Item not found",
+        )
+    }
+
     pub fn delete_item(&self, id: i64) -> Res<()> {
-        self.change_one("DELETE FROM bot_items WHERE id = ?1", [id], "Item not found")
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_err)?;
+        if tx.execute("DELETE FROM bot_items WHERE id = ?1", [id]).map_err(db_err)? == 0 {
+            return Err("Item not found".into());
+        }
+        // The next item can get the same id.
+        tx.execute("DELETE FROM settings WHERE key = 'itemChat:' || ?1", [id]).map_err(db_err)?;
+        tx.commit().map_err(db_err)
     }
 
     pub fn comment_item(&self, id: i64, author: &str, body: &str) -> Res<()> {
@@ -1326,6 +1347,41 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn phase8_upgrades_from_v1_v8_and_v10_index_existing_comments() {
+        for from in [1, 8, 10] {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = crate::config::Config::at(dir.path()).unwrap();
+            let c = Connection::open(cfg.database()).unwrap();
+            c.execute_batch(&MIGRATIONS[..from].concat()).unwrap();
+            c.execute_batch(&format!(
+                "INSERT INTO bot_items(id,bot,title,created_at,updated_at,status) VALUES(4,'ada','Old',1,1,'planned');
+                 INSERT INTO item_comments(item_id,author,body,created_at) VALUES(4,'owner','narwhal',1);
+                 PRAGMA user_version={from};"
+            ))
+            .unwrap();
+            drop(c);
+            let db = Db::open(&cfg.database()).unwrap();
+            let search = crate::search::Search { query: "narwhal".into(), scope: Some("items".into()), ..Default::default() };
+            assert_eq!(db.search(&cfg, &search).unwrap()[0]["id"], 4, "from {from}");
+            assert_eq!(db.index_status(&cfg).unwrap()["ready"], true, "from {from}");
+        }
+    }
+
+    #[test]
+    fn phase8_what_belonged_to_a_deleted_item_or_worktree_goes_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("db")).unwrap();
+        let id = db.create_item("ada", "one", "").unwrap();
+        db.set_setting(&format!("itemChat:{id}"), &json!("7")).unwrap();
+        db.delete_item(id).unwrap();
+        assert_eq!(db.create_item("ada", "two", "").unwrap(), id, "SQLite gives the id out again");
+        assert_eq!(db.setting(&format!("itemChat:{id}")).unwrap(), None);
+        db.diff("/w", "create", &json!({"path":"a","lineStart":1,"body":"old"})).unwrap();
+        db.forget_worktree("/w").unwrap();
+        assert_eq!(db.diff("/w", "list", &json!({})).unwrap(), json!([]));
+    }
+
     /// A database exactly as Phase 1 left it: its schema, its version and a row in every table.
     fn phase_1_database(path: &Path) {
         let conn = Connection::open(path).unwrap();
@@ -1380,7 +1436,7 @@ mod tests {
             for (table, rows) in PHASE_1_TABLES[..10].iter().zip(&before) {
                 assert_eq!(&read(&conn, table), rows, "{}", table.0);
             }
-            assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(10)"]);
+            assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(11)"]);
             assert_eq!(dump(&conn, "PRAGMA foreign_keys"), ["Integer(1)"]);
             assert!(dump(&conn, "PRAGMA foreign_key_check").is_empty());
             let names = read(&conn, &PHASE_1_TABLES[10]).join(" ");
@@ -1451,7 +1507,7 @@ mod tests {
             let conn = db.conn();
             assert_eq!(read(&conn), before);
             assert_eq!(columns(&conn), shape, "the same columns in the same order");
-            assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(10)"]);
+            assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(11)"]);
             assert!(dump(&conn, "PRAGMA foreign_key_check").is_empty());
             let names = dump(&conn, "SELECT name FROM sqlite_master").join(" ");
             for name in ["threads_scope", "messages_thread", "clear_message_owner", "interruptions_thread", "queued_turns_thread"] {

@@ -117,9 +117,14 @@ pub fn list(db: &Db, filter: Option<&str>, bot: Option<&str>) -> Res<Value> {
             warnings.push(json!({"agentId":id,"reason":"No local model catalog for this CLI"}));
             continue;
         }
-        let home = accounts::selected(db, &id, bot)?
-            .home(&id)?
-            .or_else(|| platform::home_dir().map(|h| h.join(folder)));
+        let home = match accounts::selected(db, &id, bot).and_then(|account| account.home(&id)) {
+            Ok(home) => home.or_else(|| platform::home_dir().map(|h| h.join(folder))),
+            Err(reason) => {
+                crate::log::log("warn", "agent_account_unusable", json!({"agent":id,"error":reason}));
+                warnings.push(json!({"agentId":id,"reason":reason}));
+                continue;
+            }
+        };
         for &name in files {
             let result = home.as_ref().ok_or_else(|| "Missing home".to_owned()).and_then(|h| {
                 if platform::is_link(h) {
@@ -138,4 +143,30 @@ pub fn list(db: &Db, filter: Option<&str>, bot: Option<&str>) -> Res<Value> {
         }
     }
     Ok(json!({"models":models,"warnings":warnings}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phase8_a_lost_account_home_keeps_the_models_of_the_others() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Db::open(&tmp.path().join("db")).unwrap();
+        db.conn()
+            .execute_batch(
+                "INSERT INTO agent_accounts VALUES('codex','work','/nowhere/codex-work');
+                 INSERT INTO account_choices(agent,bot,name) VALUES('codex','','work');",
+            )
+            .unwrap();
+        let all = list(&db, None, None).unwrap();
+        for id in ["claude", "codex", "gemini"] {
+            assert!(all["models"].as_array().unwrap().iter().any(|m| m["agentId"] == id), "{id}: {all}");
+        }
+        let warned = |id: &str| {
+            let of = |w: &&Value| w["agentId"] == id && w["reason"].as_str().unwrap().contains("Account home");
+            all["warnings"].as_array().unwrap().iter().filter(of).count()
+        };
+        assert_eq!((warned("codex"), warned("claude")), (1, 0), "{all}");
+    }
 }

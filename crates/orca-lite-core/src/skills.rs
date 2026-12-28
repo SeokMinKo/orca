@@ -750,7 +750,7 @@ pub fn mcp_support(agent: &str) -> McpSupport {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Limit {
-    /// `no_sandbox`, `transport_unsupported`, `allow_tools_unsupported` or `server_missing`.
+    /// `mcp_config_invalid`, `no_sandbox`, `transport_unsupported`, `allow_tools_unsupported` or `server_missing`.
     pub code: &'static str,
     pub agent_id: String,
     pub server: Option<String>,
@@ -795,13 +795,24 @@ pub fn capabilities(config: &Config, db: &Db, root: &Path, agent: &str, bot: Opt
 
 fn prepare(config:&Config,db:&Db,root:&Path,agent:&str,bot:Option<&str>,launch:bool)->Res<Session> {
     let policy = bot.map(|slug| crate::bots::policies(config, slug)).transpose()?.unwrap_or_default().1;
-    let mut servers = available(config, db, root)?;
+    let (mut servers, broken) = match available(config, db, root) {
+        Ok(servers) => (servers, None),
+        // Only a launch has to stop; the question what an agent can do still has an answer.
+        Err(error) if !launch => {
+            crate::log::log("warn", "mcp_config_invalid", json!({"agent":agent,"error":error}));
+            (mcp_servers(config).unwrap_or_default(), Some(error))
+        }
+        Err(error) => return Err(error),
+    };
     apply_policy(&policy, &mut servers);
     let mut limits = vec![];
     let mut limit = |code, server: Option<(&str, Option<&str>)>, message| limits.push(Limit {
         code, agent_id: agent.into(), server: server.map(|(name, _)| name.into()),
         transport: server.and_then(|(_, transport)| transport).map(str::to_owned), message,
     });
+    if let Some(error) = broken {
+        limit("mcp_config_invalid", None, format!("{agent}: {error}"));
+    }
     if !crate::agents::asks_natively(agent) {
         limit("no_sandbox", None, format!("{agent}: read-only is a prompt instruction; no native sandbox or session resume"));
     }
@@ -982,6 +993,21 @@ mod tests {
         for name in ["CODEX_HOME", "claude_config_dir", "PWD", "ORCA_LITE_SENDER"] {
             assert!(edit_mcp(&cfg, json!({"name":"bad","command":"echo","env":{(name):"x"}})).is_err());
         }
+    }
+
+    #[test]
+    fn phase8_a_broken_project_file_is_a_limit_and_still_stops_a_launch() {
+        let (tmp, config) = config();
+        let db = Db::open(&config.database()).unwrap();
+        servers(&config, json!([{"name":"files","command":"echo"}]));
+        let file = tmp.path().join(".mcp.json");
+        fs::write(&file, r#"{"mcpServers":{"files":{"command":"echo"}}}"#).unwrap();
+        let hash = project_mcp(&db, tmp.path(), None).unwrap()["sha256"].as_str().unwrap().to_owned();
+        project_mcp(&db, tmp.path(), Some(&hash)).unwrap();
+        let seen = capabilities(&config, &db, tmp.path(), "claude", None).unwrap();
+        assert_eq!(seen["mcp"]["stdio"], true);
+        assert_eq!(seen["limits"][0]["code"], "mcp_config_invalid", "{seen}");
+        assert!(session(&config, &db, tmp.path(), "claude").is_err());
     }
 
     #[test]

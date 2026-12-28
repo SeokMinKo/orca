@@ -6,11 +6,13 @@ use orca_lite_core::storage::RunOutcome;
 use std::collections::HashMap;
 use std::io::Read;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::Mutex;
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 const TERM_GRACE: Duration = Duration::from_millis(500);
+const DRAIN: Duration = Duration::from_millis(500);
 const POLL: Duration = Duration::from_millis(20);
 
 #[derive(Default)]
@@ -63,8 +65,8 @@ impl Jobs {
         };
         let group = child.id();
         let readers = [
-            child.stdout.take().map(|s| std::thread::spawn(move || tail(s))),
-            child.stderr.take().map(|s| std::thread::spawn(move || tail(s))),
+            child.stdout.take().map(Tail::read),
+            child.stderr.take().map(Tail::read),
         ];
         let deadline = Instant::now() + limit;
         let mut timed_out = false;
@@ -81,7 +83,8 @@ impl Jobs {
         tree.kill();
         lock(&self.0).groups.remove(&group);
         let status = child.wait().map_err(|e| e.to_string())?;
-        let output: Vec<u8> = readers.into_iter().flatten().filter_map(|r| r.join().ok()).flatten().collect();
+        let drained = Instant::now() + DRAIN;
+        let output: Vec<u8> = readers.into_iter().flatten().flat_map(|r| r.until(drained)).collect();
         let error = if timed_out {
             Some(format!("Stopped after {} s", limit.as_secs()))
         } else {
@@ -145,14 +148,37 @@ fn has_exited(child: &mut Child) -> bool {
     info.si_pid == pid
 }
 
-fn tail(mut source: impl Read) -> Vec<u8> {
-    let (mut kept, mut buffer) = (Vec::new(), [0_u8; 8192]);
-    while let Ok(count @ 1..) = source.read(&mut buffer) {
-        kept.extend_from_slice(&buffer[..count]);
-        let excess = kept.len().saturating_sub(MAX_OUTPUT_BYTES);
-        kept.drain(..excess);
+/// The last part of an output. A process that left the group can keep the pipe open for ever, so nobody
+/// waits for its end longer than `DRAIN`.
+struct Tail {
+    kept: Arc<Mutex<Vec<u8>>>,
+    ended: Receiver<()>,
+}
+
+impl Tail {
+    fn read(mut source: impl Read + Send + 'static) -> Self {
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        let (done, ended) = channel::<()>();
+        let sink = Arc::clone(&kept);
+        std::thread::spawn(move || {
+            let mut buffer = [0_u8; 8192];
+            while let Ok(count @ 1..) = source.read(&mut buffer) {
+                let mut kept = lock(&sink);
+                kept.extend_from_slice(&buffer[..count]);
+                let excess = kept.len().saturating_sub(MAX_OUTPUT_BYTES);
+                kept.drain(..excess);
+            }
+            drop(done);
+        });
+        Self { kept, ended }
     }
-    kept
+
+    fn until(self, deadline: Instant) -> Vec<u8> {
+        if self.ended.recv_timeout(deadline.saturating_duration_since(Instant::now())) == Err(RecvTimeoutError::Timeout) {
+            orca_lite_core::log::log("warn", "job_output_still_open", serde_json::json!({}));
+        }
+        std::mem::take(&mut *lock(&self.kept))
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -185,6 +211,15 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
             !orca_lite_core::platform::is_process_alive(pid)
         }));
+    }
+
+    #[test]
+    fn phase8_a_descendant_that_left_the_group_does_not_hold_up_the_run() {
+        let started = Instant::now();
+        let script = r#"/usr/bin/perl -e 'use POSIX; $p=fork; if(!$p){POSIX::setsid(); sleep 6; exit} print "$p\n"'; echo end"#;
+        let outcome = Jobs::default().run(&mut sh(script), Duration::from_secs(20)).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+        assert!(outcome.output.contains("end") && outcome.exit_code == Some(0), "{outcome:?}");
     }
 
     #[test]

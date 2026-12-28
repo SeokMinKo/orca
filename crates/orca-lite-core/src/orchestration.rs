@@ -430,6 +430,7 @@ fn gate(config: &Config, db: &Db, p: &Value, run: i64, create: bool) -> Res<Valu
             db.set_setting(&format!("gateBot:{id}"), &json!(bot))?;
             db.set_setting(&format!("gateChat:{id}"), &p["senderChat"])?;
         }
+        crate::events::kick(config, db);
         return one(db, "orch_gates", id);
     }
     let id = number(p, "gate")?;
@@ -554,6 +555,7 @@ async fn start(config: &Config, db: &Db, p: &Value, run: i64) -> Res<Value> {
     if let Err(e) = launch_result {
         // A lost acknowledgement after the daemon claimed the worker must not mark a live turn failed.
         db.fail_unclaimed(id, &e)?;
+        crate::events::kick(config, db);
         return Err(e);
     }
     one(db, "orch_dispatches", id)

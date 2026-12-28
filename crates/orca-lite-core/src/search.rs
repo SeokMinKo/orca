@@ -168,4 +168,30 @@ mod tests {
         q.since = Some(i64::MAX);
         assert!(db.search(&cfg, &q).unwrap().is_empty());
     }
+
+    #[test]
+    fn phase8_comments_are_found_with_their_item_and_follow_every_change() {
+        let root = tempfile::tempdir().unwrap();
+        let cfg = Config::at(root.path()).unwrap();
+        let db = Db::open(&cfg.database()).unwrap();
+        let hits = |query: &str| {
+            let search = Search { query: query.into(), scope: Some("items".into()), ..Default::default() };
+            db.search(&cfg, &search).unwrap().iter().map(|v| v["id"].as_i64().unwrap()).collect::<Vec<_>>()
+        };
+        let id = db.create_item("ada", "Title", "detail").unwrap();
+        db.comment_item(id, "owner", "zebra").unwrap();
+        db.comment_item(id, "owner", "walrus").unwrap();
+        assert_eq!((hits("zebra"), hits("walrus"), hits("Title")), (vec![id], vec![id], vec![id]));
+        db.set_item_status(id, "waiting").unwrap();
+        assert_eq!(hits("zebra"), [id], "a change of the item keeps its comments");
+        db.conn().execute("UPDATE item_comments SET body='giraffe' WHERE body='zebra'", []).unwrap();
+        assert_eq!((hits("zebra"), hits("giraffe")), (vec![], vec![id]));
+        db.conn().execute("DELETE FROM item_comments WHERE body='giraffe'", []).unwrap();
+        assert_eq!((hits("giraffe"), hits("walrus")), (vec![], vec![id]));
+        assert_eq!(db.index_status(&cfg).unwrap()["ready"], true);
+        db.delete_item(id).unwrap();
+        assert_eq!((hits("walrus"), hits("Title")), (vec![], vec![]));
+        let left: i64 = db.conn().query_row("SELECT count(*) FROM search_fts WHERE kind='items'", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
+    }
 }

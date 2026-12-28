@@ -6,16 +6,17 @@ use crate::sidecar_window::{self, Change};
 use crate::App;
 use orca_lite_core::child_env::ChildEnv;
 use orca_lite_core::config::Config;
-use orca_lite_core::sidecars;
+use orca_lite_core::{file_request, sidecars};
 use orca_lite_core::storage::Db;
 use orca_sidecar::notify::{self, event::ModifyKind, EventKind, RecursiveMode, Watcher};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 type Res<T> = Result<T, String>;
 
@@ -205,6 +206,8 @@ pub fn start(handle: &AppHandle) -> Res<()> {
         let app = window_handle.state::<App>();
         let wake = |trust_changed| {
             answer(&window_handle, &app.config);
+            answer_file(&window_handle, &app.config);
+            app.events.poll(&app.config, &app.db, &app.env);
             if trust_changed {
                 (app.emit)("sidecar://changed", json!({ "ids": [], "all": true }));
             }
@@ -357,6 +360,24 @@ fn answer(handle: &AppHandle, config: &Config) {
     if let Err(e) = sidecars::answer_window_request(config, &request.id, result) {
         log("warn", "sidecar_window_answer_failed", json!({ "error": e }));
     }
+}
+
+/// Shows a file in the main window for `orca-lite file`. Reading a large worktree may take a while, so
+/// it does not hold up the other requests.
+fn answer_file(handle: &AppHandle, config: &Config) {
+    let Some(request) = file_request::take(config) else { return };
+    let handle = handle.clone();
+    tauri::async_runtime::spawn(async move {
+        let app = handle.state::<App>();
+        let show = |target: &file_request::Target| {
+            // Before the page has loaded nobody would hear the event.
+            if handle.get_webview_window("main").is_none() || app.cold_start_ms.load(Ordering::SeqCst) < 0 {
+                return Err("OrcaLite is still starting".into());
+            }
+            handle.emit_to("main", file_request::EVENT, target).map_err(|e| e.to_string())
+        };
+        file_request::answer(&app.config, &app.db, request, show).await;
+    });
 }
 
 #[cfg(test)]

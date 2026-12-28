@@ -71,6 +71,7 @@ pub(crate) struct Daemon {
     pub(crate) jobs: jobs::Jobs,
     terminals: Terminals,
     status_line: statusline::Runner,
+    events: Arc<orca_lite_core::events::Watcher>,
     token: String,
     clients: Mutex<HashMap<ClientId, Connected>>,
     next_client: AtomicU64,
@@ -158,6 +159,7 @@ pub fn run(config: Config, options: Options) -> Res<()> {
     daemon.jobs.stop_all();
     daemon.terminals.stop_all();
     daemon.status_line.stop();
+    daemon.events.stop();
     listener.cleanup();
     drop(runtime_files);
     log::log("info", "daemon_exit", json!({ "pid": std::process::id() }));
@@ -237,6 +239,7 @@ impl Daemon {
             jobs: jobs::Jobs::default(),
             terminals: Terminals::default(),
             status_line: Default::default(),
+            events: Arc::default(),
             token,
             clients: Mutex::default(),
             next_client: AtomicU64::new(1),
@@ -294,6 +297,7 @@ impl Daemon {
         while !self.is_stopping() {
             let mut sleep = Duration::from_millis(500);
             outbox::drain_due(self);
+            self.events.poll(&self.config, &self.db, &self.env);
             match scheduler::run_due(self) {
                 Ok(Some(next)) => sleep = sleep.min(next),
                 Ok(None) => {}
@@ -309,7 +313,7 @@ impl Daemon {
                 log::log("error", "orchestration_outbox_status_failed", json!({"error":error}));
                 true
             });
-            if idle && !pending {
+            if idle && !pending && !self.events.is_busy() {
                 let left = options.idle_after.saturating_sub(idle_since.get_or_insert_with(Instant::now).elapsed());
                 if left.is_zero() {
                     log::log("info", "daemon_idle", json!({}));

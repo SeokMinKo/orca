@@ -241,7 +241,8 @@ impl Runner {
         Ok(run)
     }
 
-    fn execute(&self, mut command: Command, input: String, timeout: Duration) -> Res<Run> {
+    /// The command alone, whoever allowed it: also for hooks and `gh`.
+    pub(crate) fn execute(&self, mut command: Command, input: String, timeout: Duration) -> Res<Run> {
         let started = Instant::now();
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (mut child, tree) = {
@@ -249,7 +250,7 @@ impl Runner {
             if let Some((_, before)) = current.take() {
                 before.kill();
             }
-            let (child, tree) = ProcessTree::spawn(&mut command).map_err(|e| format!("The status line did not start: {e}"))?;
+            let (child, tree) = ProcessTree::spawn(&mut command).map_err(|e| format!("The command did not start: {e}"))?;
             *current = Some((id, tree.clone()));
             (child, tree)
         };
@@ -300,7 +301,7 @@ impl Runner {
 /// Ends what the command left running, then collects it: until then its group cannot be anyone else's.
 fn finish(child: &mut Child, tree: &ProcessTree) -> Res<std::process::ExitStatus> {
     tree.kill();
-    child.wait().map_err(|e| format!("The status line did not end: {e}"))
+    child.wait().map_err(|e| format!("The command did not end: {e}"))
 }
 
 /// What the command reads: Claude Code's names, so its scripts work here too, and beside them `bot`,

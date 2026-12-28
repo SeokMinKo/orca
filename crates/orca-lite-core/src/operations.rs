@@ -366,7 +366,7 @@ pub fn bot(config: &Config, db: &Db, cmd: &str, p: &Value) -> Res<Value> {
                     );
                     let chat = db.setting(&format!("itemChat:{id}"))?;
                     if let Err(e) = launch(config, json!({"bot":item.bot,"item":id,"body":body,"chat":chat})) {
-                        db.set_item_status(id, "needs_you")?;
+                        db.restore_item(&item)?;
                         return Err(e);
                     }
                 }
@@ -411,6 +411,7 @@ pub fn bot(config: &Config, db: &Db, cmd: &str, p: &Value) -> Res<Value> {
                     if let Some(note) = p["note"].as_str().or(p["comment"].as_str()) {
                         db.comment_item(id, "owner", note)?;
                     }
+                    crate::events::kick(config, db);
                 }
                 _ => {}
             }

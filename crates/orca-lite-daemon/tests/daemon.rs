@@ -666,3 +666,56 @@ fn closing_one_terminal_reaps_its_background_group() {
     assert!(!alive(jobs.pid) && !alive(pid));
     assert_eq!(status(&client).live_terminals, 0);
 }
+
+#[test]
+fn phase8_a_hook_runs_once_across_restarts_and_beside_the_app() {
+    use orca_lite_core::{child_env::ChildEnv, events::Watcher, hooks};
+    let setup = setup();
+    let base = orca_lite_core::platform::canonicalize(setup._dir.path()).unwrap();
+    let (script, out) = (base.join("tell"), base.join("out"));
+    std::fs::write(&script, format!("#!/bin/sh\ncat >> '{0}'\necho >> '{0}'\n", out.display())).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let db = Arc::new(Db::open(&setup.config.database()).unwrap());
+    let env = ChildEnv::with_path("/usr/bin:/bin");
+    let command = |name: &str, p: Value| hooks::command(&setup.config, &db, || env.clone(), name, &p).unwrap();
+    let hook = command("add", json!({ "event": "item.needs_you", "command": [script] }));
+    command("trust", json!({ "id": hook["id"], "sha256": hook["sha256"] }));
+    let lines = || std::fs::read_to_string(&out).map_or(0, |text| text.lines().count());
+    let finished = || command("runs", json!({})).as_array().unwrap().iter().filter(|run| run["status"] == "done").count();
+    let app = Arc::new(Watcher::default());
+    for round in 1..=3 {
+        for _ in 0..2 {
+            let item = db.create_item("ada", "Pick", "").unwrap();
+            db.set_item_status(item, "needs_you").unwrap();
+        }
+        let (client, _events) = start(&setup.config, Role::Cli);
+        app.poll(&setup.config, &db, &env);
+        wait_for("both hooks", || finished() == round * 2);
+        client.stop_daemon().unwrap();
+        assert_eq!(lines(), round * 2, "an event of an earlier round ran again");
+    }
+    app.stop();
+}
+
+#[test]
+fn phase8_a_running_daemon_never_asks_gh() {
+    let setup = setup();
+    let (gh, called) = (setup._dir.path().join("gh"), setup._dir.path().join("called"));
+    std::fs::write(&gh, format!("#!/bin/sh\necho x >> '{}'\n", called.display())).unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    drop(Db::open(&setup.config.database()).unwrap());
+    let row = "INSERT INTO worktree_references(worktree,url,kind,number,created_at) VALUES('/w','https://github.com/o/r/pull/1','pull',1,1)";
+    assert!(std::process::Command::new("/usr/bin/sqlite3").arg(setup.config.database()).arg(row).status().unwrap().success());
+    let mut daemon = std::process::Command::new(env!("CARGO_BIN_EXE_orca-lite-daemon"))
+        .env(orca_lite_core::config::DATA_DIR_ENV, &setup.config.data_dir)
+        .env("PATH", format!("{}:/usr/bin:/bin", setup._dir.path().display())).env("SHELL", "/usr/bin/false")
+        .spawn().unwrap();
+    wait_for("the daemon", || socket_path(&setup.config).exists());
+    let (client, _events) = start(&setup.config, Role::App);
+    // Longer than two rounds of its housekeeping.
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(status(&client).pid, daemon.id());
+    client.call("shutdown_all", json!({})).unwrap();
+    daemon.wait().unwrap();
+    assert!(!called.exists());
+}

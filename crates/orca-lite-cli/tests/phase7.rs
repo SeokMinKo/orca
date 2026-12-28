@@ -121,3 +121,21 @@ fn phase7_live_command_validation() {
     }
     assert_eq!(call(tmp.path(), &["worktree", "ps", "--json"])["result"], json!([]));
 }
+
+#[test]
+fn phase8_autostart_uses_the_same_folder_as_the_app() {
+    let root = tempfile::tempdir().unwrap();
+    let status = |extra: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_orca-lite"))
+            .env(DATA_DIR_ENV, root.path())
+            .env("ORCA_LITE_AUTOSTART_DIR", root.path().join("from-env"))
+            .args([&["daemon", "autostart", "status"][..], extra].concat())
+            .output()
+            .unwrap();
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        Path::new(v["result"]["path"].as_str().unwrap()).parent().unwrap().to_owned()
+    };
+    assert_eq!(status(&[]), root.path().join("from-env"));
+    let flag = root.path().join("from-flag");
+    assert_eq!(status(&["--dir", flag.to_str().unwrap()]), flag);
+}

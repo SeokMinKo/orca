@@ -154,6 +154,10 @@ pub struct Client {
 impl Client {
     /// Connects to a running daemon. `Ok(None)` means none is running.
     pub fn connect(config: &Config, role: Role, on_event: impl Fn(Event) + Send + 'static) -> Res<Option<Self>> {
+        // What the daemon does for a hook would not be marked as the work of one, and could call it again.
+        if crate::hooks::in_hook() {
+            return Err("A hook cannot use the daemon".into());
+        }
         let endpoint = endpoint(config);
         let Some(connection) = PlatformClient::connect(&endpoint).map_err(|e| format!("{endpoint}: {e}"))? else {
             return Ok(None);
