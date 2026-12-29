@@ -80,11 +80,17 @@ export const Markdown = memo(function Markdown({ text, find }: { text: string; f
       }
     }
     sync()
-    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(sync) : null
+    let timer = 0
+    const schedule = (): void => {
+      window.clearTimeout(timer)
+      timer = window.setTimeout(sync, 0)
+    }
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(schedule) : null
     observer?.observe(root)
     void document.fonts?.ready.then(sync)
     return () => {
       alive = false
+      window.clearTimeout(timer)
       observer?.disconnect()
     }
   }, [shown])
