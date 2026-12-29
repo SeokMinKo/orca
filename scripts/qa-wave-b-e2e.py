@@ -52,7 +52,21 @@ with log_path.open("a") as log:
 def say(**event):
     print(json.dumps(event), flush=True)
 
-if "scenario=slow_main" in stdin:
+if "scenario=side_browser_skill" in stdin:
+    wrapped_ok = (
+        '"browser_action"' in stdin
+        and '"untrusted_web_content"' in stdin
+        and '"untrusted":true' in stdin.replace(" ", "")
+        and "WAVEB_BROWSER_VAL_42" in stdin
+    )
+    answer = "side_browser_ok" if wrapped_ok else "side_browser_missing_wrap"
+elif "scenario=side_parallel" in stdin:
+    answer = "side_parallel_ok"
+elif "scenario=side_isolated" in stdin:
+    has_quotes = "QUOTE_TARGET_PHRASE_BETA" in stdin and "DRAG_SELECT_SNIPPET_GAMMA" in stdin
+    has_snapshot = '"mainSnapshot"' in stdin and "FINAL_TURN_MARKER_160" in stdin
+    answer = "side_isolated_ok" if (has_quotes and has_snapshot) else "side_isolated_missing_refs"
+elif "scenario=slow_main" in stdin:
     if name == "claude":
         say(type="system", subtype="init", session_id="claude-main-slow")
         say(type="stream_event", event=dict(type="content_block_delta", delta=dict(type="text_delta", text="slow_main_part1 ")))
@@ -63,21 +77,6 @@ if "scenario=slow_main" in stdin:
         time.sleep(2.5)
         print("slow_main_ok", flush=True)
     sys.exit(0)
-
-if "scenario=side_isolated" in stdin:
-    has_quotes = "QUOTE_TARGET_PHRASE_BETA" in stdin and "DRAG_SELECT_SNIPPET_GAMMA" in stdin
-    has_snapshot = '"mainSnapshot"' in stdin and "FINAL_TURN_MARKER_160" in stdin
-    answer = "side_isolated_ok" if (has_quotes and has_snapshot) else "side_isolated_missing_refs"
-elif "scenario=side_parallel" in stdin:
-    answer = "side_parallel_ok"
-elif "scenario=side_browser_skill" in stdin:
-    wrapped_ok = (
-        '"browser_action"' in stdin
-        and '"untrusted_web_content"' in stdin
-        and '"untrusted":true' in stdin.replace(" ", "")
-        and "WAVEB_BROWSER_VAL_42" in stdin
-    )
-    answer = "side_browser_ok" if wrapped_ok else "side_browser_missing_wrap"
 else:
     answer = "answered generic"
 
