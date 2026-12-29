@@ -41,7 +41,7 @@ pub(crate) struct App {
     pub events: Arc<orca_lite_core::events::Watcher>,
     pub emit: Emit,
     pub cold_start_ms: AtomicI64,
-    qa_scene: Option<u8>,
+    pub(crate) qa_scene: Option<u8>,
 }
 
 impl App {
@@ -207,7 +207,7 @@ pub fn run() {
                 diagnostics::log("error", "sidecar_watch_failed", json!({ "error": e }));
             }
             sidecar_window::start_shortcut(app.handle());
-            if matches!(scene, Some(0 | qa::LIVE | qa::BROWSER | qa::BROWSER_TOOLS | qa::COMPOSER | qa::WAVE_A | qa::WAVE_B)) {
+            if matches!(scene, Some(0 | qa::LIVE | qa::BROWSER | qa::BROWSER_TOOLS | qa::COMPOSER | qa::WAVE_A | qa::WAVE_B | qa::IMPECCABLE)) {
                 qa::watch_probe(app.handle().clone());
             }
             Ok(())
@@ -292,7 +292,8 @@ mod isolated_qa {
         assert_eq!(scene(true, path, "23"), Some(23));
         assert_eq!(scene(true, path, "24"), Some(24));
         assert_eq!(scene(true, path, "25"), Some(25));
-        assert_eq!(scene(true, path, "26"), None);
+        assert_eq!(scene(true, path, "26"), Some(26));
+        assert_eq!(scene(true, path, "27"), None);
         assert_eq!(scene(false, path, "7"), None);
         assert_eq!(scene(true, Path::new("/private/tmp/data"), "7"), None);
         assert_eq!(scene(true, path, "999"), None);

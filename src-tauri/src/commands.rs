@@ -539,7 +539,11 @@ async fn worktree_add(app: Ctx<'_>, repo_id: i64, branch: String, base: String, 
 #[tauri::command]
 async fn worktree_remove(app: Ctx<'_>, repo_id: i64, path: String, force: bool, delete_branch: bool) -> Res<()> {
     let repo = app.db.repo(repo_id)?;
-    let running = app.db.threads("worktree", &path)?.iter().any(|t| app.agents.is_running(t.id));
+    let running = app
+        .db
+        .threads("worktree", &path)?
+        .iter()
+        .any(|t| app.agents.is_running(t.id) || app.side_chats.is_running(t.id));
     if running {
         return Err("Stop the agent running in this worktree first".into());
     }
@@ -1135,12 +1139,24 @@ fn thread_update(app: Ctx<'_>, id: i64, agent_id: &str, mode: &str) -> Res<Threa
     app.db.update_thread(id, agent_id, mode)
 }
 
-#[tauri::command(async)]
-fn thread_delete(app: Ctx<'_>, id: i64) -> Res<()> {
+fn delete_thread_checked(app: &App, id: i64) -> Res<()> {
     if app.agents.is_running(id) {
         return Err("Stop the reply first".into());
     }
-    app.db.delete_thread(id)
+    if app.side_chats.is_running(id) {
+        return Err("Stop the side chat reply first".into());
+    }
+    app.side_chats.guard_idle(id, || app.db.delete_thread(id))?;
+    (app.emit)(
+        "side-chat:state",
+        json!({ "mainThreadId": id, "state": "idle" }),
+    );
+    Ok(())
+}
+
+#[tauri::command(async)]
+fn thread_delete(app: Ctx<'_>, id: i64) -> Res<()> {
+    delete_thread_checked(&app, id)
 }
 
 #[tauri::command(async)]
@@ -2582,6 +2598,82 @@ mod tests {
         assert!(app.db.messages(main_thread.id).unwrap().is_empty());
         let state = app.db.side_chat_state(main_thread.id, &app.side_chats).unwrap();
         assert_eq!((state.agent_id.as_str(), state.mode.as_str(), state.messages.len()), ("codex", "read", 2));
+    }
+
+    #[test]
+    fn thread_delete_blocks_running_side_chat_and_cascades_cleanly_when_idle() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = app(tmp.path());
+        let pid_file = tmp.path().join("side-grandchild.pid");
+        let claude_path = tmp.path().join("claude");
+        let script = format!(
+            "#!/bin/sh\nsleep 60 &\nCHILD=$!\necho $CHILD > '{}'\nwait $CHILD\n",
+            pid_file.display()
+        );
+        std::fs::write(&claude_path, script).unwrap();
+        std::fs::set_permissions(&claude_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        app.env = child_env::ChildEnv::with_path(&format!("{}:/usr/bin:/bin", tmp.path().display()));
+        app.db.set_setting("sharedSkills", &json!(false)).unwrap();
+        let meta = serde_json::from_value(json!({ "name": "Ada", "agentId": "claude", "mode": "read" })).unwrap();
+        bots::create(&app.config, &meta, None).unwrap();
+        let main_thread = app.db.create_thread("bot", "ada", "claude", "read").unwrap();
+        let msg_id = app.db.begin_turn(main_thread.id, "Pinned turn").unwrap();
+        app.db.toggle_turn_pin(main_thread.id, msg_id).unwrap();
+
+        let input = SideChatSendInput {
+            main_thread_id: main_thread.id,
+            message: "Long side chat turn".into(),
+            agent_id: Some("claude".into()),
+            mode: Some("read".into()),
+            model: None,
+            effort: None,
+            skills: vec![],
+            quotes: vec![],
+            include_main_snapshot: false,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        tauri::async_runtime::block_on(app.send_side_chat(&main_thread, &input, false, &[], move |outcome| {
+            let _ = tx.send(outcome.clone());
+        }))
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !pid_file.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let child_pid: u32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        assert!(app.side_chats.is_running(main_thread.id));
+        assert!(orca_lite_core::platform::is_process_alive(child_pid));
+
+        // Attempting to delete the parent thread while side chat is running must be rejected.
+        let err = delete_thread_checked(&app, main_thread.id).unwrap_err();
+        assert_eq!(err, "Stop the side chat reply first");
+        assert!(app.db.thread(main_thread.id).is_ok());
+        assert!(app.db.side_chat_thread(main_thread.id).unwrap().is_some());
+        assert!(!app.db.side_chat_messages(main_thread.id).unwrap().is_empty());
+
+        // Stop the side chat cleanly and verify 0 orphan grandchild processes remain.
+        tauri::async_runtime::block_on(app.side_chats.cancel_and_wait(main_thread.id));
+        let outcome = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(outcome.status, "cancelled");
+        assert!(!app.side_chats.is_running(main_thread.id));
+        let reap_deadline = Instant::now() + Duration::from_secs(3);
+        while orca_lite_core::platform::is_process_alive(child_pid) && Instant::now() < reap_deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !orca_lite_core::platform::is_process_alive(child_pid),
+            "side chat cancel must leave zero orphan processes"
+        );
+
+        // Once idle, deleting the thread must succeed and cleanly cascade side-chat & pin rows.
+        delete_thread_checked(&app, main_thread.id).unwrap();
+        assert!(app.db.thread(main_thread.id).is_err());
+        assert!(app.db.side_chat_thread(main_thread.id).unwrap().is_none());
+        assert!(app.db.side_chat_messages(main_thread.id).unwrap().is_empty());
+        assert!(app.db.list_turn_pins(main_thread.id).unwrap().is_empty());
     }
 
     #[test]

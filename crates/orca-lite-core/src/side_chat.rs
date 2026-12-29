@@ -837,6 +837,16 @@ impl SideChatRunner {
         lock(&self.running).contains_key(&main_thread_id)
     }
 
+    /// Runs `f` while holding the side-chat runner lock, eliminating any TOCTOU
+    /// race between checking `is_running` and deleting the parent thread.
+    pub fn guard_idle<T>(&self, main_thread_id: i64, f: impl FnOnce() -> Res<T>) -> Res<T> {
+        let running = lock(&self.running);
+        if running.contains_key(&main_thread_id) {
+            return Err("Stop the side chat reply first".into());
+        }
+        f()
+    }
+
     /// Applies live streaming content/tools onto the running side chat message and returns its ID if active.
     pub fn overlay(&self, main_thread_id: i64, messages: &mut [SideChatMessage]) -> Option<i64> {
         let running = lock(&self.running);
@@ -1719,5 +1729,44 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(!crate::platform::is_process_alive(child_pid), "shutdown must leave 0 orphan processes");
+    }
+
+    #[test]
+    fn guard_idle_rejects_active_side_chat_and_cascades_rows_when_idle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = Config::at(&tmp.path().join("data")).unwrap();
+        let db = Arc::new(Db::open(&cfg.database()).unwrap());
+        let main = db.create_thread("worktree", "/w/guard", "claude", "read").unwrap();
+        let turn_id = db.begin_turn(main.id, "hello").unwrap();
+        db.toggle_turn_pin(main.id, turn_id).unwrap();
+        let side_msg_id = db
+            .begin_side_turn(main.id, "claude", "read", None, None, "side q", &[], false, AccessMode::Read, true)
+            .unwrap();
+
+        let runner = SideChatRunner::default();
+        // Simulate an active running entry for `main.id` to verify lock-protected rejection on all platforms.
+        lock(&runner.running).insert(
+            main.id,
+            SideChatRunning {
+                db: Arc::clone(&db),
+                message_id: side_msg_id,
+                cancel: Arc::new(Notify::new()),
+                done: Arc::new(Notify::new()),
+                tree: Arc::default(),
+                partial: Arc::default(),
+            },
+        );
+        let err = runner.guard_idle(main.id, || db.delete_thread(main.id)).unwrap_err();
+        assert_eq!(err, "Stop the side chat reply first");
+        assert!(db.thread(main.id).is_ok());
+        assert!(db.side_chat_thread(main.id).unwrap().is_some());
+
+        // Clear running state -> guard_idle allows delete and cascades all side-chat & pin rows.
+        lock(&runner.running).remove(&main.id);
+        runner.guard_idle(main.id, || db.delete_thread(main.id)).unwrap();
+        assert!(db.thread(main.id).is_err());
+        assert!(db.side_chat_thread(main.id).unwrap().is_none());
+        assert!(db.side_chat_messages(main.id).unwrap().is_empty());
+        assert!(db.list_turn_pins(main.id).unwrap().is_empty());
     }
 }

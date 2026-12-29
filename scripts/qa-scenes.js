@@ -51,6 +51,678 @@ async (scene) => {
     return
   }
   try {
+    if (scene === 26) {
+      // scripts/qa-impeccable-e2e.py coordinates Impeccable v4.13.22 live visual & DOM audit
+      // across Light/Dark themes and 900px/1280px/1440px widths for all 4 surface groups.
+      const record = (event, data) => invoke('log_event', { level: 'info', event, data })
+      const theme = document.documentElement.classList.contains('dark') ? 'dark' : 'light'
+      const isMac = navigator.userAgent.includes('Mac')
+      const mod = isMac ? { metaKey: true } : { ctrlKey: true }
+      const consoleErrors = []
+      const origErr = console.error.bind(console)
+      console.error = (...args) => {
+        consoleErrors.push(args.map(a => String(a)).join(' ').slice(0, 240))
+        origErr(...args)
+      }
+      window.addEventListener('error', (ev) => consoleErrors.push(String(ev.message || ev.error || 'window error').slice(0, 240)))
+      window.addEventListener('unhandledrejection', (ev) => consoleErrors.push(String(ev.reason || 'unhandled rejection').slice(0, 240)))
+
+      // Hidden WebKit freezes ::details-content transitions; disable so disclosures settle synchronously.
+      const detailsSheet = new CSSStyleSheet()
+      detailsSheet.replaceSync('details::details-content { transition: none !important }')
+      document.adoptedStyleSheets = [...document.adoptedStyleSheets, detailsSheet]
+
+      const name = el => (
+        el.getAttribute('aria-label') ||
+        [...(el.labels ?? [])].map(l => l.querySelector('span')?.textContent?.trim()).find(Boolean) ||
+        el.textContent || ''
+      ).trim()
+      const get = (label, within = () => document) => wait(label, () =>
+        [...within()?.querySelectorAll('button, [role=tab], textarea, select, input, [role=combobox]') ?? []]
+          .find(el => name(el) === label && !el.disabled))
+      const click = async (label, within) => (await get(label, within)).click()
+      const set = async (label, value, within) => {
+        const node = await get(label, within)
+        await wait(label + ' offers ' + value, () => node.tagName !== 'SELECT' || [...node.options].some(o => o.value === value))
+        Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), 'value').set.call(node, value)
+        if (node.tagName !== 'SELECT' && node.type !== 'number' && typeof node.setSelectionRange === 'function') {
+          try { node.setSelectionRange(value.length, value.length) } catch {}
+        }
+        node.dispatchEvent(new Event(node.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }))
+        return node
+      }
+      const key = (node, value, extra = {}) =>
+        node.dispatchEvent(new KeyboardEvent('keydown', { key: value, bubbles: true, cancelable: true, ...extra }))
+      const pickSelect = async (label, optionPrefix, within = () => document) => {
+        const trigger = await wait('select ' + label, () => {
+          const el = within()?.querySelector('[role="combobox"][aria-label="' + label + '"]')
+          return el && !el.disabled ? el : null
+        })
+        trigger.focus()
+        key(trigger, 'Enter')
+        const opt = await wait('option ' + optionPrefix, () =>
+          [...document.querySelectorAll('[role="listbox"]:not([data-state="closed"]) [role="option"]')]
+            .find(el => el.textContent.trim().startsWith(optionPrefix))
+        )
+        opt.focus()
+        key(opt, 'Enter')
+        await wait('select closed ' + label + ' -> ' + optionPrefix, () => {
+          for (const anim of document.getAnimations()) {
+            if (Number.isFinite(anim.effect?.getComputedTiming().endTime)) anim.finish()
+          }
+          const cur = within()?.querySelector('[role="combobox"][aria-label="' + label + '"]')
+          return !document.querySelector('[role="listbox"]:not([data-state="closed"])') && cur?.textContent.includes(optionPrefix)
+        })
+      }
+
+      const main = () => document.querySelector('main[data-workspace-shell-content]') ?? document.querySelector('main') ?? document
+      const dock = () => document.querySelector('aside[aria-label="Sidecar"]')
+      const side = () => document.querySelector('section[aria-label="사이드 챗"]')
+      const nav = () => document.querySelector('section[aria-label="대화 네비게이터"]')
+      const logBox = () => document.querySelector('[role="log"][aria-label="Conversation"]')
+
+      // --- Exact CSS Color 4 -> RGBA parser (rgb/rgba/color(srgb)/oklab/canvas fallback) ---
+      const colorCanvas = document.createElement('canvas')
+      colorCanvas.width = 1
+      colorCanvas.height = 1
+      const colorCtx = colorCanvas.getContext('2d', { willReadFrequently: true })
+      const parseColor = (raw) => {
+        if (!raw || raw === 'transparent') return [0, 0, 0, 0]
+        let m = /^rgba?\(\s*([0-9.]+)[,\s]+([0-9.]+)[,\s]+([0-9.]+)(?:[\s,/]+([0-9.]+%?))?\s*\)$/i.exec(raw)
+        if (m) {
+          let a = 1
+          if (m[4] !== undefined) a = m[4].endsWith('%') ? parseFloat(m[4]) / 100 : parseFloat(m[4])
+          return [parseFloat(m[1]), parseFloat(m[2]), parseFloat(m[3]), Math.max(0, Math.min(1, a))]
+        }
+        m = /^color\(\s*srgb\s+([0-9.eE+-]+)\s+([0-9.eE+-]+)\s+([0-9.eE+-]+)(?:\s*\/\s*([0-9.]+%?))?\s*\)$/i.exec(raw)
+        if (m) {
+          let a = 1
+          if (m[4] !== undefined) a = m[4].endsWith('%') ? parseFloat(m[4]) / 100 : parseFloat(m[4])
+          return [
+            Math.max(0, Math.min(255, parseFloat(m[1]) * 255)),
+            Math.max(0, Math.min(255, parseFloat(m[2]) * 255)),
+            Math.max(0, Math.min(255, parseFloat(m[3]) * 255)),
+            Math.max(0, Math.min(1, a))
+          ]
+        }
+        if (colorCtx) {
+          colorCtx.clearRect(0, 0, 1, 1)
+          colorCtx.fillStyle = 'rgba(0,0,0,0)'
+          colorCtx.fillStyle = raw
+          colorCtx.fillRect(0, 0, 1, 1)
+          const d = colorCtx.getImageData(0, 0, 1, 1).data
+          return [d[0], d[1], d[2], d[3] / 255]
+        }
+        return [0, 0, 0, 0]
+      }
+      const blendOver = (fg, bg) => {
+        const a = fg[3]
+        if (a >= 0.999) return [fg[0], fg[1], fg[2], 1]
+        if (a <= 0.001) return bg
+        return [
+          fg[0] * a + bg[0] * (1 - a),
+          fg[1] * a + bg[1] * (1 - a),
+          fg[2] * a + bg[2] * (1 - a),
+          1
+        ]
+      }
+      const relLum = ([r, g, b]) => {
+        const ch = (v) => {
+          const n = v / 255
+          return n <= 0.03928 ? n / 12.92 : Math.pow((n + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b)
+      }
+      const contrastRatio = (fg, bg) => {
+        let l1 = relLum(fg)
+        let l2 = relLum(bg)
+        if (l1 < l2) [l1, l2] = [l2, l1]
+        return (l1 + 0.05) / (l2 + 0.05)
+      }
+      const shortSelector = (el) => {
+        const tag = el.tagName.toLowerCase()
+        const aria = el.getAttribute('aria-label')
+        if (aria) return tag + '[aria-label="' + aria.slice(0, 32) + '"]'
+        const slot = el.getAttribute('data-slot')
+        if (slot) return tag + '[data-slot="' + slot + '"]'
+        const role = el.getAttribute('role')
+        if (role) return tag + '[role="' + role + '"]'
+        return tag
+      }
+      const effectiveBg = (el) => {
+        const rootBase = theme === 'dark' ? [10, 10, 10, 1] : [255, 255, 255, 1]
+        const stack = []
+        let cur = el
+        while (cur && cur.nodeType === 1) {
+          const cs = getComputedStyle(cur)
+          const bg = parseColor(cs.backgroundColor)
+          const op = parseFloat(cs.opacity || '1')
+          if (bg[3] > 0.001) stack.push([bg[0], bg[1], bg[2], bg[3] * op])
+          cur = cur.parentElement
+        }
+        let acc = rootBase
+        for (let i = stack.length - 1; i >= 0; i--) acc = blendOver(stack[i], acc)
+        return acc
+      }
+      const isVisibleEl = (el) => {
+        if (!el || !el.isConnected) return false
+        const rect = el.getBoundingClientRect()
+        if (rect.width < 1 || rect.height < 1) return false
+        if (rect.right <= 0 || rect.bottom <= 0 || rect.left >= window.innerWidth || rect.top >= window.innerHeight) return false
+        let cur = el
+        while (cur && cur.nodeType === 1) {
+          const cs = getComputedStyle(cur)
+          if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') < 0.05) return false
+          cur = cur.parentElement
+        }
+        return true
+      }
+
+      const CHROME_EMOJI_RE = /[\u{1F000}-\u{1FAFF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}\u{2B00}-\u{2BFF}\u{FE0F}✓✔✗✘✕✖★☆●○◆◇▲△▼▽]/gu
+
+      const auditDOM = (shotName) => {
+        const rootEl = document.documentElement
+        const mainEl = document.querySelector('main[data-workspace-shell-content]') ?? document.querySelector('main')
+        const dockEl = dock()
+        const primaryEl = logBox() ?? mainEl
+        const sidebarEl = document.querySelector('.app-shell-frame > div')
+        const headerEl = mainEl?.querySelector('[data-tauri-drag-region]')
+        const headerRect = headerEl?.getBoundingClientRect() ?? null
+        const mainRect = mainEl?.getBoundingClientRect() ?? null
+        const dockRect = dockEl?.getBoundingClientRect() ?? null
+        const sidebarRect = sidebarEl?.getBoundingClientRect() ?? null
+
+        // 1. Overflow & layout geometry
+        const overflow = {
+          root: Math.max(0, rootEl.scrollWidth - rootEl.clientWidth),
+          main: mainEl ? Math.max(0, mainEl.scrollWidth - mainEl.clientWidth) : 0,
+          primary: primaryEl ? Math.max(0, primaryEl.scrollWidth - primaryEl.clientWidth) : 0,
+          dock: dockEl ? Math.max(0, dockEl.scrollWidth - dockEl.clientWidth) : 0,
+          dockOverflowXStyle: dockEl ? getComputedStyle(dockEl).overflowX : null
+        }
+        const headerClipped = headerEl && mainRect ? [...headerEl.querySelectorAll('button, [role=tab], [role=combobox]')].filter(el => {
+          if (!isVisibleEl(el)) return false
+          const r = el.getBoundingClientRect()
+          return r.right > mainRect.right + 1 || r.left < mainRect.left - 1
+        }).length : 0
+
+        // 2. Live WCAG contrast across visible text & empty placeholders
+        let contrastChecked = 0
+        let minRatio = 99
+        const contrastFailures = []
+        const seenContrast = new Set()
+        const allEls = document.querySelectorAll('*')
+        for (const el of allEls) {
+          const tag = el.tagName
+          if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'SVG' || tag === 'PATH' || tag === 'OPTION' || tag === 'OPTGROUP' || tag === 'NOSCRIPT') continue
+          if (el.closest('svg') || el.closest('[aria-hidden="true"]') || el.closest('[data-state="closed"]')) continue
+          if (el.disabled || el.getAttribute('aria-disabled') === 'true' || el.closest(':disabled, [aria-disabled="true"]')) continue
+          if (!isVisibleEl(el)) continue
+          const cs = getComputedStyle(el)
+          const bg = effectiveBg(el)
+          // Check empty input/textarea placeholders
+          if ((tag === 'INPUT' || tag === 'TEXTAREA') && !el.value && el.placeholder) {
+            const phColor = parseColor(getComputedStyle(el, '::placeholder').color)
+            if (phColor[3] > 0.01) {
+              const effFg = blendOver([phColor[0], phColor[1], phColor[2], phColor[3] * parseFloat(cs.opacity || '1')], bg)
+              const ratio = contrastRatio(effFg, bg)
+              contrastChecked++
+              if (ratio < minRatio) minRatio = ratio
+              if (ratio < 4.5) {
+                const sig = 'ph:' + shortSelector(el) + ':' + el.placeholder.slice(0, 24)
+                if (!seenContrast.has(sig)) {
+                  seenContrast.add(sig)
+                  contrastFailures.push({
+                    shot: shotName,
+                    selector: shortSelector(el) + '::placeholder',
+                    text: el.placeholder.slice(0, 48),
+                    fg: effFg.slice(0, 3).map(Math.round),
+                    bg: bg.slice(0, 3).map(Math.round),
+                    ratio: Math.round(ratio * 100) / 100,
+                    threshold: 4.5,
+                    isPlaceholder: true
+                  })
+                }
+              }
+            }
+          }
+          // Check direct non-whitespace text nodes
+          let directText = ''
+          for (const child of el.childNodes) {
+            if (child.nodeType === Node.TEXT_NODE && child.textContent.trim()) {
+              directText += child.textContent.trim() + ' '
+            }
+          }
+          directText = directText.trim()
+          if (!directText) continue
+          if (el.classList.contains('sr-only')) continue
+          const rawFg = parseColor(cs.color)
+          const effFg = blendOver([rawFg[0], rawFg[1], rawFg[2], rawFg[3] * parseFloat(cs.opacity || '1')], bg)
+          const ratio = contrastRatio(effFg, bg)
+          const fontSize = parseFloat(cs.fontSize || '14')
+          const fontWeight = parseInt(cs.fontWeight || '400', 10)
+          const isLarge = fontSize >= 24 || (fontSize >= 18.66 && fontWeight >= 700)
+          const threshold = isLarge ? 3.0 : 4.5
+          contrastChecked++
+          if (ratio < minRatio) minRatio = ratio
+          if (ratio < threshold) {
+            const sig = shortSelector(el) + ':' + directText.slice(0, 24)
+            if (!seenContrast.has(sig)) {
+              seenContrast.add(sig)
+              contrastFailures.push({
+                shot: shotName,
+                selector: shortSelector(el),
+                text: directText.slice(0, 48),
+                fg: effFg.slice(0, 3).map(Math.round),
+                bg: bg.slice(0, 3).map(Math.round),
+                ratio: Math.round(ratio * 100) / 100,
+                threshold,
+                isPlaceholder: false
+              })
+            }
+          }
+        }
+        contrastFailures.sort((a, b) => a.ratio - b.ratio)
+
+        // 3. Raw Unicode emoji/pictograph icons in UI chrome (excluding message prose/code/inputs)
+        const chromeSelectors = 'button, nav, header, aside, [role="tab"], [role="tablist"], [role="toolbar"], label, h1, h2, h3, h4, [data-slot="badge"], [data-slot="select-trigger"], summary'
+        const emojiOffenders = []
+        for (const el of document.querySelectorAll(chromeSelectors)) {
+          if (!isVisibleEl(el)) continue
+          if (el.closest('.markdown-body, [role="log"], pre, code, textarea, input, [data-message-id], [data-side-message-id]')) continue
+          let txt = ''
+          for (const child of el.childNodes) {
+            if (child.nodeType === Node.TEXT_NODE) txt += child.textContent
+          }
+          const matches = txt.match(CHROME_EMOJI_RE)
+          if (matches && matches.length > 0) {
+            emojiOffenders.push({
+              shot: shotName,
+              selector: shortSelector(el),
+              text: txt.trim().slice(0, 60),
+              glyphs: [...new Set(matches)]
+            })
+          }
+        }
+
+        // 4. Focus-visible ring check (sample visible enabled controls, prioritizing native <select>, buttons, inputs, tabs)
+        const focusCandidates = [
+          ...document.querySelectorAll('select:not(:disabled)'),
+          ...document.querySelectorAll('[role="tab"]:not(:disabled)'),
+          ...document.querySelectorAll('button:not(:disabled), [role="combobox"]:not(:disabled), input:not(:disabled):not([type="hidden"])')
+        ].filter(el => isVisibleEl(el) && !el.closest('[data-state="closed"]')).slice(0, 14)
+        const focusFailures = []
+        let focusChecked = 0
+        const prevActive = document.activeElement
+        // Inspect stylesheets once for global `select:focus-visible` rule
+        let hasGlobalSelectFocusRule = false
+        for (const sheet of document.styleSheets) {
+          try {
+            for (const rule of sheet.cssRules || []) {
+              const txt = rule.cssText || ''
+              if (/select:focus-visible/.test(txt) && /(box-shadow|outline|ring)/.test(txt)) {
+                hasGlobalSelectFocusRule = true
+              }
+            }
+          } catch {}
+        }
+        for (const el of focusCandidates) {
+          focusChecked++
+          const cls = typeof el.className === 'string' ? el.className : ''
+          const beforeBox = getComputedStyle(el).boxShadow
+          const beforeOut = getComputedStyle(el).outlineStyle + ':' + getComputedStyle(el).outlineWidth
+          window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }))
+          el.focus({ preventScroll: true })
+          const afterCs = getComputedStyle(el)
+          const liveCue = afterCs.boxShadow !== beforeBox || (afterCs.outlineStyle !== 'none' && parseFloat(afterCs.outlineWidth) >= 1 && (afterCs.outlineStyle + ':' + afterCs.outlineWidth) !== beforeOut)
+          const classRing = /\bfocus-visible:(?:ring|outline-)/.test(cls) || /\bfocus-within:(?:border-ring|ring)/.test(el.parentElement?.className || '')
+          const hasFocusCue = el.tagName === 'SELECT'
+            ? (liveCue || classRing || hasGlobalSelectFocusRule)
+            : (liveCue || classRing)
+          if (!hasFocusCue) {
+            focusFailures.push({
+              shot: shotName,
+              tag: el.tagName.toLowerCase(),
+              selector: shortSelector(el),
+              reason: 'missing focus-visible ring/outline'
+            })
+          }
+          el.blur()
+        }
+        if (prevActive instanceof HTMLElement && prevActive.isConnected) {
+          prevActive.focus({ preventScroll: true })
+        }
+
+        // 5. tabular-nums check on visible numeric counters, zoom, times, usage, status bar
+        const tabularTargets = document.querySelectorAll(
+          'button[aria-label="Reset zoom"], [role="status"], time, footer[aria-label="Status bar"] span, table tbody td, [data-slot="badge"]'
+        )
+        let tabularChecked = 0
+        const tabularMissing = []
+        for (const el of tabularTargets) {
+          if (!isVisibleEl(el) || el.closest('.markdown-body')) continue
+          const txt = (el.textContent || '').trim()
+          if (!/\d/.test(txt) || txt.length > 64) continue
+          // Skip non-numeric status prose like "Step" descriptions or long sentences
+          if (el.getAttribute('role') === 'status' && el.children.length > 1) continue
+          tabularChecked++
+          const fvn = getComputedStyle(el).fontVariantNumeric || ''
+          if (!fvn.includes('tabular-nums')) {
+            tabularMissing.push({
+              shot: shotName,
+              selector: shortSelector(el),
+              text: txt.slice(0, 48),
+              fontVariantNumeric: fvn
+            })
+          }
+        }
+
+        // 6. Airspace non-overlap check when :browser is open
+        let airspace = null
+        const browserSection = document.querySelector('section[aria-label="Browser"]')
+        if (browserSection && isVisibleEl(browserSection)) {
+          const vp = browserSection.querySelector('[aria-label="Browser viewport"]')
+          const vpRect = vp?.getBoundingClientRect() ?? null
+          const railHeader = browserSection.querySelector('[aria-label="Beside the page"]')
+          const railBox = railHeader?.parentElement?.getBoundingClientRect() ?? null
+          let overlapCount = 0
+          if (!vpRect || vpRect.width < 1 || vpRect.height < 1) {
+            overlapCount++
+          } else {
+            if (railBox && railBox.width > 0 && vpRect.right > railBox.left + 1) overlapCount++
+            const topToolbar = browserSection.firstElementChild?.getBoundingClientRect()
+            if (topToolbar && topToolbar.bottom > vpRect.top + 1) overlapCount++
+            for (const ov of document.querySelectorAll('[data-slot="dialog-content"], [data-slot="popover-content"], [role="listbox"]:not([data-state="closed"])')) {
+              if (!isVisibleEl(ov)) continue
+              const or = ov.getBoundingClientRect()
+              const intersects = !(or.right <= vpRect.left + 1 || or.left >= vpRect.right - 1 || or.bottom <= vpRect.top + 1 || or.top >= vpRect.bottom - 1)
+              if (intersects) overlapCount++
+            }
+          }
+          airspace = {
+            overlapCount,
+            viewportRect: vpRect ? { x: Math.round(vpRect.x), y: Math.round(vpRect.y), width: Math.round(vpRect.width), height: Math.round(vpRect.height) } : null,
+            railRect: railBox ? { x: Math.round(railBox.x), y: Math.round(railBox.y), width: Math.round(railBox.width), height: Math.round(railBox.height) } : null
+          }
+        }
+
+        // 7. Nested rounded bordered cards inside <main>
+        const isCardBox = (el) => {
+          if (['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'A', 'CODE', 'PRE', 'DETAILS', 'SUMMARY', 'SPAN', 'LABEL'].includes(el.tagName)) return false
+          if (el.getAttribute('data-slot') === 'badge' || el.getAttribute('role') === 'tablist') return false
+          const cs = getComputedStyle(el)
+          const rad = parseFloat(cs.borderTopLeftRadius || '0')
+          const bw = parseFloat(cs.borderTopWidth || '0')
+          const rect = el.getBoundingClientRect()
+          return rad >= 6 && bw >= 1 && rect.width >= 120 && rect.height >= 48
+        }
+        let nestedCardsCount = 0
+        if (mainEl) {
+          const cards = [...mainEl.querySelectorAll('div, section, form, article, ul, li')].filter(el => isVisibleEl(el) && isCardBox(el))
+          for (const card of cards) {
+            if (cards.some(other => other !== card && other.contains(card))) nestedCardsCount++
+          }
+        }
+
+        return {
+          shot: shotName,
+          theme,
+          viewport: { width: window.innerWidth, height: window.innerHeight },
+          layout: {
+            sidebarWidth: sidebarRect ? Math.round(sidebarRect.width) : 0,
+            mainWidth: mainRect ? Math.round(mainRect.width) : 0,
+            dockWidth: dockRect ? Math.round(dockRect.width) : 0,
+            headerHeight: headerRect ? Math.round(headerRect.height) : 0,
+            headerClipped
+          },
+          overflow,
+          wcagContrast: {
+            checked: contrastChecked,
+            minRatio: minRatio === 99 ? null : Math.round(minRatio * 100) / 100,
+            failuresCount: contrastFailures.length,
+            topOffenders: contrastFailures.slice(0, 10)
+          },
+          rawChromeEmoji: {
+            count: emojiOffenders.length,
+            offenders: emojiOffenders.slice(0, 10)
+          },
+          focusRing: {
+            checked: focusChecked,
+            okCount: focusChecked - focusFailures.length,
+            failures: focusFailures.slice(0, 10)
+          },
+          tabularNums: {
+            checked: tabularChecked,
+            okCount: tabularChecked - tabularMissing.length,
+            missingCount: tabularMissing.length,
+            missing: tabularMissing.slice(0, 10)
+          },
+          airspace,
+          nestedCardsCount
+        }
+      }
+
+      const requestResize = async (width, height) => {
+        await record('qa_imp_resize_req', { width, height })
+        const deadline = Date.now() + 4000
+        while (Date.now() < deadline && Math.abs(window.innerWidth - width) > 4) {
+          await delay(60)
+        }
+        await delay(220)
+      }
+
+      let shotSeq = 0
+      const shotResults = []
+      const captureShot = async (shotName, extra = {}) => {
+        await delay(200)
+        for (let i = 0; i < 2; i++) {
+          document.body.getBoundingClientRect()
+          for (const anim of document.getAnimations()) {
+            if (Number.isFinite(anim.effect?.getComputedTiming().endTime)) anim.finish()
+          }
+          await delay(40)
+        }
+        const telemetry = auditDOM(shotName)
+        const seq = ++shotSeq
+        window.__qaShotDone = 0
+        await record('qa_imp_shot_req', { seq, name: shotName, theme, telemetry, ...extra })
+        await wait('snapshot ack ' + seq + ' (' + shotName + ')', () => window.__qaShotDone === seq, 25000)
+        shotResults.push({ seq, name: shotName, theme, ...extra })
+        return telemetry
+      }
+
+      await record('qa_imp_ready', { theme })
+      await wait('impeccable main chat loaded', () => logBox()?.textContent.includes('IMPECCABLE_MAIN_FINAL'), 30000)
+
+      // Seed browser action & bookmark via real IPC (idempotent across Light & Dark passes)
+      const vaultEntries = await invoke('browser_vault_list')
+      const fixtureOrigin = vaultEntries?.[0]?.origin || 'https://example.org'
+      const existingActions = await invoke('browser_actions_list')
+      if (!existingActions.some(a => a.name === 'qa-daily-audit')) {
+        await invoke('browser_action_save', {
+          input: {
+            name: 'qa-daily-audit',
+            displayName: '일일 점검 리포트',
+            description: '로컬 대시보드에서 핵심 지표와 테이블을 추출합니다.',
+            allowedOrigins: [fixtureOrigin],
+            mode: 'hybrid',
+            agentId: 'claude',
+            steps: [
+              { kind: 'navigate', url: fixtureOrigin + '/metrics' },
+              { kind: 'extract', key: 'summary', anchor: { css: '#metric-summary', testId: 'metric-summary' }, mode: 'single_text' }
+            ]
+          }
+        })
+      }
+      const existingBookmarks = await invoke('browser_bookmarks_list')
+      if (existingBookmarks.length === 0) {
+        await invoke('browser_bookmark_save', {
+          id: null,
+          title: 'Metrics Fixture',
+          url: fixtureOrigin + '/metrics',
+          folder: 'QA',
+          position: 0
+        })
+      }
+
+      // 1. Chat Main @ 1440px (clean 2-column reading view)
+      await requestResize(1440, 880)
+      await captureShot('chat-main-1440', { group: 'chat_main' })
+
+      // 2. Chat Main + FindBar + Navigator Dock @ 1280px
+      await requestResize(1280, 820)
+      if (!nav()) {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'o', code: 'KeyO', shiftKey: true, ...mod, bubbles: true, cancelable: true }))
+      }
+      await wait('navigator open', () => nav() && nav().querySelectorAll('[data-turn]').length >= 3)
+      const unpinnedBtn = nav().querySelector('[aria-label="질문 1 별표"]')
+      if (unpinnedBtn) {
+        unpinnedBtn.click()
+        await wait('turn 1 pinned', () => nav().querySelector('[aria-label="질문 1 별표 해제"]'))
+      }
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', code: 'KeyF', ...mod, bubbles: true, cancelable: true }))
+      const findInput = await wait('find bar open', () => document.querySelector('input[aria-label="대화에서 찾기"]'))
+      await set('대화에서 찾기', 'IMPECCABLE_NEEDLE')
+      await wait('find bar active mark', () => !!document.querySelector('mark[data-active]'))
+      await captureShot('ux-find-navigator-1280', { group: 'conversation_ux' })
+      key(findInput, 'Escape')
+      await wait('find bar closed', () => !document.querySelector('[data-find-bar]'))
+
+      // 3. Narrow 900px 3-Column Density (Sidebar + Main Chat + Right Side Chat Dock)
+      const askMsgBtn = await wait('side chat ask button', () => document.querySelector('[aria-label="사이드 챗으로 물어보기"]'))
+      askMsgBtn.click()
+      await wait('side chat opened with quote', () => side()?.querySelector('[aria-label="첨부 인용"]'))
+      await requestResize(900, 760)
+      const narrow900Telemetry = await captureShot('chat-main-900-3col', { group: 'chat_main', narrow3col: true })
+
+      // 4. SideChat Confirm Lock Audit @ 1280px
+      await requestResize(1280, 820)
+      await pickSelect('사이드 챗 에이전트', 'Gemini', side)
+      await pickSelect('Access', 'Ask', side)
+      await set('사이드 챗 메시지', 'Confirm lock verification check', side)
+      await click('사이드 챗 보내기', side)
+      await wait('side chat confirm group', () => side()?.querySelector('[role="group"][aria-label="사이드 챗 승인"]'))
+      const checkDisabled = (sel) => {
+        const el = side()?.querySelector(sel)
+        return !!el && (el.disabled === true || el.getAttribute('aria-disabled') === 'true' || el.hasAttribute('data-disabled'))
+      }
+      const sidechatConfirmPickers = {
+        agentDisabled: checkDisabled('[role="combobox"][aria-label="사이드 챗 에이전트"]'),
+        modeDisabled: checkDisabled('[role="combobox"][aria-label="Access"]'),
+        modelDisabled: checkDisabled('button[aria-label="Model and effort"]'),
+        skillsDisabled: checkDisabled('button[aria-label="Skills"]')
+      }
+      sidechatConfirmPickers.allLocked = Object.values(sidechatConfirmPickers).every(Boolean)
+      await captureShot('ux-sidechat-confirm-1280', { group: 'conversation_ux', sidechatConfirmPickers })
+      await click('Deny', () => side()?.querySelector('[role="group"][aria-label="사이드 챗 승인"]'))
+      await wait('side chat confirm dismissed', () => !side()?.querySelector('[role="group"][aria-label="사이드 챗 승인"]'))
+      await pickSelect('Access', 'Read only', side)
+      await set('사이드 챗 메시지', '', side)
+
+      // 5. @ Skill Popover @ 1280px
+      await set('Message', 'Audit @qa-', main)
+      await wait('skill popover open', () => document.querySelector('[aria-label="Skill list"] [role="option"]'))
+      await captureShot('ux-skill-popover-1280', { group: 'conversation_ux' })
+      key(await get('Message', main), 'Escape')
+      await set('Message', '', main)
+
+      // 6. Cross-Chat Search @ 1280px
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', code: 'KeyF', shiftKey: true, ...mod, bubbles: true, cancelable: true }))
+      await wait('cross search focused', () => document.activeElement?.getAttribute('aria-label') === '전체 대화에서 찾기')
+      await set('전체 대화에서 찾기', 'IMPECCABLE_BOT_TOKEN')
+      await wait('cross search hit', () => document.querySelector('[aria-label="전체 대화 검색 결과"] li button'))
+      await captureShot('chat-search-1280', { group: 'chat_main' })
+      await click('전체 검색 지우기')
+
+      // 7. Sidecar Ask Bar + Context Attachment Chip & Preview @ 1280px
+      await click('Diff', dock)
+      const ctxChip = await wait('diff context chip', () =>
+        [...dock()?.querySelectorAll('button') ?? []].find(el => (el.textContent || '').includes('첨부 컨텍스트: Diff'))
+      )
+      ctxChip.click()
+      await wait('context preview open', () => dock()?.querySelector('[aria-label="첨부 컨텍스트 미리보기"] pre'))
+      await captureShot('ux-ask-context-chip-1280', { group: 'conversation_ux' })
+
+      // 8 & 9. Built-in :browser Top Toolbar + Docked Page Chat + Airspace @ 1440px & 900px
+      await record('qa_imp_browser_req', {})
+      await wait('browser fixture loaded', () =>
+        document.querySelector('section[aria-label="Browser"] [title="Impeccable Browser Fixture"]'), 30000
+      )
+      if (!dock()?.querySelector('[aria-label="Bookmarks"]')) {
+        await click('Bookmarks bar', dock)
+        await wait('bookmarks bar shown', () => dock()?.querySelector('[aria-label="Bookmarks"]'))
+      }
+      if (!dock()?.querySelector('[aria-label="Beside the page"]')) {
+        await click('Page chat', dock)
+        await wait('beside rail open', () => dock()?.querySelector('[aria-label="Beside the page"]'))
+      }
+      await requestResize(1440, 880)
+      await captureShot('browser-toolbar-dock-1440', { group: 'browser' })
+      // Verify unified right rail tabs beside browser
+      const besideRail = () => dock()?.querySelector('[aria-label="Beside the page"]')
+      await click('네비게이터', besideRail)
+      await wait('navigator beside browser', () => !!nav())
+      await click('사이드 챗', besideRail)
+      await wait('side chat beside browser', () => !!side())
+      await click('페이지 Chat', besideRail)
+      await wait('page chat beside browser', () => !!dock()?.querySelector('section[aria-label="Page chat"]'))
+      await requestResize(900, 760)
+      await captureShot('browser-toolbar-dock-900', { group: 'browser', narrow3col: true })
+      const nativeBrowserShot = await invoke('browser_screenshot')
+      await click('Close browser', dock)
+      await wait('browser closed', () => !document.querySelector('section[aria-label="Browser"]'))
+
+      // 10, 11, 12. Local Bots (Chat @ 1280px, Items @ 900px, Orchestration @ 1280px)
+      await requestResize(1280, 820)
+      await click('Local Bots')
+      await wait('bot chat rendered', () => logBox()?.textContent.includes('IMPECCABLE_BOT_TOKEN'))
+      await captureShot('bots-chat-1280', { group: 'chat_main' })
+
+      const itemsTab = await wait('bot items tab', () =>
+        [...main().querySelectorAll('[role="tab"]')].find(el => el.textContent.trim().startsWith('Items'))
+      )
+      itemsTab.click()
+      await wait('bot items rendered', () => document.body.innerText.includes('IMPECCABLE_ITEM_MARKER'))
+      await requestResize(900, 760)
+      await captureShot('bots-items-900', { group: 'chat_main' })
+
+      await requestResize(1280, 820)
+      await click('Orchestration')
+      await wait('orchestration workers rendered', () => document.body.innerText.includes('Keep open'))
+      await captureShot('bots-orchestration-1280', { group: 'chat_main' })
+
+      // 13 & 14. Automations Visual Schedule Builder + Cards @ 1280px & 900px
+      await click('Automations')
+      await set('Schedule', 'cron')
+      await wait('visual schedule builder rendered', () => document.body.innerText.includes('다음 3회 실행 예정'))
+      await captureShot('automations-builder-1280', { group: 'settings_automation' })
+      await requestResize(900, 760)
+      await captureShot('automations-builder-900', { group: 'settings_automation' })
+
+      // 15 & 16. Settings (Agents Model & Effort + Browser & Vault + Action List Editor) @ 1280px
+      await requestResize(1280, 820)
+      await click('Settings & Diagnostics')
+      await click('Agents')
+      await wait('settings agents model effort', () => document.body.innerText.includes('Model and effort'))
+      await captureShot('settings-agents-1280', { group: 'settings_automation' })
+
+      await click('Browser & Vault')
+      await wait('settings browser action list', () => document.body.innerText.includes('일일 점검 리포트'))
+      await click('편집 일일 점검 리포트')
+      await wait('action editor expanded', () => document.querySelector('[aria-label="액션 편집기 일일 점검 리포트"]'))
+      await captureShot('settings-browser-vault-actions-1280', { group: 'settings_automation' })
+
+      await record('qa_imp_pass_complete', {
+        theme,
+        shotCount: shotResults.length,
+        narrow900MainWidthPx: narrow900Telemetry.layout.mainWidth,
+        sidechatConfirmPickers,
+        nativeBrowserShotBytes: nativeBrowserShot?.pngBase64?.length ?? 0,
+        consoleErrorCount: consoleErrors.length,
+        consoleErrors: consoleErrors.slice(0, 10)
+      })
+      return
+    }
     if (scene === 25) {
       // scripts/qa-wave-b-e2e.py coordinates Wave B:
       // Track B1 (In-Chat Search, Cross-Chat Search, Conversation Navigator + Pin persistence, 0px Horizontal Overflow)

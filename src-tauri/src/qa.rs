@@ -14,6 +14,8 @@ pub const COMPOSER: u8 = 23;
 pub const WAVE_A: u8 = 24;
 /// Wave B end-to-end verification: Track B1 search/navigator/0px overflow + Track B2 sidecar side chat.
 pub const WAVE_B: u8 = 25;
+/// Impeccable v4.13.22 live visual audit & screenshot capture across Light/Dark themes and 900/1280/1440px widths.
+pub const IMPECCABLE: u8 = 26;
 
 pub fn scene(hidden: bool, data: &Path, value: &str) -> Option<u8> {
     let folder = data.parent()?;
@@ -23,7 +25,7 @@ pub fn scene(hidden: bool, data: &Path, value: &str) -> Option<u8> {
     {
         return None;
     }
-    value.parse().ok().filter(|n| *n <= WAVE_B)
+    value.parse().ok().filter(|n| *n <= IMPECCABLE)
 }
 
 #[cfg(target_os = "macos")]
@@ -73,9 +75,79 @@ pub fn watch_probe(handle: tauri::AppHandle) {
                         crate::diagnostics::log("info", "qa_resized", serde_json::json!({"width":w,"height":h}));
                     }
                 }
+            } else if let Some(rest) = trimmed.strip_prefix("snapshot ") {
+                if handle.state::<crate::App>().qa_scene == Some(IMPECCABLE) {
+                    if let Ok(seq) = rest.trim().parse::<u32>() {
+                        capture_framed(&handle, seq);
+                    }
+                }
             }
         }
     });
+}
+
+#[cfg(target_os = "macos")]
+fn capture_framed(handle: &tauri::AppHandle, seq: u32) {
+    use std::io::Write;
+    use tauri::Manager;
+    let Some(win) = handle.get_webview_window("main") else {
+        crate::diagnostics::log("error", "qa_snapshot_failed", serde_json::json!({"seq": seq, "error": "main window missing"}));
+        return;
+    };
+    let notify_win = win.clone();
+    let res = win.with_webview(move |view| {
+        let done = block2::RcBlock::new(move |image: *mut objc2_app_kit::NSImage, error: *mut objc2_foundation::NSError| {
+            // SAFETY: WebKit lends this image for the duration of its completion handler.
+            let encoded = unsafe { image.as_ref() }
+                .filter(|_| error.is_null())
+                .ok_or_else(|| "Snapshot failed".to_string())
+                .and_then(png)
+                .and_then(|bytes| {
+                    let len = u32::try_from(bytes.len()).map_err(|_| "Snapshot too large".to_string())?;
+                    Ok((len, bytes))
+                });
+            match encoded {
+                Ok((len, bytes)) => {
+                    let mut out = std::io::stdout().lock();
+                    let mut header = [0u8; 12];
+                    header[0..4].copy_from_slice(b"OPNG");
+                    header[4..8].copy_from_slice(&seq.to_be_bytes());
+                    header[8..12].copy_from_slice(&len.to_be_bytes());
+                    if let Err(e) = out
+                        .write_all(&header)
+                        .and_then(|()| out.write_all(&bytes))
+                        .and_then(|()| out.flush())
+                    {
+                        crate::diagnostics::log("error", "qa_snapshot_failed", serde_json::json!({"seq": seq, "error": e.to_string()}));
+                    } else {
+                        crate::diagnostics::log("info", "qa_snapshot_sent", serde_json::json!({"seq": seq, "bytes": len}));
+                    }
+                }
+                Err(e) => {
+                    crate::diagnostics::log("error", "qa_snapshot_failed", serde_json::json!({"seq": seq, "error": e}));
+                }
+            }
+            let _ = notify_win.eval(format!("window.__qaShotDone = {seq}"));
+        });
+        // SAFETY: Tauri supplies a live WKWebView on the main thread. WebKit copies the completion block.
+        unsafe {
+            let web = &*view.inner().cast::<objc2_web_kit::WKWebView>();
+            let snapshot = objc2_web_kit::WKSnapshotConfiguration::new(objc2::MainThreadMarker::new_unchecked());
+            web.takeSnapshotWithConfiguration_completionHandler(Some(&snapshot), &done);
+        }
+    });
+    if let Err(e) = res {
+        crate::diagnostics::log("error", "qa_snapshot_failed", serde_json::json!({"seq": seq, "error": e.to_string()}));
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn capture_framed(handle: &tauri::AppHandle, seq: u32) {
+    use tauri::Manager;
+    crate::diagnostics::log("warn", "qa_snapshot_unsupported", serde_json::json!({"seq": seq}));
+    if let Some(win) = handle.get_webview_window("main") {
+        let _ = win.eval(format!("window.__qaShotDone = {seq}"));
+    }
 }
 
 // Each stress cycle runs in a new process. Only log the first confirmed
