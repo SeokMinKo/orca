@@ -94,7 +94,7 @@ function Editor({ bots, job, busy, cancel, save }: {
       <Field label="Command (JSON array)" hint="Review and approve its SHA-256 in Details before it can run.">
         <Textarea rows={2} required placeholder='["program","argument"]' value={command} onChange={(e) => setCommand(e.target.value)} />
       </Field>}
-    <div className="flex items-center gap-2">
+    <div className="flex flex-wrap items-center gap-2">
       <label className="mr-auto flex items-center gap-2"><input type="checkbox" checked={enabled}
         onChange={(e) => setEnabled(e.target.checked)} />Enabled</label>
       {job && <Button type="button" variant="ghost" disabled={busy} onClick={cancel}>Cancel</Button>}
@@ -146,12 +146,12 @@ export function Schedules({ bots }: { bots: Bot[] }) {
           const detailRuns = detail?.id === job.id && detail.cron && detail.enabled ? nextCronRuns(detail.cron, new Date(), 3) : []
           return <div className="grid gap-2 border-b pb-2" key={job.id}>
             <div className="flex flex-wrap items-center gap-2">
-              <div className="min-w-0 flex-1 break-all">
+              <div className="min-w-40 flex-1 break-all">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span>{job.name} · {job.bot ?? 'Command'}</span>
                   {job.cron && (
-                    <Badge variant="compactMuted" className="font-mono" title={job.cron}>
-                      {job.cron}
+                    <Badge variant="compactMuted" className="max-w-full font-mono" title={job.cron}>
+                      <span className="truncate">{job.cron}</span>
                     </Badge>
                   )}
                 </div>

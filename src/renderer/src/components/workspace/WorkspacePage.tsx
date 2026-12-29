@@ -33,7 +33,7 @@ function Workspace({ path, repo, branch, changes }: { path: string; repo: string
   return (
     <>
       <ContentHeader>
-        <div role="tablist" aria-label="Worktree" className="flex items-center gap-1">
+        <div role="tablist" aria-label="Worktree" className="flex min-w-0 flex-wrap items-center gap-1">
           {TAB_LABELS.map(({ tab: id, label, icon: Icon }, index) => (
             <PillTab key={id} active={tab === id} title={formatShortcut(`CmdOrCtrl+${index + 1}`)} onClick={() => goTo({ tab: id })}>
               <Icon />
@@ -47,7 +47,7 @@ function Workspace({ path, repo, branch, changes }: { path: string; repo: string
         <div className="min-w-0 flex-1 self-stretch" data-tauri-drag-region />
         <IconButton label="Link an issue or pull request" side="bottom" onClick={() => setLinking('reference')}><Link /></IconButton>
         <IconButton label="Ports of this worktree" side="bottom" onClick={() => setLinking('ports')}><Network /></IconButton>
-        <span className="flex min-w-0 items-center gap-1.5 px-2 text-xs text-muted-foreground" title={path}>
+        <span className="flex max-w-full min-w-0 items-center gap-1.5 px-2 text-xs text-muted-foreground" title={path}>
           <span className="truncate">{repo}</span>
           <GitBranch className="size-3.5 shrink-0" />
           <span className="truncate text-foreground">{branch}</span>

@@ -11,7 +11,9 @@ import { call, errorText, log, on, type Bot } from '@/lib/ipc'
 import { askBot } from '@/lib/sidecar'
 import { isPrimaryMod } from '@/lib/keyboard/shortcut-platform'
 import { useLoad } from '@/lib/use-load'
-import { findWorktree, updateSettings, useApp } from '@/store/app-store'
+import { findWorktree, isRailTab, updateSettings, useApp } from '@/store/app-store'
+import { RAIL_TABS, RailPanel } from '../chat/ChatRail'
+import { PillTab } from '../shell/primitives'
 import { IconButton } from '../shell/IconButton'
 import { ResizeHandle } from '../shell/ResizeHandle'
 import { usePreferences } from './SidecarBrowserAgents'
@@ -259,17 +261,23 @@ export default function SidecarBrowser() {
   const closing = useRef(false)
   const root = useRef<HTMLElement>(null)
   const prefs = usePreferences()
-  const [chat, setChat] = useState<boolean>()
+  const rail = useApp((state) => state.browserRail)
+  const showRail = (browserRail: typeof rail) => useApp.setState({ browserRail })
+  useEffect(() => () => useApp.setState({ browserRail: null }), [])
+  // The page chat stays once it was open, with its question and its conversations.
+  const [chatted, setChatted] = useState(false)
+  if (rail === 'page' && !chatted) setChatted(true)
   const [width, setWidth] = useState<number>()
   const panelWidth = Math.min(520, Math.max(280, width ?? prefs.data?.chat_panel_width ?? 320))
   const bar = !!prefs.data?.bookmarks_bar_visible
   const origin = siteOrigin(state?.url ?? '')
+  const docked = rail !== null
   useLayoutEffect(() => {
     const dock = root.current?.closest<HTMLElement>('aside[aria-label="Sidecar"]')
-    if (!chat || !dock) return
+    if (!docked || !dock) return
     dock.style.setProperty('--browser-chat-space', '360px')
     return () => { dock.style.removeProperty('--browser-chat-space') }
-  }, [chat])
+  }, [docked])
   const fail = useCallback((reason: unknown) => {
     log('warn', 'browser_ui_failed', { reason: errorText(reason) })
     setError(errorText(reason))
@@ -316,7 +324,7 @@ export default function SidecarBrowser() {
     closing.current = true
     try {
       await browser.close()
-      updateSettings({ sidecarOpen: false, sidecarTab: null })
+      updateSettings(isRailTab(rail) ? { sidecarTab: rail } : { sidecarOpen: false, sidecarTab: null })
     } catch (reason) {
       closing.current = false
       fail(reason)
@@ -352,8 +360,8 @@ export default function SidecarBrowser() {
               if (!bar) void bookmarks.reload()
               persist({ bookmarks_bar_visible: !bar })
             }}><BookMarked /></IconButton>
-          <IconButton label="Page chat" aria-pressed={!!chat} className="aria-pressed:bg-accent"
-            onClick={() => setChat(!chat)}><MessageSquare /></IconButton>
+          <IconButton label="Page chat" aria-pressed={rail === 'page'} className="aria-pressed:bg-accent"
+            onClick={() => showRail(rail === 'page' ? null : 'page')}><MessageSquare /></IconButton>
           <VaultMenu key={origin} origin={origin} />
           {recorder.toolbar}
         </div>
@@ -364,10 +372,17 @@ export default function SidecarBrowser() {
       {recorder.banners}
       <div className="flex min-h-0 min-w-0 flex-1">
         <Viewport open={!!state?.open} fail={fail} />
-        {chat !== undefined && <div className="relative ml-1 min-w-0 shrink-0"
-          style={{ display: chat ? 'flex' : 'none', width: panelWidth, maxWidth: 'calc(100% - 84px)' }}>
+        {(docked || chatted) && <div className="relative ml-1 min-w-0 shrink-0 flex-col border-l border-border"
+          style={{ display: docked ? 'flex' : 'none', width: panelWidth, maxWidth: 'calc(100% - 84px)' }}>
           <ResizeHandle label="Resize page chat" side="left" width={panelWidth} min={280} max={520} onResize={resize} />
-          <PageChat initial={prefs.data?.default_chat_agent ?? null} save={agent => persist({ default_chat_agent: agent })} />
+          <div role="tablist" aria-label="Beside the page" className="flex shrink-0 flex-wrap items-center gap-1 border-b border-border px-1.5 py-1">
+            <PillTab active={rail === 'page'} onClick={() => showRail('page')}>페이지 Chat</PillTab>
+            {RAIL_TABS.map(({ tab, label }) => <PillTab key={tab} active={rail === tab} onClick={() => showRail(tab)}>{label}</PillTab>)}
+          </div>
+          {chatted && <div className={rail === 'page' ? 'flex min-h-0 min-w-0 flex-1' : 'hidden'}>
+            <PageChat initial={prefs.data?.default_chat_agent ?? null} save={agent => persist({ default_chat_agent: agent })} />
+          </div>}
+          {isRailTab(rail) && <RailPanel tab={rail} />}
         </div>}
       </div>
       {state?.open && <Comments pin={pin} dismiss={() => setPin(null)} fail={fail} />}

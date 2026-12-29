@@ -22,7 +22,7 @@ export function Decision({ question, options, answer }: {
   return <div className="grid gap-2 p-2 text-xs">
     <strong className="break-words">{question}</strong>
     <div className="flex flex-wrap gap-1">
-      {options?.map((option) => <Button variant="outline" key={option} size="xs" className="h-auto whitespace-normal break-all"
+      {options?.map((option) => <Button variant="outline" key={option} size="xs" className="h-auto max-w-full whitespace-normal break-all"
         disabled={busy} onClick={() => void choose(option)}>{option}</Button>)}
     </div>
     <form className="flex flex-wrap gap-1" onSubmit={(e) => { e.preventDefault(); void choose(value) }}>

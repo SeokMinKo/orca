@@ -37,8 +37,8 @@ export function Field({
 }) {
   return (
     <div className="grid gap-1.5 text-sm">
-      <div className="flex items-end gap-2">
-        <label className="grid min-w-0 flex-1 gap-1.5">
+      <div className="flex flex-wrap items-end gap-2">
+        <label className="grid min-w-0 flex-1 basis-32 gap-1.5">
           <span className="font-medium">{label}</span>
           {children}
         </label>
@@ -99,7 +99,7 @@ export function ContentHeader({ children, className }: { children: ReactNode; cl
   return (
     <div
       data-tauri-drag-region
-      className={cn('flex h-9 shrink-0 items-center gap-1 border-b border-sidebar-border px-1.5 select-none', className)}
+      className={cn('flex min-h-9 shrink-0 flex-wrap items-center gap-1 border-b border-sidebar-border px-1.5 select-none', className)}
     >
       {children}
     </div>

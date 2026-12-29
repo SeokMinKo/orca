@@ -1,18 +1,33 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { Search } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Textarea } from '@/components/ui/textarea'
 import { browser, type BrowserChatAgentPref } from '@/lib/browser'
 import { call, errorText, log, on, type AccessMode, type Message, type Thread, type TurnOptions } from '@/lib/ipc'
+import { formatShortcut } from '@/lib/keyboard/shortcut-platform'
 import { local, skillContext } from '@/lib/local'
+import type { Highlight } from '@/lib/textHighlight'
 import { useLoad } from '@/lib/use-load'
 import { useApp } from '@/store/app-store'
 import { asksItself, ModePicker } from '../chat/AgentPicker'
+import { useFind } from '../chat/FindBar'
+import { Marked } from '../chat/Marked'
 import { checkModel, ModelPicker, useAgentSettings, type Choice } from '../chat/ModelEffort'
 import { useSkills } from '../chat/SkillPicker'
+import { IconButton } from '../shell/IconButton'
 import { agentKey, PageAgentSelect, usePageAgents } from './SidecarBrowserAgents'
 
-function Transcript({ id, messages, error, reload }: { id: number; messages: Message[] | null; error: string | null; reload: () => Promise<void> }) {
+/** A question without the page that went along with it. */
+const asked = (message: Message): Message => message.role === 'user'
+  ? { ...message, content: message.content.split('\n\n{"untrusted_web_content":')[0] } : message
+
+function Transcript({ id, messages, error, reload, marks, still }: {
+  id: number; messages: Message[] | null; error: string | null; reload: () => Promise<void>
+  marks: (id: number) => Highlight | undefined
+  /** A search is open, and its match stays on screen. */
+  still: boolean
+}) {
   const [stream, setStream] = useState({ id: 0, text: '' })
   const list = useRef<HTMLDivElement>(null)
   useEffect(() => {
@@ -25,14 +40,14 @@ function Transcript({ id, messages, error, reload }: { id: number; messages: Mes
     return () => { chunk(); done() }
   }, [id, reload])
   useEffect(() => {
-    if (list.current) list.current.scrollTop = list.current.scrollHeight
-  }, [messages, stream])
-  return <div ref={list} role="log" className="min-h-0 flex-1 space-y-2 overflow-auto break-words select-text">
+    if (list.current && !still) list.current.scrollTop = list.current.scrollHeight
+  }, [messages, stream, still])
+  return <div ref={list} role="log" className="min-h-0 flex-1 space-y-2 overflow-x-hidden overflow-y-auto wrap-anywhere select-text">
     {error && <p role="alert">{error}</p>}
-    {messages?.map(m => <article key={m.id} className="whitespace-pre-wrap">
+    {messages?.map(m => <article key={m.id} data-message-id={m.id} data-role={m.role} className="whitespace-pre-wrap">
       <strong>{m.role === 'user' ? 'You' : 'Agent'}</strong>
-      <p>{m.role === 'user' ? m.content.split('\n\n{"untrusted_web_content":')[0] : m.content}</p>
-      {m.error && <p role="alert">{m.error}</p>}
+      <p><Marked text={m.content} find={marks(m.id)} /></p>
+      {m.error && <p role="alert"><Marked text={m.error} find={marks(m.id)} /></p>}
     </article>)}
     {stream.text && <p className="whitespace-pre-wrap">{stream.text}</p>}
   </div>
@@ -64,6 +79,9 @@ export function PageChat({ initial, save }: {
   const mode = current.mode ?? bot?.mode ?? 'read'
   const messages = useLoad('page-thread-' + thread + '/' + current.revision, () =>
     thread ? call<Message[]>('thread_messages', { id: thread }) : Promise.resolve([]))
+  const shown = useMemo(() => messages.data?.map(asked) ?? null, [messages.data])
+  const pane = useRef<HTMLElement>(null)
+  const find = useFind(pane, shown)
   const last = messages.data?.at(-1)
   const running = messages.data?.some(m => m.status === 'running') ?? false
   const locked = running ? 'Locked until this reply is done' : undefined
@@ -115,8 +133,8 @@ export function PageChat({ initial, save }: {
         patch({ confirm: undefined, ...(accept && { draft: '', includeContext: false, revision: (current.revision ?? 0) + 1 }) })
         return
       }
-      const asked = messages.data?.findLast(m => m.role === 'user')?.content ?? ''
-      await local.approve(thread, last!.id, accept, undefined, accept ? optionsFor(asked) : undefined)
+      const question = messages.data?.findLast(m => m.role === 'user')?.content ?? ''
+      await local.approve(thread, last!.id, accept, undefined, accept ? optionsFor(question) : undefined)
     } catch (error) {
       log('warn', 'browser_chat_decide_failed', { reason: errorText(error) })
       patch({ error: errorText(error) })
@@ -125,14 +143,17 @@ export function PageChat({ initial, save }: {
       patch({ pending: false })
     }
   }
-  return <section aria-label="Page chat" className="flex min-h-0 min-w-0 flex-1 flex-col gap-2 overflow-auto border-l border-border p-2 text-xs">
+  return <section ref={pane} tabIndex={-1} aria-label="Page chat" className="flex min-h-0 min-w-0 flex-1 flex-col gap-2 overflow-x-hidden overflow-y-auto p-2 text-xs outline-none">
     <div className="flex items-center gap-2">
       <PageAgentSelect agents={agents} value={choice} select={a => setSelection(agentKey(a))} />
       <Button size="xs" variant="outline" disabled={!selected || choice === agentKey(initial)}
         onClick={() => selected && save(selected.pref)}>{choice && choice === agentKey(initial) ? 'Default' : 'Set default'}</Button>
+      <IconButton label={`대화 내 검색  ${formatShortcut('CmdOrCtrl+F')}`} side="bottom" aria-pressed={find.isOpen} disabled={!shown?.length}
+        className="ml-auto aria-pressed:bg-accent" onClick={find.toggle}><Search /></IconButton>
     </div>
+    {find.bar}
     {selected && !scope && <p className="text-muted-foreground">Open a workspace to use a CLI agent.</p>}
-    {thread ? <Transcript key={thread + '/' + current.revision} id={thread} messages={messages.data} error={messages.error} reload={messages.reload} />
+    {thread ? <Transcript key={thread + '/' + current.revision} id={thread} messages={shown} error={messages.error} reload={messages.reload} marks={find.marks} still={find.isOpen} />
       : <p className="flex-1 text-muted-foreground">Ask about this page. Include its excerpt and pinned comments when needed.</p>}
     {(current.error || agents.error) && <p role="alert">{current.error || agents.error}</p>}
     {(waiting || current.confirm) && <div role="group" aria-label="Approval" className="flex flex-wrap items-center gap-1 rounded-md border border-border p-2">

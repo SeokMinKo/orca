@@ -79,6 +79,7 @@ const BANNED_CODE = [
   [/^src\/renderer\/src\/(?:App\.tsx|components\/(?!ui\/))/, /\bmetaKey\b|⌘|this Mac\b|\bFinder\b/, 'other systems have other keys and names; ask lib/keyboard/shortcut-platform'],
   [/^src\/renderer\/src\/components\/git\/Review\.tsx$/, /\bmode\s*:\s*(['"])\s*read\s*\1/, 'use the selected review chat mode'],
   [/^src\/renderer\/(?!.*\.test\.tsx?$)/, /allow-same-origin/, 'a frame of the same origin could reach the app and lift its own sandbox'],
+  [/^src\/renderer\/src\/(?:lib\/(?:textHighlight|chat-outline|chat-jump)\.ts|components\/chat\/(?:FindBar|Marked|ChatNavigator|ChatSearch)\.tsx)$/, /\bRegExp\s*\(|\.(?:search|match|matchAll)\(\s*(?:query|needle|typed)\b/, 'what the user searches for is text and never a pattern; use findMatches'],
   [/^src\/renderer\//, /dangerouslySetInnerHTML|\b(?:inner|outer)HTML\b|\binsertAdjacentHTML\b/, 'text from a command, an agent or a file is never markup; render elements'],
   [/^(?!crates\/orca-lite-(?:daemon|cli)\/|crates\/orca-lite-core\/(?:src\/(?:lib|statusline)|tests\/stale_dirs)\.rs$|src-tauri\/src\/(?:lib|commands)\.rs$)(?:crates|src-tauri|native)\/.*\.rs$/, /status_?line/i, 'a repository must not bring a status line command; it comes only from the settings of the app'],
   [/^src\/renderer\//, /\bMap\.groupBy|Object\.groupBy/, 'missing before Safari 17.4; macOS 13 has 16'],
@@ -271,6 +272,7 @@ const PAGE_CHAT = COMPONENTS + 'sidecar/SidecarBrowserChat.tsx'
 const DEFAULTS = CORE + 'agent_defaults.rs'
 const REGISTRY = CORE + 'skill_registry.rs'
 const VIEW = CORE + 'view_context.rs'
+const NO_SIDEWAYS = 'only a table, a code block or a diff scrolls sideways, in a box of its own'
 const REQUIRED_CODE = [
   [BROWSER_ACTIONS, null, /pub fn check\(&self\) -> Res<\(\)> \{[\s\S]*Self::Type \{ \.\. \} if secret => return Err\([\s\S]*no_secret\(&json!\(self\)\)/, ACTION_NO_SECRET],
   [BROWSER_ACTIONS, 'export_json', /no_secret\(&file\)\?;/, ACTION_NO_SECRET],
@@ -344,6 +346,11 @@ const REQUIRED_CODE = [
   ['scripts/check-windows-types.sh', null, /^set -euo pipefail\n[\s\S]*cargo clippy --locked --target x86_64-pc-windows-gnu --workspace --all-targets -- -D warnings\s*$/m, TYPES],
   [VAULT, null, /#\[serde\(deny_unknown_fields\)\]\s*pub struct VaultEntryMeta \{(?:\s*pub (?:id|name|username|origin|username_selector|password_selector|submit_selector|created_at|updated_at|last_used_at): (?:String|Option<String>|i64|Option<i64>),)+\s*\}/, 'Phase 10A vault metadata only'],
   [VAULT, null, /^(?![\s\S]*impl\s+(?:\w+::)?Serialize for VaultSecret)[\s\S]*const MAX_SECRET:[^;]+;\s*pub struct VaultSecret\(Zeroizing<String>\);[\s\S]*f\.write_str\("\[REDACTED\]"\)/, 'Phase 10A opaque secret'],
+  ['src/renderer/src/assets/main.css', null, /\[data-shell-card\],\s*\[data-shell-card\] \.break-words \{\s*overflow-wrap: anywhere;/, NO_SIDEWAYS],
+  ['src/renderer/src/assets/main.css', null, /@layer base \{\s*\[data-shell-card\] \.grid > \* \{\s*min-width: 0;/, NO_SIDEWAYS],
+  ['src/renderer/src/assets/markdown-preview.css', null, /\.markdown-body pre \{[^}]*max-width: 100%;\s*overflow-x: auto;/, NO_SIDEWAYS],
+  [COMPONENTS + 'chat/Markdown.tsx', null, /table: [^\n]*<div className="max-w-full overflow-x-auto"><table>/, NO_SIDEWAYS],
+  [COMPONENTS + 'chat/ChatRail.tsx', null, /^(?![\s\S]*from '\.\/(?:ChatNavigator|SideChatPanel)')[\s\S]*lazy\(\(\) => import\('\.\/ChatNavigator'\)\)[\s\S]*lazy\(\(\) => import\('\.\/SideChatPanel'\)\)/, 'the panels of the rail load when they are opened'],
   ['src/renderer/src/assets/sidecar.css', null, /@source not '\.\.\/components\/sidecar\/SidecarBrowser\*\.tsx'/, 'Phase 10A lazy browser styles'],
   ['src/renderer/src/lib/browser.ts', null, /call<number>\('browser_chat_send', \{ threadId, message, includeContext, maxChars, options \}\)/, 'Phase 10A typed chat endpoint'],
   [COMPONENTS + 'sidecar/SidecarBrowserVault.tsx', null, /^(?![\s\S]*(?:console\.|localStorage|sessionStorage|indexedDB|JSON\.stringify|setPassword\(|(?:log|call|report)\([^\n]*(?:password|field\.value)|browser\.chatSend))[\s\S]*const password = field\.value\s+field\.value = ''[\s\S]*browser\.vaultUpdate\(initial.id, entry, password \|\| undefined\)[\s\S]*browser\.vaultAdd\(entry, password\)[\s\S]*type="password"[^>]*autoComplete="new-password"/, 'Phase 10A private credential input'],

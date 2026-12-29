@@ -6,11 +6,12 @@ import { baseName } from '@/lib/format'
 import { call, on, type BotItem } from '@/lib/ipc'
 import type { View } from '@/lib/sidecar'
 import { useLoad } from '@/lib/use-load'
-import { findWorktree, openBot, openInEditor, useApp } from '@/store/app-store'
+import { findWorktree, isRailTab, openBot, openInEditor, useApp } from '@/store/app-store'
 import { STATUSES } from '../bots/ItemBoard'
 import { Directory, fileView } from '../files/FilesPane'
 import { DiffFileView } from '../git/DiffView'
 import { useReview } from '../git/Review'
+import { RAIL_TABS, RailPanel } from '../chat/ChatRail'
 import { Empty, ErrorNote } from '../shell/common'
 
 function useRevision(workspace: string): number {
@@ -92,12 +93,13 @@ function Items() {
 
 const SidecarBrowser = lazy(() => import('./SidecarBrowser'))
 
-export const PANELS = [
+export const PANELS: readonly { tab: string; label: string }[] = [
   { tab: ':files', label: 'Files' },
   { tab: ':diff', label: 'Diff' },
   { tab: ':items', label: 'Bot Items' },
-  { tab: ':browser', label: 'Browser' }
-] as const
+  { tab: ':browser', label: 'Browser' },
+  ...RAIL_TABS
+]
 
 /** What a question about the open panel takes along. */
 export function usePanelView(tab: string | undefined): View | null {
@@ -152,6 +154,9 @@ export function QuickPanel({ tab }: { tab: string }) {
   }
   if (tab === ':items') {
     return <Items />
+  }
+  if (isRailTab(tab)) {
+    return <RailPanel tab={tab} />
   }
   if (!workspace) {
     return <Empty title="No worktree is open" />

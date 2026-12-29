@@ -6,10 +6,10 @@ import { FormDialog } from './components/shell/common'
 import { Button } from './components/ui/button'
 import { call, on, report, type TerminalInfo } from '@/lib/ipc'
 import { useInterrupted } from '@/lib/interrupted'
-import { isPrimaryMod } from '@/lib/keyboard/shortcut-platform'
+import { isPrimaryMod, isShortcutKey } from '@/lib/keyboard/shortcut-platform'
 import { useAgentReports, useStatusLine } from '@/lib/status-line'
 import { receiveHandoff } from '@/lib/chat-handoff'
-import { askInChat, goTo, refreshRepos, showFile, updateSettings, useApp } from '@/store/app-store'
+import { askInChat, goTo, refreshRepos, showFile, toggleRail, updateSettings, useApp } from '@/store/app-store'
 import { TAB_LABELS } from './components/workspace/tab-labels'
 import { WorkspacePage } from './components/workspace/WorkspacePage'
 
@@ -20,7 +20,16 @@ const SettingsPage = lazy(() => import('./components/settings/SettingsPage').the
 const SkillsPage = lazy(() => import('./components/skills/SkillsPage').then(({ SkillsPage }) => ({ default: SkillsPage })))
 
 function onShortcut(event: KeyboardEvent): void {
-  if (!isPrimaryMod(event) || event.altKey || event.shiftKey) {
+  if (!isPrimaryMod(event) || event.altKey) {
+    return
+  }
+  if (event.shiftKey) {
+    if (isShortcutKey(event, 'f')) useApp.setState({ chatSearchFocus: true })
+    else if (isShortcutKey(event, 'o')) toggleRail(':navigator')
+    else if (isShortcutKey(event, 's')) toggleRail(':side-chat')
+    else return
+    event.preventDefault()
+    event.stopPropagation()
     return
   }
   const key = event.key.toLowerCase()

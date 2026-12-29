@@ -13,7 +13,7 @@ import { goTo, useApp } from '@/store/app-store'
 import { ErrorNote, FormDialog, IconButton } from '../shell/common'
 import { deleteSkill, NewSkill, SkillEditor } from '../skills/SkillsPage'
 
-const select = 'h-7 rounded-md border bg-background px-2 text-xs'
+const select = 'h-7 min-w-0 max-w-full rounded-md border bg-background px-2 text-xs'
 const card = 'divide-y divide-border rounded-xl border border-border bg-card'
 
 const SUPPORT: [keyof McpSupport, string][] = [['stdio', 'stdio'], ['http', 'http'], ['sse', 'sse'], ['allowTools', 'allowTools']]

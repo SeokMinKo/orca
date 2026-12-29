@@ -38,6 +38,7 @@ class NoopObserver {
 window.ResizeObserver ??= NoopObserver as unknown as typeof ResizeObserver
 window.IntersectionObserver ??= NoopObserver as unknown as typeof IntersectionObserver
 Element.prototype.scrollIntoView ??= () => undefined
+Element.prototype.scrollBy ??= () => undefined
 // CodeMirror measures text; jsdom has no layout to measure.
 Range.prototype.getClientRects ??= () => [] as unknown as DOMRectList
 

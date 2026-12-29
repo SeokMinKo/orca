@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { TriangleAlert, ArrowUp, ChevronRight, Copy, Lock, MessageSquarePlus, Square, SquareTerminal, Trash2, Wrench } from 'lucide-react'
+import { TriangleAlert, ArrowUp, ChevronRight, Copy, Lock, MessageSquarePlus, Search, Square, SquareTerminal, Trash2, Wrench } from 'lucide-react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { LoadingSpinner } from '@/components/ui/LoadingSpinner'
@@ -10,7 +10,9 @@ import {
   SelectTrigger,
   SelectValue
 } from '@/components/ui/select'
-import { thisComputer } from '@/lib/keyboard/shortcut-platform'
+import { JUMP_EVENT, JUMP_MS } from '@/lib/chat-jump'
+import { useOutline } from '@/lib/chat-outline'
+import { formatShortcut, thisComputer } from '@/lib/keyboard/shortcut-platform'
 import { ImeTextarea } from '@/lib/text-input/ime/ime-text-field'
 import { compact, dollars, duration, timeAgo } from '@/lib/format'
 import {
@@ -32,13 +34,17 @@ import {
 import { local, skillContext } from '@/lib/local'
 import { fromMcp } from '@/lib/mcp-support'
 import { limitText, reasonText, shortestWait, waitText } from '@/lib/reasons'
+import type { Highlight } from '@/lib/textHighlight'
 import { useLoad } from '@/lib/use-load'
 import { goTo, installedAgents, preferredAgent, updateSettings, useApp, type ActiveChat } from '@/store/app-store'
 import { ContentHeader, Empty, ErrorNote, FormDialog, IconButton } from '../shell/common'
 import { InterruptedBar } from '../shell/Interrupted'
 import { ContextChip } from '../sidecar/ContextChip'
 import { AgentPicker, asksItself, FullAccessBadge, ModePicker } from './AgentPicker'
+import { RailButtons } from './ChatRail'
 import { DeferredMarkdown as Markdown } from './DeferredMarkdown'
+import { useFind } from './FindBar'
+import { Marked } from './Marked'
 import { checkModel, ModelPicker, useAgentSettings, type Choice } from './ModelEffort'
 import { useSkills } from './SkillPicker'
 
@@ -48,21 +54,21 @@ const unsent = new Map<string, string>()
 const views = new Map<string, SidecarViewContext>()
 const CHUNK_REFRESH_MS = 120
 
-function Tools({ tools }: { tools: string[] }) {
+function Tools({ tools, find }: { tools: string[]; find?: Highlight }) {
   if (tools.length === 0) {
     return null
   }
   return (
     <details className="group/tools mb-2 text-xs text-chat-foreground-faint">
       <summary className="flex cursor-pointer list-none items-center gap-1.5 rounded py-0.5 outline-none select-none focus-visible:ring-2 focus-visible:ring-ring">
-        <Wrench className="size-3.5" />
-        {tools.length === 1 ? tools[0] : `${tools.length} steps, last: ${tools.at(-1)}`}
-        <ChevronRight className="size-3 transition-transform group-open/tools:rotate-90" />
+        <Wrench className="size-3.5 shrink-0" />
+        <span className="min-w-0 wrap-anywhere">{tools.length === 1 ? tools[0] : `${tools.length} steps, last: ${tools.at(-1)}`}</span>
+        <ChevronRight className="size-3 shrink-0 transition-transform group-open/tools:rotate-90" />
       </summary>
       <ol className="mt-1 ml-1.5 grid gap-0.5 border-l border-border pl-3 font-mono text-2xs select-text">
         {tools.map((tool, index) => (
           <li key={index} className="break-all">
-            {tool}
+            <Marked text={tool} find={find} />
           </li>
         ))}
       </ol>
@@ -174,12 +180,12 @@ function toolFailure(output = ''): string {
   return 'Tool failed'
 }
 
-function MessageRow({ message, agent, root, actions }: { message: Message; agent: string; root: string; actions: ToolActions }) {
+function MessageRow({ message, agent, root, actions, find }: { message: Message; agent: string; root: string; actions: ToolActions; find?: Highlight }) {
   if (message.role === 'user') {
     return (
-      <div className="flex justify-end">
-        <div className="max-w-[80%] rounded-xl border border-chat-user-border bg-chat-user-surface px-3 py-2 text-sm break-words whitespace-pre-wrap text-chat-foreground-strong select-text">
-          {message.content}
+      <div data-message-id={message.id} data-role="user" className="flex min-w-0 scroll-mt-6 justify-end">
+        <div className="max-w-[80%] min-w-0 rounded-xl border border-chat-user-border bg-chat-user-surface px-3 py-2 text-sm wrap-anywhere whitespace-pre-wrap text-chat-foreground-strong select-text">
+          <Marked text={message.content} find={find} />
         </div>
       </div>
     )
@@ -188,7 +194,7 @@ function MessageRow({ message, agent, root, actions }: { message: Message; agent
   const failed = message.toolCalls?.filter((tool) => tool.status === 'failed') ?? []
   const wait = message.status === 'failed' ? shortestWait(message.fallback) : null
   return (
-    <article className="group/message min-w-0 text-chat-foreground" aria-busy={running}>
+    <article data-message-id={message.id} data-role="assistant" className="group/message min-w-0 scroll-mt-6 text-chat-foreground" aria-busy={running}>
       {failed.length > 0 && (
         <aside role="status" className="mb-2 grid gap-2 rounded-lg border bg-muted p-3 text-xs">
           <strong className="flex items-center gap-2 text-chat-warning">
@@ -212,22 +218,22 @@ function MessageRow({ message, agent, root, actions }: { message: Message; agent
       {message.toolCalls?.length ? message.toolCalls.map((tool, i) => (
         <details key={tool.id ?? i} className="mb-2 rounded-lg border bg-card p-2 text-xs">
           <summary className="cursor-pointer">
-            <span className="font-medium">{tool.name}</span>
+            <span className="font-medium wrap-anywhere"><Marked text={tool.name} find={find} /></span>
             <span className="ml-2 rounded-md bg-muted px-1.5 py-0.5 text-2xs">{tool.status}</span>
             {tool.durationMs != null && <span className="ml-2 text-muted-foreground">{tool.durationMs} ms</span>}
             <code className="mt-1 block truncate text-muted-foreground">{tool.target}</code>
           </summary>
-          <pre className="scrollbar-sleek mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-all select-text">{tool.target}{'\n'}{tool.output}</pre>
+          <pre className="scrollbar-sleek mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-all select-text"><Marked text={`${tool.target}\n${tool.output ?? ''}`} find={find} /></pre>
         </details>
-      )) : <Tools tools={message.tools.map((tool) => tool.replaceAll(`${root}/`, '').replaceAll(`${root}\\`, ''))} />}
-      {message.content ? <Markdown text={message.content} /> : null}
-      {message.error ? <ErrorNote>{message.error}</ErrorNote> : null}
+      )) : <Tools find={find} tools={message.tools.map((tool) => tool.replaceAll(`${root}/`, '').replaceAll(`${root}\\`, ''))} />}
+      {message.content ? <Markdown text={message.content} find={find} /> : null}
+      {message.error ? <ErrorNote><Marked text={message.error} find={find} /></ErrorNote> : null}
       {message.fallback?.fellBack && message.fallback.actual ? (
         <FallbackBadge trace={message.fallback} actual={message.fallback.actual} answered={message.status === 'done'} />
       ) : null}
       {wait !== null ? <CoolingNote trace={message.fallback!} wait={wait} since={message.createdAt} /> : null}
       <LimitNote limits={message.fallback?.limits ?? []} className="mt-1.5" />
-      <footer className="mt-1.5 flex h-6 items-center gap-2 text-xs text-chat-foreground-faint">
+      <footer className="mt-1.5 flex min-h-6 flex-wrap items-center gap-x-2 text-xs text-chat-foreground-faint">
         {running ? (
           <>
             <LoadingSpinner className="size-3.5" />
@@ -262,9 +268,37 @@ function MessageRow({ message, agent, root, actions }: { message: Message; agent
   )
 }
 
-function Transcript({ messages, agent, root, actions }: { messages: Message[]; agent: (message: Message) => string; root: string; actions: ToolActions }) {
+function Transcript({ threadId, messages, agent, root, actions, marks }: {
+  threadId: number
+  messages: Message[]
+  agent: (message: Message) => string
+  root: string
+  actions: ToolActions
+  marks: (id: number) => Highlight | undefined
+}) {
   const box = useRef<HTMLDivElement>(null)
   const follow = useRef(true)
+  const jumping = useRef<number | undefined>(undefined)
+  useEffect(() => useOutline.setState({ threadId, messages, box: box.current }), [threadId, messages])
+  useEffect(() => {
+    const list = box.current
+    const atEnd = (): boolean => !!list && list.scrollHeight - list.scrollTop - list.clientHeight < 40
+    // Until the jump arrived, a reply that grows must not pull the list back to its end.
+    const onJump = (): void => {
+      follow.current = false
+      window.clearTimeout(jumping.current)
+      jumping.current = window.setTimeout(() => {
+        jumping.current = undefined
+        follow.current = atEnd()
+      }, JUMP_MS)
+    }
+    list?.addEventListener(JUMP_EVENT, onJump)
+    return () => {
+      list?.removeEventListener(JUMP_EVENT, onJump)
+      window.clearTimeout(jumping.current)
+      useOutline.setState({ threadId: null, messages: [], box: null })
+    }
+  }, [])
   useLayoutEffect(() => {
     if (follow.current && box.current) {
       box.current.scrollTop = box.current.scrollHeight
@@ -275,15 +309,16 @@ function Transcript({ messages, agent, root, actions }: { messages: Message[]; a
       ref={box}
       role="log"
       aria-label="Conversation"
-      className="scrollbar-sleek min-h-0 flex-1 overflow-y-auto"
+      className="scrollbar-sleek min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto"
       onScroll={(event) => {
+        if (jumping.current !== undefined) return
         const { scrollHeight, scrollTop, clientHeight } = event.currentTarget
         follow.current = scrollHeight - scrollTop - clientHeight < 40
       }}
     >
-      <div className="mx-auto grid max-w-(--chat-content-max-width) gap-5 px-6 py-6">
+      <div className="mx-auto grid max-w-(--chat-content-max-width) grid-cols-1 gap-5 px-6 py-6">
         {messages.map((message) => (
-          <MessageRow key={message.id} message={message} agent={agent(message)} root={root} actions={actions} />
+          <MessageRow key={message.id} message={message} agent={agent(message)} root={root} actions={actions} find={marks(message.id)} />
         ))}
       </div>
     </div>
@@ -552,13 +587,23 @@ export function ChatPane({
     if (threadId !== undefined) useApp.setState(({ usage }) => ({ usage: { ...usage, [threadId]: JSON.parse(used) } }))
   }, [threadId, used])
   const noAgents = agents !== null && installedAgents(agents).length === 0
+  const pane = useRef<HTMLDivElement>(null)
+  const find = useFind(pane, messages.data, true)
+  const jump = useApp((state) => state.chatJump)
+  const { jump: findMessage } = find
+  const loaded = messages.data !== null
+  useEffect(() => {
+    if (!jump || jump.threadId !== threadId || !loaded) return
+    useApp.setState({ chatJump: null })
+    findMessage(jump)
+  }, [jump, threadId, loaded, findMessage])
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col bg-chat-pane">
+    <div ref={pane} className="flex min-h-0 min-w-0 flex-1 flex-col bg-chat-pane">
       <ContentHeader className="px-3">
         {threads.data && threads.data.length > 0 ? (
           <Select value={thread ? String(thread.id) : 'new'} onValueChange={(id) => setChosen(id === 'new' ? 'new' : Number(id))}>
-            <SelectTrigger size="xs" aria-label="Chat" className="max-w-80 border-transparent shadow-none">
+            <SelectTrigger size="xs" aria-label="Chat" className="max-w-80 min-w-0 flex-[0_1_auto] border-transparent shadow-none">
               <SelectValue />
             </SelectTrigger>
             <SelectContent className="max-w-96">
@@ -582,6 +627,11 @@ export function ChatPane({
             <SquareTerminal /> Open in Terminal
           </Button>
         )}
+        <IconButton label={`대화 내 검색  ${formatShortcut('CmdOrCtrl+F')}`} side="bottom" aria-pressed={find.isOpen} disabled={!messages.data?.length}
+          className="aria-pressed:bg-accent aria-pressed:text-accent-foreground" onClick={find.toggle}>
+          <Search />
+        </IconButton>
+        <RailButtons />
         <IconButton label="New chat" side="bottom" disabled={!thread} onClick={() => {
           setFresh(null)
           setChosen('new')
@@ -594,6 +644,7 @@ export function ChatPane({
           </IconButton>
         ) : null}
       </ContentHeader>
+      {find.bar}
       {threads.error ? <ErrorNote retry={threads.reload}>{threads.error}</ErrorNote> : null}
       {(!native && agentId || thread && !thread.sessionRef && !running) &&
         <p className="px-5 py-1 text-xs text-muted-foreground">
@@ -602,7 +653,7 @@ export function ChatPane({
       <LimitNote limits={limits ?? []} className="px-5 py-1" />
       {messages.error ? <ErrorNote retry={messages.reload}>{messages.error}</ErrorNote> : null}
       {messages.data && messages.data.length > 0 ? (
-        <Transcript key={threadId} messages={messages.data} agent={answering} root={scope} actions={{
+        <Transcript key={threadId} threadId={threadId!} marks={find.marks} messages={messages.data} agent={answering} root={scope} actions={{
           isMcp: (message, tool) => fromMcp(tool, answererOf(message), servers.data ?? []),
           manageMcp: () => {
             useApp.setState({ skillsSection: 'mcp' })

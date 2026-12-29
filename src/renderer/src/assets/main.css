@@ -743,6 +743,20 @@ body[data-modal-overlay-open]
   overflow: hidden;
 }
 
+/* Nothing in the shell is wider than its column. Paths, links and hashes break anywhere, which unlike
+   `break-word` also makes the narrowest size of their box small, and the cell of a grid may be narrower than
+   its longest word. A box that must scroll sideways says so itself, with `overflow-x-auto`. */
+[data-shell-card],
+[data-shell-card] .break-words {
+  overflow-wrap: anywhere;
+}
+
+@layer base {
+  [data-shell-card] .grid > * {
+    min-width: 0;
+  }
+}
+
 /* App-rail shell (AppWorkspaceShell [data-shell-card]): rail, header row, list, right sidebar and status bar share
    the frame color; the workspace content sits inside it as a rounded card flush at the top edge. */
 .app-shell-frame[data-shell-card] {

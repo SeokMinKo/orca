@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client'
 import { toast } from 'sonner'
 import { afterEach } from 'vitest'
 import { TooltipProvider } from './components/ui/tooltip'
+import type { Message } from './lib/ipc'
 import { DEFAULT_SETTINGS, useApp } from './store/app-store'
 
 export const workspace = '/w/review'
@@ -68,4 +69,22 @@ export async function fill(label: string, value: string): Promise<void> {
     Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), 'value')!.set!.call(node, value)
     node.dispatchEvent(new Event(node.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }))
   })
+}
+
+/** A key as the browser sends it, on what has the focus unless told otherwise. */
+export const type = (key: string, init: KeyboardEventInit = {}, target: Element = document.activeElement ?? document.body) => act(async () => {
+  target.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init }))
+})
+
+/** A message of a chat; the rest is as it mostly is. */
+export const message = (id: number, role: Message['role'], content: string, more: Partial<Message> = {}): Message =>
+  ({ id, threadId: 1, role, content, tools: [], status: 'done', error: null, durationMs: null, createdAt: Date.UTC(2026, 0, 1, 0, id), ...more }) as Message
+
+/** Answers for the chat of `workspace` with these messages. */
+export const chatOf = (messages: Message[], more?: (command: string, args: unknown) => unknown) => (command: string, args: unknown): unknown => {
+  const special = more?.(command, args)
+  if (special !== undefined) return special
+  if (command === 'threads_list') return [{ id: 1, kind: 'worktree', scope: workspace, title: 'Chat', agentId: 'claude', mode: 'read', sessionRef: 's', updatedAt: 0 }]
+  if (command === 'thread_messages') return messages
+  if (command === 'list_turn_pins' || command === 'bots_list' || command === 'sidecar_list') return []
 }

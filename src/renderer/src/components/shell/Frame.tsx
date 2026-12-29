@@ -2,6 +2,7 @@ import { lazy, Suspense, type ReactNode } from 'react'
 import { PanelRight, Search } from 'lucide-react'
 import { formatShortcut } from '@/lib/keyboard/shortcut-platform'
 import { goTo, updateSettings, useApp } from '@/store/app-store'
+import { ChatSearch } from '../chat/ChatSearch'
 import { AppRail, PAGE_LABELS } from './AppRail'
 import { SIDECAR_KEYS } from '@/lib/sidecar'
 import { IconButton } from './IconButton'
@@ -57,7 +58,7 @@ export function Frame({ sidebar, children }: { sidebar: ReactNode; children: Rea
           <div className="flex min-h-0 flex-1">
             <AppRail />
             <aside className="flex min-w-0 flex-1 flex-col" aria-label={PAGE_LABELS[page].label}>
-              {sidebar}
+              <ChatSearch>{sidebar}</ChatSearch>
             </aside>
           </div>
           <ResizeHandle label="Resize sidebar" side="right" width={width} min={200} max={420} onResize={(sidebarWidth) => updateSettings({ sidebarWidth })} />

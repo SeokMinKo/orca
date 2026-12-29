@@ -38,7 +38,7 @@ export function SidecarAskBar({ preferred, view }: { preferred: string | null; v
     }
   }
   return (
-    <form className="grid shrink-0 gap-1.5 border-t border-border p-2" onSubmit={(event) => {
+    <form className="grid shrink-0 grid-cols-1 gap-1.5 border-t border-border p-2" onSubmit={(event) => {
       event.preventDefault()
       void send()
     }}>
@@ -60,7 +60,7 @@ export function SidecarAskBar({ preferred, view }: { preferred: string | null; v
           {bots.data?.map((bot) => <option key={bot.slug} value={bot.slug}>{bot.name}</option>)}
         </select>
         <div className="flex-1" />
-        <NativeButton type="submit" size="xs" disabled={busy || !text.trim()}>
+        <NativeButton type="submit" className="shrink-0" size="xs" disabled={busy || !text.trim()}>
           <SendHorizontal />
           {target === CHAT ? 'Send to Chat' : 'Ask Bot'}
         </NativeButton>

@@ -1,0 +1,20 @@
+mark[data-match] {
+  background: color-mix(in srgb, var(--markdown-search-match) 40%, transparent);
+  color: inherit;
+  border-radius: 2px;
+}
+
+mark[data-match][data-active] {
+  background: var(--markdown-search-match);
+  outline: 1px solid var(--foreground);
+}
+
+.dark mark[data-match][data-active] {
+  color: var(--primary-foreground);
+}
+
+[data-jumped] {
+  border-radius: var(--radius-md);
+  outline: 2px solid var(--ring);
+  outline-offset: 4px;
+}

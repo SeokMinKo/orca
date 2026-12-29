@@ -95,6 +95,7 @@
   margin: 1em 0;
   padding: 14px 18px;
   border-radius: 8px;
+  max-width: 100%;
   overflow-x: auto;
   line-height: 1.55;
 }
@@ -184,6 +185,8 @@
   margin: 1em 0;
   border-collapse: collapse;
   width: 100%;
+  /* It scrolls in its own box, so its words stay whole. */
+  overflow-wrap: normal;
   font-size: 0.95em;
 }
 

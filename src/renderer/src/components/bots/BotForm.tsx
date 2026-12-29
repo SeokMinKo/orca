@@ -89,7 +89,7 @@ function Fallbacks({ value, bot, settingsOf, onChange }: { value: ModelTarget[];
       </p>
       <ol className="grid gap-1.5">
         {value.map((target, index) => (
-          <li key={index} className="flex items-center gap-1.5 *:data-[slot=select-trigger]:max-w-36">
+          <li key={index} className="flex flex-wrap items-center gap-1.5 *:data-[slot=select-trigger]:max-w-36">
             <Target
               name={`Fallback ${index + 1}`}
               bot={bot}
@@ -135,7 +135,7 @@ export function useBotForm(initial: BotMeta, bot: string | null = null): { meta:
         </Field>
         <section aria-label="Agent" className="grid gap-1.5 text-sm">
           <h3 className="font-medium">Agent</h3>
-          <div className="flex items-center gap-1.5 *:data-[slot=select-trigger]:max-w-48">
+          <div className="flex flex-wrap items-center gap-1.5 *:data-[slot=select-trigger]:max-w-48">
             <Target name="Primary" bot={bot} settingsOf={agents.of} value={meta} onChange={({ agentId, model, effort }) => set({ agentId, model, effort })} />
           </div>
           {agents.error && <ErrorNote retry={agents.reload}>{agents.error}</ErrorNote>}

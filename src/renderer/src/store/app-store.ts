@@ -81,8 +81,18 @@ export type Dialog =
   | { kind: 'remove-repo'; repo: Repo }
   | null
 
+/** What shows beside the chat. While the browser is open it goes next to its page, so that stays open. */
+export type RailTab = ':navigator' | ':side-chat'
+export const isRailTab = (tab: string | null | undefined): tab is RailTab => tab === ':navigator' || tab === ':side-chat'
+
 type State = {
   settings: Settings
+  /** What is docked beside the page of the built-in browser. */
+  browserRail: 'page' | RailTab | null
+  /** A search result to show, until its chat has it on screen. */
+  chatJump: { threadId: number; messageId: number; query: string; caseSensitive: boolean; tool: boolean } | null
+  /** The search over all chats wants the caret. */
+  chatSearchFocus: boolean
   dataDir: string
   version: string
   repos: Repo[] | null
@@ -127,6 +137,9 @@ type State = {
 
 export const useApp = create<State>(() => ({
   settings: DEFAULT_SETTINGS,
+  browserRail: null,
+  chatJump: null,
+  chatSearchFocus: false,
   dataDir: '',
   version: '',
   repos: null,
@@ -203,6 +216,18 @@ export function updateSettings(patch: Partial<Settings>): void {
 
 export const goTo = (patch: Partial<Pick<Settings, 'page' | 'tab' | 'workspace'>>): void =>
   updateSettings(patch)
+
+const browserShown = ({ sidecarOpen, sidecarTab }: Settings): boolean => sidecarOpen && sidecarTab === ':browser'
+
+export const railShown = ({ settings, browserRail }: Pick<State, 'settings' | 'browserRail'>, tab: RailTab): boolean =>
+  browserShown(settings) ? browserRail === tab : settings.sidecarOpen && settings.sidecarTab === tab
+
+export function toggleRail(tab: RailTab): void {
+  const state = useApp.getState()
+  const shown = railShown(state, tab)
+  if (browserShown(state.settings)) useApp.setState({ browserRail: shown ? null : tab })
+  else updateSettings(shown ? { sidecarOpen: false } : { sidecarOpen: true, sidecarTab: tab })
+}
 
 export const openInEditor = (path: string, line?: number): void => {
   useApp.setState({ openFile: { path, line } })

@@ -4,6 +4,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { button, fill, mount, press } from '@/test-fixture'
 import { shows, until } from '@/test-setup'
 import type { BrowserAnnotation } from '@/lib/browser'
+import { updateSettings, useApp } from '@/store/app-store'
 import { SidecarDock } from './SidecarDock'
 
 const url = 'http://localhost:3000/'
@@ -181,4 +182,31 @@ it('still hides the native child when preview capture fails', async () => {
   await act(async () => document.body.append(modal))
   expect(ipc).toHaveBeenCalledWith('browser_set_visible', { visible: false })
   await act(async () => modal.remove())
+})
+
+it('shows the page chat, the navigator and the side chat in one rail beside the page', async () => {
+  const { ipc } = await setup()
+  await act(async () => updateSettings({ sidecarOpen: true }))
+  const dock = document.querySelector<HTMLElement>('aside[aria-label="Sidecar"]')!
+  const space = () => dock.style.getPropertyValue('--browser-chat-space')
+  const rail = () => document.querySelector('[aria-label="Beside the page"]')
+  const chat = () => document.querySelector('[aria-label="Page chat"]:is(section)')
+  expect([space(), rail()]).toEqual(['', null])
+  await press('Page chat')
+  expect([space(), !!chat()]).toEqual(['360px', true])
+  await fill('Question', 'A draft')
+  await press('네비게이터', rail()!)
+  await shows('열린 대화가 없습니다')
+  expect([space(), !!chat()!.closest('.hidden')]).toEqual(['360px', true])
+  await press('사이드 챗', dock)
+  await shows('메인 대화와 섞이지 않는')
+  await press('페이지 Chat', rail()!)
+  expect(chat()!.closest('.hidden')).toBeNull()
+  expect(document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Question"]')?.value).toBe('A draft')
+  expect(slot()).toBeTruthy()
+  expect(ipc.mock.calls.some(([name]) => name === 'browser_close')).toBe(false)
+  await press('네비게이터', rail()!)
+  await press('Close browser')
+  await until('the navigator in the dock', () => !slot() && useApp.getState().settings.sidecarTab === ':navigator')
+  expect([space(), useApp.getState().browserRail]).toEqual(['', null])
 })

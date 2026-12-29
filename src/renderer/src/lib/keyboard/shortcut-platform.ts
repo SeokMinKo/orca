@@ -11,6 +11,10 @@ export const isMac = (): boolean => getShortcutPlatform() === 'darwin'
 export const isPrimaryMod = (event: { metaKey: boolean; ctrlKey: boolean }): boolean =>
   isMac() ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey
 
+/** The letter as typed, or where it is on the keyboard while that types another script. */
+export const isShortcutKey = (event: { key: string; code: string }, letter: string): boolean =>
+  event.key.toLowerCase() === letter || !/^[\x20-\x7e]$/.test(event.key) && event.code === `Key${letter.toUpperCase()}`
+
 export const thisComputer = (): string => (isMac() ? 'this Mac' : 'this computer')
 export const fileManager = (): string => (isMac() ? 'Finder' : 'File Explorer')
 

@@ -295,7 +295,7 @@ function BotView({
   return (
     <>
       <ContentHeader>
-        <div role="tablist" aria-label={bot.name} className="flex items-center gap-1">
+        <div role="tablist" aria-label={bot.name} className="flex min-w-0 flex-wrap items-center gap-1">
           {VIEWS.map(({ view: id, label }) => (
             <PillTab key={id} active={view === id} onClick={() => setView(id)}>
               {label}
@@ -307,7 +307,7 @@ function BotView({
         </div>
         <div className="flex-1 self-stretch" data-tauri-drag-region />
         {bot.mode === 'full' ? <FullAccessBadge /> : null}
-        <span className="truncate px-2 text-xs text-muted-foreground">{bot.name}</span>
+        <span className="max-w-full min-w-0 truncate px-2 text-xs text-muted-foreground" title={bot.name}>{bot.name}</span>
       </ContentHeader>
       {view === 'history' && <BotHistory bot={bot.slug} open={(id) => { setThread(id); setView('chat') }} />}
       {view === 'chat' ? (

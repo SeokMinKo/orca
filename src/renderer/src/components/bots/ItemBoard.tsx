@@ -287,8 +287,8 @@ export function ItemBoard({
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       {error ? <ErrorNote retry={() => void reload()}>{error}</ErrorNote> : null}
-      <div className="flex items-center gap-3 px-4 pt-3">
-        <p className="flex-1 text-xs text-muted-foreground">
+      <div className="flex flex-wrap items-center gap-3 px-4 pt-3">
+        <p className="min-w-40 flex-1 text-xs text-muted-foreground">
           Run gives an item to {bot.name}. The answer comes back as a comment and waits for you.
         </p>
         <Button size="sm" onClick={() => setOpen('new')}>
@@ -296,7 +296,7 @@ export function ItemBoard({
           New item
         </Button>
       </div>
-      <div className="scrollbar-sleek grid min-h-0 flex-1 auto-cols-[minmax(12rem,1fr)] grid-flow-col grid-rows-1 gap-3 overflow-x-auto p-4">
+      <div className="scrollbar-sleek grid min-h-0 flex-1 auto-rows-[minmax(14rem,1fr)] grid-cols-[repeat(auto-fit,minmax(min(100%,12rem),1fr))] gap-3 overflow-x-hidden overflow-y-auto p-4">
         {STATUSES.filter((s) => !['needs_you', 'cancelled'].includes(s.status) || items.some((i) => i.status === s.status)).map(({ status, label }) => {
           const column = items.filter((i) => i.status === status)
           return (

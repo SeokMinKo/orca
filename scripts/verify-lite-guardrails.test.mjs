@@ -257,6 +257,19 @@ describe('defects fixed once', () => {
   ])('in %s: %s', (path, text, why) => expect(after(path, text)).toContain(why))
 })
 
+it.each([
+  ['src/renderer/src/lib/textHighlight.ts', 'hay.text.indexOf(needle)', 'hay.text.search(new RegExp(needle))', 'never a pattern'],
+  ['src/renderer/src/lib/textHighlight.ts', 'hay.text.indexOf(needle)', 'hay.text.search(needle)', 'never a pattern'],
+  ['src/renderer/src/components/chat/Marked.tsx', 'export', 'const x = { dangerouslySetInnerHTML: 1 }\nexport', 'never markup'],
+  ['src/renderer/src/assets/main.css', 'overflow-wrap: anywhere;', 'overflow-wrap: break-word;', 'scrolls sideways'],
+  ['src/renderer/src/assets/main.css', '[data-shell-card] .grid > *', '.grid > *', 'scrolls sideways'],
+  ['src/renderer/src/assets/markdown-preview.css', '  max-width: 100%;\n  overflow-x: auto;', '  overflow-x: auto;', 'scrolls sideways'],
+  ['src/renderer/src/components/chat/Markdown.tsx', '<div className="max-w-full overflow-x-auto"><table>', '<div><table>', 'scrolls sideways'],
+  ['src/renderer/src/components/chat/ChatRail.tsx', "import { IconButton }", "import ChatNavigator from './ChatNavigator'\nimport { IconButton }", 'load when they are opened']
+])('keeps searches literal, the shell as wide as the window and the rail lazy: %s', (path, from, to, why) => {
+  expect(edited(path, from, to)).toContain(why)
+})
+
 it('colors Markdown code, quotes, links and tables in both themes', () => {
   const markdownCss = repo.get('src/renderer/src/assets/markdown-preview.css')
   const tokens = (selector) =>

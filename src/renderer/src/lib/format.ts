@@ -67,3 +67,10 @@ export function splitArgs(text: string): string[] {
 
 export const joinArgs = (args: string[]): string =>
   args.map((arg) => (/^[\w@%+=:,./{}-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", `'\\''`)}'`)).join(' ')
+
+/** The time of day, with the date in front unless it is today. */
+export function shortTime(ms: number, now = Date.now()): string {
+  const date = new Date(ms)
+  const today = date.toDateString() === new Date(now).toDateString()
+  return date.toLocaleString(undefined, { ...(!today && { month: 'numeric', day: 'numeric' }), hour: '2-digit', minute: '2-digit' })
+}
