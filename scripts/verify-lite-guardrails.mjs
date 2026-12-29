@@ -246,6 +246,7 @@ const BROWSER_CHILD = 'src-tauri/src/sidecar_browser.rs'
 const BROWSER_POLICY = CORE + 'browser_policy.rs'
 const BROWSER_RPC = CORE + 'browser_rpc.rs'
 const VAULT = CORE + 'browser_vault.rs'
+const KEYCHAIN = CORE + 'browser_keychain.rs'
 const STORE = CORE + 'browser_store.rs'
 const REQUIRED_CODE = [
   [VAULT, null, /#\[serde\(deny_unknown_fields\)\]\s*pub struct VaultEntryMeta \{(?:\s*pub (?:id|name|username|origin|username_selector|password_selector|submit_selector|created_at|updated_at|last_used_at): (?:String|Option<String>|i64|Option<i64>),)+\s*\}/, 'Phase 10A vault metadata only'],
@@ -259,7 +260,14 @@ const REQUIRED_CODE = [
   [VAULT, 'validate_vault_origin', /browser_policy::validate_navigation_url\(raw\)\?;[\s\S]*authority\.contains[\s\S]*!normalized\.starts_with\("https:\/\/"\)[\s\S]*Some\("localhost" \| "127\.0\.0\.1"\)/, 'Phase 10A vault origin'],
   [VAULT, 'origins_strictly_match', /validate_vault_origin\(a\),\s*validate_vault_origin\(b\)[\s\S]*if left\s*==\s*right/, 'Phase 10A exact origin'],
   [VAULT, null, /#\[cfg\(target_os = "macos"\)\]\s*#\[path = "browser_keychain.rs"\]\s*mod native;\s*#\[cfg\(windows\)\]\s*#\[path = "browser_credentials.rs"\]\s*mod native;[\s\S]*#\[cfg\(not\(test\)\)\]\s*use native as backend;[\s\S]*#\[cfg\(test\)\]\s*mod backend/, 'Phase 10A native storage'],
-  [CORE + 'browser_keychain.rs', null, /^(?![\s\S]*Command::)[\s\S]*match SecItemAdd\([\s\S]*SecItemUpdate\([\s\S]*SecItemCopyMatching\([\s\S]*SecItemDelete\(/, 'Phase 10A native Keychain'],
+  [KEYCHAIN, 'sibling_executable', /"orca-lite" => "OrcaLite",\s*"OrcaLite" => "orca-lite",\s*_ => return None,[\s\S]*current\.parent\(\)\?\.join\(sibling\)[\s\S]*fs::symlink_metadata\(&path\)\.ok\(\)\?\.is_file\(\)\.then_some\(path\)/, 'Phase 10A Keychain sibling must be a regular file'],
+  [KEYCHAIN, 'access', /SecTrustedApplicationCreateFromPath\(\s*ptr::null\(\),\s*&mut self_app[\s\S]*vec!\[owned\(self_app\)\?\][\s\S]*sibling_executable\(&current\)[\s\S]*SecTrustedApplicationCreateFromPath\(\s*path\.as_ptr\(\),\s*&mut twin[\s\S]*apps\.push\(owned\(twin\)\?\)[\s\S]*CFArray::from_CFTypes\(&apps\)[\s\S]*SecAccessCreate\(\s*label\.as_concrete_TypeRef\(\),\s*trusted\.as_concrete_TypeRef\(\),/, 'Phase 10A Keychain ACL for the GUI and CLI'],
+  [KEYCHAIN, 'write', /wrap_under_get_rule\(kSecAttrAccess\), access\(\)\?[\s\S]*let add = CFDictionary::from_CFType_pairs\(&pairs\)[\s\S]*SecItemAdd\(add\.as_concrete_TypeRef\(\)/, 'Phase 10A Keychain ACL on creation'],
+  [KEYCHAIN, 'query', /wrap_under_get_rule\(kSecUseAuthenticationUI\),\s*CFString::wrap_under_get_rule\(kSecUseAuthenticationUIFail\)/, 'Phase 10A Keychain noninteractive authentication'],
+  [KEYCHAIN, 'write', /let mut pairs = query\(ns, id\);\s*let filter = CFDictionary::from_CFType_pairs\(&pairs\)[\s\S]*-25299 => status\(SecItemUpdate\(\s*filter\.as_concrete_TypeRef\(\),\s*CFDictionary::from_CFType_pairs\(&\[value_data\]\)/, 'Phase 10A Keychain noninteractive add and data-only update'],
+  [KEYCHAIN, 'read', /let mut pairs = query\(ns, id\);[\s\S]*let lookup = CFDictionary::from_CFType_pairs\(&pairs\)[\s\S]*SecItemCopyMatching\(\s*lookup\.as_concrete_TypeRef\(\)/, 'Phase 10A Keychain noninteractive lookup'],
+  [KEYCHAIN, 'remove', /CFDictionary::from_CFType_pairs\(&query\(ns, id\)\)[\s\S]*SecItemDelete\(filter\.as_concrete_TypeRef\(\)/, 'Phase 10A Keychain noninteractive deletion'],
+  [KEYCHAIN, null, /^(?![\s\S]*Command::)[\s\S]*match SecItemAdd\([\s\S]*SecItemUpdate\([\s\S]*SecItemCopyMatching\([\s\S]*SecItemDelete\(/, 'Phase 10A native Keychain'],
   [CORE + 'browser_credentials.rs', null, /^(?![\s\S]*Command::)[\s\S]*CRED_PERSIST_LOCAL_MACHINE[\s\S]*CredWriteW\([\s\S]*CredReadW\([\s\S]*CredFree\([\s\S]*CredDeleteW\(/, 'Phase 10A native Credential Manager'],
   [STORE, 'checked_url', /browser_policy::validate_navigation_url\(url\)\?;[\s\S]*browser_policy::destination\(url\)/, 'Phase 10A safe bookmark URLs'],
   [STORE, 'save_bookmark', /let url = checked_url\(&url\)\?;[\s\S]*persist_bookmarks\(/, 'Phase 10A bookmark save'],

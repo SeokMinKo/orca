@@ -83,10 +83,32 @@ def site(marker, posts, other=None):
             thread.join()
 
 
+def setup_keychain(profile):
+    require(profile.env.get("HOME") == str(profile.root) and profile.root.name.startswith("orca-lite-qa-"),
+            "Expected a disposable HOME")
+    profile.env["CFFIXED_USER_HOME"] = str(profile.root)
+    library = profile.root / "Library"
+    library.mkdir(mode=0o700)
+    (library / "Preferences").mkdir(mode=0o700)
+    (library / "Keychains").mkdir(mode=0o700)
+    profile.qa_keychain = library / "Keychains" / "qa.keychain-db"
+    # This unlocks only the disposable database. Vault credentials still travel via stdin.
+    unlock = secrets.token_hex(32)
+    for args in (("create-keychain", "-p", unlock), ("unlock-keychain", "-p", unlock),
+                 ("list-keychains", "-d", "user", "-s"), ("default-keychain", "-d", "user", "-s")):
+        try:
+            result = subprocess.run(["/usr/bin/security", *args, profile.qa_keychain], env=profile.env,
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, timeout=10)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("Timed out during " + args[0]) from None
+        require(result.returncode == 0 and profile.qa_keychain.is_file(), "Failed QA " + args[0])
+
+
 def keychain(profile, item, present):
     # Metadata lookup only. The actual read and deletion must succeed through the shipping vault.
     service = "ai.orcalite.browser.vault." + hashlib.sha256(os.fsencode(profile.data.resolve())).hexdigest()[:32]
-    check = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", service, "-a", item],
+    check = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", service, "-a", item, profile.qa_keychain],
                            env=profile.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
     require(check.returncode == (0 if present else 44), "Keychain item presence")
 
@@ -256,6 +278,7 @@ def main():
         profile = Profile(Path(folder), Path(folder) / "atlas")
         for name in ("ORCA_LITE_AGENT", "ORCA_LITE_SENDER", "ORCA_LITE_ACCESS_MODE", "ORCA_LITE_VAULT_BACKEND"):
             profile.env.pop(name, None)
+        setup_keychain(profile)
         profile.repo.mkdir()
         subprocess.run(["git", "init", "-q"], cwd=profile.repo, env=profile.env, check=True)
         marker = "OrcaVaultSecret_" + secrets.token_hex(20)
@@ -268,6 +291,7 @@ def main():
                 scans["responses"] += 1
                 require(all(n not in payload for n in needles), "Secret in CLI/RPC output")
                 return
+            require(profile.qa_keychain.is_file() and not profile.qa_keychain.is_symlink(), "Missing QA keychain")
             for path in profile.root.rglob("*"):
                 if path.is_file() and not path.is_symlink():
                     scans["files"] += 1
