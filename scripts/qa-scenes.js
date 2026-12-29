@@ -86,10 +86,18 @@ async (scene) => {
         trigger.focus()
         key(trigger, 'Enter')
         const opt = await wait('option ' + optionPrefix, () =>
-          [...document.querySelectorAll('[role="option"]')].find(el => el.textContent.trim().startsWith(optionPrefix))
+          [...document.querySelectorAll('[role="listbox"]:not([data-state="closed"]) [role="option"]')]
+            .find(el => el.textContent.trim().startsWith(optionPrefix))
         )
+        opt.focus()
         key(opt, 'Enter')
-        await wait('select closed ' + label, () => !document.querySelector('[role="listbox"]'))
+        await wait('select closed ' + label + ' -> ' + optionPrefix, () => {
+          for (const anim of document.getAnimations()) {
+            if (Number.isFinite(anim.effect?.getComputedTiming().endTime)) anim.finish()
+          }
+          const cur = within()?.querySelector('[role="combobox"][aria-label="' + label + '"]')
+          return !document.querySelector('[role="listbox"]:not([data-state="closed"])') && cur?.textContent.includes(optionPrefix)
+        })
       }
       const main = () => document.querySelector('main') ?? document
       const dock = () => document.querySelector('aside[aria-label="Sidecar"]')
@@ -330,7 +338,10 @@ async (scene) => {
         await requestResize(width, 760)
         overflowMetrics.push(measureSurface('bot_chat'))
       }
-      await click('Items')
+      const itemsTab = await wait('Items tab', () =>
+        [...main().querySelectorAll('[role="tab"]')].find(el => el.textContent.trim().startsWith('Items'))
+      )
+      itemsTab.click()
       await wait('bot items board rendered', () => document.body.innerText.includes('BOT_LONG_ITEM_MARKER'))
       await requestResize(900, 760)
       overflowMetrics.push(measureSurface('bot_items'))
@@ -394,6 +405,7 @@ async (scene) => {
       await click('Apply')
       await set('Chat effort', 'high')
       key(await get('Chat effort'), 'Escape')
+      await wait('model dialog closed', () => !document.querySelector('[role="dialog"][aria-label="Model and effort"]'))
       await wait('side model applied', () => side().querySelector('[aria-label="Model and effort"]').textContent.includes('side-gpt-5'))
       const mainStillClaude = main().querySelector('[aria-label="Agent"]').textContent.includes('Claude Code')
 
@@ -447,7 +459,7 @@ async (scene) => {
           mode: 'deterministic',
           steps: [
             { kind: 'navigate', url: origin + '/data' },
-            { kind: 'extract', key: 'metric', anchor: { css: '#wave-b-metric', testId: 'wave-b-metric' }, mode: 'text' }
+            { kind: 'extract', key: 'metric', anchor: { css: '#wave-b-metric', testId: 'wave-b-metric' }, mode: 'single_text' }
           ]
         }
       })
@@ -455,16 +467,25 @@ async (scene) => {
       // Open Page Chat beside browser & test unified rail switching (페이지 Chat <-> 네비게이터 <-> 사이드 챗)
       await click('Page chat', dock)
       const besideRail = await wait('beside rail open', () => dock().querySelector('[aria-label="Beside the page"]'))
-      const browserChatSpace = dock().style.getPropertyValue('--browser-chat-space')
-      const viewportRect = dock().querySelector('[aria-label="Browser viewport"]').getBoundingClientRect()
-      const railRect = besideRail.parentElement.getBoundingClientRect()
-      const airspaceNoOverlap = viewportRect.width > 0 && railRect.width > 0 && (viewportRect.x + viewportRect.width <= railRect.x + 1)
+      const browserChatSpace = await wait('browser chat space', () => {
+        const val = dock().style.getPropertyValue('--browser-chat-space')
+        return val === '360px' ? val : null
+      })
+      const airspaceNoOverlap = await wait('airspace geometry settled', () => {
+        const viewportRect = dock().querySelector('[aria-label="Browser viewport"]')?.getBoundingClientRect()
+        const railRect = besideRail.parentElement?.getBoundingClientRect()
+        if (!viewportRect || !railRect || viewportRect.width <= 0 || railRect.width <= 0) return false
+        return viewportRect.x + viewportRect.width <= railRect.x + 1
+      })
       const browserOverflowZero = document.documentElement.scrollWidth <= document.documentElement.clientWidth
 
       await click('네비게이터', () => besideRail)
       await wait('navigator beside browser', () => nav() && nav().querySelectorAll('[data-turn]').length === 160)
       await click('페이지 Chat', () => besideRail)
-      await wait('page chat beside browser', () => !!dock().querySelector('section[aria-label="Page chat"]'))
+      await wait('page chat beside browser', () => {
+        const pageChat = dock().querySelector('section[aria-label="Page chat"]')
+        return !!pageChat && !pageChat.closest('.hidden')
+      })
       await click('사이드 챗', () => besideRail)
       await wait('side chat beside browser', () => side()?.textContent.includes('side_isolated_ok'))
 
