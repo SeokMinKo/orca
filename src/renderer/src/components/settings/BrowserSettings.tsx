@@ -7,6 +7,7 @@ import { useLoad } from '@/lib/use-load'
 import { IconButton } from '../shell/IconButton'
 import { agentKey, PageAgentSelect, usePageAgents, usePreferences } from '../sidecar/SidecarBrowserAgents'
 import { CredentialDialog } from '../sidecar/SidecarBrowserVault'
+import { BrowserActionSettings } from './BrowserActionSettings'
 import { Group, Row } from './rows'
 
 export default function BrowserSettings() {
@@ -30,6 +31,7 @@ export default function BrowserSettings() {
         <IconButton label={'Remove ' + initial.name} onClick={() => setDialog({ initial, remove: true })}><Trash2 /></IconButton>
       </Row>)}
     </Group>
+    <BrowserActionSettings vaultEntries={Array.isArray(vault.data) ? vault.data : []} />
     {dialog && <CredentialDialog {...dialog} close={() => setDialog(undefined)} refresh={vault.reload} />}
   </>
 }

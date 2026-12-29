@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { BookOpen, Pencil, Plug, Plus, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { Badge } from '@/components/ui/badge'
@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
+import { browser } from '@/lib/browser'
 import { thisComputer } from '@/lib/keyboard/shortcut-platform'
 import { joinArgs, splitArgs } from '@/lib/format'
 import { call, errorText, report, type Bot, type McpServer, type McpStatus, type Skill, type UnifiedSkill } from '@/lib/ipc'
@@ -165,6 +166,7 @@ function Skills() {
     : scope !== 'global' && workspace ? skillContext('worktree', workspace) : {}
   const skills = useLoad('catalog:' + JSON.stringify(context), () => local.skills(context))
   const picked = useLoad('recorded:' + JSON.stringify(context), () => local.pickSkills(context))
+  useEffect(() => browser.onActionsChanged(() => { void picked.reload() }), [picked.reload])
   const recorded = picked.data?.filter((skill) => !skill.readonly) ?? []
   const [creating, setCreating] = useState(false)
   const [open, setOpen] = useState<Skill | null>(null)

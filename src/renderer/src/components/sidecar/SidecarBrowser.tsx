@@ -17,6 +17,7 @@ import { ResizeHandle } from '../shell/ResizeHandle'
 import { usePreferences } from './SidecarBrowserAgents'
 import { useBookmarks } from './SidecarBrowserBookmarks'
 import { PageChat } from './SidecarBrowserChat'
+import { useBrowserRecorder } from './SidecarBrowserRecorder'
 import { siteOrigin, VaultMenu } from './SidecarBrowserVault'
 
 const overlay = ':is([data-slot="dialog-overlay"],[data-slot="dialog-content"],[data-slot="popover-content"],[role="dialog"],[role="alertdialog"],[role="menu"],[role="listbox"],[cmdk-dialog]):not([data-state="closed"]):not([hidden])'
@@ -274,8 +275,10 @@ export default function SidecarBrowser() {
     setError(errorText(reason))
   }, [])
   const bookmarks = useBookmarks(state?.url ?? '', state?.title ?? '', fail)
+  const recorder = useBrowserRecorder({ open: !!state?.open, fail })
   const persist = (patch: Parameters<typeof prefs.save>[0]) => void prefs.save(patch).catch(fail)
   const timer = useRef<number | undefined>(undefined)
+  useEffect(() => () => window.clearTimeout(timer.current), [])
   const resize = (value: number) => {
     const next = Math.min(520, Math.max(280, Math.round(value)))
     setWidth(next)
@@ -352,11 +355,13 @@ export default function SidecarBrowser() {
           <IconButton label="Page chat" aria-pressed={!!chat} className="aria-pressed:bg-accent"
             onClick={() => setChat(!chat)}><MessageSquare /></IconButton>
           <VaultMenu key={origin} origin={origin} />
+          {recorder.toolbar}
         </div>
         {(prefs.error || bookmarks.error) && <p role="alert" className="text-xs">{prefs.error || bookmarks.error}</p>}
         {(state?.blockedReason || error) && <p role="alert" className="break-words px-1 text-xs text-status-warning-text">{state?.blockedReason || error}</p>}
       </div>
       {bar && bookmarks.bar}
+      {recorder.banners}
       <div className="flex min-h-0 min-w-0 flex-1">
         <Viewport open={!!state?.open} fail={fail} />
         {chat !== undefined && <div className="relative ml-1 min-w-0 shrink-0"
@@ -366,6 +371,7 @@ export default function SidecarBrowser() {
         </div>}
       </div>
       {state?.open && <Comments pin={pin} dismiss={() => setPin(null)} fail={fail} />}
+      {recorder.dialogs}
     </section>
   )
 }

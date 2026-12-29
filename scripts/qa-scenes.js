@@ -51,6 +51,277 @@ async (scene) => {
     return
   }
   try {
+    if (scene === 24) {
+      // scripts/qa-wave-a-e2e.py coordinates Wave A (Track A1 Phase 10B + Track A2 Automation Visual Schedule Builder).
+      const record = (event, data) => invoke('log_event', { level: 'info', event, data })
+      const name = el => (
+        el.getAttribute('aria-label') ||
+        [...(el.labels ?? [])].map(l => l.querySelector('span')?.textContent?.trim()).find(Boolean) ||
+        el.textContent || ''
+      ).trim()
+      const get = (label, within = () => document) => wait(label, () =>
+        [...within()?.querySelectorAll('button, [role=tab], textarea, select, input') ?? []].find(el => name(el) === label && !el.disabled))
+      const click = async (label, within) => (await get(label, within)).click()
+      const set = async (label, value, within) => {
+        const node = await get(label, within)
+        await wait(label + ' offers ' + value, () => node.tagName !== 'SELECT' || [...node.options].some(o => o.value === value))
+        Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), 'value').set.call(node, value)
+        if (node.tagName !== 'SELECT') node.setSelectionRange(value.length, value.length)
+        node.dispatchEvent(new Event(node.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }))
+        return node
+      }
+      const key = (node, value) => node.dispatchEvent(new KeyboardEvent('keydown', { key: value, bubbles: true, cancelable: true }))
+      const main = () => document.querySelector('main') ?? document
+      const waitTitle = (expected, ms = 120000) => new Promise((resolve, reject) => {
+        const deadline = Date.now() + ms
+        const tick = async () => {
+          if (document.querySelector('section[aria-label="Browser"] [title="' + expected + '"]')) return resolve()
+          if (Date.now() > deadline) return reject(Error('Timed out waiting for page title ' + expected))
+          await delay(100)
+          void tick()
+        }
+        void tick()
+      })
+
+      await wait('browser dock', () => document.querySelector('section[aria-label="Browser"]'))
+      await record('qa_wave_a_ready', { scene })
+
+      // Stage 2: Python finished live recording + deterministic replay and navigated to /stage2.
+      await waitTitle('QA Stage2')
+      const liveStatus = await invoke('browser_status')
+      const origin = new URL(liveStatus.url).origin
+      await invoke('browser_action_save', {
+        input: {
+          name: 'wave-a-heal',
+          displayName: 'WaveA 자가복구',
+          description: 'Tests hybrid self-healing on mutated selector',
+          allowedOrigins: [origin],
+          mode: 'hybrid',
+          agentId: 'claude',
+          steps: [
+            { kind: 'navigate', url: origin + '/mutated' },
+            { kind: 'click', anchor: { css: '#old-missing-btn', testId: 'old-btn', ariaLabel: 'Old Button', text: 'Old' } },
+            { kind: 'extract', key: 'total', anchor: { css: '#summary-total' }, mode: 'regex', regex: 'Total:\\s*\\$([0-9.]+)' },
+            { kind: 'extract', key: 'orders', anchor: { css: '#orders-table' }, mode: 'table' }
+          ]
+        }
+      })
+      await invoke('browser_action_save', {
+        input: {
+          name: 'wave-a-loop',
+          displayName: 'WaveA 루프가드',
+          description: 'Verifies loop guard retry cap',
+          allowedOrigins: [origin],
+          mode: 'hybrid',
+          agentId: 'claude',
+          steps: [
+            { kind: 'navigate', url: origin + '/broken' },
+            { kind: 'click', anchor: { css: '#never-exists', ariaLabel: 'Missing Target' } }
+          ]
+        }
+      })
+      await invoke('browser_action_save', {
+        input: {
+          name: 'wave-a-otp',
+          displayName: 'WaveA 2FA',
+          description: 'Verifies 2FA takeover stop',
+          allowedOrigins: [origin],
+          mode: 'hybrid',
+          steps: [
+            { kind: 'navigate', url: origin + '/otp' },
+            { kind: 'click', anchor: { css: '#login-btn' } }
+          ]
+        }
+      })
+      await invoke('browser_action_save', {
+        input: {
+          name: 'wave-a-captcha',
+          displayName: 'WaveA CAPTCHA',
+          description: 'Verifies CAPTCHA takeover stop',
+          allowedOrigins: [origin],
+          mode: 'hybrid',
+          steps: [
+            { kind: 'navigate', url: origin + '/captcha' },
+            { kind: 'click', anchor: { css: '#login-btn' } }
+          ]
+        }
+      })
+      await invoke('browser_action_save', {
+        input: {
+          name: 'wave-a-redirect',
+          displayName: 'WaveA 교차출처',
+          description: 'Verifies cross-origin redirect block',
+          allowedOrigins: [origin],
+          mode: 'hybrid',
+          steps: [
+            { kind: 'navigate', url: origin + '/evil-redirect' }
+          ]
+        }
+      })
+      await record('qa_wave_a_stage2_ready', { origin })
+
+      // Stage 3: Python finished hybrid/loop/takeover/redirect checks and navigated to /stage3.
+      await waitTitle('QA Stage3')
+
+      // 3a. Settings -> Browser & Vault Action List UI
+      await click('Settings & Diagnostics')
+      await click('Browser & Vault')
+      await wait('action list section', () => document.body.innerText.includes('브라우저 자동화 (Action List)'))
+      await wait('recorded action row', () => document.body.innerText.includes('WaveA 리포트'))
+
+      const beforeActions = await invoke('browser_actions_list')
+      const beforeAction = beforeActions.find(a => a.name === 'wave-a-report')
+      if (!beforeAction) throw Error('Missing recorded wave-a-report action')
+
+      await set('브라우저 액션 검색', 'WaveA 리포트')
+      await wait('filtered action', () => document.body.innerText.includes('@wave-a-report'))
+      await set('브라우저 액션 검색', '')
+
+      // Rename from Settings Action List UI
+      await click('이름 변경 WaveA 리포트')
+      await set('변경할 표시 이름', '일일 매출 리포트')
+      await set('변경할 슬러그', 'daily-sales-report')
+      await click('이름 변경 저장')
+      await wait('renamed action visible', () => document.body.innerText.includes('일일 매출 리포트') && document.body.innerText.includes('@daily-sales-report'))
+
+      const afterActions = await invoke('browser_actions_list')
+      const afterAction = afterActions.find(a => a.name === 'daily-sales-report')
+      const syncedSkills = await invoke('skill_registry_list', { workspace: null, bot: null })
+      const syncedSkill = syncedSkills.find(s => s.name === 'daily-sales-report')
+      if (!afterAction || afterAction.id !== beforeAction.id || !syncedSkill || syncedSkill.id !== beforeAction.skillId) {
+        throw Error('Rename did not preserve immutable id or sync to skill registry')
+      }
+
+      // Edit description + inspect step editor
+      await click('편집 일일 매출 리포트')
+      await wait('step editor vault ref', () => document.body.innerText.includes('vault://'))
+      await set('편집 설명', 'Updated WaveA report description')
+      await click('변경 사항 저장')
+      await wait('updated description visible', () => document.body.innerText.includes('Updated WaveA report description'))
+
+      // Test Run + outputs JSON preview
+      await click('테스트 실행 일일 매출 리포트')
+      const previewJson = await wait('outputs json preview', () => {
+        const pre = document.querySelector('[aria-label="추출 결과 JSON"]')
+        return pre && pre.textContent.includes('142.50') ? pre.textContent : null
+      })
+
+      // Export JSON
+      await click('내보내기 일일 매출 리포트')
+      const exportedJson = await wait('exported json textarea', () => {
+        const area = document.querySelector('textarea[aria-label="내보낸 액션 JSON"]')
+        return area && area.value.includes('orca-lite-browser-action') ? area.value : null
+      })
+      await click('닫기')
+
+      // Import tampered JSON -> rejected; then import clean exported JSON -> succeeds
+      await click('JSON 가져오기')
+      const tampered = JSON.stringify({
+        format: 'orca-lite-browser-action',
+        version: 1,
+        action: {
+          name: 'tampered-action',
+          allowedOrigins: [origin],
+          steps: [{ kind: 'navigate', url: origin + '/login' }],
+          password: 'leaked-password'
+        }
+      })
+      await set('가져올 액션 JSON', tampered)
+      await click('가져오기')
+      const tamperRejected = await wait('tamper rejection alert', () =>
+        document.querySelector('[role=dialog] [role=alert]')?.textContent)
+      await set('가져올 액션 JSON', exportedJson)
+      await click('가져오기')
+      await wait('imported duplicate action', () => document.body.innerText.includes('@daily-sales-report-2'))
+
+      // 3b. Skills page real-time Browser group check
+      await click('Skills & MCP')
+      await wait('browser skill on skills page', () =>
+        document.querySelector('section[aria-label="Browser"]')?.textContent.includes('일일 매출 리포트'))
+
+      // 3c. Chat @브라우저스킬 selection + automatic run + untrusted_web_content agent turn
+      await click('Workspaces')
+      const box = await set('Message', 'scenario=chat_browser_skill @daily-sales', main)
+      await wait('skill option in popover', () => {
+        const opt = document.querySelector('[aria-label="Skill list"] [role=option]')
+        return opt && opt.textContent.includes('일일 매출 리포트') && opt.textContent.includes('Browser')
+      })
+      key(box, 'Enter')
+      await wait('skill chip picked', () => main().querySelector('[aria-label="Picked skills"]')?.textContent.includes('일일 매출 리포트'))
+      await click('Send', main)
+      await wait('browser skill chat answer', () =>
+        main().querySelector('[role=log]')?.textContent.includes('answered_browser_skill wrapped_ok') &&
+        ![...document.querySelectorAll('button')].some(el => name(el) === 'Stop'))
+
+      // 4. Track A2 Automation Visual Schedule Builder UI
+      await click('Local Bots')
+      await click('Automations')
+      await set('Schedule', 'cron')
+      await wait('default visual summary', () => document.body.innerText.includes('매주 월~금 오전 9:00 실행 (로컬 시간)'))
+
+      await click('간격 반복')
+      await click('15분')
+      await wait('interval summary', () => document.body.innerText.includes('15분마다 실행 (로컬 시간)'))
+
+      await click('매일')
+      await set('실행 시', '9')
+      await set('실행 분', '30')
+      await wait('daily summary', () => document.body.innerText.includes('매일 오전 9:30 실행 (로컬 시간)'))
+
+      await click('매주')
+      await click('평일(월~금)')
+      await wait('weekly summary', () => document.body.innerText.includes('매주 월~금 오전 9:30 실행 (로컬 시간)'))
+
+      await click('매월')
+      await set('실행 일', '31')
+      await wait('monthly summary', () => document.body.innerText.includes('매월 31일 오전 9:30 실행 (로컬 시간)'))
+
+      await click('고급 (직접 Cron)')
+      const advancedValue = await wait('synced advanced cron', () => {
+        const input = document.querySelector('input[aria-label="Cron expression"]')
+        return input && input.value === '30 9 31 * *' ? input.value : null
+      })
+
+      // Impossible Cron blocked before save
+      await set('Cron expression', '0 0 30 2 *')
+      const impossibleError = await wait('impossible cron alert', () =>
+        document.querySelector('[role=alert]')?.textContent.includes('불가능한 스케줄')
+          ? document.querySelector('[role=alert]').textContent : null)
+      const saveBtn = [...document.querySelectorAll('button')].find(el => name(el) === 'Create automation')
+      if (!saveBtn || !saveBtn.disabled) throw Error('Impossible cron did not disable Create automation button')
+
+      // Bidirectional sync back to Easy mode + capture next 3 local runs
+      await set('Cron expression', '0 9 * * 1-5')
+      await click('쉬운 설정')
+      const weekdayPressed = await wait('weekday shortcut synced', () =>
+        [...document.querySelectorAll('button')].find(el => name(el) === '평일(월~금)')?.getAttribute('aria-pressed') === 'true')
+      const schedulePreviewRuns = [...document.querySelectorAll('[aria-label="스케줄 미리보기"] ol li')]
+        .map(li => li.textContent.replace(/^\d+\.\s*/, '').trim())
+      if (schedulePreviewRuns.length !== 3) throw Error('Expected 3 next-run previews')
+
+      // Save automation and verify list card display
+      await set('Name', 'WaveA 평일 리포트')
+      await set('Prompt', 'Run weekday check')
+      await click('Create automation')
+      await wait('saved schedule card', () =>
+        document.body.innerText.includes('WaveA 평일 리포트') &&
+        document.body.innerText.includes('다음 실행:') &&
+        !!document.querySelector('[title="0 9 * * 1-5"]'))
+
+      await record('qa_wave_a_complete', {
+        renameBeforeId: beforeAction.id,
+        renameAfterId: afterAction.id,
+        skillId: syncedSkill.id,
+        previewJson,
+        exportedJson,
+        tamperRejected,
+        advancedValue,
+        impossibleError,
+        weekdayPressed,
+        schedulePreviewRuns
+      })
+      return
+    }
     if (scene === 23) {
       // scripts/qa-item520-e2e.py reads what reached the agents; this only does what a user would.
       const record = (event, data) => invoke('log_event', { level: 'info', event, data })

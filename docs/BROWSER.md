@@ -85,3 +85,37 @@ Run `ORCA_BACKGROUND_LAUNCH=1 python3 scripts/qa-browser-phase10a.py` against th
 Run `python3 scripts/qa-item520-e2e.py --report report.json` against the same release for the composer. Stand-ins named like the agent CLIs record their arguments and input. The probe checks the saved model and effort of every agent across restarts, refused values, the shared skill list, and scene 23, which chooses and asks in a worktree, page and bot chat about a card, diff, file, terminal, web page and item list.
 
 In the Browser tab, use the star to toggle the current bookmark. The pencil beside a saved page edits its folder and one-based position. Page chat keeps drafts and threads per agent and workspace while the tab is open. Attaching the page is opt-in for each message. CLI threads start with read access and a saved bot with its own; the access, the model, the effort and `@` skills can be chosen below the question. An agent without permission controls of its own asks before it runs in Ask. Use Settings → Browser & Vault to choose a default agent or manage credentials.
+
+## Phase 10B action recording, hybrid replay, extraction, and Action List
+
+Phase 10B adds structured browser action recording, three-mode playback (`hybrid`, `deterministic`, `agent`), Shadow DOM value extraction, first-class `@` browser skill synchronization, a Settings Action List UI, and CLI pipeline execution.
+
+### Recording and password protection
+
+Use the `:browser` toolbar controls (`녹화 시작`, `일시정지`/`재개`, `값 추출`, `중지·저장`, `취소`) or the `browser_record_*` commands (`browser_record_start`, `browser_record_pause`, `browser_record_resume`, `browser_record_stop`, `browser_record_state`, `browser_record_add_extract`, `browser_record_discard`).
+
+- **Semantic multi-anchors**: Recorded DOM steps store multiple resilient anchors (`css`, `ariaLabel`, `role`, `text`, `labelText`, `name`, `testId`, `urlPattern`) so minor DOM edits still resolve deterministically.
+- **Zero-byte password masking**: Typing into `input[type="password"]` (including fields converted after focus or injected dynamically) or invoking Vault auto-login never writes plaintext passwords to recordings, logs, memory, or exports. The recorder replaces password entries with a `vault_login` step referencing only `vault://<credential_id>` (or `vault://unassigned` until bound) and `expectedOrigin`. Sensitive OTP and payment fields are skipped.
+- **Shadow DOM extract picker**: During recording, toggling `값 추출` activates the Phase 9 Shadow DOM picker to emit `browser:extract-picked` and add structured `extract` steps (`single_text`, `single_attr`, `list`, `table`, `regex`, `agent_json`).
+
+### Playback modes, loop guards, and manual takeover
+
+Actions persist privately (`0600`) in `data_dir/browser-actions.json` and run via `browser_action_run`, `browser_action_resume`, `browser_action_cancel`, and `browser_action_status` (events: `browser:recorder-state`, `browser:extract-picked`, `browser:playback-state`, `browser:actions-changed`).
+
+- **`hybrid` (default)**: Runs deterministically at $0 LLM cost first, using multi-anchor matching and Rust Vault Blind Auto-Fill (`fill_login`). Only when a step fails due to UI drift does the configured Agent (inheriting `agent_defaults` or using per-action Model/Effort overrides) inspect a sanitized `untrusted_web_content` snapshot to propose a single repair selector/ref.
+- **`deterministic`**: Pure local replay with zero LLM calls (`agent_json` extraction is disallowed).
+- **`agent`**: The configured Agent guides each DOM step using the recorded sequence as a procedure while Vault logins remain exclusively in Rust Blind Auto-Fill (zero credential bytes ever reach an Agent).
+- **Loop guards**: Self-healing enforces strict caps (`MAX_HEAL_RETRIES_PER_STEP = 2`, `MAX_TOTAL_HEAL_ATTEMPTS = 4`) plus `(step, url, selector)` visited-state deduplication. Exceeding the guard pauses immediately with `takeover_required` (`loop_guard_exceeded`).
+- **Safety stops**: `two_factor_detected`, `captcha_detected`, `login_form_ambiguous_or_missing`, and `loop_guard_exceeded` pause execution with `takeover_required` and offer explicit `재개` (Resume), `스텝 건너뛰기` (Skip), or `중단` (Cancel) controls without auto-bypass. Origin violations (`origin_mismatch`, `cross_origin_redirect`, `frame_or_origin_mismatch`, `navigation_blocked`) and `password_field` targets stop immediately as `blocked`.
+
+### Value extraction, `@` browser skills, Post-Action, and Settings Action List
+
+- **Untrusted outputs boundary**: Every extracted `outputs` map is always wrapped in `untrusted_web_content` (`untrusted: true`, `source_url`, `source_title`, `notice`, `truncated`, `outputs`). When an agent invokes `orca-lite browser run` (`ORCA_LITE_AGENT=1`), top-level `outputs` is stripped so agents only see the untrusted envelope.
+- **First-class `@` browser skill sync**: Saving, renaming, duplicating, importing, or deleting an action atomically updates `user-skills.json` (`source: "browser_action"`) and emits `browser:actions-changed`. Both `@` skill popovers (`SkillPicker`) and `Skills` (`SkillsPage`) subscribe to `browser:actions-changed` so renames from either Skills (`user_skill_rename`) or Settings (`browser_action_rename`) stay immediately synchronized while preserving immutable `id`, `skillId`, and `vault://` bindings. Sending a chat turn with `@<action-name>` executes the action and passes its `untrusted_web_content` outputs to the active Agent turn.
+- **Settings → Browser & Vault (Action List)**: Provides search, inline Rename, description/mode/allowed-origins/Agent + Model·Effort editing (`agent_defaults` inheritance vs action override), full Step Detail Editor (multi-anchors, step reorder/add/delete, Vault `vault://` dropdown, extract columns), Post-Action configuration (`agent_prompt` with `{{outputs}}` and/or follow-up `automationId`), Test Run with live `outputs` JSON preview, CLI command copy, and strict JSON Export/Import (`format: "orca-lite-browser-action"`, `version: 1`, `deny_unknown_fields`, 0B secrets).
+- **CLI pipeline**:
+  - `orca-lite browser run <action_id_or_name> [--agent <id>] [--model <m>] [--effort <e>] [--mode hybrid|deterministic|agent] [--json]`
+  - `orca-lite browser actions list|status|cancel` and `orca-lite browser actions resume <run_id> [--skip]`
+  - `orca-lite browser record start [--url <url>]`, `pause`, `resume`, `status`, `extract '<step-json>'`, `stop [--name <slug> --title <t> --description <d> --mode <m>]`, `discard`
+
+Run `ORCA_BACKGROUND_LAUNCH=1 python3 scripts/qa-wave-a-e2e.py --report report.json` against a rebuilt macOS release to verify Scene 24 end-to-end (live recording, $0 deterministic replay, hybrid self-healing, loop guard, 2FA/CAPTCHA takeover, cross-origin block, `@` browser skill rename & chat handoff, CLI JSON pipeline, Settings Action List Export/Import, UTF-8/UTF-16 0B secret audit, and Track A2 Automation Visual Schedule Builder Rust/UI parity).

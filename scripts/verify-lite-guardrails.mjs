@@ -60,7 +60,7 @@ const WINDOWS = ['main', 'sidecar']
 const UNLIMITED = /dangerously|bypassPermissions|yolo|danger-full-access|--mode(?:=|["']\s*,\s*["'])auto\b/i
 /** Each one was a real defect or a promise the app makes; see the message. */
 const BANNED_CODE = [
-  [/^src\/renderer\/src\/(?:lib\/browser\.ts|components\/(?:sidecar\/SidecarBrowser\w*|settings\/BrowserSettings)\.tsx)$/, /\b(?:console\.\w+|log|report|(?:local|session)Storage\.setItem|browser\.chatSend|JSON\.stringify)\s*\([^)]*\b(?:password|secret|field\.value)\b/i, 'Phase 10A credential sink'],
+  [/^src\/renderer\/src\/(?:lib\/browser\.ts|components\/(?:sidecar\/SidecarBrowser\w*|settings\/Browser(?:Action)?Settings)\.tsx)$/, /\b(?:console\.\w+|log|report|(?:local|session)Storage\.setItem|browser\.chatSend|JSON\.stringify)\s*\([^)]*\b(?:password|secret|field\.value)\b/i, 'Phase 10A credential sink'],
   [/^src-tauri\/src\/.*\.rs$/, /\badd_child\s*\(|\bWebviewBuilder\s*::\s*new\s*\(/, 'Phase 9 direct wry child only'],
   [/^src\/renderer\/src\/(?:.*\.(?:test|spec)|(?:.*\/)?test-[^/]+)\.tsx?$/, /\b(?:settle|sleep|delay)\s*\(\s*\d|\bsetTimeout\s*\([^,]*,\s*\d/, 'wait for a rendered condition with until() instead of sleeping through Suspense'],
   [/^src\/renderer\/src\/(?!components\/skills\/)/, /\blocal\s*\.\s*inspect\s*\(/, 'never invoke the inspector outside the explicit tools view'],
@@ -254,6 +254,8 @@ const STORE = CORE + 'browser_store.rs'
 const ACTION_NO_SECRET = 'Phase 10B recorded actions and exports hold zero plaintext passwords or secrets'
 const ACTION_LOOP_GUARD = 'Phase 10B self-healing enforces per-step, total, and visited-state loop guards'
 const ACTION_UNTRUSTED = 'Phase 10B extracted action outputs always cross boundaries inside untrusted_web_content'
+const CRON_PARITY = 'Wave A Rust and UI Cron evaluators enforce bounded horizon, impossible-date rejection, and shared parity fixtures'
+const WAVE_A_HYGIENE = 'Wave A UI keeps recorder/action settings code-split, clears timers on unmount, syncs actions, and locks skills during confirmation'
 const CHOICES = 'Item 525 agent, access, model and skills can be chosen in every chat, and nothing clips or covers their lists'
 const MENTION = 'Item 525 @ opens the skill list only for a word of its own, and what was picked reaches the turn'
 const OWN_WORDS = 'Item 525 web content that goes along with a question picks no skill'
@@ -274,6 +276,7 @@ const REQUIRED_CODE = [
   [BROWSER_ACTIONS, 'export_json', /no_secret\(&file\)\?;/, ACTION_NO_SECRET],
   [BROWSER_DOM, null, /if \(hidden\(el\)\) \{\s*typing = null\s*loose = !el\.form\s*return sayOnce\('password_detected'\)\s*\}/, ACTION_NO_SECRET],
   [BROWSER_DOM, null, /if \(secret\(el\)\) return fail\('password_field'\)/, ACTION_NO_SECRET],
+  [BROWSER_ACTIONS, null, /pub const MAX_HEAL_RETRIES_PER_STEP: usize = 2;\s*pub const MAX_TOTAL_HEAL_ATTEMPTS: usize = 4;/, ACTION_LOOP_GUARD],
   [BROWSER_ACTIONS, 'attempt', /\*tries >= MAX_HEAL_RETRIES_PER_STEP \|\| self\.total >= MAX_TOTAL_HEAL_ATTEMPTS/, ACTION_LOOP_GUARD],
   [BROWSER_ACTIONS, 'visit', /self\.visited\.insert\(\(step, url\.into\(\), action\.into\(\)\)\)/, ACTION_LOOP_GUARD],
   [BROWSER_REPLAY, 'execute_engine', /state\.guard\.attempt\(i\)[\s\S]*state\.guard\.visit\(i, &live\.url, &selector\)[\s\S]*state\.guard\.attempt\(i\)[\s\S]*state\.guard\.visit\(i, &live\.url, &selector\)/, ACTION_LOOP_GUARD],
@@ -281,6 +284,15 @@ const REQUIRED_CODE = [
   [BROWSER_REPLAY, 'build_result', /browser_actions::wrap_action_outputs\(&info\.url, &info\.title, &state\.outputs, state\.truncated\)/, ACTION_UNTRUSTED],
   ['crates/orca-lite-cli/src/browser.rs', 'run', /if runs && std::env::var_os\(AGENT_ENV\)\.is_some\(\) \{\s*for_agent\(&mut result\);\s*\}/, ACTION_UNTRUSTED],
   ['src-tauri/src/commands.rs', 'run_skills', /result\["untrusted_web_content"\]\["untrusted"\] != true/, ACTION_UNTRUSTED],
+  [CORE + 'cron.rs', null, /const HORIZON_DAYS: i64 = 366 \* 9;[\s\S]*fn has_possible_date\(&self\) -> bool[\s\S]*if !self\.has_possible_date\(\) \{\s*return None;\s*\}[\s\S]*while at < end \{[\s\S]*at = next\.max\(at \+ MINUTE_MS\);[\s\S]*#\[test\]\s*fn matches_shared_cross_language_parity_fixtures\(\)[\s\S]*include_str!\("\.\.\/tests\/fixtures\/cron-parity\.json"\)/, CRON_PARITY],
+  ['src/renderer/src/lib/cron.ts', null, /export const HORIZON_DAYS = 366 \* 9[\s\S]*function hasPossibleDate\(parsed: ParsedCron\): boolean[\s\S]*if \(!hasPossibleDate\(parsed\)\) return null[\s\S]*while \(at < end\) \{[\s\S]*at = Math\.max\(next, at \+ MINUTE_MS\)[\s\S]*if \(nextRuns\.length === 0\) \{/, CRON_PARITY],
+  ['src/renderer/src/lib/cron.test.ts', null, /crates\/orca-lite-core\/tests\/fixtures\/cron-parity\.json[\s\S]*matches Rust next_n_after[\s\S]*0 0 30 2 \*/, CRON_PARITY],
+  [COMPONENTS + 'bots/Schedules.tsx', null, /const invalidCron = kind === 'cron' && \(!cronValid \|\| !cronValidation\?\.ok\)[\s\S]*if \(!invalidCron\) save\(fields\)[\s\S]*disabled=\{busy \|\| invalidCron\}/, CRON_PARITY],
+  [BROWSER_VIEW, null, /useEffect\(\(\) => \(\) => window\.clearTimeout\(timer\.current\), \[\]\)/, WAVE_A_HYGIENE],
+  [PAGE_CHAT, null, /const skillLocked = current\.confirm \? '[^'\n]+' : current\.pending \? '[^'\n]+' : locked[\s\S]*useSkills\(\{[^\n]*locked: skillLocked\s*\}\)/, WAVE_A_HYGIENE],
+  [PICKER, null, /useEffect\(\(\) => browser\.onActionsChanged\(\(\) => \{ void list\.reload\(\) \}\), \[list\.reload\]\)/, WAVE_A_HYGIENE],
+  [COMPONENTS + 'skills/SkillsPage.tsx', null, /useEffect\(\(\) => browser\.onActionsChanged\(\(\) => \{ void picked\.reload\(\) \}\), \[picked\.reload\]\)/, WAVE_A_HYGIENE],
+  [COMPONENTS + 'settings/SettingsPage.tsx', null, /await refreshAgents\(\)\s*await onSaved\(\)[\s\S]*void refreshAgents\(\)\s*void defaults\.reload\(\)/, WAVE_A_HYGIENE],
   [COMPONENTS + 'chat/ChatPane.tsx', null, /^(?![\s\S]*<(?:Agent|Mode|Model)Picker [^\n]*(?:disabled|locked)=\{[^}\n]*\bkind\b)[\s\S]*const locked = thread\?\.fenced \? '[^'\n]+' : running \? '[^'\n]+' : undefined\n[\s\S]*<AgentPicker value=\{agentId\} disabled=\{!!locked\}[^\n]*\n\s*<ModePicker value=\{mode\} disabled=\{!!locked\}[\s\S]*<ModelPicker [^\n]*locked=\{locked\} save=\{setModel\} \/>\n\s*\{skillPicker\.button\}/, CHOICES],
   [PAGE_CHAT, null, /const locked = running \? '[^'\n]+' : undefined\n[\s\S]*<ModePicker value=\{mode\} disabled=\{!selected \|\| !!locked\}[\s\S]*<ModelPicker [^\n]*locked=\{locked\}[\s\S]*\{skills\.button\}/, CHOICES],
   [COMPONENTS + 'shell/Floating.tsx', null, /createPortal\([\s\S]*role="dialog"[\s\S]*className="fixed z-\[60\] [^"]*"[\s\S]*document\.body\)/, CHOICES],
@@ -647,7 +659,10 @@ const REGRESSIONS = {
     'web_content_in_a_message_picks_no_skill',
     'a_recording_holds_no_secret_and_no_way_out',
     'a_question_never_goes_out_without_the_view_it_promised',
-    'web_content_is_always_marked_as_untrusted'
+    'web_content_is_always_marked_as_untrusted',
+    'matches_shared_cross_language_parity_fixtures',
+    'browser_replay_deterministic_extracts_wrapped_outputs_and_regex',
+    'browser_replay_blocks_cross_origin_redirect_and_pauses_on_2fa_and_captcha'
   ],
   'src/renderer/src/': {
     'App.test.tsx': [
@@ -706,6 +721,22 @@ const REGRESSIONS = {
     'components/workspace/WorkspaceLinks.test.tsx': [
       'asks GitHub only after a click, whatever mounts, focuses or lists',
       'looks for ports when opened and on the button, and says what it could not see'
+    ],
+    'components/sidecar/SidecarBrowserRecorder.test.tsx': [
+      'controls recording lifecycle, live step preview with vault:// masking, extract picker dialog, and stop-save',
+      'shows explicit takeover controls without auto-bypass on 2FA/CAPTCHA/loop-guard and handles blocked state',
+      'clears the pending page-chat resize debounce timer on unmount'
+    ],
+    'components/settings/BrowserActionSettings.test.tsx': [
+      'searches actions, shows agent_defaults inheritance vs override, renames, duplicates, deletes, and syncs on actions-changed',
+      'edits mode, Agent/Model/Effort, step details, reordering, Vault dropdown, and Post-Action',
+      'runs test preview with outputs JSON, copies CLI command, and handles JSON export/import validation'
+    ],
+    'components/bots/Schedules.test.tsx': [
+      'blocks saving with a friendly inline error for impossible or invalid Cron expressions'
+    ],
+    'components/settings/SettingsPage.test.tsx': [
+      'reloads agent defaults immediately after adding or removing a custom agent'
     ]
   }
 }
@@ -876,8 +907,14 @@ function checkPhase8(files, text, fail) {
     fail(events, HOOK)
   }
   // The screens of the settings and of a worktree load when they are opened.
-  for (const [path, module] of [[COMPONENTS + 'settings/SettingsPage.tsx', 'AccountSettings'], [COMPONENTS + 'settings/SettingsPage.tsx', 'EventSettings'], [page, 'WorkspaceLinks']]) {
+  for (const [path, module] of [[COMPONENTS + 'settings/SettingsPage.tsx', 'BrowserSettings'], [COMPONENTS + 'settings/SettingsPage.tsx', 'AccountSettings'], [COMPONENTS + 'settings/SettingsPage.tsx', 'EventSettings'], [page, 'WorkspaceLinks']]) {
     if (!new RegExp(`import\\('\\./${module}'\\)`).test(text(path)) || new RegExp(`^import .*'\\./${module}'`, 'm').test(text(path))) fail(path, `Phase 8 load ${module} only when it is opened`)
+  }
+  for (const [path, source] of files) {
+    if (typeof source !== 'string' || !/^src\/renderer\/.*\.tsx?$/.test(path) || /\.test\.tsx?$/.test(path)) continue
+    if (path !== COMPONENTS + 'settings/BrowserSettings.tsx' && /^\s*(?:import|export)\s+[^;()]*?from\s*['"][^'"]*BrowserActionSettings['"]/m.test(source)) {
+      fail(path, `${WAVE_A_HYGIENE}: keep BrowserActionSettings lazy behind BrowserSettings`)
+    }
   }
 
   const comments = text(CORE + 'phase8_events.sql')
@@ -985,6 +1022,15 @@ export function check(files) {
   checkPhase7(files, text, fail)
   checkPhase8(files, text, fail)
   checkScenes(text, fail)
+  try {
+    const parity = JSON.parse(text('crates/orca-lite-core/tests/fixtures/cron-parity.json'))
+    const impossible = Array.isArray(parity.valid) && parity.valid.some((c) => c.cron === '0 0 30 2 *' && Array.isArray(c.expected) && c.expected.length === 0)
+    if (!Array.isArray(parity.valid) || parity.valid.length < 10 || !Array.isArray(parity.invalid) || parity.invalid.length < 5 || !impossible) {
+      fail('crates/orca-lite-core/tests/fixtures/cron-parity.json', CRON_PARITY)
+    }
+  } catch (e) {
+    fail('crates/orca-lite-core/tests/fixtures/cron-parity.json', `${CRON_PARITY}: ${e.message}`)
+  }
 
   const permissions = [...files].filter(([path]) => /^src-tauri\/capabilities\//.test(path)).flatMap(([path]) => json(path).permissions)
   for (const permission of permissions) {

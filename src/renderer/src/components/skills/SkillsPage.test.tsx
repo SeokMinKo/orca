@@ -1,6 +1,8 @@
+import { emit } from '@tauri-apps/api/event'
 import { act } from 'react'
 import { expect, it } from 'vitest'
 import { fill, mount, press, workspace } from '@/test-fixture'
+import { shows } from '@/test-setup'
 import { useApp } from '@/store/app-store'
 import { SkillsPage } from './SkillsPage'
 
@@ -65,4 +67,21 @@ it('lists, renames and deletes what was recorded in the browser', async () => {
   expect(calls.filter(([name]) => name.startsWith('user_skill_'))).toEqual([
     ['user_skill_rename', { id: 'user:1', displayName: '사내 로그인', name: 'login' }], ['user_skill_delete', { id: 'user:1' }]
   ])
+})
+
+it('reloads browser action skills immediately when browser:actions-changed fires', async () => {
+  let recorded = [
+    { id: 'ba-1', name: 'old-flow', displayName: '이전 플로우', description: 'Old', source: 'browser_action', readonly: false, enabled: true }
+  ]
+  await mount(<SkillsPage />, (command) => {
+    if (command === 'skill_catalog') return []
+    if (command === 'skill_registry_list') return recorded
+  })
+  await shows('이전 플로우')
+  recorded = [
+    { id: 'ba-1', name: 'new-flow', displayName: '변경된 플로우', description: 'New', source: 'browser_action', readonly: false, enabled: true }
+  ]
+  await act(async () => emit('browser:actions-changed', { actionId: 'act-1' }))
+  await shows('변경된 플로우')
+  expect(document.querySelector('section[aria-label=Browser]')?.textContent).toContain('@new-flow')
 })

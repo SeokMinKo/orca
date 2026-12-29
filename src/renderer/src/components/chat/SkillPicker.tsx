@@ -1,8 +1,9 @@
-import { useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react'
 import { Check, Pencil, Sparkles, X } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { browser } from '@/lib/browser'
 import { errorText, log, type UnifiedSkill } from '@/lib/ipc'
 import { local, type Context } from '@/lib/local'
 import { filterSkills, insertMention, mentionAt, mentions, replaceMention, skillsIn, SOURCES } from '@/lib/skill-mention'
@@ -74,6 +75,7 @@ export function useSkills({ context, text, onText, field, locked }: {
 } {
   const key = JSON.stringify(context)
   const list = useLoad('skills:' + key, () => (context ? local.pickSkills(context) : Promise.resolve([])))
+  useEffect(() => browser.onActionsChanged(() => { void list.reload() }), [list.reload])
   const all = Array.isArray(list.data) ? list.data : []
   const [chosen, setChosen] = useState<Record<string, string>>({})
   const [mode, setMode] = useState<'word' | 'button' | null>(null)
@@ -81,6 +83,13 @@ export function useSkills({ context, text, onText, field, locked }: {
   const [search, setSearch] = useState('')
   const [active, setActive] = useState(0)
   const [renaming, setRenaming] = useState<UnifiedSkill | null>(null)
+  useEffect(() => {
+    if (locked && mode) {
+      setMode(null)
+      setRenaming(null)
+      setSearch('')
+    }
+  }, [locked, mode])
   const caret = useRef<number | null>(null)
   const dismissed = useRef<number | null>(null)
   const trigger = useRef<HTMLButtonElement>(null)
@@ -156,7 +165,7 @@ export function useSkills({ context, text, onText, field, locked }: {
     return true
   }
   const option = (skill: UnifiedSkill): string => `${id}-${skill.id}`
-  const panel = mode && (
+  const panel = mode && !locked && (
     <Floating anchor={mode === 'word' ? field : trigger} label="Skills" width={360} onClose={close}>
       {renaming ? (
         <RenameSkill skill={renaming} onClose={() => setRenaming(null)} onSaved={(saved) => {

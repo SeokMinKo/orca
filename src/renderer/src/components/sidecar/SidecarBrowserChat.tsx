@@ -67,10 +67,11 @@ export function PageChat({ initial, save }: {
   const last = messages.data?.at(-1)
   const running = messages.data?.some(m => m.status === 'running') ?? false
   const locked = running ? 'Locked until this reply is done' : undefined
+  const skillLocked = current.confirm ? 'Confirm or deny this request first' : current.pending ? 'Sending request' : locked
   const waiting = !!thread && mode === 'ask' && last?.role === 'assistant' && last.status === 'done' && last.permissionMode === 'ask' && !last.decided && !!last.sessionId
   const field = useRef<HTMLTextAreaElement>(null)
   const draft = current.draft ?? ''
-  const skills = useSkills({ context: scope ? skillContext(bot ? 'bot' : 'worktree', scope) : null, text: draft, onText: text => patch({ draft: text }), field })
+  const skills = useSkills({ context: scope ? skillContext(bot ? 'bot' : 'worktree', scope) : null, text: draft, onText: text => patch({ draft: text }), field, locked: skillLocked })
   const settings = useAgentSettings().of(agentId)
   const optionsFor = (question: string) => {
     const ids = skills.idsIn(question)

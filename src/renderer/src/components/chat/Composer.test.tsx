@@ -179,10 +179,34 @@ it('asks before a CLI without permission controls runs, also in a page chat', as
   await send(at)
   expect(of('browser_chat_send')).toEqual([])
   expect(document.querySelector('[aria-label=Approval]')!.textContent).toContain('no permission controls')
+  // Skills picker button and chips stay consistently locked during approval confirmation.
+  expect(control('Skills').disabled).toBe(true)
+  expect(document.querySelector<HTMLButtonElement>('[aria-label="Remove skill review"]')!.disabled).toBe(true)
   await press('Approve & Apply')
   expect(of('chat_decide')[0]).toEqual({ threadId: 4, messageId: 0, accept: true, message: 'Do @review',
     options: { agentId: 'gemini', mode: 'ask', skills: ['md:review'], context: { kind: 'browser' }, includeContext: true } })
   expect(box(at).value).toBe('')
+})
+
+it('reloads @ browser skills immediately when browser:actions-changed fires', async () => {
+  const at = cases[0]
+  let current = [recorded]
+  await mount(<ChatPane kind="worktree" scope={workspace} placeholder="Ask" />, (command) => {
+    if (command === 'agents_list') return agents
+    if (command === 'bots_list') return [bot]
+    if (command === 'agent_settings_list') return settings
+    if (command === 'skill_registry_list') return current
+    if (command === 'threads_list') return []
+  })
+  await act(async () => useApp.setState({ agents }))
+  current = [
+    { ...recorded, name: 'office-flow', displayName: '사내 자동 로그인' }
+  ]
+  await act(async () => emit('browser:actions-changed', { actionId: 'act-1' }))
+  await type(at, '@office')
+  await until('updated browser skill in @ popover', () =>
+    document.querySelector('[aria-label="Skill list"] [role=option]')?.textContent?.includes('사내 자동 로그인'))
+  expect(rows()[0].querySelector('[data-slot=badge]')!.textContent).toBe('Browser')
 })
 
 it.each(cases)('keeps the Skills button and its list outside anything that could clip or cover them in a $name', async (at) => {

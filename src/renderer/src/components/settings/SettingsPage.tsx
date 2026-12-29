@@ -214,7 +214,7 @@ function Appearance() {
   )
 }
 
-function NewAgent({ onClose }: { onClose: () => void }) {
+function NewAgent({ onClose, onSaved }: { onClose: () => void; onSaved: () => Promise<void> }) {
   const [name, setName] = useState('')
   const [command, setCommand] = useState('')
   const [args, setArgs] = useState('')
@@ -224,6 +224,7 @@ function NewAgent({ onClose }: { onClose: () => void }) {
     try {
       await call('custom_agent_add', { name, command, args: splitArgs(args) })
       await refreshAgents()
+      await onSaved()
       onClose()
     } catch (e) {
       setError(errorText(e))
@@ -322,7 +323,10 @@ function Agents() {
                 onClick={() =>
                   call('custom_agent_delete', { id: agent.id })
                     .catch((e) => report('Could not remove the agent', e))
-                    .finally(() => void refreshAgents())
+                    .finally(() => {
+                      void refreshAgents()
+                      void defaults.reload()
+                    })
                 }
               >
                 <Trash2 />
@@ -331,7 +335,7 @@ function Agents() {
           </Row>
         ))}
       </Group>
-      {adding ? <NewAgent onClose={() => setAdding(false)} /> : null}
+      {adding ? <NewAgent onClose={() => setAdding(false)} onSaved={defaults.reload} /> : null}
     </>
   )
 }

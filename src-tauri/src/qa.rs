@@ -10,6 +10,8 @@ pub const BROWSER: u8 = 21;
 pub const BROWSER_TOOLS: u8 = 22;
 /// Chooses and asks in every kind of chat, about every kind of view.
 pub const COMPOSER: u8 = 23;
+/// Wave A end-to-end verification: Phase 10B browser actions + Track A2 visual schedule builder.
+pub const WAVE_A: u8 = 24;
 
 pub fn scene(hidden: bool, data: &Path, value: &str) -> Option<u8> {
     let folder = data.parent()?;
@@ -19,7 +21,7 @@ pub fn scene(hidden: bool, data: &Path, value: &str) -> Option<u8> {
     {
         return None;
     }
-    value.parse().ok().filter(|n| *n <= COMPOSER)
+    value.parse().ok().filter(|n| *n <= WAVE_A)
 }
 
 #[cfg(target_os = "macos")]

@@ -1221,6 +1221,7 @@ describe('Phase 10B browser actions', () => {
   })
 
   it.each([
+    [actions, 'pub const MAX_HEAL_RETRIES_PER_STEP: usize = 2;', 'pub const MAX_HEAL_RETRIES_PER_STEP: usize = 99;'],
     [actions, '*tries >= MAX_HEAL_RETRIES_PER_STEP || self.total >= MAX_TOTAL_HEAL_ATTEMPTS', 'false'],
     [actions, 'self.visited.insert((step, url.into(), action.into()))', 'true'],
     [replay, 'state.guard.attempt(i)', 'Ok::<(), &str>(())'],
@@ -1236,5 +1237,52 @@ describe('Phase 10B browser actions', () => {
     [commands, 'result["untrusted_web_content"]["untrusted"] != true', 'false']
   ])('rejects unwrapped action outputs (%s)', (path, from, to) => {
     expect(edited(path, from, to)).toContain('Phase 10B extracted action outputs always cross boundaries inside untrusted_web_content')
+  })
+})
+
+describe('Wave A cron parity, UI hygiene, and lazy budget guardrails', () => {
+  const cronRs = 'crates/orca-lite-core/src/cron.rs'
+  const cronTs = 'src/renderer/src/lib/cron.ts'
+  const cronTest = 'src/renderer/src/lib/cron.test.ts'
+  const parityJson = 'crates/orca-lite-core/tests/fixtures/cron-parity.json'
+  const schedules = 'src/renderer/src/components/bots/Schedules.tsx'
+  const settings = 'src/renderer/src/components/settings/'
+  const sidecar = 'src/renderer/src/components/sidecar/'
+
+  it.each([
+    [cronRs, 'const HORIZON_DAYS: i64 = 366 * 9;', 'const HORIZON_DAYS: i64 = 1;'],
+    [cronRs, 'if !self.has_possible_date() {\n            return None;\n        }', ''],
+    [cronRs, 'at = next.max(at + MINUTE_MS);', 'at = next;'],
+    [cronTs, 'export const HORIZON_DAYS = 366 * 9', 'export const HORIZON_DAYS = 1'],
+    [cronTs, 'if (!hasPossibleDate(parsed)) return null', ''],
+    [cronTs, 'at = Math.max(next, at + MINUTE_MS)', 'at = next'],
+    [cronTest, 'matches Rust next_n_after', 'matches something else'],
+    [schedules, 'if (!invalidCron) save(fields)', 'save(fields)'],
+    [schedules, 'disabled={busy || invalidCron}', 'disabled={busy}']
+  ])('rejects weakened Rust/UI cron parity or impossible-date guard in %s', (path, from, to) => {
+    expect(edited(path, from, to)).toContain('Wave A Rust and UI Cron evaluators enforce bounded horizon')
+  })
+
+  it('rejects missing or tampered cron-parity.json fixtures', () => {
+    expect(after(parityJson, '{"valid":[],"invalid":[]}')).toContain('Wave A Rust and UI Cron evaluators enforce bounded horizon')
+    expect(edited(parityJson, '"0 0 30 2 *"', '"0 0 1 1 *"')).toContain('Wave A Rust and UI Cron evaluators enforce bounded horizon')
+  })
+
+  it('keeps BrowserActionSettings and SidecarBrowserRecorder code-split and blocks credential sinks', () => {
+    expect(after(settings + 'SettingsPage.tsx', "import BrowserSettings from './BrowserSettings'\n" + repo.get(settings + 'SettingsPage.tsx'))).toContain('load BrowserSettings only when')
+    expect(after('src/renderer/src/App.tsx', "import { BrowserActionSettings } from './components/settings/BrowserActionSettings'\n" + repo.get('src/renderer/src/App.tsx'))).toContain('keep BrowserActionSettings lazy')
+    expect(after(sidecar + 'SidecarWindowApp.tsx', "import './SidecarBrowserRecorder'\n" + repo.get(sidecar + 'SidecarWindowApp.tsx'))).toContain('sidecar window eagerly loads')
+    expect(after(settings + 'BrowserActionSettings.tsx', repo.get(settings + 'BrowserActionSettings.tsx') + '\nconsole.log(password)')).toContain('credential sink')
+    expect(after(sidecar + 'SidecarBrowserRecorder.tsx', repo.get(sidecar + 'SidecarBrowserRecorder.tsx') + '\nconsole.log(password)')).toContain('credential sink')
+  })
+
+  it.each([
+    [sidecar + 'SidecarBrowser.tsx', 'useEffect(() => () => window.clearTimeout(timer.current), [])', ''],
+    [sidecar + 'SidecarBrowserChat.tsx', 'locked: skillLocked', ''],
+    ['src/renderer/src/components/chat/SkillPicker.tsx', 'browser.onActionsChanged(() => { void list.reload() })', '() => undefined'],
+    ['src/renderer/src/components/skills/SkillsPage.tsx', 'browser.onActionsChanged(() => { void picked.reload() })', '() => undefined'],
+    [settings + 'SettingsPage.tsx', 'void defaults.reload()', '']
+  ])('retains Wave A UI hygiene fix in %s', (path, from, to) => {
+    expect(edited(path, from, to)).toContain('Wave A UI keeps recorder/action settings code-split')
   })
 })
