@@ -615,6 +615,17 @@ it('selects the browser dock on CLI wake without reopening the child', async () 
   expect(useApp.getState().settings.sidecarOpen).toBe(false)
 })
 
+it('tells about a download that ends out of sight and forgets a layout whose browser was closed there', async () => {
+  const state = { open: true, url: 'http://localhost:3000/', title: 'Sample', loading: false, annotationCount: 0 }
+  ANSWERS.browser_status = state
+  await act(async () => emit('browser:state', state))
+  await act(async () => { updateSettings({ sidecarTab: ':files' }); useApp.setState({ browserMaximized: true, browserRail: 'page' }) })
+  await act(async () => emit('browser:download-finished', { id: 'd', filename: 'report.pdf', status: 'completed', path: '/tmp/report.pdf', error: null }))
+  await until('a toast', () => document.body.textContent?.includes('report.pdf 저장됨'))
+  await act(async () => emit('browser:state', { ...state, open: false }))
+  expect(useApp.getState()).toMatchObject({ browserMaximized: false, browserRail: null, settings: { sidecarOpen: true, sidecarTab: ':files' } })
+})
+
 const page = { open: true, url: 'http://localhost:3000/', title: 'Sample', loading: false, annotationCount: 0 }
 const views = [
   { tab: 'news', label: 'News', context: { kind: 'card', sidecarId: 'news', title: 'News', label: 'News' } },

@@ -276,6 +276,11 @@ const OWN_FILE = 'Item 525 the list of recorded skills belongs to this app and o
 const TYPES = 'Item 525 the Windows code is checked with every warning as an error'
 const DRAWN = 'Item 525 a hidden window draws no frames, so every scene that reads a terminal gets timers instead'
 const PICKER = COMPONENTS + 'chat/SkillPicker.tsx'
+const APP_STORE = 'src/renderer/src/store/app-store.ts'
+const KEEPS_PAGE = 'Phase 11A leaving the browser only hides its page; the close button alone ends it'
+const WIDE_DOCK = 'Phase 11A the browser dock grows past 560px, fills the window when maximized and is kept over a restart'
+const RESUME_CHOICE = 'Phase 11A resume leaves the skip choice to the core, so a finished login is not asked for again'
+const PAGE_GOES_ALONG = 'Phase 11A a page question takes the page along until the user leaves it out'
 const PAGE_CHAT = COMPONENTS + 'sidecar/SidecarBrowserChat.tsx'
 const DEFAULTS = CORE + 'agent_defaults.rs'
 const REGISTRY = CORE + 'skill_registry.rs'
@@ -410,7 +415,7 @@ const REQUIRED_CODE = [
   ['src/renderer/src/assets/sidecar.css', null, /^(?![\s\S]*@source '\.\.\/components\/chat';)[\s\S]*@source not '\.\.\/components\/sidecar\/SidecarBrowser\*\.tsx'/, 'Phase 10A lazy browser styles'],
   ['src/renderer/src/lib/browser.ts', null, /call<number>\('browser_chat_send', \{ threadId, message, includeContext, maxChars, options \}\)/, 'Phase 10A typed chat endpoint'],
   [COMPONENTS + 'sidecar/SidecarBrowserVault.tsx', null, /^(?![\s\S]*(?:console\.|localStorage|sessionStorage|indexedDB|JSON\.stringify|setPassword\(|(?:log|call|report)\([^\n]*(?:password|field\.value)|browser\.chatSend))[\s\S]*const password = field\.value\s+field\.value = ''[\s\S]*browser\.vaultUpdate\(initial.id, entry, password \|\| undefined\)[\s\S]*browser\.vaultAdd\(entry, password\)[\s\S]*type="password"[^>]*autoComplete="new-password"/, 'Phase 10A private credential input'],
-  [COMPONENTS + 'sidecar/SidecarBrowserChat.tsx', null, /^(?![\s\S]*(?:browser\.(?:pageContext|snapshot|vault\w+)|document\.|innerHTML|innerText|textContent|chat_send['"]|dangerouslySetInnerHTML))[\s\S]*const question = current\.draft\?\.trim\(\)[\s\S]*await browser\.chatSend\(id, question, includeContext, options\)/, 'Phase 10A page chat boundary'],
+  [COMPONENTS + 'sidecar/SidecarBrowserChat.tsx', null, /^(?![\s\S]*(?:browser\.(?:pageContext\b|snapshot|vault\w+)|document\.|innerHTML|innerText|textContent|chat_send['"]|dangerouslySetInnerHTML))[\s\S]*const question = current\.draft\?\.trim\(\)[\s\S]*await browser\.chatSend\(id, question, includeContext, options\)/, 'Phase 10A page chat boundary'],
   [COMPONENTS + 'sidecar/SidecarBrowserBookmarks.tsx', null, /validate\(url\)\s+await browser\.saveBookmark\([\s\S]*validate\(item.url\)\s+await browser\.openBookmark\(item.id\)[\s\S]*validate\(url\)\s+await browser\.saveBookmark\(/, 'Phase 10A bookmark commands'],
   [CORE + 'browser_login.js', null, /getAttribute\('formaction'\)[\s\S]*\.origin === entry.origin[\s\S]*if \(!safeDestination\(\)\) return mismatch[\s\S]*getAttribute\('formmethod'\)[\s\S]*method\.toLowerCase\(\) === 'post'[\s\S]*if \(!submitted\) event\.preventDefault\(\)[\s\S]*addEventListener\('submit', guard\)[\s\S]*set\.call\(password, ''\)/, 'Phase 10A safe form submission'],
   [VAULT, 'validate_vault_origin', /browser_policy::validate_navigation_url\(raw\)\?;[\s\S]*authority\.contains[\s\S]*!normalized\.starts_with\("https:\/\/"\)[\s\S]*Some\("localhost" \| "127\.0\.0\.1"\)/, 'Phase 10A vault origin'],
@@ -483,7 +488,14 @@ const REQUIRED_CODE = [
   [BROWSER_RPC, 'call', /request\.validate\(&mode\)\?;[\s\S]*sidecars::ask_app\(config, sidecars::BROWSER/, 'Phase 9 check access before wake'],
   [COMPONENTS + 'sidecar/SidecarPanels.tsx', null, /lazy\(\(\) => import\('\.\/SidecarBrowser'\)\)[\s\S]*tab: ':browser'/, 'Phase 9 lazy browser tab'],
   [BROWSER_VIEW, null, /browser\.screenshot\(\)[\s\S]*browser\.setVisible\(false\)[\s\S]*browser\.setBounds\([\s\S]*browser\.setVisible\(true\)[\s\S]*new ResizeObserver[\s\S]*new MutationObserver[\s\S]*<img [^>]*src=\{image\}/, 'Phase 9 mask the native browser with a still'],
-  [BROWSER_VIEW, null, /return \(\) => \{\s*active = false\s*changed\(\)\s*selected\(\)\s*if \(!closing.current\) void browser\.close\(\)/, 'Phase 9 close on unmount'],
+  [BROWSER_VIEW, null, /^(?![\s\S]*browser\.close\(\)[\s\S]*browser\.close\(\))[\s\S]*return \(\) => \{\s*active = false\s*changed\(\)\s*selected\(\)\s*if \(!closing\.current\) hiding = browser\.hide\(\)[\s\S]*const close = async \(\) => \{[\s\S]*?await browser\.close\(\)\s*browserClosed\(\)/, KEEPS_PAGE],
+  [BROWSER_VIEW, null, /state\?\.activeRecording \|\| state\?\.activeReplay \|\| recorder\.active\) setAsking\(true\)/, 'Phase 11A closing the browser asks before it ends a recording or a replay'],
+  [APP_STORE, null, /^(?![\s\S]*settings\.sidecarTab === ':browser'\) \{)[\s\S]*maxBrowserWidth = \(\): number => Math\.max\(560, window\.innerWidth - MIN_BROWSER_WIDTH\)[\s\S]*clamp\(width, MIN_BROWSER_WIDTH, maxBrowserWidth\(\), DEFAULT_BROWSER_WIDTH\)/, WIDE_DOCK],
+  [COMPONENTS + 'sidecar/SidecarDock.tsx', null, /style=\{maximized \? \{ flex: '1 1 0%'[\s\S]*calc\(\$\{browserWidth\}px [\s\S]*max=\{maxBrowserWidth\(\)\} onResize=\{setBrowserWidth\}/, WIDE_DOCK],
+  [COMPONENTS + 'sidecar/SidecarBrowserRecorder.tsx', null, /aria-label="액션 재개"[\s\S]{0,120}browser\.actionResume\(play\.runId!\)\)\}[\s\S]*browser\.actionResume\(play\.runId!, true\)\)\}[\s\S]*aria-label="스텝 다시 시도"[\s\S]{0,120}browser\.actionResume\(play\.runId!, false\)\)\}/, RESUME_CHOICE],
+  [COMPONENTS + 'settings/BrowserActionSettings.tsx', null, /resumeTest = async \(actionId: string, runId: string, skip\?: boolean\)[\s\S]*resumeTest\(action\.id, run\.result!\.runId\)\}\s*>\s*<Play [^>]*\/>\s*재개/, RESUME_CHOICE],
+  [APP_STORE, null, /browserPageContext: true,/, PAGE_GOES_ALONG],
+  [PAGE_CHAT, null, /^(?![\s\S]*browserPageContext: false)[\s\S]*const includeContext = useApp\(s => s\.browserPageContext\)[\s\S]*browser\.pageContextSummary\(\)/, PAGE_GOES_ALONG],
   [BROWSER_VIEW, null, /untrusted_web_content: \{\s*untrusted: true[\s\S]*if \(await askBot\(target \|\| null, prompt\)\) await browser.markSent\(id\)/, 'Phase 9 only mark a successful handoff'],
   [`${CORE}autostart.rs`, 'configure', /action != "status" \{\s*crate::require_user\(\)\?/, 'Phase 7 only the user changes login registration'],
   [`${CORE}automation.rs`, 'approve_automation', /crate::require_user\(\)\?;[\s\S]*?sha256\.as_deref\(\) != Some\(hash\)/, 'Phase 7 approval must bind the current command to the user'],
@@ -762,10 +774,10 @@ const REGRESSIONS = {
     ],
     'components/sidecar/SidecarBrowser.test.tsx': [
       'keeps a matching SPA pin through URL sync and drops it on the next route',
-      'redraws saved pins on discard and closes again after reopening',
+      'redraws saved pins on discard and hides again after reopening',
       'waits for capture before hiding and ignores completion after restore',
       'still hides the native child when preview capture fails',
-      'opens navigates and destroys the child on tab change',
+      'opens, navigates and only hides the child on tab change',
       'resizes and masks native content until every host overlay closes',
       'keeps untrusted pins outside the viewport and marks only successful handoffs'
     ],
@@ -801,12 +813,27 @@ const REGRESSIONS = {
     'components/sidecar/SidecarBrowserRecorder.test.tsx': [
       'controls recording lifecycle, live step preview with vault:// masking, extract picker dialog, and stop-save',
       'shows explicit takeover controls without auto-bypass on 2FA/CAPTCHA/loop-guard and handles blocked state',
+      'resumes after a manual login without asking for the login step again',
       'clears the pending page-chat resize debounce timer on unmount'
+    ],
+    'components/sidecar/SidecarBrowserLifecycle.test.tsx': [
+      'hides the page on a tab, dock or page change and shows the same one again, but never closes it',
+      'asks before the close button ends what %s says is running',
+      'maximizes over the sidebar and the page and restores them without touching the native page',
+      'lets the dock of the browser grow past 560px and keeps its width apart from the other tabs',
+      'keeps the browser tab over a restart, so its last page comes back',
+      'opens the find bar of the page only for keys that belong to the page',
+      'runs the shortcuts of the page once and leaves handled ones and zoom alone'
+    ],
+    'components/sidecar/SidecarBrowserTools.test.tsx': [
+      'keeps the page attached from one question to the next until the user leaves it out',
+      'shows what of the page goes along and warns when that is nothing'
     ],
     'components/settings/BrowserActionSettings.test.tsx': [
       'searches actions, shows agent_defaults inheritance vs override, renames, duplicates, deletes, and syncs on actions-changed',
       'edits mode, Agent/Model/Effort, step details, reordering, Vault dropdown, and Post-Action',
-      'runs test preview with outputs JSON, copies CLI command, and handles JSON export/import validation'
+      'runs test preview with outputs JSON, copies CLI command, and handles JSON export/import validation',
+      'resumes a stopped test run without forcing the finished login again'
     ],
     'components/bots/Schedules.test.tsx': [
       'blocks saving with a friendly inline error for impossible or invalid Cron expressions'

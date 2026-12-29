@@ -292,3 +292,16 @@ it('runs test preview with outputs JSON, copies CLI command, and handles JSON ex
   expect(ipc).toHaveBeenCalledWith('browser_action_import', { json: exportedArea.value })
   await shows('Imported Report')
 })
+
+it('resumes a stopped test run without forcing the finished login again', async () => {
+  const { ipc } = await setup()
+  const stopped = { status: 'takeover_required', runId: 'run-5', mode: 'hybrid', completedSteps: 1, stepCount: 3, durationMs: 1, healedSteps: 0, outputs: {}, reason: 'captcha_detected', stoppedOnVault: true }
+  const answer = ipc.getMockImplementation()!
+  ipc.mockImplementation((name, raw) => (name === 'browser_action_run' || name === 'browser_action_resume' ? stopped as never : answer(name, raw)))
+  await press('테스트 실행 일일 리포트')
+  await shows('로그인 스텝을 건너뛰고 다음 스텝부터 진행합니다')
+  for (const label of ['재개', '건너뛰고 계속', '다시 시도']) await press(label)
+  expect(ipc.mock.calls.filter(([name]) => name === 'browser_action_resume').map(([, args]) => args)).toStrictEqual([
+    { runId: 'run-5', skip: undefined }, { runId: 'run-5', skip: true }, { runId: 'run-5', skip: false }
+  ])
+})

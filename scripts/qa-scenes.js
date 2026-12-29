@@ -1755,7 +1755,7 @@ async (scene) => {
       await click('Set default')
       await wait('default agent', () => [...host().querySelectorAll('button')].some(el => el.textContent === 'Default'))
       set('Question', 'QA context check')
-      await click('Include page context')
+      if (field('Include page context').getAttribute('aria-checked') !== 'true') await click('Include page context')
       await wait('context enabled', () => field('Include page context').getAttribute('aria-checked') === 'true')
       await click('Send question')
       await wait('local response', () => host().querySelector('[role=log]')?.textContent.includes('untrusted_web_content'))

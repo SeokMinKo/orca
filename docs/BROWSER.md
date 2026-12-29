@@ -1,14 +1,20 @@
 # Browser integration contract
 
-Use `browser` from `src/renderer/src/lib/browser.ts` in the main window. Subscribe to `browser:state` before querying status so a CLI open can select the dock. The child starts hidden. Pass the dock's viewport rectangle in CSS pixels and the current device pixel ratio, then set visibility. Update bounds on resize or scale changes. Hide it while a host overlay is active and use the last PNG as a placeholder. Close on tab removal or deactivation. A close destroys the child, session annotations, refs, token and endpoint.
+Use `browser` from `src/renderer/src/lib/browser.ts` in the main window. Subscribe to `browser:state` before querying status so a CLI open can select the dock. The child starts hidden. Pass the dock's viewport rectangle in CSS pixels and the current device pixel ratio, then set visibility. Update bounds on resize or scale changes. Hide it while a host overlay is active and use the last PNG as a placeholder. Call `browser.hide()` when the tab, the dock or the page changes; it keeps the document, session, pins, recording and replay. Show the same child again by setting its bounds and visibility. Only the close button calls `browser.close()`, after asking while a recording or a replay runs. A close destroys the child, session annotations, refs, token and endpoint. `browser.open()` without a URL then restores the last page.
 
 ## Main window commands
 
 | Command | Payload | Result |
 | --- | --- | --- |
-| `browser_open` | `{url?}` with an absolute HTTP or HTTPS URL, or omit it for an empty tab | BrowserState |
+| `browser_open` | `{url?}` with an HTTP or HTTPS address, or omit it to keep the open page or restore the last one | BrowserState |
 | `browser_navigate` | `{url}` | BrowserState |
 | `browser_status`, `browser_back`, `browser_forward`, `browser_reload`, `browser_close` | none | BrowserState |
+| `browser_hide`, `browser_show` | none, or the bounds to show at | BrowserState, without touching the page |
+| `browser_stop` | none | BrowserState |
+| `browser_find` | `{query,direction?,clear?}` | `{query,total,current}` |
+| `browser_open_external` | `{url?}` | void |
+| `browser_dialog_respond`, `browser_download_respond` | `{id,accepted,promptText?}`, `{id,allow}` | void |
+| `browser_notice_clear` | none | void |
 | `browser_set_bounds` | `{x,y,width,height,scaleFactor}` | void |
 | `browser_set_visible` | `{visible}` | void |
 | `browser_snapshot` | `{maxElements?}` from 1 to 200, default 100 | wrapped `{elements}` |
@@ -24,18 +30,33 @@ Use `browser` from `src/renderer/src/lib/browser.ts` in the main window. Subscri
 
 `browser:pin-selected` emits `{url,title,selector,textSnippet,rect,ref}`. The newest draft replaces the previous one. Each annotation contains `{id,pin,comment,screenshotPath,sent}`. Keep comments in the host and mark sent only after the intended chat or bot accepts the request. Render page fields as text and retain the untrusted envelope when sharing pin data.
 
+## Dock, shortcuts and page messages
+
+The browser dock has a width of its own, 640 px at first, from 320 px up to the window minus 320 px (at least 560 px). The chat beside it keeps 260 px. Maximize hides the sidebar and the page without unmounting them and only changes the bounds of the child. Going to another page restores the layout.
+
+| Keys (`Cmd` on macOS, `Ctrl` elsewhere) | Action |
+| --- | --- |
+| `L`, `R`, `[`, `]` | address, reload, back, forward |
+| `F` | find in the page; Enter and Shift+Enter move, Esc clears the marks |
+| `Shift+M` | maximize or restore |
+
+The host handles them while the focus or the last click is in the browser; the chats beside the page keep their own `F`. With the page focused they arrive as `browser:shortcut`. Ignore the ones with `handled: true` and all `zoom_*`, which `browser:zoom-key` covers.
+
+`browser:dialog-requested` and `browser:download-requested` open an `alertdialog`, which hides the native page until the user answers. Failed loads, blocked addresses, denied permissions, finished downloads and a session that is not kept (macOS before 14) are shown above or in place of the page.
+
 ## Browser preferences, page chat and credentials
 
 Use the typed methods in `src/renderer/src/lib/browser.ts`. Command arguments use camelCase. Nested preferences, bookmark records and vault entries use snake_case. Timestamps are Unix milliseconds.
 
 | Main-window command | Arguments | Result |
 | --- | --- | --- |
-| `browser_preferences`, `browser_preferences_save` | none, or `{prefs}` containing `default_chat_agent`, `chat_panel_width` and `bookmarks_bar_visible` | preferences including `zoom_by_origin`, or void on save |
+| `browser_preferences`, `browser_preferences_save` | none, or `{prefs}` containing `default_chat_agent`, `chat_panel_width`, `bookmarks_bar_visible` and optionally `browser_dock_width` | preferences including `zoom_by_origin`, or void on save |
 | `browser_set_zoom` | `{factor}` in 0.5–2.0, with 1 for reset | `{zoomFactor}` plus `browser:state` |
 | `browser_bookmarks_list` | `{folder?,url?}` | ordered bookmarks |
 | `browser_bookmark_save` | `{id?,title,url,folder?,position?}` with zero-based position and existing ID for edits | saved bookmark |
 | `browser_bookmark_remove`, `browser_bookmark_open` | `{id}` | void, or BrowserState |
 | `browser_page_context` | `{maxChars?}` from 1 to 32000, default 8000 | wrapped `{text,annotations}` for this page, excluding sent pins and screenshot paths |
+| `browser_page_context_summary` | `{maxChars?}` | what a question would take along: title, address, characters, truncation, selection and pin |
 | `browser_chat_send` | `{threadId,message,includeContext,maxChars?,options?}`, see [skills in a message](agent-profiles.md#skills-in-a-message) | message ID |
 | `browser_vault_list`, `browser_vault_match` | `{origin?}` for list, `{origin}` for match | metadata array |
 | `browser_vault_add`, `browser_vault_update` | `{entry,password}` or `{id,entry,password?}` | metadata only |
@@ -76,7 +97,7 @@ Windows uses the isolated browser profile directory. WebKit uses its own persist
 
 ## Captures and verification
 
-A new application session starts with the browser closed. Switching tabs or closing the dock drops the browser and its pending comments. Attach screenshot is off by default. The host writes a new private PNG in `data_dir/browser-captures` for each requested attachment. Deleting or clearing unsent comments, closing the browser and normal shutdown remove those temporary files. Files handed to chat remain there for subsequent agent reads. A forced termination can leave a file behind. The send indicator confirms that the application accepted the chat handoff. It does not track an agent reply.
+A new application session restores the Browser tab when it was open last and loads its last address again. Switching tabs or closing the dock hides the page and keeps its pending comments; closing the browser drops them. Attach screenshot is off by default. The host writes a new private PNG in `data_dir/browser-captures` for each requested attachment. Deleting or clearing unsent comments, closing the browser and normal shutdown remove those temporary files. Files handed to chat remain there for subsequent agent reads. A forced termination can leave a file behind. The send indicator confirms that the application accepted the chat handoff. It does not track an agent reply.
 
 On a macOS host with a release bundle, run `ORCA_BACKGROUND_LAUNCH=1 python3 scripts/qa-browser.py`. Set `CARGO_TARGET_DIR` if the bundle lives outside the default target directory. Scene 21 uses a hidden, disposable profile. The CLI exercises a loopback page, while the host renderer selects the picker and saves a comment with a screenshot. The script checks the resulting pin and private files, then closes the browser and measures idle sockets. Chat handoff and failure handling run in `SidecarBrowser.test.tsx` without contacting a real bot. Run `cargo test -p orca-lite-core --test browser` on a host allowing local sockets.
 
@@ -84,7 +105,7 @@ Run `ORCA_BACKGROUND_LAUNCH=1 python3 scripts/qa-browser-phase10a.py` against th
 
 Run `python3 scripts/qa-item520-e2e.py --report report.json` against the same release for the composer. Stand-ins named like the agent CLIs record their arguments and input. The probe checks the saved model and effort of every agent across restarts, refused values, the shared skill list, and scene 23, which chooses and asks in a worktree, page and bot chat about a card, diff, file, terminal, web page and item list.
 
-In the Browser tab, use the star to toggle the current bookmark. The pencil beside a saved page edits its folder and one-based position. Page chat keeps drafts and threads per agent and workspace while the tab is open. Attaching the page is opt-in for each message. CLI threads start with read access and a saved bot with its own; the access, the model, the effort and `@` skills can be chosen below the question. An agent without permission controls of its own asks before it runs in Ask. Use Settings → Browser & Vault to choose a default agent or manage credentials.
+In the Browser tab, use the star to toggle the current bookmark. The pencil beside a saved page edits its folder and one-based position. Page chat keeps drafts and threads per agent and workspace while the tab is open. The page goes along with every message until **Include page context** is turned off, which then holds for all agents until the app restarts. The line above the button shows its title, site, size and whether a selection or pin is included, and warns about an empty page. CLI threads start with read access and a saved bot with its own; the access, the model, the effort and `@` skills can be chosen below the question. An agent without permission controls of its own asks before it runs in Ask. Use Settings → Browser & Vault to choose a default agent or manage credentials.
 
 ## Phase 10B action recording, hybrid replay, extraction, and Action List
 
@@ -92,7 +113,7 @@ Phase 10B adds structured browser action recording, three-mode playback (`hybrid
 
 ### Recording and password protection
 
-Use the `:browser` toolbar controls (`녹화 시작`, `일시정지`/`재개`, `값 추출`, `중지·저장`, `취소`) or the `browser_record_*` commands (`browser_record_start`, `browser_record_pause`, `browser_record_resume`, `browser_record_stop`, `browser_record_state`, `browser_record_add_extract`, `browser_record_discard`).
+Use `녹화 시작` in the `:browser` toolbar (under More browser tools in a narrow dock) and the controls in the recording bar (`일시정지`/`재개`, `값 추출`, `중지·저장`, `취소`) or the `browser_record_*` commands (`browser_record_start`, `browser_record_pause`, `browser_record_resume`, `browser_record_stop`, `browser_record_state`, `browser_record_add_extract`, `browser_record_discard`).
 
 - **Semantic multi-anchors**: Recorded DOM steps store multiple resilient anchors (`css`, `ariaLabel`, `role`, `text`, `labelText`, `name`, `testId`, `urlPattern`) so minor DOM edits still resolve deterministically.
 - **Zero-byte password masking**: Typing into `input[type="password"]` (including fields converted after focus or injected dynamically) or invoking Vault auto-login never writes plaintext passwords to recordings, logs, memory, or exports. The recorder replaces password entries with a `vault_login` step referencing only `vault://<credential_id>` (or `vault://unassigned` until bound) and `expectedOrigin`. Sensitive OTP and payment fields are skipped.
@@ -106,7 +127,7 @@ Actions persist privately (`0600`) in `data_dir/browser-actions.json` and run vi
 - **`deterministic`**: Pure local replay with zero LLM calls (`agent_json` extraction is disallowed).
 - **`agent`**: The configured Agent guides each DOM step using the recorded sequence as a procedure while Vault logins remain exclusively in Rust Blind Auto-Fill (zero credential bytes ever reach an Agent).
 - **Loop guards**: Self-healing enforces strict caps (`MAX_HEAL_RETRIES_PER_STEP = 2`, `MAX_TOTAL_HEAL_ATTEMPTS = 4`) plus `(step, url, selector)` visited-state deduplication. Exceeding the guard pauses immediately with `takeover_required` (`loop_guard_exceeded`).
-- **Safety stops**: `two_factor_detected`, `captcha_detected`, `login_form_ambiguous_or_missing`, and `loop_guard_exceeded` pause execution with `takeover_required` and offer explicit `재개` (Resume), `스텝 건너뛰기` (Skip), or `중단` (Cancel) controls without auto-bypass. Origin violations (`origin_mismatch`, `cross_origin_redirect`, `frame_or_origin_mismatch`, `navigation_blocked`) and `password_field` targets stop immediately as `blocked`.
+- **Safety stops**: `two_factor_detected`, `captcha_detected`, `login_form_ambiguous_or_missing`, and `loop_guard_exceeded` pause execution with `takeover_required` and offer explicit `재개` (Resume), `건너뛰고 계속` (Skip), `다시 시도` (Retry) or `중단` (Cancel) controls without auto-bypass. `재개` omits `skip`, so the core goes on after a login the user finished and repeats any other step. Origin violations (`origin_mismatch`, `cross_origin_redirect`, `frame_or_origin_mismatch`, `navigation_blocked`) and `password_field` targets stop immediately as `blocked`.
 
 ### Value extraction, `@` browser skills, Post-Action, and Settings Action List
 

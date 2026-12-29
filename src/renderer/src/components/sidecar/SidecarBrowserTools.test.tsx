@@ -1,15 +1,19 @@
 import { emit } from '@tauri-apps/api/event'
 import { act } from 'react'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { button, fill, mount, press } from '@/test-fixture'
 import { shows, until } from '@/test-setup'
-import type { BookmarkInput, BrowserPrefs, VaultInput } from '@/lib/browser'
+import type { BookmarkInput, BrowserPrefs, PageContextSummary, VaultInput } from '@/lib/browser'
 import SidecarBrowser from './SidecarBrowser'
 import BrowserSettings from '../settings/BrowserSettings'
 
 const origin = 'https://example.com'
 const page = { url: origin + '/', title: 'Demo', open: true, zoomFactor: 1 }
 const field = (label: string) => document.querySelector<HTMLInputElement>('[aria-label="' + label + '"]')!
+const full: PageContextSummary = { url: origin + '/', title: 'Long read', charCount: 12345, truncated: true, hasSelection: true, hasActivePin: true,
+  annotationCount: 0, emptyBody: false, emptyReason: null }
+let summary = full
+beforeEach(() => { summary = full })
 afterEach(() => vi.restoreAllMocks())
 
 /** Gemini has no approval of its own, so its bot asks before it runs. */
@@ -23,6 +27,7 @@ async function setup(settings = false, agent: 'codex' | 'gemini' = 'codex') {
       case 'browser_status': return page
       case 'browser_preferences': return prefs
       case 'browser_preferences_save': prefs = args.prefs; return
+      case 'browser_page_context_summary': return summary
       case 'browser_set_zoom': return { zoomFactor: args.factor }
       case 'browser_annotations_list': return { untrusted_web_content: { content: { annotations: [] } } }
       case 'browser_bookmarks_list': return items
@@ -101,15 +106,57 @@ it('shrinks the measured native slot and sends only the question and context cho
     prefs: expect.objectContaining({ default_chat_agent: { kind: 'bot', id: 'review' } })
   }))
   await fill('Question', 'Explain')
-  await press('Include page context')
   await press('Send question')
   expect(ipc).toHaveBeenCalledWith('thread_create', { kind: 'bot', scope: 'review', agentId: 'codex', mode: 'read' })
   expect(ipc).toHaveBeenCalledWith('browser_chat_send', { threadId: 7, message: 'Explain', includeContext: true, maxChars: undefined, options: { agentId: 'codex', mode: 'read' } })
   await fill('Page agent', 'cli:codex')
   expect(field('Question').value).toBe('Draft')
+  await press('Include page context')
   await press('Send question')
   expect(ipc).toHaveBeenCalledWith('thread_create', expect.objectContaining({ kind: 'worktree', agentId: 'codex', mode: 'read' }))
   expect(ipc).toHaveBeenCalledWith('browser_chat_send', expect.objectContaining({ message: 'Draft', includeContext: false }))
+})
+
+it('keeps the page attached from one question to the next until the user leaves it out', async () => {
+  const ipc = await setup()
+  await press('Page chat')
+  await fill('Page agent', 'bot:review')
+  const context = () => field('Include page context').getAttribute('aria-checked')
+  const sent = () => ipc.mock.calls.filter(([name]) => name === 'browser_chat_send').map(([, args]) => (args as { includeContext: boolean }).includeContext)
+  const send = async (text: string) => {
+    await fill('Question', text)
+    await press('Send question')
+    await until('sent', () => field('Question').value === '')
+  }
+  expect(context()).toBe('true')
+  await send('One')
+  await send('Two')
+  expect([context(), sent()]).toEqual(['true', [true, true]])
+  await press('Include page context')
+  await send('Three')
+  await fill('Page agent', 'cli:codex')
+  await send('Four')
+  expect([context(), sent()]).toEqual(['false', [true, true, false, false]])
+  await press('Page chat')
+  await press('Page chat')
+  expect(context()).toBe('false')
+})
+
+it('shows what of the page goes along and warns when that is nothing', async () => {
+  const ipc = await setup()
+  await press('Page chat')
+  const badge = await until('summary', () => document.querySelector('[aria-label="첨부될 페이지"]'))
+  await shows('12,345자')
+  for (const text of ['Long read', 'example.com', '일부만 포함', '선택 텍스트', '활성 핀']) expect(badge.textContent).toContain(text)
+  expect(badge.querySelector('.tabular-nums')?.textContent).toBe('12,345자')
+  summary = { ...summary, charCount: 0, emptyBody: true, emptyReason: 'empty_body', truncated: false, hasSelection: false, hasActivePin: false }
+  await act(async () => emit('browser:state', { ...page, url: origin + '/canvas' }))
+  await shows('페이지 본문이 비어 있습니다')
+  const asked = () => ipc.mock.calls.filter(([name]) => name === 'browser_page_context_summary').length
+  const before = asked()
+  await press('Include page context')
+  await act(async () => emit('browser:state', { ...page, url: origin + '/next' }))
+  expect([asked(), document.querySelector('[aria-label="첨부될 페이지"]')]).toEqual([before, null])
 })
 
 it('locks the choices of a page question while it waits for a yes', async () => {

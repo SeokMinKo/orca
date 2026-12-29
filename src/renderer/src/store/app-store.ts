@@ -64,6 +64,12 @@ export const DEFAULT_SETTINGS: Settings = {
 
 export const MIN_STATUS_LINE_POLL = 5
 
+export const DEFAULT_BROWSER_WIDTH = 640
+export const MIN_BROWSER_WIDTH = 320
+const BROWSER_WIDTH_KEY = 'orca-lite:browser-width'
+/** The dock of the browser may take all but this much of the window, unlike the narrow panels. */
+export const maxBrowserWidth = (): number => Math.max(560, window.innerWidth - MIN_BROWSER_WIDTH)
+
 /** The chat last on screen, for the status bar. */
 export type ActiveChat = {
   kind: ThreadKind
@@ -90,6 +96,12 @@ type State = {
   settings: Settings
   /** What is docked beside the page of the built-in browser. */
   browserRail: 'page' | RailTab | null
+  /** The browser fills the window; the sidebar and the page stay mounted, only hidden. */
+  browserMaximized: boolean
+  /** Its dock's width, apart from the width of the other panels. */
+  browserWidth: number
+  /** A page question takes the page along, until the user leaves it out. */
+  browserPageContext: boolean
   /** A search result to show, until its chat has it on screen. */
   chatJump: { threadId: number; messageId: number; query: string; caseSensitive: boolean; tool: boolean } | null
   /** The search over all chats wants the caret. */
@@ -140,9 +152,23 @@ type State = {
   deciding: number[]
 }
 
+/** Null when this window never had one. */
+export function keptBrowserWidth(): number | null {
+  try {
+    const kept = Number(localStorage.getItem(BROWSER_WIDTH_KEY))
+    return kept >= MIN_BROWSER_WIDTH ? Math.round(kept) : null
+  } catch (error) {
+    log('warn', 'browser_width_unreadable', { reason: errorText(error) })
+    return null
+  }
+}
+
 export const useApp = create<State>(() => ({
   settings: DEFAULT_SETTINGS,
   browserRail: null,
+  browserMaximized: false,
+  browserWidth: keptBrowserWidth() ?? DEFAULT_BROWSER_WIDTH,
+  browserPageContext: true,
   chatJump: null,
   chatSearchFocus: false,
   sideChatQuote: null,
@@ -221,10 +247,40 @@ export function updateSettings(patch: Partial<Settings>): void {
   }, 150)
 }
 
-export const goTo = (patch: Partial<Pick<Settings, 'page' | 'tab' | 'workspace'>>): void =>
+export const goTo = (patch: Partial<Pick<Settings, 'page' | 'tab' | 'workspace'>>): void => {
+  // Whoever goes to a page wants to see it.
+  useApp.setState({ browserMaximized: false })
   updateSettings(patch)
+}
 
-const browserShown = ({ sidecarOpen, sidecarTab }: Settings): boolean => sidecarOpen && sidecarTab === ':browser'
+export const browserShown = ({ sidecarOpen, sidecarTab }: Settings): boolean => sidecarOpen && sidecarTab === ':browser'
+
+export const browserFills = ({ settings, browserMaximized }: Pick<State, 'settings' | 'browserMaximized'>): boolean =>
+  browserMaximized && browserShown(settings)
+
+export function setBrowserMaximized(browserMaximized: boolean): void {
+  log('info', 'browser_maximized', { on: browserMaximized })
+  useApp.setState({ browserMaximized })
+}
+
+export const toggleBrowserMaximized = (): void => setBrowserMaximized(!useApp.getState().browserMaximized)
+
+export function setBrowserWidth(width: number): void {
+  const browserWidth = clamp(width, MIN_BROWSER_WIDTH, maxBrowserWidth(), DEFAULT_BROWSER_WIDTH)
+  useApp.setState({ browserWidth })
+  try {
+    localStorage.setItem(BROWSER_WIDTH_KEY, String(browserWidth))
+  } catch (error) {
+    log('warn', 'browser_width_not_saved', { reason: errorText(error) })
+  }
+}
+
+/** After the browser was closed for good: what was beside its page takes the dock, else the dock closes. */
+export function browserClosed(): void {
+  const { settings, browserRail } = useApp.getState()
+  useApp.setState({ browserRail: null, browserMaximized: false })
+  if (browserShown(settings)) updateSettings(isRailTab(browserRail) ? { sidecarTab: browserRail } : { sidecarOpen: false, sidecarTab: null })
+}
 
 export const railShown = ({ settings, browserRail }: Pick<State, 'settings' | 'browserRail'>, tab: RailTab): boolean =>
   browserShown(settings) ? browserRail === tab : settings.sidecarOpen && settings.sidecarTab === tab
@@ -366,10 +422,6 @@ export async function bootstrap(lists = true): Promise<void> {
       'bootstrap'
     )
     const settings = readSettings(boot.settings)
-    if (settings.sidecarTab === ':browser') {
-      settings.sidecarOpen = false
-      settings.sidecarTab = null
-    }
     useApp.setState({
       settings,
       dataDir: boot.dataDir,

@@ -1,5 +1,6 @@
 import './assets/main.css'
 import { lazy, Suspense, useEffect, useState } from 'react'
+import { toast } from 'sonner'
 import { Toaster } from '@/components/ui/sonner'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { FormDialog } from './components/shell/common'
@@ -9,7 +10,7 @@ import { useInterrupted } from '@/lib/interrupted'
 import { isPrimaryMod, isShortcutKey } from '@/lib/keyboard/shortcut-platform'
 import { useAgentReports, useStatusLine } from '@/lib/status-line'
 import { receiveHandoff } from '@/lib/chat-handoff'
-import { askInChat, goTo, isRailTab, refreshRepos, showFile, toggleRail, updateSettings, useApp } from '@/store/app-store'
+import { askInChat, browserClosed, browserShown, goTo, refreshRepos, showFile, toggleRail, updateSettings, useApp } from '@/store/app-store'
 import { TAB_LABELS } from './components/workspace/tab-labels'
 import { WorkspacePage } from './components/workspace/WorkspacePage'
 
@@ -104,13 +105,18 @@ export function App({ onReady }: { onReady?: () => void }) {
       const { sidecarOpen, sidecarTab } = useApp.getState().settings
       if (open && (!sidecarOpen || sidecarTab !== ':browser')) {
         updateSettings({ sidecarOpen: true, sidecarTab: ':browser' })
-      } else if (!open && sidecarOpen && sidecarTab === ':browser') {
-        const { browserRail } = useApp.getState()
-        updateSettings(isRailTab(browserRail) ? { sidecarOpen: true, sidecarTab: browserRail } : { sidecarOpen: false, sidecarTab: null })
+      } else if (!open) {
+        browserClosed()
       }
     })
+    // The browser itself says so while it is on screen.
+    const downloaded = on('browser:download-finished', (event) => {
+      if (browserShown(useApp.getState().settings) || event.status === 'cancelled') return
+      if (event.status === 'completed') toast.success(`${event.filename} 저장됨`, { description: event.path ?? undefined })
+      else toast.error(`${event.filename} 다운로드 실패`, { description: event.error ?? undefined })
+    })
     const shown = on('file://request', (request) => void showFile(request))
-    return () => { active = false; stop(); exited(); asked(); browserState(); shown() }
+    return () => { active = false; stop(); exited(); asked(); browserState(); downloaded(); shown() }
   }, [])
   useAgentReports()
   useStatusLine()

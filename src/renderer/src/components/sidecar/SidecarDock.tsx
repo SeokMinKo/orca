@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { ExternalLink, PanelRightClose } from 'lucide-react'
 import { formatShortcut } from '@/lib/keyboard/shortcut-platform'
 import { changeWindow, SIDECAR_KEYS, enabledSidecars, pickSidecar, sidecarView, useSidecars, useSidecarWindow } from '@/lib/sidecar'
-import { isRailTab, toggleRail, updateSettings, useApp } from '@/store/app-store'
+import { browserFills, isRailTab, maxBrowserWidth, MIN_BROWSER_WIDTH, setBrowserWidth, toggleRail, updateSettings, useApp } from '@/store/app-store'
 import { ErrorNote, PillTab } from '../shell/primitives'
 import { IconButton } from '../shell/IconButton'
 import { ResizeHandle } from '../shell/ResizeHandle'
@@ -19,6 +19,8 @@ const room = (page: number): string => `calc(100% - var(--effective-sidebar-widt
 /** The column right of the page. It sits beside the page, so opening it disturbs no chat or terminal. */
 export function SidecarDock() {
   const width = useApp((state) => state.settings.sidecarWidth)
+  const browserWidth = Math.min(useApp((state) => state.browserWidth), maxBrowserWidth())
+  const maximized = useApp(browserFills)
   const wanted = useApp((state) => state.settings.sidecarTab)
   const sidecars = useSidecars()
   const floating = useSidecarWindow()
@@ -61,10 +63,14 @@ export function SidecarDock() {
   const select = (sidecarTab: string): void => (browsing && isRailTab(sidecarTab) ? toggleRail(sidecarTab) : updateSettings({ sidecarTab }))
   return (
     <aside aria-label="Sidecar" className="relative mb-(--shell-card-inset) ml-(--shell-card-inset) flex shrink-0 flex-col overflow-x-hidden rounded-md border border-t-0 border-sidebar-border bg-background"
-      style={browsing ? { width: `calc(${width}px + var(--browser-chat-space, 0px))`, maxWidth: room(MIN_PAGE_BROWSING) }
+      style={maximized ? { flex: '1 1 0%', minWidth: 0, margin: 0, borderWidth: 0, borderRadius: 0 }
+        : browsing ? { width: `calc(${browserWidth}px + var(--browser-chat-space, 0px))`, maxWidth: room(MIN_PAGE_BROWSING) }
         : { width, maxWidth: `min(var(--sidecar-max-width), ${room(MIN_PAGE)})` }}>
-      <ResizeHandle label="Resize sidecar" side="left" width={width} min={260} max={560} onResize={(sidecarWidth) => updateSettings({ sidecarWidth })} />
+      {maximized ? null : browsing
+        ? <ResizeHandle key="browser" label="Resize sidecar" side="left" width={browserWidth} min={MIN_BROWSER_WIDTH} max={maxBrowserWidth()} onResize={setBrowserWidth} />
+        : <ResizeHandle label="Resize sidecar" side="left" width={width} min={260} max={560} onResize={(sidecarWidth) => updateSettings({ sidecarWidth })} />}
       <div className="flex h-9 shrink-0 items-center gap-1 border-b border-sidebar-border px-1.5 select-none">
+        {maximized && <div className="titlebar-traffic-light-pad h-full" data-tauri-drag-region />}
         {/* A plain mouse wheel only scrolls down, and the bar shows no scrollbar to drag. */}
         <div ref={tabs} role="tablist" aria-label="Sidecars"
           className="scrollbar-none flex h-full min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto px-px"

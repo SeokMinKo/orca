@@ -887,6 +887,7 @@ describe('Phase 9 browser boundaries', () => {
   const ui = 'src/renderer/src/'
   const panels = ui + 'components/sidecar/'
   const view = panels + 'SidecarBrowser.tsx'
+  const store = ui + 'store/app-store.ts'
   it.each([
     [child, 'build_as_child(&parent_window)', 'add_child(&parent_window)', 'isolated child'],
     [child, 'untrusted_web_content(&self.url, &self.title, value, truncated)', 'value', 'untrusted web content'],
@@ -964,10 +965,19 @@ describe('Phase 9 browser boundaries', () => {
     [view, 'browser.setVisible(false)', 'browser.setVisible(true)', 'mask the native browser'],
     [view, 'new MutationObserver', 'new ResizeObserver', 'mask the native browser'],
     [view, '<img className=', '<span className=', 'mask the native browser'],
-    [view, 'void browser.close().catch(fail)', 'void 0', 'close on unmount'],
+    [view, 'hiding = browser.hide().catch(fail)', 'void browser.close().catch(fail)', 'only hides its page'],
+    [view, 'hiding = browser.hide().catch(fail)', 'void 0', 'only hides its page'],
+    [view, 'state?.activeRecording || state?.activeReplay || recorder.active', 'false', 'asks before it ends'],
+    [store, 'Math.max(560, window.innerWidth - MIN_BROWSER_WIDTH)', '560', 'grows past 560px'],
+    [store, "const settings = readSettings(boot.settings)", "const settings = readSettings(boot.settings)\n    if (settings.sidecarTab === ':browser') { settings.sidecarOpen = false }", 'kept over a restart'],
+    [panels + 'SidecarDock.tsx', 'onResize={setBrowserWidth}', 'onResize={(sidecarWidth) => updateSettings({ sidecarWidth })}', 'grows past 560px'],
+    [panels + 'SidecarBrowserRecorder.tsx', 'browser.actionResume(play.runId!))', 'browser.actionResume(play.runId!, false))', 'leaves the skip choice to the core'],
+    [ui + 'components/settings/BrowserActionSettings.tsx', 'run.result!.runId)}', 'run.result!.runId, false)}', 'leaves the skip choice to the core'],
+    [store, 'browserPageContext: true,', 'browserPageContext: false,', 'takes the page along'],
+    [panels + 'SidecarBrowserChat.tsx', "patch({ draft: '', revision", "useApp.setState({ browserPageContext: false }); patch({ draft: '', revision", 'takes the page along'],
     [view, 'if (await askBot(target || null, prompt))', '', 'successful handoff'],
     [child, 'fn browser_replies_are_consumed_only_once', 'fn gone', 'lost the regression test'],
-    [panels + 'SidecarBrowser.test.tsx', 'opens navigates and destroys', 'gone', 'lost the regression test']
+    [panels + 'SidecarBrowser.test.tsx', 'opens, navigates and only hides', 'gone', 'lost the regression test']
   ])('rejects a missing boundary', (path, from, to, reason) => {
     expect(edited(path, from, to)).toContain(reason)
   })

@@ -1,17 +1,17 @@
-import { ArrowLeft, ArrowRight, BookMarked, MessageSquare, Minus, Plus, MousePointer2, RotateCw, Trash2, X } from 'lucide-react'
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { ArrowLeft, ArrowRight, BookMarked, Check, Copy, CornerDownLeft, Ellipsis, ExternalLink, Maximize2, MessageSquare, Minimize2, Minus, MousePointer2, Plus, RotateCw, Search, Trash2, X } from 'lucide-react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { LoadingSpinner } from '@/components/ui/LoadingSpinner'
 import { Textarea } from '@/components/ui/textarea'
-import { browser, type BrowserAnnotation, type BrowserPin, type BrowserState } from '@/lib/browser'
+import { browser, type BrowserAnnotation, type BrowserPin, type BrowserShortcutAction, type BrowserState, type DownloadFinishedEvent } from '@/lib/browser'
 import { beforeHandoff } from '@/lib/chat-handoff'
 import { call, errorText, log, on, type Bot } from '@/lib/ipc'
 import { askBot } from '@/lib/sidecar'
-import { isPrimaryMod } from '@/lib/keyboard/shortcut-platform'
+import { formatShortcut, isPrimaryMod } from '@/lib/keyboard/shortcut-platform'
 import { useLoad } from '@/lib/use-load'
-import { findWorktree, isRailTab, updateSettings, useApp } from '@/store/app-store'
+import { browserClosed, browserFills, findWorktree, isRailTab, keptBrowserWidth, MIN_BROWSER_WIDTH, toggleBrowserMaximized, useApp } from '@/store/app-store'
 import { RAIL_TABS, RailPanel } from '../chat/ChatRail'
 import { PillTab } from '../shell/primitives'
 import { IconButton } from '../shell/IconButton'
@@ -19,12 +19,15 @@ import { ResizeHandle } from '../shell/ResizeHandle'
 import { usePreferences } from './SidecarBrowserAgents'
 import { useBookmarks } from './SidecarBrowserBookmarks'
 import { PageChat } from './SidecarBrowserChat'
+import { CloseConfirm, DownloadDialog, downloadText, LoadError, Notice, PageDialog, PageFind, shortcutAction } from './SidecarBrowserControls'
 import { useBrowserRecorder } from './SidecarBrowserRecorder'
 import { siteOrigin, VaultMenu } from './SidecarBrowserVault'
 
 const overlay = ':is([data-slot="dialog-overlay"],[data-slot="dialog-content"],[data-slot="popover-content"],[role="dialog"],[role="alertdialog"],[role="menu"],[role="listbox"],[cmdk-dialog]):not([data-state="closed"]):not([hidden])'
 
-function Viewport({ open, fail }: { open: boolean; fail: (error: unknown) => void }) {
+/** `children` take the place of the page, which is hidden as long as there are any. */
+function Viewport({ open, fail, children }: { open: boolean; fail: (error: unknown) => void; children?: ReactNode }) {
+  const replaced = !!children
   const slot = useRef<HTMLDivElement>(null)
   const [image, setImage] = useState('')
   useEffect(() => {
@@ -39,7 +42,7 @@ function Viewport({ open, fail }: { open: boolean; fail: (error: unknown) => voi
       const { x, y, width, height } = node.getBoundingClientRect()
       const scale = window.devicePixelRatio
       const covered = paletteOpen || quitting || dialog != null || !!document.querySelector(overlay)
-      const next = !covered && width >= 1 && height >= 1
+      const next = !replaced && !covered && width >= 1 && height >= 1
       const key = next ? [x, y, width, height, scale].join('/') : 'hidden'
       if (key === last) return
       last = key
@@ -108,10 +111,11 @@ function Viewport({ open, fail }: { open: boolean; fail: (error: unknown) => voi
       window.removeEventListener('resize', sync)
       resolution.removeEventListener('change', scaleChanged)
     }
-  }, [open, fail])
+  }, [open, replaced, fail])
   return (
     <div ref={slot} aria-label="Browser viewport" className="relative min-h-0 min-w-0 flex-1 overflow-hidden bg-muted/30">
       {image && <img className="absolute inset-0 size-full object-cover object-top" src={image} alt="Last browser preview" />}
+      {children}
     </div>
   )
 }
@@ -253,23 +257,39 @@ function Zoom({ factor, enabled, fail }: { factor: number; enabled: boolean; fai
   </>
 }
 
+const FIND_KEYS = 'CmdOrCtrl+F'
+const MAXIMIZE_KEYS = 'CmdOrCtrl+Shift+M'
+/** Two docks never show the page at once: the next one waits until the last has hidden it. */
+let hiding: Promise<unknown> = Promise.resolve()
+/** Said once per run of the app. */
+let sessionNoticeRead = false
+
 export default function SidecarBrowser() {
   const [state, setState] = useState<BrowserState>()
   const [address, setAddress] = useState('')
   const [error, setError] = useState('')
   const [pin, setPin] = useState<BrowserPin | null>(null)
+  const [tools, setTools] = useState(false)
+  const [copied, setCopied] = useState(false)
+  const [finding, setFinding] = useState(0)
+  const [asking, setAsking] = useState(false)
+  const [finished, setFinished] = useState<DownloadFinishedEvent | null>(null)
+  const [sessionRead, setSessionRead] = useState(sessionNoticeRead)
   const closing = useRef(false)
   const root = useRef<HTMLElement>(null)
+  const beside = useRef<HTMLDivElement>(null)
+  const addressField = useRef<HTMLInputElement>(null)
   const prefs = usePreferences()
+  const maximized = useApp(browserFills)
   const rail = useApp((state) => state.browserRail)
   const showRail = (browserRail: typeof rail) => useApp.setState({ browserRail })
-  useEffect(() => () => useApp.setState({ browserRail: null }), [])
   // The page chat stays once it was open, with its question and its conversations.
   const [chatted, setChatted] = useState(false)
   if (rail === 'page' && !chatted) setChatted(true)
   const [width, setWidth] = useState<number>()
   const panelWidth = Math.min(520, Math.max(280, width ?? prefs.data?.chat_panel_width ?? 320))
   const bar = !!prefs.data?.bookmarks_bar_visible
+  const url = state?.url === 'about:blank' ? '' : state?.url ?? ''
   const origin = siteOrigin(state?.url ?? '')
   const docked = rail !== null
   useLayoutEffect(() => {
@@ -282,6 +302,7 @@ export default function SidecarBrowser() {
     log('warn', 'browser_ui_failed', { reason: errorText(reason) })
     setError(errorText(reason))
   }, [])
+  const merge = useCallback((patch: Partial<BrowserState>) => setState((prev) => prev && { ...prev, ...patch }), [])
   const bookmarks = useBookmarks(state?.url ?? '', state?.title ?? '', fail)
   const recorder = useBrowserRecorder({ open: !!state?.open, fail })
   const persist = (patch: Parameters<typeof prefs.save>[0]) => void prefs.save(patch).catch(fail)
@@ -293,6 +314,25 @@ export default function SidecarBrowser() {
     window.clearTimeout(timer.current)
     timer.current = window.setTimeout(() => persist({ chat_panel_width: next }), 150)
   }
+  const dockWidth = useApp((state) => state.browserWidth)
+  const savedWidth = useRef(dockWidth)
+  const coreWidth = prefs.data?.browser_dock_width
+  useEffect(() => {
+    // Only a window that never had a width of its own takes the one the core kept.
+    if (!coreWidth || keptBrowserWidth() !== null) return
+    savedWidth.current = Math.max(MIN_BROWSER_WIDTH, coreWidth)
+    useApp.setState({ browserWidth: savedWidth.current })
+  }, [coreWidth])
+  const persistNow = useRef(persist)
+  persistNow.current = persist
+  useEffect(() => {
+    if (dockWidth === savedWidth.current) return
+    const saving = window.setTimeout(() => {
+      savedWidth.current = dockWidth
+      persistNow.current({ browser_dock_width: dockWidth })
+    }, 150)
+    return () => window.clearTimeout(saving)
+  }, [dockWidth])
   useEffect(() => {
     let active = true
     const changed = browser.onState((value) => {
@@ -300,79 +340,166 @@ export default function SidecarBrowser() {
       setState(value)
     })
     const selected = browser.onPinSelected(setPin)
-    void browser.status().then(async (value) => {
+    void hiding.then(browser.status).then(async (value) => {
       if (!active || closing.current) return
       const initial = value.open ? value : await browser.open()
       if (active) setState(initial)
     }).catch(fail)
+    // The page lives on: only the close button ends it.
     return () => {
       active = false
       changed()
       selected()
-      if (!closing.current) void browser.close().catch(fail)
+      if (!closing.current) hiding = browser.hide().catch(fail)
     }
   }, [fail])
   useEffect(() => {
-    setAddress(state?.url === 'about:blank' ? '' : state?.url ?? '')
+    // Each comes before the state that has it, which may be a while on a busy page.
+    const stops = [
+      browser.onDialogRequested((pendingDialog) => merge({ pendingDialog })),
+      browser.onDownloadRequested((pendingDownload) => merge({ pendingDownload })),
+      browser.onPermissionDenied((permissionNotice) => merge({ permissionNotice })),
+      browser.onDownloadFinished((event) => {
+        log(event.error ? 'warn' : 'info', 'browser_download_finished', { status: event.status })
+        setFinished(event)
+      })
+    ]
+    return () => stops.forEach((stop) => stop())
+  }, [merge])
+  useEffect(() => {
+    setAddress(url)
     setPin((prev) => (prev && prev.url === state?.url ? prev : null))
-  }, [state?.url])
+  }, [state?.url, url])
+  useEffect(() => {
+    if (!copied) return
+    const done = window.setTimeout(() => setCopied(false), 1500)
+    return () => window.clearTimeout(done)
+  }, [copied])
   const navigate = (action: () => Promise<BrowserState>) => {
     setError('')
     void action().then(setState).catch(fail)
   }
   const close = async () => {
+    setAsking(false)
     closing.current = true
     try {
       await browser.close()
-      updateSettings(isRailTab(rail) ? { sidecarOpen: true, sidecarTab: rail } : { sidecarOpen: false, sidecarTab: null })
+      browserClosed()
     } catch (reason) {
       closing.current = false
       fail(reason)
     }
   }
+  const clearNotice = () => {
+    merge({ blockedReason: null, permissionNotice: null })
+    void browser.clearNotice().catch(fail)
+  }
+  const copy = () => void navigator.clipboard.writeText(url).then(() => setCopied(true)).catch(fail)
+
+  const act = (action: BrowserShortcutAction) => {
+    if (action === 'toggle_maximize') toggleBrowserMaximized()
+    else if (action === 'focus_address') { addressField.current?.focus(); addressField.current?.select() }
+    else if (action === 'find') { if (state?.open) setFinding((round) => round + 1) }
+    else if (action === 'reload') { if (state?.open) navigate(browser.reload) }
+    else if (action === 'back') { if (state?.canGoBack) navigate(browser.back) }
+    else if (action === 'forward') { if (state?.canGoForward) navigate(browser.forward) }
+  }
+  const latest = useRef(act)
+  latest.current = act
+  useEffect(() => {
+    // WebKit focuses no button on a click, so without a focus the last click tells whose a key is.
+    let clicked: Node | null = null
+    const down = ({ target }: Event) => {
+      clicked = !(target instanceof Node) ? null : beside.current?.contains(target) ? beside.current : root.current?.contains(target) ? root.current : null
+    }
+    const pressed = (event: KeyboardEvent) => {
+      const action = shortcutAction(event)
+      if (!action || document.querySelector(overlay)) return
+      const from = event.target instanceof Node && event.target !== document.body ? event.target : clicked
+      if (action !== 'toggle_maximize' && !root.current?.contains(from) && (from || !browserFills(useApp.getState()))) return
+      // The chats beside the page have a search of their own.
+      if (action === 'find' && from && beside.current?.contains(from)) return
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      latest.current(action)
+    }
+    window.addEventListener('pointerdown', down, true)
+    window.addEventListener('keydown', pressed, true)
+    const stop = browser.onShortcut(({ action, handled }) => { if (!handled) latest.current(action) })
+    return () => {
+      stop()
+      window.removeEventListener('pointerdown', down, true)
+      window.removeEventListener('keydown', pressed, true)
+    }
+  }, [])
+
+  const { pendingDialog, pendingDownload, permissionNotice, loadError } = state ?? {}
+  const download = finished && downloadText(finished)
+  const stoppable = !!state?.loading && !!state.canStop
   return (
-    <section ref={root} aria-label="Browser" className="flex min-h-0 min-w-0 flex-1 flex-col">
-      <div className="grid shrink-0 gap-1 border-b border-border p-1.5">
-        <div className="flex items-center gap-0.5">
-          <IconButton label="Back" disabled={!state?.canGoBack} onClick={() => navigate(browser.back)}><ArrowLeft /></IconButton>
-          <IconButton label="Forward" disabled={!state?.canGoForward} onClick={() => navigate(browser.forward)}><ArrowRight /></IconButton>
-          <IconButton label="Reload" disabled={!state?.open} onClick={() => navigate(browser.reload)}><RotateCw /></IconButton>
-          <span className="min-w-0 flex-1 truncate px-1 text-xs text-muted-foreground" title={state?.title}>{state?.title || 'Browser'}</span>
-          {state?.loading && <span role="status" aria-label="Loading"><LoadingSpinner /></span>}
-          <IconButton label="Pick element" aria-pressed={!!state?.pickerEnabled} disabled={!state?.open}
+    <section ref={root} aria-label="Browser" className="@container flex min-h-0 min-w-0 flex-1 flex-col">
+      <div role="toolbar" aria-label="Browser controls" className="flex shrink-0 flex-wrap items-center gap-0.5 border-b border-border p-1.5">
+        <IconButton label="Back" side="bottom" disabled={!state?.canGoBack} onClick={() => navigate(browser.back)}><ArrowLeft /></IconButton>
+        <IconButton label="Forward" side="bottom" disabled={!state?.canGoForward} onClick={() => navigate(browser.forward)}><ArrowRight /></IconButton>
+        <IconButton label={stoppable ? 'Stop loading' : 'Reload'} side="bottom" disabled={!state?.open} onClick={() => navigate(stoppable ? browser.stop : browser.reload)}>
+          {stoppable ? <X /> : <RotateCw />}
+        </IconButton>
+        <form className="relative min-w-24 flex-1 basis-0" title={state?.title} onSubmit={(e) => {
+          e.preventDefault()
+          if (address.trim()) navigate(() => state?.open ? browser.navigate(address.trim()) : browser.open(address.trim()))
+        }}>
+          <Input ref={addressField} density="compact" className="pr-7" aria-label="Browser address" spellCheck={false} autoComplete="off" placeholder="Enter an HTTP or HTTPS URL"
+            value={address} onChange={(e) => setAddress(e.target.value)} />
+          <span className="absolute inset-y-0 right-0.5 flex items-center">
+            {address.trim() && address.trim() !== url ? <IconButton label="Go" side="bottom" type="submit"><CornerDownLeft /></IconButton>
+              : state?.loading ? <span role="status" aria-label="Loading" className="px-1.5"><LoadingSpinner className="size-3.5" /></span> : null}
+          </span>
+        </form>
+        <div className={`${tools ? 'order-last flex w-full flex-wrap items-center gap-0.5 border-t border-border pt-1.5' : 'hidden'} @3xl:contents`}>
+          <Zoom key={'zoom:' + origin} factor={state?.zoomFactor ?? 1} enabled={!!state?.open && !!url} fail={fail} />
+          <IconButton label={`Find in page  ${formatShortcut(FIND_KEYS)}`} side="bottom" aria-pressed={finding > 0} disabled={!state?.open} className="aria-pressed:bg-accent"
+            onClick={() => setFinding(finding ? 0 : 1)}><Search /></IconButton>
+          <IconButton label="Pick element" side="bottom" aria-pressed={!!state?.pickerEnabled} disabled={!state?.open}
             className="aria-pressed:bg-accent aria-pressed:text-accent-foreground"
             onClick={() => void browser.picker(!state?.pickerEnabled).then(() => setPin(null)).catch(fail)}><MousePointer2 /></IconButton>
-          <IconButton label="Close browser" onClick={() => void close()}><X /></IconButton>
-        </div>
-        <form className="flex items-center gap-1" onSubmit={(e) => {
-          e.preventDefault()
-          navigate(() => state?.open ? browser.navigate(address.trim()) : browser.open(address.trim()))
-        }}>
-          <Input density="compact" aria-label="Browser address" spellCheck={false} autoComplete="off" placeholder="Enter an HTTP or HTTPS URL"
-            value={address} onChange={(e) => setAddress(e.target.value)} />
           {bookmarks.star}
-          <Button size="xs" type="submit" disabled={!address.trim()}>Go</Button>
-        </form>
-        <div className="flex flex-wrap items-center gap-0.5">
-          <Zoom key={'zoom:' + origin} factor={state?.zoomFactor ?? 1} enabled={!!state?.open && state.url !== 'about:blank'} fail={fail} />
-          <IconButton label="Bookmarks bar" aria-pressed={bar} className="aria-pressed:bg-accent"
+          <IconButton label="Bookmarks bar" side="bottom" aria-pressed={bar} className="aria-pressed:bg-accent"
             onClick={() => {
               if (!bar) void bookmarks.reload()
               persist({ bookmarks_bar_visible: !bar })
             }}><BookMarked /></IconButton>
-          <IconButton label="Page chat" aria-pressed={rail === 'page'} className="aria-pressed:bg-accent"
-            onClick={() => showRail(rail === 'page' ? null : 'page')}><MessageSquare /></IconButton>
+          <IconButton label={copied ? 'Page URL copied' : 'Copy page URL'} side="bottom" disabled={!url} onClick={copy}>{copied ? <Check /> : <Copy />}</IconButton>
+          <IconButton label="Open in default browser" side="bottom" disabled={!url} onClick={() => void browser.openExternal().catch(fail)}><ExternalLink /></IconButton>
           <VaultMenu key={origin} origin={origin} />
           {recorder.toolbar}
         </div>
-        {(prefs.error || bookmarks.error) && <p role="alert" className="text-xs">{prefs.error || bookmarks.error}</p>}
-        {(state?.blockedReason || error) && <p role="alert" className="break-words px-1 text-xs text-status-warning-text">{state?.blockedReason || error}</p>}
+        <span role="status" className="sr-only">{copied && 'Page URL copied'}</span>
+        <IconButton label="Page chat" side="bottom" aria-pressed={rail === 'page'} className="aria-pressed:bg-accent"
+          onClick={() => showRail(rail === 'page' ? null : 'page')}><MessageSquare /></IconButton>
+        <IconButton label="More browser tools" side="bottom" aria-expanded={tools} className="aria-expanded:bg-accent @3xl:hidden"
+          onClick={() => setTools(!tools)}><Ellipsis /></IconButton>
+        <IconButton label={`Maximize or restore browser  ${formatShortcut(MAXIMIZE_KEYS)}`} side="bottom" aria-pressed={maximized} className="aria-pressed:bg-accent"
+          onClick={toggleBrowserMaximized}>{maximized ? <Minimize2 /> : <Maximize2 />}</IconButton>
+        <IconButton label="Close browser" side="bottom" onClick={() => {
+          if (state?.activeRecording || state?.activeReplay || recorder.active) setAsking(true)
+          else void close()
+        }}><X /></IconButton>
       </div>
+      {(prefs.error || bookmarks.error) && <p role="alert" className="border-b border-border px-2 py-1 text-xs break-words">{prefs.error || bookmarks.error}</p>}
+      {error && <Notice close="오류 안내 닫기" onClose={() => setError('')}>{error}</Notice>}
+      {state?.blockedReason && <Notice close="차단 안내 닫기" onClose={clearNotice}>{state.blockedReason}</Notice>}
+      {permissionNotice && <Notice close="권한 안내 닫기" onClose={clearNotice}>{permissionNotice.message}</Notice>}
+      {state?.incognito && !sessionRead && <Notice close="세션 안내 닫기" onClose={() => { sessionNoticeRead = true; setSessionRead(true) }}>
+        macOS 14 미만 환경에서는 세션·쿠키가 저장되지 않습니다</Notice>}
+      {download && <Notice close="다운로드 안내 닫기" calm={finished.status === 'completed'} onClose={() => setFinished(null)}>{download}</Notice>}
       {bar && bookmarks.bar}
       {recorder.banners}
+      {finding > 0 && state?.open && <PageFind round={finding} loading={state.loading} onClose={() => setFinding(0)} fail={fail} />}
       <div className="flex min-h-0 min-w-0 flex-1">
-        <Viewport open={!!state?.open} fail={fail} />
-        {(docked || chatted) && <div className="relative ml-1 min-w-0 shrink-0 flex-col border-l border-border"
+        <Viewport open={!!state?.open} fail={fail}>
+          {loadError && <LoadError error={loadError} retry={() => navigate(() => browser.navigate(loadError.url))} />}
+        </Viewport>
+        {(docked || chatted) && <div ref={beside} className="relative ml-1 min-w-0 shrink-0 flex-col border-l border-border"
           style={{ display: docked ? 'flex' : 'none', width: panelWidth, maxWidth: 'calc(100% - 84px)' }}>
           <ResizeHandle label="Resize page chat" side="left" width={panelWidth} min={280} max={520} onResize={resize} />
           <div role="tablist" aria-label="Beside the page" className="flex shrink-0 flex-wrap items-center gap-1 border-b border-border px-1.5 py-1">
@@ -380,13 +507,22 @@ export default function SidecarBrowser() {
             {RAIL_TABS.map(({ tab, label }) => <PillTab key={tab} active={rail === tab} onClick={() => showRail(tab)}>{label}</PillTab>)}
           </div>
           {chatted && <div className={rail === 'page' ? 'flex min-h-0 min-w-0 flex-1' : 'hidden'}>
-            <PageChat initial={prefs.data?.default_chat_agent ?? null} save={agent => persist({ default_chat_agent: agent })} />
+            <PageChat page={state?.loading ? null : url} initial={prefs.data?.default_chat_agent ?? null} save={agent => persist({ default_chat_agent: agent })} />
           </div>}
           {isRailTab(rail) && <RailPanel tab={rail} />}
         </div>}
       </div>
       {state?.open && <Comments pin={pin} dismiss={() => setPin(null)} fail={fail} />}
       {recorder.dialogs}
+      {pendingDialog ? <PageDialog key={pendingDialog.id} dialog={pendingDialog} onAnswer={(accepted, text) => {
+        merge({ pendingDialog: null })
+        void browser.respondDialog(pendingDialog.id, accepted, text).catch(fail)
+      }} />
+        : pendingDownload ? <DownloadDialog key={pendingDownload.id} download={pendingDownload} onAnswer={(allow) => {
+          merge({ pendingDownload: null })
+          void browser.respondDownload(pendingDownload.id, allow).catch(fail)
+        }} />
+          : asking && <CloseConfirm onAnswer={(sure) => (sure ? void close() : setAsking(false))} />}
     </section>
   )
 }

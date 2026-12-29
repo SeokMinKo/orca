@@ -5,7 +5,7 @@ import { toast } from 'sonner'
 import { afterEach } from 'vitest'
 import { TooltipProvider } from './components/ui/tooltip'
 import type { Message } from './lib/ipc'
-import { DEFAULT_SETTINGS, useApp } from './store/app-store'
+import { DEFAULT_BROWSER_WIDTH, DEFAULT_SETTINGS, useApp } from './store/app-store'
 
 export const workspace = '/w/review'
 export const repo = {
@@ -20,7 +20,7 @@ export async function mount(node: ReactNode, answer: (command: string, args: unk
   ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
   useApp.setState({ settings: { ...DEFAULT_SETTINGS, workspace }, openChat: null, ask: null, picks: {}, skillsSection: 'skills', repos: [repo], agents: [agent],
     chat: null, usage: {}, limits: {}, statusLine: null, statusLineRun: null, activeBot: null, shownBot: null, showBot: null, interrupted: [], deciding: [],
-    sideChatQuote: null, mainComposerInsert: null })
+    sideChatQuote: null, mainComposerInsert: null, browserRail: null, browserMaximized: false, browserWidth: DEFAULT_BROWSER_WIDTH, browserPageContext: true })
   mockIPC((command, args) => answer(command, args) ?? (command.startsWith('plugin:') ? 1 : null), { shouldMockEvents: true })
   const root = createRoot(document.body.appendChild(document.createElement('div')))
   clean.push(() => act(() => root.unmount()))

@@ -40,7 +40,7 @@ import { call, errorText, report } from '@/lib/ipc'
 import { useLoad } from '@/lib/use-load'
 import { ModelEffort, useAgentSettings } from '../chat/ModelEffort'
 import { ErrorNote, Field, FormDialog, IconButton } from '../shell/common'
-import { summarizeStep } from '../sidecar/SidecarBrowserRecorder'
+import { summarizeStep, VAULT_RESUME } from '../sidecar/SidecarBrowserRecorder'
 import { Group } from './rows'
 
 type AutomationSummary = { id: number; name: string; cron?: string }
@@ -1221,7 +1221,7 @@ export function BrowserActionSettings({ vaultEntries }: { vaultEntries: VaultEnt
     }
   }
 
-  const resumeTest = async (actionId: string, runId: string, skip: boolean) => {
+  const resumeTest = async (actionId: string, runId: string, skip?: boolean) => {
     setRuns((prev) => ({ ...prev, [actionId]: { ...prev[actionId], running: true, error: undefined } }))
     try {
       const result = await browser.actionResume(runId, skip)
@@ -1460,7 +1460,7 @@ export function BrowserActionSettings({ vaultEntries }: { vaultEntries: VaultEnt
                         <Button
                           size="xs"
                           disabled={run.running}
-                          onClick={() => void resumeTest(action.id, run.result!.runId, false)}
+                          onClick={() => void resumeTest(action.id, run.result!.runId)}
                         >
                           <Play className="size-3" />
                           재개
@@ -1472,7 +1472,15 @@ export function BrowserActionSettings({ vaultEntries }: { vaultEntries: VaultEnt
                           onClick={() => void resumeTest(action.id, run.result!.runId, true)}
                         >
                           <SkipForward className="size-3" />
-                          건너뛰기
+                          건너뛰고 계속
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          disabled={run.running}
+                          onClick={() => void resumeTest(action.id, run.result!.runId, false)}
+                        >
+                          다시 시도
                         </Button>
                         <Button
                           size="xs"
@@ -1486,6 +1494,7 @@ export function BrowserActionSettings({ vaultEntries }: { vaultEntries: VaultEnt
                       </div>
                     )}
                   </div>
+                  {run.result?.status === 'takeover_required' && run.result.stoppedOnVault && <p className="break-words">{VAULT_RESUME}</p>}
                   {(run.error || run.result?.error) && (
                     <p role="alert" className="break-words text-destructive">
                       {run.error || run.result?.error}

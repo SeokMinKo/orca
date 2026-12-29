@@ -175,7 +175,6 @@ it('asks before a CLI without permission controls runs, also in a page chat', as
   await fill('Page agent', 'cli:gemini')
   await pickOption('Access', 'Ask')
   await type(at, 'Do @review')
-  await press('Include page context')
   await send(at)
   expect(of('browser_chat_send')).toEqual([])
   expect(document.querySelector('[aria-label=Approval]')!.textContent).toContain('no permission controls')

@@ -54,7 +54,7 @@ async function setup(screenshot = async () => ({ pngBase64: 'iVBORw==' })) {
   return { ipc, resize: () => { width = 400; resize() }, reject: (value: boolean) => { fail = value } }
 }
 
-it('opens navigates and destroys the child on tab change', async () => {
+it('opens, navigates and only hides the child on tab change', async () => {
   const { ipc } = await setup()
   await fill('Browser address', url + 'next')
   await press('Go')
@@ -65,7 +65,8 @@ it('opens navigates and destroys the child on tab change', async () => {
   }
   await press('Files')
   expect(slot()).toBeNull()
-  expect(ipc.mock.calls.filter(([name]) => name === 'browser_close')).toHaveLength(1)
+  expect(ipc.mock.calls.filter(([name]) => name === 'browser_hide')).toHaveLength(1)
+  expect(ipc.mock.calls.some(([name]) => name === 'browser_close')).toBe(false)
 })
 
 it('resizes and masks native content until every host overlay closes', async () => {
@@ -143,7 +144,7 @@ it('keeps a matching SPA pin through URL sync and drops it on the next route', a
   expect(document.querySelector('textarea[aria-label=Comment]')).toBeNull()
 })
 
-it('redraws saved pins on discard and closes again after reopening', async () => {
+it('redraws saved pins on discard and hides again after reopening', async () => {
   const { ipc } = await setup()
   await act(async () => emit('browser:state', { ...state, pickerEnabled: true }))
   await notify()
@@ -153,7 +154,8 @@ it('redraws saved pins on discard and closes again after reopening', async () =>
   await act(async () => emit('browser:state', { ...state, open: false }))
   await act(async () => emit('browser:state', state))
   await press('Files')
-  expect(ipc.mock.calls.filter(([name]) => name === 'browser_close')).toHaveLength(1)
+  expect(ipc.mock.calls.filter(([name]) => name === 'browser_hide')).toHaveLength(1)
+  expect(ipc.mock.calls.some(([name]) => name === 'browser_close')).toBe(false)
 })
 
 it('waits for capture before hiding and ignores completion after restore', async () => {

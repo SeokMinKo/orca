@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Search } from 'lucide-react'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Textarea } from '@/components/ui/textarea'
-import { browser, type BrowserChatAgentPref } from '@/lib/browser'
+import { browser, type BrowserChatAgentPref, type PageContextSummary } from '@/lib/browser'
 import { call, errorText, log, on, type AccessMode, type Message, type Thread, type TurnOptions } from '@/lib/ipc'
 import { formatShortcut } from '@/lib/keyboard/shortcut-platform'
 import { local, skillContext } from '@/lib/local'
@@ -54,11 +55,36 @@ function Transcript({ id, messages, error, reload, marks, still }: {
 }
 
 type Conversation = Choice & {
-  includeContext?: boolean; id?: number; draft?: string; pending?: boolean; error?: string; revision?: number; mode?: AccessMode
+  id?: number; draft?: string; pending?: boolean; error?: string; revision?: number; mode?: AccessMode
   /** Waits for a yes: this CLI has no approval of its own. */
   confirm?: { message: string; options: TurnOptions }
 }
-export function PageChat({ initial, save }: {
+
+/** Told from the core before a question goes out, so an empty page does not surprise anyone. */
+function Attached({ page, summary, error }: { page: string; summary: PageContextSummary | null; error: string | null }) {
+  if (error) return <p role="alert" className="break-words text-status-warning-text">페이지 내용을 확인하지 못했습니다. {error}</p>
+  if (!summary) return null
+  let host = ''
+  try {
+    host = new URL(summary.url || page).hostname
+  } catch {
+    log('info', 'browser_chat_page_without_host')
+  }
+  const { title, charCount, truncated, hasSelection, hasActivePin, emptyBody } = summary
+  return <div aria-label="첨부될 페이지" className="flex min-w-0 flex-wrap items-center gap-1 text-2xs text-muted-foreground">
+    <span className="min-w-0 max-w-full truncate text-foreground" title={title}>{title || '제목 없음'}</span>
+    {host && <span className="min-w-0 max-w-full truncate">{host}</span>}
+    <Badge variant="compactMuted" className="tabular-nums">{charCount.toLocaleString('en-US')}자</Badge>
+    {truncated && <Badge variant="compactMuted">일부만 포함</Badge>}
+    {hasSelection && <Badge variant="compactMuted">선택 텍스트</Badge>}
+    {hasActivePin && <Badge variant="compactMuted">활성 핀</Badge>}
+    {emptyBody && <p role="status" className="w-full break-words text-status-warning-text">페이지 본문이 비어 있습니다. 질문만 전달될 수 있습니다.</p>}
+  </div>
+}
+
+export function PageChat({ page = null, initial, save }: {
+  /** The address on screen, or null while there is none yet to look at. */
+  page?: string | null
   initial: BrowserChatAgentPref | null
   save: (agent: BrowserChatAgentPref) => void
 }) {
@@ -73,7 +99,9 @@ export function PageChat({ initial, save }: {
   const [threads, setThreads] = useState<Record<string, Conversation>>({})
   const current = threads[key] ?? {}
   const patch = (next: Conversation) => setThreads(old => ({ ...old, [key]: { ...old[key], ...next } }))
-  const includeContext = current.includeContext ?? false
+  const includeContext = useApp(s => s.browserPageContext)
+  const attached = useLoad('page-summary-' + (includeContext ? page : ''), () =>
+    includeContext && page !== null ? browser.pageContextSummary() : Promise.resolve(null))
   const { id: thread, model = null, effort = null } = current
   const agentId = bot?.agentId ?? selected?.pref.id ?? ''
   const mode = current.mode ?? bot?.mode ?? 'read'
@@ -115,7 +143,7 @@ export function PageChat({ initial, save }: {
         return
       }
       await browser.chatSend(id, question, includeContext, options)
-      patch({ draft: '', includeContext: false, revision: (current.revision ?? 0) + 1 })
+      patch({ draft: '', revision: (current.revision ?? 0) + 1 })
     } catch (error) {
       log('warn', 'browser_chat_send_failed')
       patch({ error: errorText(error) })
@@ -130,7 +158,7 @@ export function PageChat({ initial, save }: {
     try {
       if (confirm) {
         await local.approve(thread, 0, accept, confirm.message, accept ? confirm.options : undefined)
-        patch({ confirm: undefined, ...(accept && { draft: '', includeContext: false, revision: (current.revision ?? 0) + 1 }) })
+        patch({ confirm: undefined, ...(accept && { draft: '', revision: (current.revision ?? 0) + 1 }) })
         return
       }
       const question = messages.data?.findLast(m => m.role === 'user')?.content ?? ''
@@ -171,15 +199,16 @@ export function PageChat({ initial, save }: {
     {skills.chips}
     <Textarea ref={field} aria-label="Question" placeholder="Ask a question…" className="shrink-0" disabled={current.pending || !!current.confirm} {...skills.aria}
       value={draft} onChange={e => { patch({ draft: e.target.value }); skills.look(e.target) }}
-      onSelect={e => skills.look(e.currentTarget)} onKeyDown={e => { skills.onKeyDown(e) }} />
+      onFocus={() => void attached.reload()} onSelect={e => skills.look(e.currentTarget)} onKeyDown={e => { skills.onKeyDown(e) }} />
     <div className="flex flex-wrap items-center gap-1">
       {pickers(skillLocked)}
       {skills.button}
       {locked && <span role="status" className="text-2xs text-muted-foreground">{locked}</span>}
     </div>
+    {includeContext && page !== null && <Attached page={page} summary={attached.data} error={attached.error} />}
     <div className="flex flex-wrap items-center justify-between gap-1">
       <label className="flex items-center gap-1"><Checkbox size="sm" aria-label="Include page context"
-        checked={includeContext} onCheckedChange={checked => patch({ includeContext: checked === true })} />Include page context</label>
+        checked={includeContext} onCheckedChange={checked => useApp.setState({ browserPageContext: checked === true })} />Include page context</label>
       <Button size="xs" disabled={!scope || !selected || selected.disabled || current.pending || running || !!current.confirm || !draft.trim()}
         onClick={() => void send()}>Send question</Button>
     </div>

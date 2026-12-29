@@ -1,7 +1,7 @@
 import { lazy, Suspense, type CSSProperties, type ReactNode } from 'react'
 import { PanelRight, Search } from 'lucide-react'
 import { formatShortcut } from '@/lib/keyboard/shortcut-platform'
-import { goTo, updateSettings, useApp } from '@/store/app-store'
+import { browserFills, goTo, updateSettings, useApp } from '@/store/app-store'
 import { ChatSearch } from '../chat/ChatSearch'
 import { AppRail, PAGE_LABELS } from './AppRail'
 import { SIDECAR_KEYS } from '@/lib/sidecar'
@@ -19,11 +19,12 @@ export function Frame({ sidebar, children }: { sidebar: ReactNode; children: Rea
   const page = useApp((state) => state.settings.page)
   const sidecarOpen = useApp((state) => state.settings.sidecarOpen)
   const statusBar = useApp((state) => state.settings.statusBar)
+  const maximized = useApp(browserFills)
   return (
     <div className="app-layout flex h-screen flex-col overflow-hidden bg-background text-foreground">
       <div className="app-shell-frame flex min-h-0 flex-1" data-shell-card data-shell-card-no-status-bar={statusBar ? undefined : ''}
-        data-sidecar-open={sidecarOpen ? '' : undefined} style={{ '--sidebar-width': `${width + 40}px` } as CSSProperties}>
-        <div className="relative flex w-(--effective-sidebar-width) shrink-0 flex-col bg-worktree-sidebar text-worktree-sidebar-foreground">
+        data-sidecar-open={sidecarOpen ? '' : undefined} style={{ '--sidebar-width': `${width + 40}px`, ...(maximized && { paddingRight: 0 }) } as CSSProperties}>
+        <div hidden={maximized} className="relative flex w-(--effective-sidebar-width) shrink-0 flex-col bg-worktree-sidebar text-worktree-sidebar-foreground">
           <div className="titlebar-left" data-tauri-drag-region>
             <div className="titlebar-traffic-light-pad" data-tauri-drag-region />
             <span data-tauri-drag-region title={PAGE_LABELS[page].label} className="min-w-0 flex-1 truncate text-xs font-medium">
@@ -64,7 +65,7 @@ export function Frame({ sidebar, children }: { sidebar: ReactNode; children: Rea
           </div>
           <ResizeHandle label="Resize sidebar" side="right" width={width} min={200} max={420} onResize={(sidebarWidth) => updateSettings({ sidebarWidth })} />
         </div>
-        <main data-workspace-shell-content className="flex min-w-0 flex-1 flex-col overflow-hidden">
+        <main data-workspace-shell-content className="flex min-w-0 flex-1 flex-col overflow-hidden" hidden={maximized}>
           <InterruptedBanner />
           {children}
         </main>

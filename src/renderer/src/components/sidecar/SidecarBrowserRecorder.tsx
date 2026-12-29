@@ -513,6 +513,9 @@ function SaveRecordingDialog({
   )
 }
 
+/** What "재개" does once the user has signed in by hand. */
+export const VAULT_RESUME = '로그인을 마쳤다면 재개를 누르세요. 로그인 스텝을 건너뛰고 다음 스텝부터 진행합니다.'
+
 export function useBrowserRecorder({ open, fail }: { open: boolean; fail: (reason: unknown) => void }) {
   const [rec, setRec] = useState<RecorderState>(IDLE_RECORDER)
   const [play, setPlay] = useState<PlaybackState>(IDLE_PLAYBACK)
@@ -580,93 +583,85 @@ export function useBrowserRecorder({ open, fail }: { open: boolean; fail: (reaso
   const playKey = `${play.runId ?? ''}:${play.status}:${play.reason ?? ''}`
   const showPlayback = play.status !== 'idle' && dismissedKey !== playKey
 
-  const toolbar = (
-    <div className="flex flex-wrap items-center gap-0.5 border-l border-border pl-1">
-      {!activeRecording ? (
+  const toolbar = activeRecording ? null : (
+    <IconButton label="녹화 시작" side="bottom" disabled={!open || busy || play.status === 'running'}
+      onClick={() => void act(() => browser.recordStart(), (next) => next && setRec(next))}>
+      <Circle className="fill-destructive text-destructive" />
+    </IconButton>
+  )
+
+  const controls = (
+    <div className="flex flex-wrap items-center gap-1">
+      <Button
+        size="xs"
+        variant="secondary"
+        aria-label="녹화 스텝 미리보기"
+        aria-expanded={drawerOpen}
+        onClick={() => setDrawerOpen((v) => !v)}
+      >
+        <span
+          className={
+            recording
+              ? 'size-2 rounded-full bg-destructive animate-pulse motion-reduce:animate-none'
+              : 'size-2 rounded-full bg-muted-foreground'
+          }
+          aria-hidden="true"
+        />
+        <span className="tabular-nums">{rec.stepCount} steps</span>
+        {drawerOpen ? <ChevronUp className="size-3" /> : <ChevronDown className="size-3" />}
+      </Button>
+      {recording ? (
         <Button
           size="xs"
           variant="outline"
-          aria-label="녹화 시작"
-          disabled={!open || busy || play.status === 'running'}
-          onClick={() => void act(() => browser.recordStart(), (next) => next && setRec(next))}
+          aria-label="녹화 일시정지"
+          disabled={busy}
+          onClick={() => void act(browser.recordPause, (next) => next && setRec(next))}
         >
-          <Circle className="size-3 fill-destructive text-destructive" />
-          녹화 시작
+          <Pause className="size-3" />
+          일시정지
         </Button>
       ) : (
-        <>
-          <Button
-            size="xs"
-            variant="secondary"
-            aria-label="녹화 스텝 미리보기"
-            aria-expanded={drawerOpen}
-            onClick={() => setDrawerOpen((v) => !v)}
-          >
-            <span
-              className={
-                recording
-                  ? 'size-2 rounded-full bg-destructive animate-pulse motion-reduce:animate-none'
-                  : 'size-2 rounded-full bg-muted-foreground'
-              }
-              aria-hidden="true"
-            />
-            <span className="tabular-nums">{rec.stepCount} steps</span>
-            {drawerOpen ? <ChevronUp className="size-3" /> : <ChevronDown className="size-3" />}
-          </Button>
-          {recording ? (
-            <Button
-              size="xs"
-              variant="outline"
-              aria-label="녹화 일시정지"
-              disabled={busy}
-              onClick={() => void act(browser.recordPause, (next) => next && setRec(next))}
-            >
-              <Pause className="size-3" />
-              일시정지
-            </Button>
-          ) : (
-            <Button
-              size="xs"
-              variant="outline"
-              aria-label="녹화 재개"
-              disabled={busy}
-              onClick={() => void act(browser.recordResume, (next) => next && setRec(next))}
-            >
-              <Play className="size-3" />
-              재개
-            </Button>
-          )}
-          <Button
-            size="xs"
-            variant={rec.pickingExtract ? 'secondary' : 'outline'}
-            aria-label="값 추출"
-            aria-pressed={rec.pickingExtract}
-            disabled={busy || !recording}
-            onClick={() => void act(() => browser.recordAddExtract(undefined, !rec.pickingExtract), (next) => next && setRec(next))}
-          >
-            <Crosshair className="size-3" />
-            값 추출
-          </Button>
-          <Button
-            size="xs"
-            aria-label="중지·저장"
-            disabled={busy || rec.stepCount === 0}
-            onClick={() => setSaveOpen(true)}
-          >
-            <Square className="size-3" />
-            중지·저장
-          </Button>
-          <Button
-            size="xs"
-            variant="ghost"
-            aria-label="녹화 취소"
-            disabled={busy}
-            onClick={() => void act(browser.recordDiscard, (next) => next && setRec(next))}
-          >
-            취소
-          </Button>
-        </>
+        <Button
+          size="xs"
+          variant="outline"
+          aria-label="녹화 재개"
+          disabled={busy}
+          onClick={() => void act(browser.recordResume, (next) => next && setRec(next))}
+        >
+          <Play className="size-3" />
+          재개
+        </Button>
       )}
+      <Button
+        size="xs"
+        variant={rec.pickingExtract ? 'secondary' : 'outline'}
+        aria-label="값 추출"
+        aria-pressed={rec.pickingExtract}
+        disabled={busy || !recording}
+        onClick={() => void act(() => browser.recordAddExtract(undefined, !rec.pickingExtract), (next) => next && setRec(next))}
+      >
+        <Crosshair className="size-3" />
+        값 추출
+      </Button>
+      <Button
+        size="xs"
+        aria-label="중지·저장"
+        disabled={busy || rec.stepCount === 0}
+        onClick={() => setSaveOpen(true)}
+      >
+        <Square className="size-3" />
+        중지·저장
+      </Button>
+      <Button
+        size="xs"
+        variant="ghost"
+        aria-label="녹화 취소"
+        disabled={busy}
+        onClick={() => void act(browser.recordDiscard, (next) => next && setRec(next))}
+      >
+        취소
+      </Button>
     </div>
   )
 
@@ -686,8 +681,8 @@ export function useBrowserRecorder({ open, fail }: { open: boolean; fail: (reaso
                 ? '최종 화면에서 값을 추출할 요소를 클릭하세요.'
                 : rec.lastStepPreview || '페이지에서 동작을 수행하면 스텝이 자동 기록됩니다.'}
             </span>
-            <span className="text-2xs text-muted-foreground tabular-nums">{rec.stepCount} steps</span>
           </div>
+          {controls}
 
           {rec.warnings.length > 0 && (
             <div role="status" className="grid gap-0.5 text-2xs text-status-warning-text">
@@ -779,7 +774,7 @@ export function useBrowserRecorder({ open, fail }: { open: boolean; fail: (reaso
                     size="xs"
                     aria-label="액션 재개"
                     disabled={busy}
-                    onClick={() => void act(() => browser.actionResume(play.runId!, false))}
+                    onClick={() => void act(() => browser.actionResume(play.runId!))}
                   >
                     <Play className="size-3" />
                     재개
@@ -787,12 +782,20 @@ export function useBrowserRecorder({ open, fail }: { open: boolean; fail: (reaso
                   <Button
                     size="xs"
                     variant="outline"
-                    aria-label="스텝 건너뛰기"
                     disabled={busy}
                     onClick={() => void act(() => browser.actionResume(play.runId!, true))}
                   >
                     <SkipForward className="size-3" />
-                    스텝 건너뛰기
+                    건너뛰고 계속
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    aria-label="스텝 다시 시도"
+                    disabled={busy}
+                    onClick={() => void act(() => browser.actionResume(play.runId!, false))}
+                  >
+                    다시 시도
                   </Button>
                   <Button
                     size="xs"
@@ -829,6 +832,7 @@ export function useBrowserRecorder({ open, fail }: { open: boolean; fail: (reaso
               {(play.reason && TAKEOVER_REASONS[play.reason]) || play.error || play.stepDescription}
             </p>
           )}
+          {play.status === 'takeover_required' && play.stoppedOnVault && <p className="break-words">{VAULT_RESUME}</p>}
         </section>
       )}
     </>
@@ -853,5 +857,6 @@ export function useBrowserRecorder({ open, fail }: { open: boolean; fail: (reaso
     </>
   )
 
-  return { toolbar, banners, dialogs }
+  const active = activeRecording || play.status === 'running' || play.status === 'takeover_required'
+  return { toolbar, banners, dialogs, active }
 }

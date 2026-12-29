@@ -253,11 +253,13 @@ it('shows explicit takeover controls without auto-bypass on 2FA/CAPTCHA/loop-gua
   await shows('two_factor_detected')
   expect(ipc.mock.calls.filter(([name]) => name === 'browser_action_resume')).toHaveLength(0)
 
+  const resumed = () => ipc.mock.calls.filter(([name]) => name === 'browser_action_resume').map(([, args]) => args)
   await press('액션 재개')
-  expect(ipc).toHaveBeenCalledWith('browser_action_resume', { runId: 'run-42', skip: false })
-
-  await press('스텝 건너뛰기')
-  expect(ipc).toHaveBeenCalledWith('browser_action_resume', { runId: 'run-42', skip: true })
+  await press('건너뛰고 계속')
+  await press('스텝 다시 시도')
+  expect(resumed()).toStrictEqual([
+    { runId: 'run-42', skip: undefined }, { runId: 'run-42', skip: true }, { runId: 'run-42', skip: false }
+  ])
 
   await press('액션 중단')
   expect(ipc).toHaveBeenCalledWith('browser_action_cancel', {})
@@ -281,6 +283,18 @@ it('shows explicit takeover controls without auto-bypass on 2FA/CAPTCHA/loop-gua
   await shows('cross_origin_redirect')
   await press('재생 상태 닫기')
   expect(document.querySelector('[aria-label="액션 재생 상태"]')).toBeNull()
+})
+
+it('resumes after a manual login without asking for the login step again', async () => {
+  const { ipc } = await setup()
+  const paused = { ...idlePlay, status: 'takeover_required', runId: 'run-7', actionName: 'daily-report', stepCount: 3, currentStep: 1, reason: 'captcha_detected' } as const
+  await act(async () => emit('browser:playback-state', paused))
+  expect(document.body.textContent).not.toContain('로그인 스텝을 건너뛰고')
+  await act(async () => emit('browser:playback-state', { ...paused, stoppedOnVault: true }))
+  await shows('로그인 스텝을 건너뛰고 다음 스텝부터 진행합니다')
+  await press('액션 재개')
+  const [[, args]] = ipc.mock.calls.filter(([name]) => name === 'browser_action_resume')
+  expect(args).toStrictEqual({ runId: 'run-7', skip: undefined })
 })
 
 it('clears the pending page-chat resize debounce timer on unmount', async () => {

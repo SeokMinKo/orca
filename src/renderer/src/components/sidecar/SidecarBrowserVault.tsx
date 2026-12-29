@@ -123,7 +123,7 @@ export function VaultMenu({ origin }: { origin: string }) {
       onClick={() => { if (!open) void matches.reload(); setOpen(!open) }}>
       <KeyRound />Vault <span className="rounded-md bg-muted px-1 tabular-nums">{matches.data?.length ?? 0}</span>
     </Button>
-    {open && <div className="grid max-h-40 w-full gap-1 overflow-auto border-t border-border pt-1 text-xs">
+    {open && <div className="order-last grid max-h-40 w-full gap-1 overflow-auto border-t border-border pt-1 text-xs">
       {matches.error && <p role="alert">Could not load credentials for this origin.</p>}
       {matches.data?.map(item => <Button key={item.id} size="xs" variant="outline" aria-label={'Sign in with ' + item.name}
         onClick={() => void login(item.id)}><span className="truncate">Sign in with {item.name} · {item.username}</span></Button>)}
@@ -131,7 +131,7 @@ export function VaultMenu({ origin }: { origin: string }) {
         : <p>Vault requires HTTPS or local development on localhost or 127.0.0.1.</p>}
     </div>}
     {adding && <CredentialDialog origin={origin} close={() => setAdding(false)} refresh={matches.reload} />}
-    {notice && <div role="alert" className="flex w-full items-center justify-between text-xs text-status-warning-text">
+    {notice && <div role="alert" className="order-last flex w-full items-center justify-between text-xs text-status-warning-text">
       <span>{notice} Sign in manually.</span><IconButton label="Dismiss login notice" onClick={() => setNotice('')}><X /></IconButton>
     </div>}
   </>
