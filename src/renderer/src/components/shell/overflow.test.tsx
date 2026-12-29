@@ -33,7 +33,8 @@ it.each([
   // Each flex column down to the messages may be narrower than what it holds.
   for (let box: HTMLElement | null = log; box && box !== main.parentElement; box = box.parentElement) expect(box.className).toMatch(/min-w-0/)
   expect(log.className).toContain('overflow-x-hidden')
-  expect(log.firstElementChild!.className).toContain('grid-cols-1')
+  expect(log.firstElementChild!.className).toMatch(/\bflex\b.*\bmin-w-0\b.*\bflex-col\b/)
+  for (const row of log.firstElementChild!.children) expect((row as HTMLElement).className).toMatch(/\bmin-w-0\b/)
   expect(main.closest('[data-shell-card]')).toBeTruthy()
   // Tables and code blocks scroll in a box of their own, no wider than the message.
   for (const part of log.querySelectorAll('table')) expect(part.parentElement!.className).toMatch(/max-w-full.*overflow-x-auto/)

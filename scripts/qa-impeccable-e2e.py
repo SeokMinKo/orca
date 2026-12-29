@@ -479,6 +479,7 @@ def aggregate_report(bin_dir, out_dir, all_shots, pass_summaries, elapsed_s):
     tabular_checked = 0
     tabular_missing = []
     airspace_overlap_count = 0
+    vertical_overlaps = []
     nested_cards_max = 0
     nested_cards_by_shot = {}
     sidechat_confirm_locked = {}
@@ -521,6 +522,8 @@ def aggregate_report(bin_dir, out_dir, all_shots, pass_summaries, elapsed_s):
         if tel["airspace"] is not None:
             airspace_overlap_count += tel["airspace"]["overlapCount"]
 
+        vertical_overlaps.extend(tel.get("verticalOverlaps", []))
+
         nc = tel.get("nestedCardsCount", 0)
         nested_cards_by_shot[key] = nc
         if nc > nested_cards_max:
@@ -539,6 +542,7 @@ def aggregate_report(bin_dir, out_dir, all_shots, pass_summaries, elapsed_s):
         "focus_ring_ok": len(focus_failures) == 0,
         "tabular_nums_ok": len(tabular_missing) == 0,
         "airspace_overlap_zero": airspace_overlap_count == 0,
+        "vertical_overlap_zero": len(vertical_overlaps) == 0,
         "sidechat_confirm_pickers_locked": confirm_all_locked,
         "console_error_zero": len(console_errors) == 0,
         "screenshots_all_valid": len(all_shots) >= 24 and all(s.get("nonBlank") and s.get("bytes", 0) > 1024 for s in all_shots),
@@ -578,6 +582,8 @@ def aggregate_report(bin_dir, out_dir, all_shots, pass_summaries, elapsed_s):
             "missing": tabular_missing[:20],
         },
         "airspace_overlap_count": airspace_overlap_count,
+        "vertical_overlap_count": len(vertical_overlaps),
+        "vertical_overlaps": vertical_overlaps[:20],
         "sidechat_confirm_pickers_locked": confirm_all_locked,
         "sidechat_confirm_pickers": sidechat_confirm_locked,
         "nested_cards_max": nested_cards_max,
@@ -652,6 +658,7 @@ def main():
         "focus_ring_failures": report["focus_ring"]["failures_count"],
         "tabular_nums_missing": report["tabular_nums"]["missing_count"],
         "airspace_overlap_count": report["airspace_overlap_count"],
+        "vertical_overlap_count": report["vertical_overlap_count"],
         "sidechat_confirm_pickers_locked": report["sidechat_confirm_pickers_locked"],
         "console_error_count": report["console_error_count"],
         "failed_assertions": report["failed_assertions"],

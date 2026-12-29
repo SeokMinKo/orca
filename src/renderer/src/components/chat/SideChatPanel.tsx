@@ -170,7 +170,7 @@ function SideMessageItem({
 
   const running = message.status === 'running'
   return (
-    <article data-side-message-id={message.id} data-role="assistant" aria-busy={running} className="min-w-0 text-xs text-chat-foreground">
+    <article data-side-message-id={message.id} data-role="assistant" aria-busy={running} className="flex min-w-0 flex-col text-xs text-chat-foreground">
       {message.toolCalls?.length ? (
         message.toolCalls.map((tool, index) => (
           <details key={tool.id ?? index} className="mb-1.5 rounded-md border border-border bg-card p-1.5 text-2xs">
@@ -647,7 +647,7 @@ function SideChatThread({
             메인 대화와 섞이지 않는 별도 질문 공간입니다. 메인 메시지를 인용하거나 최근 맥락을 붙여 독립적으로 질문할 수 있습니다.
           </Empty>
         ) : (
-          <div className="grid min-w-0 grid-cols-1 gap-3.5">
+          <div className="flex min-w-0 flex-col gap-3.5">
             {messages.map((msg) => (
               <SideMessageItem
                 key={msg.id}

@@ -464,6 +464,48 @@ async (scene) => {
           }
         }
 
+        // 8. Vertical non-overlap check: markdown blocks (<pre>, <table>, <blockquote>, .markdown-body) must never overlap sibling <footer> or bleed past .markdown-body
+        const verticalOverlaps = []
+        for (const article of document.querySelectorAll('article')) {
+          if (!isVisibleEl(article)) continue
+          const md = article.querySelector('.markdown-body')
+          const footer = article.querySelector(':scope > footer')
+          if (!md || !isVisibleEl(md)) continue
+          const mdRect = md.getBoundingClientRect()
+          const footerRect = footer && isVisibleEl(footer) ? footer.getBoundingClientRect() : null
+          if (footerRect && mdRect.bottom > footerRect.top + 1) {
+            verticalOverlaps.push({
+              shot: shotName,
+              selector: '.markdown-body -> footer',
+              childBottom: Math.round(mdRect.bottom * 10) / 10,
+              footerTop: Math.round(footerRect.top * 10) / 10,
+              overlapPx: Math.round((mdRect.bottom - footerRect.top) * 10) / 10
+            })
+          }
+          for (const child of new Set(md.querySelectorAll(':scope > *, pre, table, blockquote'))) {
+            if (!isVisibleEl(child)) continue
+            const cr = child.getBoundingClientRect()
+            if (cr.bottom > mdRect.bottom + 1) {
+              verticalOverlaps.push({
+                shot: shotName,
+                selector: shortSelector(child) + ' > .markdown-body',
+                childBottom: Math.round(cr.bottom * 10) / 10,
+                footerTop: Math.round(mdRect.bottom * 10) / 10,
+                overlapPx: Math.round((cr.bottom - mdRect.bottom) * 10) / 10
+              })
+            }
+            if (footerRect && cr.bottom > footerRect.top + 1) {
+              verticalOverlaps.push({
+                shot: shotName,
+                selector: shortSelector(child) + ' -> footer',
+                childBottom: Math.round(cr.bottom * 10) / 10,
+                footerTop: Math.round(footerRect.top * 10) / 10,
+                overlapPx: Math.round((cr.bottom - footerRect.top) * 10) / 10
+              })
+            }
+          }
+        }
+
         return {
           shot: shotName,
           theme,
@@ -498,7 +540,8 @@ async (scene) => {
             missing: tabularMissing.slice(0, 10)
           },
           airspace,
-          nestedCardsCount
+          nestedCardsCount,
+          verticalOverlaps
         }
       }
 

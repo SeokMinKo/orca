@@ -206,7 +206,7 @@ function MessageRow({ message, agent, root, actions, find }: { message: Message;
   const failed = message.toolCalls?.filter((tool) => tool.status === 'failed') ?? []
   const wait = message.status === 'failed' ? shortestWait(message.fallback) : null
   return (
-    <article data-message-id={message.id} data-role="assistant" className="group/message min-w-0 scroll-mt-6 text-chat-foreground" aria-busy={running}>
+    <article data-message-id={message.id} data-role="assistant" className="group/message flex min-w-0 scroll-mt-6 flex-col text-chat-foreground" aria-busy={running}>
       {failed.length > 0 && (
         <aside role="status" className="mb-2 grid gap-2 rounded-lg border bg-muted p-3 text-xs">
           <strong className="flex items-center gap-2 text-chat-warning">
@@ -410,7 +410,7 @@ function Transcript({ threadId, messages, agent, root, actions, marks }: {
         follow.current = scrollHeight - scrollTop - clientHeight < 40
       }}
     >
-      <div className="mx-auto grid max-w-(--chat-content-max-width) grid-cols-1 gap-5 px-6 py-6">
+      <div className="mx-auto flex min-w-0 max-w-(--chat-content-max-width) flex-col gap-5 px-6 py-6">
         {messages.map((message) => (
           <MessageRow key={message.id} message={message} agent={agent(message)} root={root} actions={actions} find={marks(message.id)} />
         ))}

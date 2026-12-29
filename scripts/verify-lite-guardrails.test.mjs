@@ -1387,6 +1387,12 @@ describe('Impeccable polish', () => {
     [css, 'input::placeholder,\n  textarea::placeholder {\n    color: var(--muted-foreground);\n    opacity: 1;\n  }', '', 'placeholders stay at WCAG AA'],
     [components + 'sidecar/SidecarAskBar.tsx', 'placeholder:text-muted-foreground ', '', 'placeholders stay at WCAG AA'],
     [findCss, 'color: #ffffff;', 'color: inherit;', 'dark FindBar mark highlights'],
+    ['src/renderer/src/assets/markdown-preview.css', 'display: flow-root;', 'display: block;', 'vertically contained above message footers'],
+    ['src/renderer/src/assets/markdown-preview.css', '  overflow-y: hidden;\n  scrollbar-width: auto;', '  scrollbar-width: auto;', 'vertically contained above message footers'],
+    [components + 'chat/ChatPane.tsx', 'mx-auto flex min-w-0 max-w-(--chat-content-max-width) flex-col gap-5', 'mx-auto grid max-w-(--chat-content-max-width) grid-cols-1 gap-5', 'never overlap footers'],
+    [components + 'chat/ChatPane.tsx', 'group/message flex min-w-0 scroll-mt-6 flex-col text-chat-foreground', 'group/message min-w-0 scroll-mt-6 text-chat-foreground', 'never overlap footers'],
+    ['scripts/qa-scenes.js', 'cr.bottom > footerRect.top + 1', 'false', 'audits vertical non-overlap'],
+    ['scripts/qa-impeccable-e2e.py', '"vertical_overlap_zero": len(vertical_overlaps) == 0', '"vertical_overlap_zero": True', 'enforces zero vertical overlap'],
     [css, 'select:focus-visible', 'select:focus', 'shows a focus ring'],
     ['src/renderer/src/assets/contrast.test.ts', 'keeps diff, warning badge, placeholder, and FindBar mark highlights at WCAG AA in %s', 'gone', 'lost the regression test'],
     [components + 'chat/SideChatPanel.test.tsx', 'closes open AgentPicker, ModePicker, and ModelPicker popovers immediately when locked becomes truthy', 'gone', 'lost the regression test']

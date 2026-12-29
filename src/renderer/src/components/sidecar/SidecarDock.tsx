@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { ExternalLink, PanelRightClose } from 'lucide-react'
 import { formatShortcut } from '@/lib/keyboard/shortcut-platform'
 import { changeWindow, SIDECAR_KEYS, enabledSidecars, pickSidecar, sidecarView, useSidecars, useSidecarWindow } from '@/lib/sidecar'
@@ -28,17 +28,35 @@ export function SidecarDock() {
   const panelView = usePanelView(panel?.tab)
   const browsing = panel?.tab === ':browser'
   const tabs = useRef<HTMLDivElement>(null)
+  const [fade, setFade] = useState({ left: false, right: false })
+  const syncFade = useCallback(() => {
+    const bar = tabs.current
+    if (!bar) return
+    const left = bar.scrollLeft > 1
+    const right = bar.scrollLeft + bar.clientWidth < bar.scrollWidth - 1
+    setFade((prev) => (prev.left === left && prev.right === right ? prev : { left, right }))
+  }, [])
   const shown = panel?.tab ?? sidecar?.id
   // The open tab stays in view: also once the plugins before it are loaded, and when the window gets narrower.
   useEffect(() => {
     const bar = tabs.current
     if (!bar) return
-    const show = (): void => bar.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    const show = (): void => {
+      bar.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+      syncFade()
+    }
     show()
     const watch = new ResizeObserver(show)
     watch.observe(bar)
     return () => watch.disconnect()
-  }, [shown, all.length])
+  }, [shown, all.length, syncFade])
+  const tabMask = fade.left && fade.right
+    ? 'linear-gradient(to right, transparent 0, black 16px, black calc(100% - 16px), transparent 100%)'
+    : fade.left
+      ? 'linear-gradient(to right, transparent 0, black 16px, black 100%)'
+      : fade.right
+        ? 'linear-gradient(to right, black 0, black calc(100% - 16px), transparent 100%)'
+        : undefined
   // Beside the page and not in its place, or the page would close.
   const select = (sidecarTab: string): void => (browsing && isRailTab(sidecarTab) ? toggleRail(sidecarTab) : updateSettings({ sidecarTab }))
   return (
@@ -48,8 +66,11 @@ export function SidecarDock() {
       <ResizeHandle label="Resize sidecar" side="left" width={width} min={260} max={560} onResize={(sidecarWidth) => updateSettings({ sidecarWidth })} />
       <div className="flex h-9 shrink-0 items-center gap-1 border-b border-sidebar-border px-1.5 select-none">
         {/* A plain mouse wheel only scrolls down, and the bar shows no scrollbar to drag. */}
-        <div ref={tabs} role="tablist" aria-label="Sidecars" onWheel={(event) => { event.currentTarget.scrollLeft += event.deltaY }}
-          className="scrollbar-none flex h-full min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto px-px">
+        <div ref={tabs} role="tablist" aria-label="Sidecars"
+          className="scrollbar-none flex h-full min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto px-px"
+          style={tabMask ? { maskImage: tabMask, WebkitMaskImage: tabMask } : undefined}
+          onScroll={syncFade}
+          onWheel={(event) => { event.currentTarget.scrollLeft += event.deltaY }}>
           <SidecarTabs all={all} active={sidecar?.id} onSelect={select} />
           {PANELS.map(({ tab, label }) => (
             <PillTab key={tab} active={tab === panel?.tab} onClick={() => select(tab)}>{label}</PillTab>
