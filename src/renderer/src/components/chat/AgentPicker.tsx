@@ -42,7 +42,10 @@ export function AgentPicker({
       value={value}
       open={disabled ? false : open}
       onOpenChange={(next) => setOpen(disabled ? false : next)}
-      onValueChange={onChange}
+      onValueChange={(next) => {
+        setOpen(false)
+        onChange(next)
+      }}
       disabled={disabled}
     >
       <SelectTrigger size={size} aria-label={label}>
@@ -123,7 +126,10 @@ export function ModePicker({
         value={value}
         open={disabled ? false : open}
         onOpenChange={(next) => setOpen(disabled ? false : next)}
-        onValueChange={(mode) => choose(mode as AccessMode)}
+        onValueChange={(mode) => {
+          setOpen(false)
+          choose(mode as AccessMode)
+        }}
         disabled={disabled}
       >
         <SelectTrigger size={size} aria-label="Access">

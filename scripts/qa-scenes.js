@@ -729,6 +729,10 @@ async (scene) => {
       // scripts/qa-wave-b-e2e.py coordinates Wave B:
       // Track B1 (In-Chat Search, Cross-Chat Search, Conversation Navigator + Pin persistence, 0px Horizontal Overflow)
       // + Track B2 (Sidecar Side Chat isolated Q&A, @browser_action skill, unified rail & Airspace).
+      // Hidden WebKit freezes CSS exit animations on closed Radix overlays; disable so Radix Presence unmounts synchronously.
+      const overlaySheet = new CSSStyleSheet()
+      overlaySheet.replaceSync('[data-slot="select-content"][data-state="closed"], [data-slot="popover-content"][data-state="closed"], [data-slot="dropdown-menu-content"][data-state="closed"] { animation: none !important; transition: none !important }')
+      document.adoptedStyleSheets = [...document.adoptedStyleSheets, overlaySheet]
       const record = (event, data) => invoke('log_event', { level: 'info', event, data })
       const isMac = navigator.userAgent.includes('Mac')
       const mod = isMac ? { metaKey: true } : { ctrlKey: true }

@@ -296,15 +296,15 @@ export function ItemBoard({
           New item
         </Button>
       </div>
-      <div className="scrollbar-sleek grid min-h-0 flex-1 auto-rows-[minmax(14rem,auto)] grid-cols-[repeat(auto-fit,minmax(min(100%,12rem),1fr))] gap-3 overflow-x-hidden overflow-y-auto p-4 pb-6">
+      <div className="scrollbar-sleek grid min-h-0 flex-1 auto-rows-[minmax(max-content,1fr)] grid-cols-[repeat(auto-fit,minmax(min(100%,12rem),1fr))] gap-3 overflow-x-hidden overflow-y-auto p-4 pb-6">
         {STATUSES.filter((s) => !['needs_you', 'cancelled'].includes(s.status) || items.some((i) => i.status === s.status)).map(({ status, label }) => {
           const column = items.filter((i) => i.status === status)
           return (
-            <section key={status} aria-label={label} className="flex min-h-56 flex-col rounded-lg bg-muted/50 pb-2">
+            <section key={status} aria-label={label} className="flex min-h-56 flex-col rounded-lg bg-muted/50">
               <h3 className="px-3 pt-2.5 pb-1.5 text-xs font-semibold text-muted-foreground">
                 {label} <span className="font-normal tabular-nums">{column.length}</span>
               </h3>
-              <ul className="scrollbar-sleek flex max-h-[70dvh] min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-2 pb-1 scroll-pb-2">
+              <ul className="flex flex-col gap-2 px-2 pb-3">
                 {column.map((i) => (
                   <li key={i.id} className="group relative rounded-md border border-border bg-card">
                     <button
