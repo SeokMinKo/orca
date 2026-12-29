@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react'
 import { ExternalLink, PanelRightClose } from 'lucide-react'
 import { formatShortcut } from '@/lib/keyboard/shortcut-platform'
 import { changeWindow, SIDECAR_KEYS, enabledSidecars, pickSidecar, sidecarView, useSidecars, useSidecarWindow } from '@/lib/sidecar'
@@ -10,13 +11,14 @@ import { SidecarContent, SidecarTabs } from './SidecarContent'
 import { PANELS, QuickPanel, usePanelView } from './SidecarPanels'
 
 /** What the chat keeps beside the dock, in pixels, so it can be read and nothing in it is cut off. */
-const MIN_PAGE = 280
-const MIN_PAGE_BROWSING = 224
+const MIN_PAGE = 360
+const MIN_PAGE_BROWSING = 260
+/** All the dock may take. The sidebar's width comes from main.css, which narrows it in a small window. */
+const room = (page: number): string => `calc(100% - var(--effective-sidebar-width) - var(--shell-card-inset) - ${page}px)`
 
 /** The column right of the page. It sits beside the page, so opening it disturbs no chat or terminal. */
 export function SidecarDock() {
   const width = useApp((state) => state.settings.sidecarWidth)
-  const sidebarWidth = useApp((state) => state.settings.sidebarWidth)
   const wanted = useApp((state) => state.settings.sidecarTab)
   const sidecars = useSidecars()
   const floating = useSidecarWindow()
@@ -25,15 +27,29 @@ export function SidecarDock() {
   const sidecar = panel ? undefined : pickSidecar(all, wanted)
   const panelView = usePanelView(panel?.tab)
   const browsing = panel?.tab === ':browser'
+  const tabs = useRef<HTMLDivElement>(null)
+  const shown = panel?.tab ?? sidecar?.id
+  // The open tab stays in view: also once the plugins before it are loaded, and when the window gets narrower.
+  useEffect(() => {
+    const bar = tabs.current
+    if (!bar) return
+    const show = (): void => bar.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    show()
+    const watch = new ResizeObserver(show)
+    watch.observe(bar)
+    return () => watch.disconnect()
+  }, [shown, all.length])
   // Beside the page and not in its place, or the page would close.
   const select = (sidecarTab: string): void => (browsing && isRailTab(sidecarTab) ? toggleRail(sidecarTab) : updateSettings({ sidecarTab }))
   return (
-    <aside aria-label="Sidecar" className="relative mb-(--shell-card-inset) ml-(--shell-card-inset) flex shrink-0 flex-col rounded-md border border-t-0 border-sidebar-border bg-background" style={{ width: browsing
-      ? 'min(calc(100% - ' + (sidebarWidth + 40 + MIN_PAGE_BROWSING) + 'px), calc(' + width + 'px + var(--browser-chat-space, 0px)))' : width,
-      maxWidth: browsing ? undefined : `calc(100% - ${sidebarWidth + 40 + MIN_PAGE}px)` }}>
+    <aside aria-label="Sidecar" className="relative mb-(--shell-card-inset) ml-(--shell-card-inset) flex shrink-0 flex-col overflow-x-hidden rounded-md border border-t-0 border-sidebar-border bg-background"
+      style={browsing ? { width: `calc(${width}px + var(--browser-chat-space, 0px))`, maxWidth: room(MIN_PAGE_BROWSING) }
+        : { width, maxWidth: `min(var(--sidecar-max-width), ${room(MIN_PAGE)})` }}>
       <ResizeHandle label="Resize sidecar" side="left" width={width} min={260} max={560} onResize={(sidecarWidth) => updateSettings({ sidecarWidth })} />
-      <div className="flex min-h-9 shrink-0 items-start gap-1 py-1 border-b border-sidebar-border px-1.5 select-none">
-        <div role="tablist" aria-label="Sidecars" className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
+      <div className="flex h-9 shrink-0 items-center gap-1 border-b border-sidebar-border px-1.5 select-none">
+        {/* A plain mouse wheel only scrolls down, and the bar shows no scrollbar to drag. */}
+        <div ref={tabs} role="tablist" aria-label="Sidecars" onWheel={(event) => { event.currentTarget.scrollLeft += event.deltaY }}
+          className="scrollbar-none flex h-full min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto px-px">
           <SidecarTabs all={all} active={sidecar?.id} onSelect={select} />
           {PANELS.map(({ tab, label }) => (
             <PillTab key={tab} active={tab === panel?.tab} onClick={() => select(tab)}>{label}</PillTab>

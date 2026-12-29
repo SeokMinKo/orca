@@ -25,7 +25,12 @@ import { errorText, log, report, type AccessMode, type Limit, type Thread, type 
 import { skillContext } from '@/lib/local'
 import { limitText } from '@/lib/reasons'
 import {
+  clearSideChatDraft,
+  emptySideChatDraft,
+  readSideChatDraft,
   sideChat,
+  writeSideChatDraft,
+  type SideChatDraft,
   type SideChatMessage,
   type SideChatQuote,
   type SideChatSendInput,
@@ -40,39 +45,6 @@ import { checkModel, ModelPicker, useAgentSettings } from './ModelEffort'
 import { useSkills } from './SkillPicker'
 
 const MAX_QUOTES = 5
-
-type ThreadDraft = {
-  draft: string
-  quotes: SideChatQuote[]
-  includeMainSnapshot: boolean
-  snapshotTouched: boolean
-  agentId?: string
-  mode?: AccessMode
-  model?: string | null
-  effort?: string | null
-}
-
-const DEFAULT_DRAFT = (): ThreadDraft => ({
-  draft: '',
-  quotes: [],
-  includeMainSnapshot: true,
-  snapshotTouched: false
-})
-
-const threadDrafts = new Map<number, ThreadDraft>()
-
-/** Clears cached per-thread side chat drafts (used by tests and thread reset). */
-export function clearSideChatDrafts(): void {
-  threadDrafts.clear()
-}
-
-function readDraft(mainThreadId: number): ThreadDraft {
-  return threadDrafts.get(mainThreadId) ?? DEFAULT_DRAFT()
-}
-
-function writeDraft(mainThreadId: number, next: ThreadDraft): void {
-  threadDrafts.set(mainThreadId, next)
-}
 
 function formatQuoteForMain(content: string): string {
   const lines = content.trim().split('\n')
@@ -98,7 +70,7 @@ function SideUsage({ usage }: { usage: Usage }) {
     usage.outputTokens === null ? null : `${compact(usage.outputTokens)} out`,
     usage.costUsd === null ? null : dollars(usage.costUsd)
   ].filter((part): part is string => part !== null)
-  return parts.length > 0 ? <span title={usage.model ?? undefined}>{parts.join(' · ')}</span> : null
+  return parts.length > 0 ? <span className="tabular-nums" title={usage.model ?? undefined}>{parts.join(' · ')}</span> : null
 }
 
 const ENDED: Partial<Record<SideChatMessage['status'], string>> = {
@@ -244,7 +216,7 @@ function SideMessageItem({
             {message.effort ? <span className="truncate text-muted-foreground">· {message.effort}</span> : null}
             {ENDED[message.status] ? <span className="text-chat-warning">{ENDED[message.status]}</span> : null}
             {message.permissionMode === 'full' ? <FullAccessBadge /> : null}
-            {message.durationMs !== null ? <span>{duration(message.durationMs)}</span> : null}
+            {message.durationMs !== null ? <span className="tabular-nums">{duration(message.durationMs)}</span> : null}
             {message.usage ? <SideUsage usage={message.usage} /> : null}
           </>
         )}
@@ -294,12 +266,12 @@ function SideChatThread({
   const [copiedId, setCopiedId] = useState<number | null>(null)
   const [confirm, setConfirm] = useState<SideChatSendInput | null>(null)
 
-  const [localDraft, setLocalDraft] = useState<ThreadDraft>(() => readDraft(mainThreadId))
+  const [localDraft, setLocalDraft] = useState<SideChatDraft>(() => readSideChatDraft(mainThreadId))
   const updateDraft = useCallback(
-    (patch: Partial<ThreadDraft> | ((prev: ThreadDraft) => ThreadDraft)) => {
+    (patch: Partial<SideChatDraft> | ((prev: SideChatDraft) => SideChatDraft)) => {
       setLocalDraft((prev) => {
         const next = typeof patch === 'function' ? patch(prev) : { ...prev, ...patch }
-        writeDraft(mainThreadId, next)
+        writeSideChatDraft(mainThreadId, next)
         return next
       })
     },
@@ -448,7 +420,8 @@ function SideChatThread({
 
   // Consume incoming quote attached from main chat ("사이드 챗으로 물어보기" / drag "사이드 챗에 인용").
   useEffect(() => {
-    if (!incomingQuote || incomingQuote.threadId !== mainThreadId) return
+    // While a request waits for a yes, what is on screen is what runs; the quote joins afterwards.
+    if (!incomingQuote || incomingQuote.threadId !== mainThreadId || confirm || sending) return
     useApp.setState({ sideChatQuote: null })
     const cleanText = incomingQuote.quote.text.trim()
     if (!cleanText) return
@@ -472,7 +445,7 @@ function SideChatThread({
     })
     if (capped) toast.info(`인용은 최대 ${MAX_QUOTES}개까지 첨부할 수 있습니다`)
     queueMicrotask(() => field.current?.focus())
-  }, [incomingQuote, mainThreadId, updateDraft])
+  }, [incomingQuote, mainThreadId, updateDraft, confirm, sending])
 
   const messages = state?.messages ?? []
   useLayoutEffect(() => {
@@ -579,8 +552,8 @@ function SideChatThread({
     setActionError(null)
     try {
       await sideChat.reset(mainThreadId)
-      threadDrafts.delete(mainThreadId)
-      setLocalDraft(DEFAULT_DRAFT())
+      clearSideChatDraft(mainThreadId)
+      setLocalDraft(emptySideChatDraft())
       setConfirm(null)
       setLimits([])
       await reload()
@@ -718,7 +691,7 @@ function SideChatThread({
               type="button"
               aria-label="최근 메인 맥락 스냅샷"
               aria-pressed={localDraft.includeMainSnapshot}
-              disabled={running || sending}
+              disabled={!!skillLocked}
               onClick={() =>
                 updateDraft((prev) => ({
                   ...prev,
@@ -740,7 +713,7 @@ function SideChatThread({
           </div>
           <QuoteChips
             quotes={localDraft.quotes}
-            disabled={running || sending}
+            disabled={!!skillLocked}
             onRemove={(index) =>
               updateDraft((prev) => ({
                 ...prev,
@@ -775,16 +748,16 @@ function SideChatThread({
             className="scrollbar-sleek field-sizing-content block max-h-40 min-h-14 w-full min-w-0 resize-none bg-transparent px-2.5 pt-2 text-xs outline-none placeholder:text-chat-hint"
           />
           <div className="flex min-w-0 flex-wrap items-center gap-1 p-1.5">
-            <span title={locked} className="contents">
+            <span title={skillLocked} className="contents">
               <AgentPicker
                 label="사이드 챗 에이전트"
                 value={agentId}
-                disabled={!!locked}
+                disabled={!!skillLocked}
                 onChange={(id) => updateDraft({ agentId: id, model: null, effort: null })}
               />
               <ModePicker
                 value={mode}
-                disabled={!!locked}
+                disabled={!!skillLocked}
                 onChange={(next) => updateDraft({ mode: next })}
               />
             </span>
@@ -794,7 +767,7 @@ function SideChatThread({
               settings={agentSettings}
               value={{ model, effort }}
               inherited={{ model: agentSettings?.model, effort: agentSettings?.effort }}
-              locked={locked}
+              locked={skillLocked}
               save={saveModel}
             />
             {skillPicker.button}

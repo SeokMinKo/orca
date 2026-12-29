@@ -296,25 +296,25 @@ export function ItemBoard({
           New item
         </Button>
       </div>
-      <div className="scrollbar-sleek grid min-h-0 flex-1 auto-rows-[minmax(14rem,1fr)] grid-cols-[repeat(auto-fit,minmax(min(100%,12rem),1fr))] gap-3 overflow-x-hidden overflow-y-auto p-4">
+      <div className="scrollbar-sleek grid min-h-0 flex-1 auto-rows-[minmax(max-content,1fr)] grid-cols-[repeat(auto-fit,minmax(min(100%,12rem),1fr))] gap-3 overflow-x-hidden overflow-y-auto p-4">
         {STATUSES.filter((s) => !['needs_you', 'cancelled'].includes(s.status) || items.some((i) => i.status === s.status)).map(({ status, label }) => {
           const column = items.filter((i) => i.status === status)
           return (
-            <section key={status} aria-label={label} className="flex min-h-0 flex-col rounded-lg bg-muted/50">
+            <section key={status} aria-label={label} className="flex min-h-56 flex-col rounded-lg bg-muted/50">
               <h3 className="px-3 pt-2.5 pb-1.5 text-xs font-semibold text-muted-foreground">
                 {label} <span className="font-normal tabular-nums">{column.length}</span>
               </h3>
-              <ul className="scrollbar-sleek grid min-h-0 flex-1 auto-rows-max gap-2 overflow-y-auto p-2 pt-0">
+              <ul className="scrollbar-sleek grid max-h-[70dvh] min-h-0 flex-1 auto-rows-max gap-2 overflow-y-auto p-2 pt-0">
                 {column.map((i) => (
-                  <li key={i.id} className="group relative rounded-md border border-border bg-card shadow-xs">
+                  <li key={i.id} className="group relative rounded-md border border-border bg-card">
                     <button
                       type="button"
                       onClick={() => setOpen(i.id)}
                       className="grid w-full gap-1 rounded-md p-2.5 text-left text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     >
-                      <span className="pr-5 font-medium break-words">{i.title}</span>
+                      <span className="pr-5 font-medium wrap-anywhere">{i.title}</span>
                       {i.detail ? <span className="line-clamp-2 break-words text-muted-foreground">{i.detail}</span> : null}
-                      <span className="flex items-center gap-2 text-2xs text-muted-foreground">
+                      <span className="flex items-center gap-2 text-2xs text-muted-foreground tabular-nums">
                         {timeAgo(i.updatedAt)}
                         {i.comments.length > 0 ? (
                           <span className="flex items-center gap-1">

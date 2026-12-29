@@ -29,7 +29,7 @@ export function ContextChip({ view, included, toggle, disabled }: { view: View; 
       {shown && (
         <section aria-label="첨부 컨텍스트 미리보기" className="grid gap-1 rounded-md border border-border bg-muted p-2 text-2xs">
           <div className="flex items-center gap-1 text-muted-foreground">
-            <span role="status" className="min-w-0 flex-1">
+            <span role="status" className="min-w-0 flex-1 tabular-nums">
               {error ? '첨부할 수 없음' : !preview ? '읽는 중…' :
                 [`${preview.chars.toLocaleString()}자`, preview.truncated && '일부만 첨부', preview.redacted && '비밀값 가림', !included && '이번 질문에서 제외됨'].filter(Boolean).join(' · ')}
             </span>

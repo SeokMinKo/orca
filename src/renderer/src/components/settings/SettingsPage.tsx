@@ -396,7 +396,7 @@ function DiagnosticsSection() {
         <ol className="scrollbar-sleek max-h-80 overflow-y-auto py-2 font-mono text-2xs leading-relaxed select-text">
           {report.data?.log.toReversed().map((line, index) => (
             <li key={index} className="flex gap-2">
-              <span className="shrink-0 text-muted-foreground">{new Date(line.ts).toLocaleTimeString('en-GB')}</span>
+              <span className="shrink-0 text-muted-foreground tabular-nums">{new Date(line.ts).toLocaleTimeString('en-GB')}</span>
               <span className={line.level === 'error' ? 'text-destructive' : line.level === 'warn' ? 'text-status-warning-text' : ''}>
                 {line.event}
               </span>

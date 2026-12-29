@@ -76,7 +76,7 @@ function Items() {
           {open?.map((item) => (
             <li key={item.id}>
               <button type="button" onClick={() => openBot(item.bot, 'items')}
-                className="grid w-full gap-1 rounded-md border border-border bg-card p-2.5 text-left text-xs shadow-xs outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring">
+                className="grid w-full gap-1 rounded-md border border-border bg-card p-2.5 text-left text-xs outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring">
                 <span className="flex items-start gap-2">
                   <span className="min-w-0 flex-1 font-medium break-words">{item.title}</span>
                   <Badge variant="compactMuted">{statusOf(item)}</Badge>

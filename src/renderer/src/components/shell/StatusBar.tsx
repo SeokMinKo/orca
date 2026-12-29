@@ -77,7 +77,7 @@ export function StatusBar() {
   const custom = line?.approved && isUsable(run)
   return (
     <footer aria-label="Status bar"
-      className="flex min-h-6 shrink-0 items-center gap-4 bg-shell-frame px-3 py-1 text-2xs leading-4 text-muted-foreground select-none">
+      className="flex min-h-6 shrink-0 items-center gap-4 bg-shell-frame px-3 py-1 text-2xs leading-4 text-muted-foreground tabular-nums select-none">
       <div className="min-w-0 flex-1">{custom ? <AnsiText text={run.stdout} /> : <DefaultStatus />}</div>
       {/* The user's own line cannot hide it. */}
       {full ? <FullAccessBadge /> : null}

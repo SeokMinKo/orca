@@ -121,7 +121,7 @@ export function VaultMenu({ origin }: { origin: string }) {
   return <>
     <Button size="xs" variant="ghost" aria-label="Vault" aria-expanded={open} disabled={busy}
       onClick={() => { if (!open) void matches.reload(); setOpen(!open) }}>
-      <KeyRound />Vault <span className="rounded-md bg-muted px-1">{matches.data?.length ?? 0}</span>
+      <KeyRound />Vault <span className="rounded-md bg-muted px-1 tabular-nums">{matches.data?.length ?? 0}</span>
     </Button>
     {open && <div className="grid max-h-40 w-full gap-1 overflow-auto border-t border-border pt-1 text-xs">
       {matches.error && <p role="alert">Could not load credentials for this origin.</p>}

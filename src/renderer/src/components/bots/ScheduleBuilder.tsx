@@ -15,7 +15,7 @@ import {
 } from '@/lib/cron'
 import { Field } from '../shell/common'
 
-const SELECT_CLS = 'min-w-0 rounded-md border border-border bg-background px-2.5 py-1.5 text-sm'
+const SELECT_CLS = 'min-w-0 rounded-md border bg-background px-2.5 py-1.5 text-sm'
 const WEEKDAY_LABELS: Record<number, string> = {
   1: '월',
   2: '화',
@@ -168,7 +168,7 @@ export function ScheduleBuilder({
   const activeTabClass = 'border-foreground/40 bg-secondary font-medium text-foreground'
 
   return (
-    <div className="grid gap-3 rounded-lg border border-border bg-background/60 p-3">
+    <div className="grid gap-3 border-t border-border pt-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
           <Clock className="size-3.5 text-muted-foreground" />
@@ -229,7 +229,7 @@ export function ScheduleBuilder({
           </div>
 
           {decoded.mode === 'advanced' ? (
-            <p className="rounded-md border border-border bg-muted/40 px-2.5 py-2 text-xs text-muted-foreground">
+            <p className="rounded-md bg-muted/50 px-2.5 py-2 text-xs text-muted-foreground">
               현재 고급 Cron 식(<code className="font-mono text-foreground">{value.trim() || '비어 있음'}</code>)이
               그대로 유지되고 있습니다. 쉬운 설정으로 바꾸려면 위에서 반복 주기를 선택하세요.
             </p>
@@ -446,7 +446,7 @@ export function ScheduleBuilder({
       )}
 
       {validation.ok ? (
-        <div className="grid gap-2 rounded-md border border-border bg-card p-3" aria-label="스케줄 미리보기">
+        <div className="grid gap-2 rounded-lg bg-muted/50 p-3" aria-label="스케줄 미리보기">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="text-xs font-medium text-foreground">{validation.summary}</p>
             <Badge variant="compactMuted" className="font-mono" title={value.trim()}>
@@ -468,7 +468,7 @@ export function ScheduleBuilder({
             <ol className="grid gap-0.5 text-xs text-muted-foreground tabular-nums">
               {validation.nextRuns.map((run, idx) => (
                 <li key={run.getTime()} className="flex items-center gap-1.5">
-                  <span className="text-2xs text-muted-foreground/70">{idx + 1}.</span>
+                  <span className="text-2xs text-muted-foreground">{idx + 1}.</span>
                   <span className="text-foreground">{formatNextRun(run)}</span>
                 </li>
               ))}

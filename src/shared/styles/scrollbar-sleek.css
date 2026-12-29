@@ -20,7 +20,7 @@
 .scrollbar-sleek::-webkit-scrollbar-thumb {
   background: color-mix(in srgb, var(--muted-foreground, #737373) 28%, transparent);
   border: 3px solid transparent;
-  border-radius: 0;
+  border-radius: 9999px;
   background-clip: padding-box;
   min-height: 28px;
 }

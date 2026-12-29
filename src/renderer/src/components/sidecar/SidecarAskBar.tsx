@@ -55,7 +55,7 @@ export function SidecarAskBar({ preferred, view }: { preferred: string | null; v
       <div className="flex items-center gap-1.5">
         {/* The system's own menu; the styled one would add megabytes to this small window. */}
         <select aria-label="Send to" value={target} onChange={(event) => setChosen(event.target.value)}
-          className="h-6 min-w-0 rounded-md border border-input bg-background px-1.5 text-xs outline-none focus-visible:border-ring">
+          className="h-6 min-w-0 rounded-md border border-input bg-background px-1.5 text-xs outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/60">
           <option value={CHAT}>Worktree chat</option>
           {bots.data?.map((bot) => <option key={bot.slug} value={bot.slug}>{bot.name}</option>)}
         </select>

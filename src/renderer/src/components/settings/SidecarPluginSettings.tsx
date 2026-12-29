@@ -53,7 +53,7 @@ export function SidecarPluginSettings() {
   }
   const movable = all.filter((sidecar) => !sidecar.problem)
   return <Group title="Sidecar plugins">
-    <div className="grid gap-2">
+    <div className="grid gap-2 py-4">
       <div className="flex flex-wrap gap-2">
         <Button size="sm" variant="outline" disabled={busy} onClick={() => void install('folder')}>Import Folder</Button>
         <Button size="sm" variant="outline" disabled={busy} onClick={() => void install('zip')}>Import ZIP</Button>
@@ -66,10 +66,10 @@ export function SidecarPluginSettings() {
       {plugins.error && <ErrorNote retry={plugins.reload}>{plugins.error}</ErrorNote>}
       {error && !remove && <ErrorNote>{error}</ErrorNote>}
       {plugins.data && !all.length && <p className="text-xs text-muted-foreground">No plugins installed.</p>}
-      <ul className="grid gap-2">
+      <ul className="divide-y divide-border">
         {all.map((sidecar) => {
           const index = movable.indexOf(sidecar)
-          return <li key={sidecar.id} className="grid gap-2 rounded-md border border-border p-3">
+          return <li key={sidecar.id} className="grid gap-2 py-3 last:pb-0">
             <div className="flex flex-wrap items-center gap-2">
               <SidecarIcon name={sidecar.icon} />
               <h3 className="min-w-0 flex-1 break-words text-sm font-medium">{sidecar.title}</h3>

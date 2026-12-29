@@ -60,6 +60,8 @@ const WINDOWS = ['main', 'sidecar']
 const UNLIMITED = /dangerously|bypassPermissions|yolo|danger-full-access|--mode(?:=|["']\s*,\s*["'])auto\b/i
 /** Each one was a real defect or a promise the app makes; see the message. */
 const BANNED_CODE = [
+  [/^src\/renderer\/src\/components\/(?!.*\.test\.tsx$).*\.tsx$/, /[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{2B00}-\u{2BFF}\u{FE0F}]/u, 'Impeccable: draw an icon as SVG, never as an emoji or a glyph'],
+  [/^src\/renderer\/src\/components\/(?!.*\.test\.tsx$).*\.tsx$/, /\btext-muted-foreground\/\d/, 'Impeccable: muted text at less than full strength is under 4.5:1'],
   [/^src\/renderer\/src\/(?:lib\/browser\.ts|components\/(?:sidecar\/SidecarBrowser\w*|settings\/Browser(?:Action)?Settings)\.tsx)$/, /\b(?:console\.\w+|log|report|(?:local|session)Storage\.setItem|browser\.chatSend|JSON\.stringify)\s*\([^)]*\b(?:password|secret|field\.value)\b/i, 'Phase 10A credential sink'],
   [/^src-tauri\/src\/.*\.rs$/, /\badd_child\s*\(|\bWebviewBuilder\s*::\s*new\s*\(/, 'Phase 9 direct wry child only'],
   [/^src\/renderer\/src\/(?:.*\.(?:test|spec)|(?:.*\/)?test-[^/]+)\.tsx?$/, /\b(?:settle|sleep|delay)\s*\(\s*\d|\bsetTimeout\s*\([^,]*,\s*\d/, 'wait for a rendered condition with until() instead of sleeping through Suspense'],
@@ -280,7 +282,16 @@ const VIEW = CORE + 'view_context.rs'
 const NO_SIDEWAYS = 'only a table, a code block or a diff scrolls sideways, in a box of its own'
 const WAVE_B_SEARCH = 'Wave B chat search enforces parameterized SQLite FTS5/LIKE queries and plain-text snippets'
 const WAVE_B_SIDE_CHAT = 'Wave B side chat enforces isolated tables, snapshot caps, untrusted/redacted context, clean shutdown, and Airspace safety'
+const PICKERS_LOCKED = 'Impeccable: nothing of a request changes while it waits for a yes'
+const NARROW = 'Impeccable: at 900px the page keeps 360px beside the sidebar and the sidecar'
 const REQUIRED_CODE = [
+  [COMPONENTS + 'chat/SideChatPanel.tsx', null, /aria-label="최근 메인 맥락 스냅샷"\s[^>]*?disabled=\{!!skillLocked\}[\s\S]*<QuoteChips\s[^>]*?disabled=\{!!skillLocked\}[\s\S]*<AgentPicker\s[^>]*?disabled=\{!!skillLocked\}[\s\S]*<ModePicker\s[^>]*?disabled=\{!!skillLocked\}[\s\S]*<ModelPicker\s[\s\S]*?locked=\{skillLocked\}/, PICKERS_LOCKED],
+  [PAGE_CHAT, null, /const pickers = \(locked: string \| undefined\) =>[\s\S]*\{pickers\(skillLocked\)\}/, PICKERS_LOCKED],
+  [COMPONENTS + 'chat/ChatPane.tsx', null, /^(?![\s\S]*(?:from|import) '\.\/SideChatPanel')[\s\S]*call\('thread_delete', \{ id: deleting\.id \}\)\s*\.then\(\(\) => \{\s*clearSideChatDraft\(deleting\.id\)/, 'Impeccable: a deleted chat takes its side chat draft along, without loading the panel'],
+  [COMPONENTS + 'chat/ChatNavigator.tsx', null, /aria-pressed=\{pinned\} disabled=\{!ready\}[\s\S]*ready=\{pins\.data !== null\}/, 'Impeccable: a star pressed before the saved ones are loaded would be taken away'],
+  [COMPONENTS + 'sidecar/SidecarDock.tsx', null, /const MIN_PAGE = 360\b[\s\S]*<aside aria-label="Sidecar" className="[^"]*\boverflow-x-hidden\b[\s\S]*role="tablist" aria-label="Sidecars"[\s\S]{0,160}\bflex-nowrap\b[^"]*\boverflow-x-auto\b/, NARROW],
+  ['src/renderer/src/assets/main.css', null, /@media \(max-width: 960px\) \{\s*\.app-shell-frame\[data-sidecar-open\] \{[^}]*--effective-sidebar-width: min\(var\(--sidebar-width\), 224px\);\s*--sidecar-max-width: 288px;/, NARROW],
+  ['src/renderer/src/assets/main.css', null, /select:focus-visible \{[^}]*border-color: var\(--ring\);\s*box-shadow:/, 'Impeccable: a native select shows a focus ring'],
   [BROWSER_ACTIONS, null, /pub fn check\(&self\) -> Res<\(\)> \{[\s\S]*Self::Type \{ \.\. \} if secret => return Err\([\s\S]*no_secret\(&json!\(self\)\)/, ACTION_NO_SECRET],
   [BROWSER_ACTIONS, 'export_json', /no_secret\(&file\)\?;/, ACTION_NO_SECRET],
   [BROWSER_DOM, null, /if \(hidden\(el\)\) \{\s*typing = null\s*loose = !el\.form\s*return sayOnce\('password_detected'\)\s*\}/, ACTION_NO_SECRET],

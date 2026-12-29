@@ -143,7 +143,7 @@ function RepoSection({ repo }: { repo: Repo }) {
           type="button"
           aria-expanded={open}
           onClick={() => setOpen(!open)}
-          className="flex min-w-0 flex-1 items-center gap-1 rounded text-left text-xs font-semibold text-muted-foreground/80 outline-none hover:text-foreground focus-visible:ring-1 focus-visible:ring-worktree-sidebar-ring"
+          className="flex min-w-0 flex-1 items-center gap-1 rounded text-left text-xs font-semibold text-muted-foreground outline-none hover:text-foreground focus-visible:ring-1 focus-visible:ring-worktree-sidebar-ring"
         >
           {open ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
           <span className="truncate" title={repo.path}>

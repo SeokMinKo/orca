@@ -53,7 +53,7 @@ export function Field({
 export function SideHeading({ children, actions }: { children: ReactNode; actions?: ReactNode }) {
   return (
     <div className="flex h-8 shrink-0 items-center gap-0.5 pr-2 pl-3">
-      <h2 className="min-w-0 flex-1 truncate text-xs font-semibold text-muted-foreground/80">{children}</h2>
+      <h2 className="min-w-0 flex-1 truncate text-xs font-semibold text-muted-foreground">{children}</h2>
       {actions}
     </div>
   )
@@ -99,7 +99,7 @@ export function ContentHeader({ children, className }: { children: ReactNode; cl
   return (
     <div
       data-tauri-drag-region
-      className={cn('flex min-h-9 shrink-0 flex-wrap items-center gap-1 border-b border-sidebar-border px-1.5 select-none', className)}
+      className={cn('flex min-h-9 shrink-0 flex-wrap items-center gap-1 border-b border-sidebar-border px-1.5 py-1 select-none', className)}
     >
       {children}
     </div>

@@ -1358,3 +1358,24 @@ describe('Wave B search, overflow, and isolated side chat guardrails', () => {
     expect(edited('src/renderer/src/assets/sidecar.css', "@source '../components/chat/{Markdown,DeferredMarkdown}.tsx';", "@source '../components/chat';")).toContain('lazy browser styles')
   })
 })
+
+describe('Impeccable polish', () => {
+  const components = 'src/renderer/src/components/'
+  const css = 'src/renderer/src/assets/main.css'
+  it.each([
+    [components + 'bots/Orchestration.tsx', '            Keep open', '            ✓ Keep open', 'never as an emoji'],
+    [components + 'shell/primitives.tsx', 'font-semibold text-muted-foreground', 'font-semibold text-muted-foreground/80', 'under 4.5:1'],
+    [components + 'chat/SideChatPanel.tsx', "<AgentPicker\n                label=\"사이드 챗 에이전트\"\n                value={agentId}\n                disabled={!!skillLocked}", "<AgentPicker\n                label=\"사이드 챗 에이전트\"\n                value={agentId}\n                disabled={!!locked}", 'waits for a yes'],
+    [components + 'chat/SideChatPanel.tsx', 'locked={skillLocked}', 'locked={locked}', 'waits for a yes'],
+    [components + 'sidecar/SidecarBrowserChat.tsx', '{pickers(skillLocked)}', '{pickers(locked)}', 'waits for a yes'],
+    [components + 'chat/ChatPane.tsx', 'clearSideChatDraft(deleting.id)', '', 'takes its side chat draft along'],
+    [components + 'chat/ChatPane.tsx', "import { RailButtons } from './ChatRail'", "import { RailButtons } from './ChatRail'\nimport './SideChatPanel'", 'without loading the panel'],
+    [components + 'chat/ChatNavigator.tsx', ' disabled={!ready}', '', 'would be taken away'],
+    [components + 'sidecar/SidecarDock.tsx', 'flex-col overflow-x-hidden', 'flex-col', 'keeps 360px'],
+    [components + 'sidecar/SidecarDock.tsx', 'flex-nowrap', 'flex-wrap', 'keeps 360px'],
+    [css, '--sidecar-max-width: 288px;', '', 'keeps 360px'],
+    [css, 'select:focus-visible', 'select:focus', 'shows a focus ring']
+  ])('rejects %s', (path, from, to, why) => {
+    expect(edited(path, from, to)).toContain(why)
+  })
+})

@@ -43,7 +43,7 @@ function Lines({ file, review }: Props) {
                   <tr data-diff={line.kind} className={ROW[line.kind]}
                     onClick={() => { if (!window.getSelection()?.toString()) review.at(file.path, line) }}>
                     {[line.oldLine, line.newLine].map((number, side) => (
-                      <td key={side} className="w-10 min-w-10 px-2 text-right text-2xs text-muted-foreground/70 tabular-nums select-none">
+                      <td key={side} className="w-10 min-w-10 px-2 text-right text-2xs text-muted-foreground tabular-nums select-none">
                         {number && <button aria-label={'Comment on ' + (side ? 'new' : 'old') + ' line ' + number}
                           className="w-full hover:text-foreground hover:underline"
                           onClick={(e) => { e.stopPropagation(); review.at(file.path, side ? line : { ...line, newLine: null }) }}>

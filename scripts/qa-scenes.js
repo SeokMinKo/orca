@@ -575,11 +575,11 @@ async (scene) => {
         window.dispatchEvent(new KeyboardEvent('keydown', { key: 'o', code: 'KeyO', shiftKey: true, ...mod, bubbles: true, cancelable: true }))
       }
       await wait('navigator open', () => nav() && nav().querySelectorAll('[data-turn]').length >= 3)
-      const unpinnedBtn = nav().querySelector('[aria-label="질문 1 별표"]')
-      if (unpinnedBtn) {
-        unpinnedBtn.click()
-        await wait('turn 1 pinned', () => nav().querySelector('[aria-label="질문 1 별표 해제"]'))
-      }
+      // The Dark pass runs on the profile of the Light one, where the star is already set: pressing it again would take
+      // it away. It is disabled until the saved stars are loaded, so by then aria-pressed tells the truth.
+      const star = await wait('turn 1 star loaded', () => nav().querySelector('[aria-label^="질문 1 별표"]:not(:disabled)'))
+      if (star.getAttribute('aria-pressed') !== 'true') star.click()
+      await wait('turn 1 pinned', () => nav().querySelector('[aria-label="질문 1 별표 해제"][aria-pressed="true"]'))
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', code: 'KeyF', ...mod, bubbles: true, cancelable: true }))
       const findInput = await wait('find bar open', () => document.querySelector('input[aria-label="대화에서 찾기"]'))
       await set('대화에서 찾기', 'IMPECCABLE_NEEDLE')
@@ -648,10 +648,9 @@ async (scene) => {
       await wait('browser fixture loaded', () =>
         document.querySelector('section[aria-label="Browser"] [title="Impeccable Browser Fixture"]'), 30000
       )
-      if (!dock()?.querySelector('[aria-label="Bookmarks"]')) {
-        await click('Bookmarks bar', dock)
-        await wait('bookmarks bar shown', () => dock()?.querySelector('[aria-label="Bookmarks"]'))
-      }
+      // Saved as well, so the page is asked only when the stored choice is off.
+      if (!(await invoke('browser_preferences')).bookmarks_bar_visible) await click('Bookmarks bar', dock)
+      await wait('bookmarks bar shown', () => dock()?.querySelector('[aria-label="Bookmarks"]'))
       if (!dock()?.querySelector('[aria-label="Beside the page"]')) {
         await click('Page chat', dock)
         await wait('beside rail open', () => dock()?.querySelector('[aria-label="Beside the page"]'))

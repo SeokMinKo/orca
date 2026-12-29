@@ -1,4 +1,4 @@
-import { lazy, Suspense, type ReactNode } from 'react'
+import { lazy, Suspense, type CSSProperties, type ReactNode } from 'react'
 import { PanelRight, Search } from 'lucide-react'
 import { formatShortcut } from '@/lib/keyboard/shortcut-platform'
 import { goTo, updateSettings, useApp } from '@/store/app-store'
@@ -21,8 +21,9 @@ export function Frame({ sidebar, children }: { sidebar: ReactNode; children: Rea
   const statusBar = useApp((state) => state.settings.statusBar)
   return (
     <div className="app-layout flex h-screen flex-col overflow-hidden bg-background text-foreground">
-      <div className="app-shell-frame flex min-h-0 flex-1" data-shell-card data-shell-card-no-status-bar={statusBar ? undefined : ''}>
-        <div className="relative flex shrink-0 flex-col bg-worktree-sidebar text-worktree-sidebar-foreground" style={{ width: width + 40 }}>
+      <div className="app-shell-frame flex min-h-0 flex-1" data-shell-card data-shell-card-no-status-bar={statusBar ? undefined : ''}
+        data-sidecar-open={sidecarOpen ? '' : undefined} style={{ '--sidebar-width': `${width + 40}px` } as CSSProperties}>
+        <div className="relative flex w-(--effective-sidebar-width) shrink-0 flex-col bg-worktree-sidebar text-worktree-sidebar-foreground">
           <div className="titlebar-left" data-tauri-drag-region>
             <div className="titlebar-traffic-light-pad" data-tauri-drag-region />
             <span data-tauri-drag-region title={PAGE_LABELS[page].label} className="min-w-0 flex-1 truncate text-xs font-medium">

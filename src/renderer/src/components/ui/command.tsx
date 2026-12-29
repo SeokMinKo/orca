@@ -223,7 +223,7 @@ export function CommandInput({
           variant === 'menu' && 'hidden',
           variant === 'pill' && 'mr-2 size-3.5 text-muted-foreground opacity-70',
           variant === 'switcher' && 'mr-0 size-3.5 opacity-50',
-          variant === 'palette' && 'mr-3 text-muted-foreground/60 opacity-100',
+          variant === 'palette' && 'mr-3 text-muted-foreground opacity-100',
           variant === 'picker' && 'size-3.5 text-muted-foreground opacity-100',
           iconClassName
         )}

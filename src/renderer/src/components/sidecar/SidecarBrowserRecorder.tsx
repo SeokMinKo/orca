@@ -58,7 +58,7 @@ const IDLE_PLAYBACK: PlaybackState = {
   error: null
 }
 
-const SELECT_CLS = 'h-8 min-w-0 rounded-md border border-input bg-background px-2 text-xs outline-none focus-visible:border-ring'
+const SELECT_CLS = 'h-8 min-w-0 rounded-md border border-input bg-background px-2 text-xs outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/60'
 
 const TAKEOVER_REASONS: Record<string, string> = {
   two_factor_detected: '2단계 인증(2FA/OTP)이 감지되었습니다. 브라우저에서 직접 인증을 마친 뒤 재개하세요.',
@@ -766,7 +766,7 @@ export function useBrowserRecorder({ open, fail }: { open: boolean; fail: (reaso
                 Step {Math.min(play.currentStep + (play.status === 'completed' ? 0 : 1), play.stepCount)}/{play.stepCount}
               </Badge>
             )}
-            {play.healedSteps > 0 && <Badge variant="secondary">자가복구 {play.healedSteps}</Badge>}
+            {play.healedSteps > 0 && <Badge variant="secondary" className="tabular-nums">자가복구 {play.healedSteps}</Badge>}
             {play.reason && (
               <Badge variant="compactMuted" className="font-mono">
                 {play.reason}

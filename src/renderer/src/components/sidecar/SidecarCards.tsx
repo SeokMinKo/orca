@@ -83,7 +83,7 @@ function CardRow({ card, sidecar, onChanged }: { card: Card; sidecar: Sidecar; o
     ? card.promptForBot : null
   const bot = sidecar.botSlug ?? null
   return (
-    <li className="group grid gap-1 rounded-md border border-border bg-card p-2.5 text-xs shadow-xs">
+    <li className="group grid gap-1 rounded-md border border-border bg-card p-2.5 text-xs">
       <div className="flex items-start gap-2">
         <span className="min-w-0 flex-1 font-medium break-words select-text">{card.title}</span>
         {card.badge && <CardBadge>{card.badge}</CardBadge>}

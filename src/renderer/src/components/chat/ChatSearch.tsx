@@ -55,7 +55,7 @@ function Result({ hit, onOpen }: { hit: ChatSearchHit; onOpen: () => void }) {
         <span className="line-clamp-3 wrap-anywhere text-muted-foreground">
           {snippet.slice(0, matchStart)}<mark data-match="start">{snippet.slice(matchStart, matchEnd)}</mark>{snippet.slice(matchEnd)}
         </span>
-        <time className="text-2xs text-muted-foreground" dateTime={new Date(hit.createdAt).toISOString()} title={new Date(hit.createdAt).toLocaleString()}>{timeAgo(hit.createdAt)}</time>
+        <time className="text-2xs text-muted-foreground tabular-nums" dateTime={new Date(hit.createdAt).toISOString()} title={new Date(hit.createdAt).toLocaleString()}>{timeAgo(hit.createdAt)}</time>
       </button>
     </li>
   )

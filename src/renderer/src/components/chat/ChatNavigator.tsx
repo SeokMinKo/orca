@@ -70,10 +70,12 @@ function useActiveTurn(box: HTMLElement | null, turns: Turn[]): [active: number 
   }]
 }
 
-function Row({ turn, active, pinned, query, onOpen, onPin }: {
+function Row({ turn, active, pinned, ready, query, onOpen, onPin }: {
   turn: Turn
   active: boolean
   pinned: boolean
+  /** The stars are loaded. Before that every turn looks unstarred, and a click would take its star away. */
+  ready: boolean
   query: string
   onOpen: () => void
   onPin: () => void
@@ -91,14 +93,14 @@ function Row({ turn, active, pinned, query, onOpen, onPin }: {
         <span className="min-w-0 flex-1">
           <span className="line-clamp-2 wrap-anywhere"><Marked text={turn.summary} find={find} /></span>
           <span className="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-2xs text-muted-foreground [&_svg]:size-3">
-            <time dateTime={new Date(turn.createdAt).toISOString()} title={new Date(turn.createdAt).toLocaleString()}>{shortTime(turn.createdAt)}</time>
+            <time className="tabular-nums" dateTime={new Date(turn.createdAt).toISOString()} title={new Date(turn.createdAt).toLocaleString()}>{shortTime(turn.createdAt)}</time>
             {turn.code ? <span role="img" aria-label="코드" title="코드"><Code /></span> : null}
             {turn.tools ? <span role="img" aria-label="도구 실행" title="도구 실행"><Wrench /></span> : null}
             {turn.failed ? <span role="img" aria-label="오류" title="오류" className="text-status-warning-text"><TriangleAlert /></span> : null}
           </span>
         </span>
       </button>
-      <IconButton label={`질문 ${turn.number} ${pinned ? '별표 해제' : '별표'}`} aria-pressed={pinned} className="mt-1" onClick={onPin}>
+      <IconButton label={`질문 ${turn.number} ${pinned ? '별표 해제' : '별표'}`} aria-pressed={pinned} disabled={!ready} className="mt-1" onClick={onPin}>
         <Star className={pinned ? 'fill-current text-foreground' : undefined} />
       </IconButton>
     </li>
@@ -169,7 +171,7 @@ export default function ChatNavigator() {
       ) : (
         <ol aria-label="질문 목차" className="scrollbar-sleek grid min-h-0 flex-1 auto-rows-max grid-cols-1 gap-0.5 overflow-x-hidden overflow-y-auto p-1">
           {shown.map((turn) => (
-            <Row key={turn.id} turn={turn} active={turn.id === active} pinned={pinned.has(turn.id)} query={query.trim()}
+            <Row key={turn.id} turn={turn} active={turn.id === active} pinned={pinned.has(turn.id)} ready={pins.data !== null} query={query.trim()}
               onOpen={() => open(turn)} onPin={() => { if (!saving) void pin(turn) }} />
           ))}
         </ol>

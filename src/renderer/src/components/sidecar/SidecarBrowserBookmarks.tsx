@@ -78,7 +78,7 @@ function BookmarkBar({ items, reload, fail }: {
     }
   }
   return <div aria-label="Bookmarks" className="flex min-w-0 items-center gap-1 overflow-x-auto border-b border-border px-2 py-1 text-xs">
-    {folders.length > 0 && <select aria-label="Bookmark folder" className="max-w-32 shrink-0 bg-background" value={filter}
+    {folders.length > 0 && <select aria-label="Bookmark folder" className="max-w-32 shrink-0 rounded-sm bg-background outline-none focus-visible:ring-2 focus-visible:ring-ring" value={filter}
       onChange={e => setFolder(e.target.value)}>
       <option value="">All folders</option>
       {folders.map(f => <option key={f} value={f!}>{f}</option>)}

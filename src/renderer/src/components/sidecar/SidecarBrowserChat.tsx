@@ -143,6 +143,13 @@ export function PageChat({ initial, save }: {
       patch({ pending: false })
     }
   }
+  const pickers = (locked: string | undefined) => <>
+    <span title={locked} className="contents">
+      <ModePicker value={mode} disabled={!selected || !!locked} onChange={next => patch({ mode: next })} />
+    </span>
+    <ModelPicker agentId={agentId} bot={bot?.slug ?? null} settings={settings} value={{ model, effort }} locked={locked} save={saveModel}
+      inherited={{ model: bot?.model ?? settings?.model, effort: bot?.effort ?? settings?.effort }} />
+  </>
   return <section ref={pane} tabIndex={-1} aria-label="Page chat" className="flex min-h-0 min-w-0 flex-1 flex-col gap-2 overflow-x-hidden overflow-y-auto p-2 text-xs outline-none">
     <div className="flex items-center gap-2">
       <PageAgentSelect agents={agents} value={choice} select={a => setSelection(agentKey(a))} />
@@ -166,11 +173,7 @@ export function PageChat({ initial, save }: {
       value={draft} onChange={e => { patch({ draft: e.target.value }); skills.look(e.target) }}
       onSelect={e => skills.look(e.currentTarget)} onKeyDown={e => { skills.onKeyDown(e) }} />
     <div className="flex flex-wrap items-center gap-1">
-      <span title={locked} className="contents">
-        <ModePicker value={mode} disabled={!selected || !!locked} onChange={next => patch({ mode: next })} />
-      </span>
-      <ModelPicker agentId={agentId} bot={bot?.slug ?? null} settings={settings} value={{ model, effort }} locked={locked} save={saveModel}
-        inherited={{ model: bot?.model ?? settings?.model, effort: bot?.effort ?? settings?.effort }} />
+      {pickers(skillLocked)}
       {skills.button}
       {locked && <span role="status" className="text-2xs text-muted-foreground">{locked}</span>}
     </div>

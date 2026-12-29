@@ -12,7 +12,8 @@ const page = { url: origin + '/', title: 'Demo', open: true, zoomFactor: 1 }
 const field = (label: string) => document.querySelector<HTMLInputElement>('[aria-label="' + label + '"]')!
 afterEach(() => vi.restoreAllMocks())
 
-async function setup(settings = false) {
+/** Gemini has no approval of its own, so its bot asks before it runs. */
+async function setup(settings = false, agent: 'codex' | 'gemini' = 'codex') {
   let prefs: Partial<BrowserPrefs> = { bookmarks_bar_visible: false }
   let entries: VaultInput[] = settings ? [] : [{ name: 'Demo', username: 'me', origin }]
   let items: BookmarkInput[] = []
@@ -31,8 +32,8 @@ async function setup(settings = false) {
       case 'browser_vault_add': case 'browser_vault_update': entries = [args.entry]; return
       case 'browser_vault_remove': entries = []; return
       case 'browser_vault_fill_login': return { status: 'takeover_required', reason: 'two_factor_detected' }
-      case 'agents_list': return [{ id: 'codex', name: 'Codex', path: '/bin/codex' }]
-      case 'bots_list': return [{ slug: 'review', agentId: 'codex', name: 'Review', mode: 'read' }]
+      case 'agents_list': return [{ id: 'codex', name: 'Codex', path: '/bin/codex' }, { id: 'gemini', name: 'Gemini CLI', path: '/bin/gemini' }]
+      case 'bots_list': return [{ slug: 'review', agentId: agent, name: 'Review', mode: agent === 'gemini' ? 'ask' : 'read' }]
       case 'thread_create': return { id: 7 }
       case 'thread_messages': return []
     }
@@ -109,6 +110,23 @@ it('shrinks the measured native slot and sends only the question and context cho
   await press('Send question')
   expect(ipc).toHaveBeenCalledWith('thread_create', expect.objectContaining({ kind: 'worktree', agentId: 'codex', mode: 'read' }))
   expect(ipc).toHaveBeenCalledWith('browser_chat_send', expect.objectContaining({ message: 'Draft', includeContext: false }))
+})
+
+it('locks the choices of a page question while it waits for a yes', async () => {
+  const ipc = await setup(false, 'gemini')
+  await press('Page chat')
+  await fill('Page agent', 'bot:review')
+  const rail = field('Page chat').closest('section')!.querySelector('section[aria-label="Page chat"]')!
+  const locks = () => [rail.querySelector<HTMLButtonElement>('[role=combobox][aria-label="Access"]')!, button('Model and effort', rail), button('Skills', rail)]
+    .map((node) => node.disabled)
+  expect(locks()).toEqual([false, false, false])
+  await fill('Question', 'Edit it')
+  await press('Send question')
+  await shows('This CLI has no permission controls of its own')
+  expect(locks()).toEqual([true, true, true])
+  await press('Deny')
+  await until('unlocked', () => locks().every((locked) => !locked))
+  expect(ipc.mock.calls.filter(([name]) => name === 'browser_chat_send')).toEqual([])
 })
 
 it('matches the top origin and stops after one takeover', async () => {

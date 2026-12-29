@@ -128,7 +128,7 @@ export function Schedules({ bots }: { bots: Bot[] }) {
     } finally { setBusy(false) }
   }
   return <>
-    <ContentHeader>Local automations</ContentHeader>
+    <ContentHeader className="px-3"><span className="flex-1 text-xs font-medium" data-tauri-drag-region>Local automations</span></ContentHeader>
     <div className="scrollbar-sleek min-h-0 flex-1 overflow-y-auto">
       <div className="mx-auto grid max-w-3xl gap-5 p-6 text-sm">
         <Editor key={editing ? 'edit' + editing.id : revision} bots={bots} job={editing} busy={busy} cancel={() => setEditing(undefined)}
@@ -156,13 +156,13 @@ export function Schedules({ bots }: { bots: Bot[] }) {
                   )}
                 </div>
                 {job.cron ? (
-                  <div className="text-xs text-muted-foreground">
+                  <div className="text-xs text-muted-foreground tabular-nums">
                     <span className="text-foreground/90">{describeCron(job.cron)}</span>
                     {' · '}
                     {!job.enabled ? 'Disabled' : nextRun ? `다음 실행: ${formatNextRun(nextRun)}` : 'Inactive'}
                   </div>
                 ) : (
-                  <div className="text-xs text-muted-foreground">{trigger(job)} · {!job.enabled ? 'Disabled' :
+                  <div className="text-xs text-muted-foreground tabular-nums">{trigger(job)} · {!job.enabled ? 'Disabled' :
                     job.nextRunAt ? new Date(job.nextRunAt).toLocaleString() : job.watch ?? job.git ?? 'Inactive'}</div>
                 )}
               </div>
@@ -183,7 +183,7 @@ export function Schedules({ bots }: { bots: Bot[] }) {
                       {detail.cron}
                     </Badge>
                   </div>
-                  <p className="text-muted-foreground">
+                  <p className="text-muted-foreground tabular-nums">
                     {!detail.enabled
                       ? 'Disabled'
                       : detail.nextRunAt
@@ -204,7 +204,7 @@ export function Schedules({ bots }: { bots: Bot[] }) {
                   )}
                 </div>
               ) : (
-                <p className="break-all text-xs select-text">{detail.watch ?? detail.git ?? 'Once'} · Debounce {detail.debounceMs} ms · Concurrency {detail.concurrency}</p>
+                <p className="break-all text-xs tabular-nums select-text">{detail.watch ?? detail.git ?? 'Once'} · Debounce {detail.debounceMs} ms · Concurrency {detail.concurrency}</p>
               )}
               <pre className="text-xs whitespace-pre-wrap break-all select-text">{detail.command.length ? JSON.stringify({ command: detail.command, bot: detail.bot, prompt: detail.prompt }, null, 2) : detail.prompt}</pre>
               {detail.sha256 && <>
@@ -220,7 +220,7 @@ export function Schedules({ bots }: { bots: Bot[] }) {
         <strong>Recent runs</strong>
         {data?.[1].map((run) => <div key={run.id} className="flex gap-2">
           <details className="min-w-0 flex-1 text-xs">
-            <summary className="cursor-pointer">{data[0].find((j) => j.id === run.automationId)?.name ?? run.automationId} · {run.status} · {new Date(run.startedAt).toLocaleString()}</summary>
+            <summary className="cursor-pointer tabular-nums">{data[0].find((j) => j.id === run.automationId)?.name ?? run.automationId} · {run.status} · {new Date(run.startedAt).toLocaleString()}</summary>
             <pre className="whitespace-pre-wrap break-all select-text">{run.error || run.output}</pre>
           </details>
           {run.status === 'running' && <Button size="xs" variant="outline" disabled={busy}

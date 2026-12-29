@@ -2,13 +2,12 @@ import { emit } from '@tauri-apps/api/event'
 import { act } from 'react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { Message, Thread, UnifiedSkill } from '@/lib/ipc'
-import type { SideChatMessage, SideChatSendInput, SideChatState } from '@/lib/sideChat'
+import { clearSideChatDraft, clearSideChatDrafts, type SideChatMessage, type SideChatSendInput, type SideChatState } from '@/lib/sideChat'
 import { useApp } from '@/store/app-store'
 import { button, fill, message, mount, pickOption, press, workspace } from '@/test-fixture'
 import { shows, until } from '@/test-setup'
 import { SidecarDock } from '../sidecar/SidecarDock'
 import { ChatPane } from './ChatPane'
-import { clearSideChatDrafts } from './SideChatPanel'
 
 const efforts = ['low', 'high'].map((value) => ({ value, description: value }))
 const agents = [
@@ -517,4 +516,66 @@ it('promotes a side chat reply into a new independent main thread and isolates d
   await press('새 대화로 승격', sidePanel()!)
   await until('switched to promoted thread', () => document.querySelector('[role=log][aria-label="Conversation"]')?.textContent?.includes('Promoted answer'))
   expect(of('side_chat_promote')).toEqual([{ mainThreadId: 1, messageId: 302 }])
+})
+
+it('locks every control of the request while it waits for a yes, and keeps a quote made meanwhile for the next one', async () => {
+  const { of } = await setupWorkspace()
+  await press('사이드 챗으로 물어보기')
+  await until('quote attached', () => sidePanel()?.querySelector('[aria-label="첨부 인용"]'))
+  await pickOption('사이드 챗 에이전트', 'Gemini CLI')
+  const access = () => sidePanel()!.querySelector<HTMLButtonElement>('[role=combobox][aria-label="Access"]')!
+  await act(async () => access().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })))
+  const ask = await until('Ask option', () =>
+    [...document.querySelectorAll<HTMLElement>('[role=option]')].find((el) => el.textContent?.startsWith('Ask')))
+  await act(async () => ask.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })))
+  await typeInto(sideTextarea()!, 'Run plan')
+
+  const controls = () => [
+    sidePanel()!.querySelector<HTMLButtonElement>('[role=combobox][aria-label="사이드 챗 에이전트"]')!, access(),
+    ...['Model and effort', 'Skills', '최근 메인 맥락 스냅샷', '인용 제거 1'].map((name) => button(name, sidePanel()!))
+  ].map((node) => node.disabled)
+  expect(controls()).toEqual(Array(6).fill(false))
+  await press('사이드 챗 보내기', sidePanel()!)
+  await until('confirm banner', () => sidePanel()!.querySelector('[role="group"][aria-label="사이드 챗 승인"]'))
+  expect(controls()).toEqual(Array(6).fill(true))
+
+  // What waits for a yes is what is on screen: a new quote joins only afterwards.
+  const quotes = () => sidePanel()!.querySelectorAll('[aria-label="첨부 인용"] > li').length
+  await act(async () => useApp.setState({ sideChatQuote: { threadId: 1, quote: { text: 'Quoted meanwhile' }, nonce: 99 } }))
+  expect(quotes()).toBe(1)
+  await press('Deny', sidePanel()!)
+  await until('unlocked with the later quote', () => quotes() === 2)
+  expect(controls()).toEqual(Array(6).fill(false))
+  expect(of('side_chat_send')).toEqual([])
+})
+
+it('forgets the side chat draft of a deleted chat and keeps the others', async () => {
+  const chat = (id: number): Thread => ({ id, kind: 'worktree', scope: workspace, title: `Main Chat ${id}`, agentId: 'claude', mode: 'read', model: null, effort: null, sessionRef: `s${id}`, updatedAt: 300 - id }) as Thread
+  const threads = [chat(1), chat(2)]
+  const { of } = await setupWorkspace({
+    threads,
+    messagesByThread: { 1: [message(10, 'user', 'Thread 1 msg')], 2: [message(20, 'user', 'Thread 2 msg', { threadId: 2 })] }
+  })
+  await press('사이드 챗  Ctrl+Shift+S')
+  await until('side chat opened', () => sideTextarea())
+  await typeInto(sideTextarea()!, 'Draft of 1')
+  await pickOption('Chat', 'Main Chat 2')
+  await until('the empty draft of chat 2', () => sideTextarea()?.value === '')
+  await typeInto(sideTextarea()!, 'Draft of 2')
+
+  // The mocked list keeps chat 2, so opening it again shows whether its draft is really gone.
+  await press('Delete chat')
+  await press('Delete', document.querySelector('[role=dialog]')!)
+  await until('deleted', () => of('thread_delete').length === 1)
+  await pickOption('Chat', 'Main Chat 1')
+  await until('the draft of chat 1', () => sideTextarea()?.value === 'Draft of 1')
+  await pickOption('Chat', 'Main Chat 2')
+  await until('no draft of the deleted chat', () => sideTextarea()?.value === '')
+
+  await pickOption('Chat', 'Main Chat 1')
+  await until('chat 1 again', () => sideTextarea()?.value === 'Draft of 1')
+  await pickOption('Chat', 'Main Chat 2')
+  clearSideChatDraft(1)
+  await pickOption('Chat', 'Main Chat 1')
+  await until('cleared directly', () => sideTextarea()?.value === '')
 })

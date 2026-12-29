@@ -35,6 +35,7 @@ import {
 import { local, skillContext } from '@/lib/local'
 import { fromMcp } from '@/lib/mcp-support'
 import { limitText, reasonText, shortestWait, waitText } from '@/lib/reasons'
+import { clearSideChatDraft } from '@/lib/sideChat'
 import type { Highlight } from '@/lib/textHighlight'
 import { useLoad } from '@/lib/use-load'
 import { askInSideChat, goTo, installedAgents, preferredAgent, updateSettings, useApp, type ActiveChat } from '@/store/app-store'
@@ -162,7 +163,7 @@ function UsageText({ usage }: { usage: Usage }) {
     contextPercent === null ? null : `${contextPercent}% context`,
     costUsd === null ? null : dollars(costUsd)
   ].filter((part) => part !== null)
-  return parts.length > 0 ? <span title={usage.model ?? undefined}>{parts.join(' · ')}</span> : null
+  return parts.length > 0 ? <span className="tabular-nums" title={usage.model ?? undefined}>{parts.join(' · ')}</span> : null
 }
 
 const ENDED: Partial<Record<Message['status'], string>> = {
@@ -231,7 +232,7 @@ function MessageRow({ message, agent, root, actions, find }: { message: Message;
           <summary className="cursor-pointer">
             <span className="font-medium wrap-anywhere"><Marked text={tool.name} find={find} /></span>
             <span className="ml-2 rounded-md bg-muted px-1.5 py-0.5 text-2xs">{tool.status}</span>
-            {tool.durationMs != null && <span className="ml-2 text-muted-foreground">{tool.durationMs} ms</span>}
+            {tool.durationMs != null && <span className="ml-2 text-muted-foreground tabular-nums">{tool.durationMs} ms</span>}
             <code className="mt-1 block truncate text-muted-foreground">{tool.target}</code>
           </summary>
           <pre className="scrollbar-sleek mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-all select-text"><Marked text={`${tool.target}\n${tool.output ?? ''}`} find={find} /></pre>
@@ -265,7 +266,7 @@ function MessageRow({ message, agent, root, actions, find }: { message: Message;
             <span>{agent}</span>
             {ENDED[message.status] ? <span className="text-chat-warning">{ENDED[message.status]}</span> : null}
             {message.permissionMode === 'full' ? <FullAccessBadge /> : null}
-            {message.durationMs !== null ? <span>{duration(message.durationMs)}</span> : null}
+            {message.durationMs !== null ? <span className="tabular-nums">{duration(message.durationMs)}</span> : null}
             {message.usage ? <UsageText usage={message.usage} /> : null}
             {message.content ? (
               <>
@@ -827,13 +828,13 @@ export function ChatPane({
         <p className="max-h-48 overflow-auto whitespace-pre-wrap text-sm">{confirm.message}</p>
       </FormDialog>}
       <form
-        className="mx-auto w-full max-w-(--chat-content-max-width) px-6 pb-4"
+        className="@container mx-auto w-full max-w-(--chat-content-max-width) pb-4"
         onSubmit={(event) => {
           event.preventDefault()
           void send()
         }}
       >
-        <div className="rounded-xl border border-chat-composer-border bg-chat-composer-surface shadow-xs focus-within:border-ring">
+        <div className="mx-6 rounded-xl border border-chat-composer-border bg-chat-composer-surface shadow-xs @max-xs:mx-2 focus-within:border-ring">
           {view || skillPicker.chips ? (
             <div className="grid gap-1.5 px-3 pt-2.5">
               {view && <ContextChip key={view.label ?? view.title ?? view.kind} view={{ label: view.label ?? view.title ?? view.kind, read: () => view }} included={withView} toggle={() => setWithView(!withView)} />}
@@ -912,6 +913,7 @@ export function ChatPane({
             setDeleting(null)
             call('thread_delete', { id: deleting.id })
               .then(() => {
+                clearSideChatDraft(deleting.id)
                 setChosen(null)
                 return threads.reload()
               })

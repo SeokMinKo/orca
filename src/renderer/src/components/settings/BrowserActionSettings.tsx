@@ -344,7 +344,7 @@ function AnchorEditor({
   onChange: (next: StepAnchor) => void
 }) {
   return (
-    <details className="rounded-md border border-border/70 bg-muted/20 p-2">
+    <details className="border-t border-border/60 pt-2">
       <summary className="cursor-pointer text-2xs font-medium text-muted-foreground">
         다중 시맨틱 앵커 ({Object.values(anchor).filter(Boolean).length}개 설정)
       </summary>
@@ -394,7 +394,7 @@ function StepRowEditor({
   const summary = summarizeStep(step)
 
   return (
-    <li className="grid gap-2 rounded-lg border border-border bg-background p-2.5 text-xs">
+    <li className="grid gap-2 rounded-lg bg-muted/50 p-2.5 text-xs">
       <div className="flex flex-wrap items-center gap-1.5">
         <Badge variant="compactMuted" className="tabular-nums">
           #{index + 1}
@@ -967,7 +967,7 @@ function ActionEditorPanel({
         />
       </Field>
 
-      <div className="grid gap-2 rounded-lg border border-border bg-card p-3">
+      <div className="grid gap-2 border-t border-border pt-3">
         <span className="font-medium text-foreground">연결 Agent · Model · Reasoning Effort</span>
         <div className="grid gap-2">
           <select
@@ -1053,7 +1053,7 @@ function ActionEditorPanel({
         </ol>
       </div>
 
-      <div className="grid gap-2 rounded-lg border border-border bg-card p-3">
+      <div className="grid gap-2 border-t border-border pt-3">
         <span className="font-medium text-foreground">후속 동작 (Post-Action)</span>
         <select
           aria-label="후속 동작 방식"
@@ -1425,7 +1425,7 @@ export function BrowserActionSettings({ vaultEntries }: { vaultEntries: VaultEnt
               {run && (
                 <div
                   aria-label={`테스트 실행 결과 ${action.displayName}`}
-                  className="grid gap-1.5 rounded-lg border border-border bg-muted/30 p-2.5 text-xs"
+                  className="grid gap-1.5 rounded-lg bg-muted/50 p-2.5 text-xs"
                 >
                   <div className="flex flex-wrap items-center gap-1.5">
                     {run.running ? <LoadingSpinner /> : null}
@@ -1446,7 +1446,7 @@ export function BrowserActionSettings({ vaultEntries }: { vaultEntries: VaultEnt
                           {run.result.durationMs}ms
                         </Badge>
                         {run.result.healedSteps > 0 && (
-                          <Badge variant="secondary">자가복구 {run.result.healedSteps}</Badge>
+                          <Badge variant="secondary" className="tabular-nums">자가복구 {run.result.healedSteps}</Badge>
                         )}
                         {run.result.reason && (
                           <Badge variant="compactMuted" className="font-mono">
@@ -1494,7 +1494,7 @@ export function BrowserActionSettings({ vaultEntries }: { vaultEntries: VaultEnt
                   {run.result && (
                     <pre
                       aria-label="추출 결과 JSON"
-                      className="scrollbar-sleek max-h-48 overflow-auto rounded-md border border-border bg-background p-2 font-mono text-2xs select-text"
+                      className="scrollbar-sleek max-h-48 overflow-auto rounded-md bg-background p-2 font-mono text-2xs select-text"
                     >
                       {JSON.stringify(run.result.outputs, null, 2)}
                     </pre>

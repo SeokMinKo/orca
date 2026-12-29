@@ -35,7 +35,8 @@ export function ResizeHandle({
       tabIndex={0}
       className={cn(
         'absolute inset-y-0 z-20 w-2 cursor-col-resize outline-none focus-visible:bg-ring/50',
-        side === 'right' ? '-right-1' : '-left-1'
+        // The columns that grow to the left clip what sticks out of them.
+        side === 'right' ? '-right-1' : 'left-0'
       )}
       onPointerDown={(event) => {
         event.currentTarget.setPointerCapture(event.pointerId)

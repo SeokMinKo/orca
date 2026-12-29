@@ -89,3 +89,22 @@ export const sideChat = {
   onUsage: (handler: (event: SideChatUsageEvent) => void) => on('side-chat:usage', handler),
   onLimits: (handler: (event: SideChatLimitsEvent) => void) => on('side-chat:limits', handler)
 }
+
+export type SideChatDraft = {
+  draft: string
+  quotes: SideChatQuote[]
+  includeMainSnapshot: boolean
+  snapshotTouched: boolean
+  agentId?: string
+  mode?: AccessMode
+  model?: string | null
+  effort?: string | null
+}
+
+/** By main chat, and here so that deleting a chat can forget its draft without loading the panel. */
+const drafts = new Map<number, SideChatDraft>()
+export const emptySideChatDraft = (): SideChatDraft => ({ draft: '', quotes: [], includeMainSnapshot: true, snapshotTouched: false })
+export const readSideChatDraft = (mainThreadId: number): SideChatDraft => drafts.get(mainThreadId) ?? emptySideChatDraft()
+export const writeSideChatDraft = (mainThreadId: number, next: SideChatDraft): void => void drafts.set(mainThreadId, next)
+export const clearSideChatDraft = (mainThreadId: number): void => void drafts.delete(mainThreadId)
+export const clearSideChatDrafts = (): void => drafts.clear()

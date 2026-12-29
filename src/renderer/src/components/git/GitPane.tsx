@@ -55,7 +55,7 @@ function FileList({
   return (
     <section aria-label={title}>
       <div className="flex h-7 items-center gap-1 pr-2 pl-3">
-        <h3 className="flex-1 text-xs font-semibold text-muted-foreground/80">
+        <h3 className="flex-1 text-xs font-semibold text-muted-foreground">
           {title} <span className="font-normal tabular-nums">{files.length}</span>
         </h3>
         <IconButton label={`${verb} all`} onClick={() => onMove(scope, files.map((f) => f.path))}>

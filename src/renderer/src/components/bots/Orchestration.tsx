@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { Check } from 'lucide-react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -231,7 +232,8 @@ function RunDetails({ run, bots }: { run: number; bots: Bot[] }) {
           {!['abandoned', 'released'].includes(worker.status) && <>
           <Button size="xs" variant="outline" aria-pressed={!!worker.keep_open} disabled={busy}
             onClick={() => void act('worker-keep-open', { dispatch: worker.id, enabled: !worker.keep_open })}>
-            {worker.keep_open ? '✓ Keep open' : 'Keep open'}
+            {worker.keep_open ? <Check className="size-3.5" aria-hidden="true" /> : null}
+            Keep open
           </Button>
           {(['deny', 'worker-abandon'] as const).map((action) =>
             <Button size="xs" variant="ghost" key={action} disabled={busy} onClick={() => {

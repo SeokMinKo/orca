@@ -173,7 +173,7 @@ function Comments({ pin, dismiss, fail }: { pin: BrowserPin | null; dismiss: () 
     <section aria-label="Browser comments" className="scrollbar-sleek grid max-h-1/2 shrink-0 gap-2 overflow-y-auto border-t border-border p-2 text-xs">
       <div className="flex items-center justify-between gap-2">
         <select aria-label="Send to" value={target} onChange={(e) => setTarget(e.target.value)}
-          className="h-6 min-w-0 rounded-md border border-input bg-background px-1.5 text-xs outline-none focus-visible:border-ring">
+          className="h-6 min-w-0 rounded-md border border-input bg-background px-1.5 text-xs outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/60">
           <option value="" disabled={!chat}>Worktree chat</option>
           {bots.data?.map((bot) => <option key={bot.slug} value={bot.slug}>{bot.name}</option>)}
         </select>
