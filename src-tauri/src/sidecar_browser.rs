@@ -3,7 +3,10 @@ use crate::{browser_native, diagnostics::log, App};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use orca_lite_core::{
     browser_policy::{self, clip, untrusted_web_content, Pin},
-    browser_rpc::{self, Request, Server},
+    browser_rpc::{self, BookmarkOp, Request, Server, ZoomOp},
+    browser_store::{self as store, Bookmark, BrowserPrefs},
+    browser_vault::{self as vault, VaultEntryMeta, VaultInput, VaultRef, VaultSecret},
+    config::Config,
     platform, random_hex,
 };
 use serde::{Deserialize, Serialize};
@@ -41,6 +44,7 @@ struct State {
     blocked_reason: Option<String>,
     annotation_count: usize,
     rpc_ready: bool,
+    zoom_factor: f64,
 }
 impl State {
     fn wrap(&self, value: Value, truncated: bool) -> Value {
@@ -136,6 +140,9 @@ fn complete(pending: &mut Pending, id: &str, result: Value) -> bool {
 #[derive(Default)]
 struct Session {
     state: RefCell<State>,
+    config: Option<Config>,
+    zoom_origin: RefCell<Option<String>>,
+    document: Cell<u64>,
     view: RefCell<Weak<WebView>>,
     pending: RefCell<Pending>,
     refs: RefCell<HashMap<String, String>>,
@@ -199,6 +206,23 @@ impl Session {
         if browser_policy::validate_navigation_url(&live).is_err() {
             log("warn", "browser_url_rejected", json!({}));
             return false;
+        }
+        if let (Some(config), Some(view)) = (&self.config, self.view.borrow().upgrade()) {
+            let key = store::origin(&live).ok();
+            if self.zoom_origin.borrow().as_ref() != key.as_ref() {
+                let factor = store::zoom(config, &live).unwrap_or_else(|_| {
+                    log("warn", "browser_zoom_read_failed", json!({}));
+                    1.
+                });
+                match view.zoom(factor) {
+                    Ok(()) => {
+                        self.zoom_origin.replace(key);
+                        self.state.borrow_mut().zoom_factor = factor;
+                        log("info", "browser_zoom_restored", json!({"factor":factor}));
+                    }
+                    Err(_) => log("warn", "browser_zoom_failed", json!({})),
+                }
+            }
         }
         let mut state = self.state.borrow_mut();
         if state.url != live {
@@ -293,7 +317,10 @@ fn build(handle: &AppHandle) -> Res<Rc<Browser>> {
     }
     platform::create_private_dir(&profile).map_err(error)?;
     let mut web_context = WebContext::new(Some(profile.clone()));
-    let session = Rc::new(Session::default());
+    let session = Rc::new(Session {
+        config: Some(app.config.clone()),
+        ..Session::default()
+    });
     let (nav, nh) = (session.clone(), handle.clone());
     let (page, ph) = (session.clone(), handle.clone());
     let (title, th) = (session.clone(), handle.clone());
@@ -322,7 +349,11 @@ fn build(handle: &AppHandle) -> Res<Rc<Browser>> {
             let mut state = page.state.borrow_mut();
             state.url = url;
             state.loading = matches!(event, PageLoadEvent::Started);
+            if !state.loading {
+                page.zoom_origin.take();
+            }
             if state.loading {
+                page.document.set(page.document.get().wrapping_add(1));
                 state.title.clear();
                 state.title_clipped = false;
                 state.picker_enabled = false;
@@ -367,6 +398,7 @@ fn build(handle: &AppHandle) -> Res<Rc<Browser>> {
     session.state.replace(State {
         open: true,
         rpc_ready: true,
+        zoom_factor: 1.,
         url: "about:blank".into(),
         ..State::default()
     });
@@ -437,6 +469,7 @@ enum Response {
         id: String,
         rx: oneshot::Receiver<Value>,
         max: Option<usize>,
+        context: Option<(String, usize, u64)>,
         browser: String,
     },
     Png(oneshot::Receiver<Res<Vec<u8>>>),
@@ -468,6 +501,12 @@ fn start(handle: &AppHandle, request: Request, key: Option<String>) -> Res<Respo
         Request::Back => "back",
         Request::Forward => "forward",
         Request::Reload => "reload",
+        Request::PageContext { .. } => "page_context",
+        Request::Zoom { .. } => "zoom",
+        Request::Bookmarks { .. } => "bookmarks",
+        Request::VaultList { .. } => "vault_list",
+        Request::VaultMatch { .. } => "vault_match",
+        Request::FillLogin { .. } => "fill_login",
     };
     log(
         "info",
@@ -491,6 +530,46 @@ fn start(handle: &AppHandle, request: Request, key: Option<String>) -> Res<Respo
         }
         return Err(reason);
     }
+    let app = handle.state::<App>();
+    let config = &app.config;
+    let request = match request {
+        Request::Bookmarks {
+            op,
+            id,
+            title,
+            url,
+            folder,
+        } => match op {
+            BookmarkOp::Open => Request::Navigate {
+                url: store::bookmark_url(config, &id.ok_or("Missing ID")?)?,
+            },
+            BookmarkOp::List => {
+                return Ok(Response::Ready(json!(store::bookmarks(
+                    config,
+                    folder.as_deref(),
+                    url.as_deref()
+                )?)))
+            }
+            BookmarkOp::Add => {
+                return Ok(Response::Ready(json!(store::save_bookmark(
+                    config,
+                    None,
+                    title.ok_or("Missing title")?,
+                    url.ok_or("Missing URL")?,
+                    folder,
+                    None
+                )?)))
+            }
+            BookmarkOp::Remove => {
+                store::remove_bookmark(config, &id.ok_or("Missing ID")?)?;
+                return Ok(Response::Ready(json!({"ok":true})));
+            }
+        },
+        Request::VaultList { origin } => return Ok(Response::Ready(json!(vault::list(config, origin.as_deref())?))),
+        Request::VaultMatch { origin } => return Ok(Response::Ready(json!(vault::list(config, Some(&origin))?))),
+        Request::FillLogin { .. } => return Err("Invalid login dispatch".into()),
+        other => other,
+    };
     let browser = if matches!(request, Request::Open { .. }) {
         attach(handle)?
     } else {
@@ -499,7 +578,11 @@ fn start(handle: &AppHandle, request: Request, key: Option<String>) -> Res<Respo
     let session = &browser.session;
     let view = &browser.view;
     let previous = session.state.borrow().url.clone();
-    if session.sync_url(view) && session.state.borrow().url != previous {
+    let synced = session.sync_url(view);
+    if !synced && matches!(request, Request::Zoom { .. } | Request::PageContext { .. }) {
+        return Err("Browser page unavailable".into());
+    }
+    if synced && session.state.borrow().url != previous {
         session.publish(handle);
     }
     match request {
@@ -520,6 +603,21 @@ fn start(handle: &AppHandle, request: Request, key: Option<String>) -> Res<Respo
         Request::Forward => view.go_forward().map_err(error)?,
         Request::Reload => view.reload().map_err(error)?,
         Request::Status => {}
+        Request::Zoom { op, factor } => {
+            if !matches!(op, ZoomOp::Get) {
+                let url = session.state.borrow().url.clone();
+                let scale = store::set_zoom(config, &url, factor.unwrap_or(1.))?;
+                if view.zoom(scale).is_err() {
+                    session.zoom_origin.take();
+                    return Err("Browser zoom failed".into());
+                }
+                session.state.borrow_mut().zoom_factor = scale;
+                session.publish(handle);
+            }
+            return Ok(Response::Ready(
+                json!({"zoomFactor":session.state.borrow().zoom_factor}),
+            ));
+        }
         Request::Screenshot => {
             let (tx, rx) = oneshot::channel();
             browser_native::capture(view, tx)?;
@@ -539,7 +637,19 @@ fn start(handle: &AppHandle, request: Request, key: Option<String>) -> Res<Respo
             } else {
                 None
             };
+            let context = if let Request::PageContext { max_chars } = op {
+                Some((
+                    session.state.borrow().url.clone(),
+                    max_chars.unwrap_or(8000),
+                    session.document.get(),
+                ))
+            } else {
+                None
+            };
             let mut payload = json!(op);
+            if let Some((_, limit, _)) = &context {
+                payload["max_chars"] = json!(limit);
+            }
             if let Some(reference) = payload["target"].as_str().filter(|s| s.starts_with("@e")) {
                 let target = session
                     .refs
@@ -563,6 +673,7 @@ fn start(handle: &AppHandle, request: Request, key: Option<String>) -> Res<Respo
                 id,
                 rx,
                 max,
+                context,
                 browser: browser.id.clone(),
             });
         }
@@ -636,6 +747,15 @@ fn finish_dom(session: &Session, result: Value, max: Option<usize>) -> Res<Value
 }
 
 async fn dispatch(app: AppHandle, request: Request, key: Option<String>) -> Res<Value> {
+    if let Request::FillLogin {
+        credential_ref,
+        credential_id,
+        expected_origin,
+    } = request
+    {
+        let reference = VaultRef::resolve(credential_ref.as_deref(), credential_id.as_deref())?;
+        return fill_login(&app, key, reference, expected_origin).await;
+    }
     match main_thread(&app, move |handle| start(handle, request, key)).await? {
         Response::Ready(value) => Ok(value),
         Response::Png(rx) => {
@@ -645,7 +765,13 @@ async fn dispatch(app: AppHandle, request: Request, key: Option<String>) -> Res<
                 .map_err(error)??;
             Ok(json!({"pngBase64":STANDARD.encode(bytes)}))
         }
-        Response::Dom { id, rx, max, browser } => {
+        Response::Dom {
+            id,
+            rx,
+            max,
+            context,
+            browser,
+        } => {
             let received = tokio::time::timeout(TIMEOUT, rx).await;
             main_thread(&app, move |handle| {
                 let browser = checked(Some(&browser))?;
@@ -655,7 +781,11 @@ async fn dispatch(app: AppHandle, request: Request, key: Option<String>) -> Res<
                     .map_err(|_| "Browser page changed")?;
                 let session = &browser.session;
                 let previous = session.state.borrow().url.clone();
-                let result = finish_dom(session, value, max);
+                let result = if let Some((url, limit, document)) = context {
+                    finish_context(&browser, value, &url, limit, document)
+                } else {
+                    finish_dom(session, value, max)
+                };
                 if session.state.borrow().url != previous {
                     session.publish(handle);
                 }
@@ -917,6 +1047,267 @@ pub async fn browser_annotation_clear(app: AppHandle) -> Res<()> {
     edit_annotations(app, None, false).await
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Excerpt {
+    text: String,
+    truncated: bool,
+}
+
+fn finish_context(browser: &Browser, value: Value, url: &str, limit: usize, document: u64) -> Res<Value> {
+    let session = &browser.session;
+    if !session.sync_url(&browser.view) || session.state.borrow().url != url || session.document.get() != document {
+        return Err("Browser page changed".into());
+    }
+    let excerpt: Excerpt = serde_json::from_value(value).map_err(|_| "Invalid page context")?;
+    if excerpt.text.chars().count() > limit {
+        return Err("Oversized page context".into());
+    }
+    let annotations = session.annotations.borrow();
+    let pins: Vec<_> = annotations
+        .iter()
+        .filter(|a| !a.sent && a.pin.url == url)
+        .map(|a| json!({"id":a.id,"pin":a.pin,"comment":a.comment}))
+        .collect();
+    Ok(session
+        .state
+        .borrow()
+        .wrap(json!({"text":excerpt.text,"annotations":pins}), excerpt.truncated))
+}
+
+fn login_origin(browser: &Browser, entry: &VaultEntryMeta, document: u64) -> bool {
+    let session = &browser.session;
+    if !session.sync_url(&browser.view) || session.document.get() != document || session.state.borrow().loading {
+        return false;
+    }
+    store::origin(&session.state.borrow().url)
+        .is_ok_and(|current| vault::origins_strictly_match(&current, &entry.origin))
+}
+
+fn login_eval(view: &WebView, script: &str) -> Res<tokio::sync::mpsc::Receiver<&'static str>> {
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    view.evaluate_script_with_callback(script, move |reply| {
+        let status = match reply.as_str() {
+            "\"ready\"" => "ready",
+            "\"submitted\"" => "submitted",
+            "\"two_factor_detected\"" => "two_factor_detected",
+            "\"captcha_detected\"" => "captcha_detected",
+            "\"login_form_ambiguous_or_missing\"" => "login_form_ambiguous_or_missing",
+            _ => "frame_or_origin_mismatch",
+        };
+        if tx.try_send(status).is_err() {
+            log("warn", "browser_login_reply_dropped", json!({}));
+        }
+    })
+    .map_err(|_| "Browser login script unavailable")?;
+    Ok(rx)
+}
+
+fn stopped(reason: &str) -> Value {
+    let status = match reason {
+        "two_factor_detected" | "captcha_detected" | "login_form_ambiguous_or_missing" => "takeover_required",
+        _ => "blocked",
+    };
+    log(
+        "info",
+        "browser_login_stopped",
+        json!({"status":status,"reason":reason}),
+    );
+    json!({"status":status,"reason":reason})
+}
+
+async fn login_result(mut rx: tokio::sync::mpsc::Receiver<&'static str>) -> &'static str {
+    tokio::time::timeout(TIMEOUT, rx.recv())
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or("script_unavailable")
+}
+
+async fn fill_login(app: &AppHandle, key: Option<String>, reference: VaultRef, expected: String) -> Res<Value> {
+    static FILL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let Ok(_guard) = FILL.try_lock() else {
+        return Ok(stopped("login_busy"));
+    };
+    let config = app.state::<App>().config.clone();
+    let Some(entry) = vault::list(&config, None)?.into_iter().find(|e| e.id == reference.id()) else {
+        return Ok(stopped("unknown_credential"));
+    };
+    if !vault::origins_strictly_match(&entry.origin, &expected) {
+        return Ok(stopped("origin_mismatch"));
+    }
+    let check = entry.clone();
+    let preflight = main_thread(app, move |_| {
+        let browser = checked(key.as_deref())?;
+        let document = browser.session.document.get();
+        if !login_origin(&browser, &check, document) {
+            return Ok(None);
+        }
+        let rx = login_eval(&browser.view, &vault::preflight(&check))?;
+        Ok(Some((browser.id.clone(), document, rx)))
+    })
+    .await?;
+    let Some((key, document, rx)) = preflight else {
+        return Ok(stopped("origin_mismatch"));
+    };
+    let status = login_result(rx).await;
+    if status != "ready" {
+        return Ok(stopped(status));
+    }
+    let check = entry.clone();
+    let session = key.clone();
+    let current = main_thread(app, move |_| {
+        let browser = checked(Some(&session))?;
+        Ok(login_origin(&browser, &check, document).then_some(check.origin))
+    })
+    .await?;
+    let Some(current) = current else {
+        return Ok(stopped("origin_mismatch"));
+    };
+    let check = entry.clone();
+    let root = config.clone();
+    let prepared =
+        tauri::async_runtime::spawn_blocking(move || vault::prepare_submission(&root, &check, &current)).await;
+    let Ok(Ok(submission)) = prepared else {
+        return Ok(stopped("vault_unavailable"));
+    };
+    let check = entry.clone();
+    let result = main_thread(app, move |_| {
+        let browser = checked(Some(&key))?;
+        if !login_origin(&browser, &check, document) {
+            return Ok(None);
+        }
+        let mut rx = None;
+        submission.evaluate(|script| {
+            rx = Some(login_eval(&browser.view, script)?);
+            Ok(())
+        })?;
+        Ok(rx)
+    })
+    .await?;
+    let Some(rx) = result else {
+        return Ok(stopped("origin_mismatch"));
+    };
+    let status = login_result(rx).await;
+    if status != "submitted" {
+        return Ok(stopped(status));
+    }
+    if vault::mark_used(&config, &entry).is_err() {
+        log("warn", "browser_login_timestamp_failed", json!({}));
+    }
+    log("info", "browser_login_submitted", json!({}));
+    Ok(json!({"status":"submitted","credentialId":entry.id,"origin":entry.origin,"username":entry.username}))
+}
+
+#[tauri::command]
+pub async fn browser_set_zoom(app: AppHandle, factor: f64) -> Res<Value> {
+    dispatch(
+        app,
+        Request::Zoom {
+            op: ZoomOp::Set,
+            factor: Some(factor),
+        },
+        None,
+    )
+    .await
+}
+#[tauri::command]
+pub async fn browser_preferences(app: AppHandle) -> Res<BrowserPrefs> {
+    store::preferences(&app.state::<App>().config)
+}
+#[tauri::command]
+pub async fn browser_preferences_save(app: AppHandle, prefs: BrowserPrefs) -> Res<()> {
+    store::save_preferences(&app.state::<App>().config, prefs)
+}
+#[tauri::command]
+pub async fn browser_bookmarks_list(app: AppHandle, folder: Option<String>, url: Option<String>) -> Res<Vec<Bookmark>> {
+    store::bookmarks(&app.state::<App>().config, folder.as_deref(), url.as_deref())
+}
+#[tauri::command]
+pub async fn browser_bookmark_save(
+    app: AppHandle,
+    id: Option<String>,
+    title: String,
+    url: String,
+    folder: Option<String>,
+    position: Option<usize>,
+) -> Res<Bookmark> {
+    store::save_bookmark(&app.state::<App>().config, id.as_deref(), title, url, folder, position)
+}
+#[tauri::command]
+pub async fn browser_bookmark_remove(app: AppHandle, id: String) -> Res<()> {
+    store::remove_bookmark(&app.state::<App>().config, &id)
+}
+#[tauri::command]
+pub async fn browser_bookmark_open(app: AppHandle, id: String) -> Res<Value> {
+    let url = store::bookmark_url(&app.state::<App>().config, &id)?;
+    browser_navigate(app, url).await
+}
+#[tauri::command]
+pub async fn browser_page_context(app: AppHandle, max_chars: Option<usize>) -> Res<Value> {
+    dispatch(app, Request::PageContext { max_chars }, None).await
+}
+
+async fn save_login(
+    app: AppHandle,
+    id: Option<String>,
+    entry: VaultInput,
+    password: Option<String>,
+) -> Res<VaultEntryMeta> {
+    let config = app.state::<App>().config.clone();
+    let value = password.map(VaultSecret::new);
+    tauri::async_runtime::spawn_blocking(move || vault::save(&config, id.as_deref(), entry, value))
+        .await
+        .map_err(|_| "Vault unavailable")?
+}
+
+#[tauri::command]
+pub async fn browser_vault_add(app: AppHandle, entry: VaultInput, password: String) -> Res<VaultEntryMeta> {
+    save_login(app, None, entry, Some(password)).await
+}
+#[tauri::command]
+pub async fn browser_vault_update(
+    app: AppHandle,
+    id: String,
+    entry: VaultInput,
+    password: Option<String>,
+) -> Res<VaultEntryMeta> {
+    save_login(app, Some(id), entry, password).await
+}
+#[tauri::command]
+pub async fn browser_vault_remove(app: AppHandle, id: String) -> Res<()> {
+    let config = app.state::<App>().config.clone();
+    tauri::async_runtime::spawn_blocking(move || vault::remove(&config, &id))
+        .await
+        .map_err(|_| "Vault unavailable")?
+}
+#[tauri::command]
+pub async fn browser_vault_list(app: AppHandle, origin: Option<String>) -> Res<Vec<VaultEntryMeta>> {
+    vault::list(&app.state::<App>().config, origin.as_deref())
+}
+#[tauri::command]
+pub async fn browser_vault_match(app: AppHandle, origin: String) -> Res<Vec<VaultEntryMeta>> {
+    browser_vault_list(app, Some(origin)).await
+}
+#[tauri::command]
+pub async fn browser_vault_fill_login(
+    app: AppHandle,
+    credential_ref: Option<String>,
+    credential_id: Option<String>,
+    expected_origin: String,
+) -> Res<Value> {
+    dispatch(
+        app,
+        Request::FillLogin {
+            credential_ref,
+            credential_id,
+            expected_origin,
+        },
+        None,
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -927,7 +1318,8 @@ mod tests {
         let mut pin: Pin = serde_json::from_value(json!({
             "url":"http://localhost:3000/", "title":"Page", "selector":"button",
             "textSnippet":"Go", "rect":{"x":0,"y":0,"width":1,"height":1}, "ref":"@e1"
-        })).unwrap();
+        }))
+        .unwrap();
         session.state.borrow_mut().picker_enabled = true;
         assert!(session.accept_engine_url(pin.url.clone()));
         session.draft.replace(Some(pin.clone()));

@@ -20,9 +20,51 @@ Use `browser` from `src/renderer/src/lib/browser.ts` in the main window. Subscri
 | `browser_annotation_delete`, `browser_annotation_mark_sent` | `{id}` | void |
 | `browser_annotation_clear` | none | void |
 
-`browser:state` emits `{open,url,title,loading,canGoBack,canGoForward,pickerEnabled,blockedReason,annotationCount,rpcReady}`. A navigation reply means the request was accepted. Wait for loading to finish before taking a snapshot. Avoid reopening in response to a state event.
+`browser:state` emits `{open,url,title,loading,canGoBack,canGoForward,pickerEnabled,blockedReason,annotationCount,rpcReady,zoomFactor}`. A navigation reply means the request was accepted. Wait for loading to finish before taking a snapshot. Avoid reopening in response to a state event.
 
 `browser:pin-selected` emits `{url,title,selector,textSnippet,rect,ref}`. The newest draft replaces the previous one. Each annotation contains `{id,pin,comment,screenshotPath,sent}`. Keep comments in the host and mark sent only after the intended chat or bot accepts the request. Render page fields as text and retain the untrusted envelope when sharing pin data.
+
+## Browser preferences, page chat and credentials
+
+Use the typed methods in `src/renderer/src/lib/browser.ts`. Command arguments use camelCase. Nested preferences, bookmark records and vault entries use snake_case. Timestamps are Unix milliseconds.
+
+| Main-window command | Arguments | Result |
+| --- | --- | --- |
+| `browser_preferences`, `browser_preferences_save` | none, or `{prefs}` containing `default_chat_agent`, `chat_panel_width` and `bookmarks_bar_visible` | preferences including `zoom_by_origin`, or void on save |
+| `browser_set_zoom` | `{factor}` in 0.5–2.0, with 1 for reset | `{zoomFactor}` plus `browser:state` |
+| `browser_bookmarks_list` | `{folder?,url?}` | ordered bookmarks |
+| `browser_bookmark_save` | `{id?,title,url,folder?,position?}` with zero-based position and existing ID for edits | saved bookmark |
+| `browser_bookmark_remove`, `browser_bookmark_open` | `{id}` | void, or BrowserState |
+| `browser_page_context` | `{maxChars?}` from 1 to 32000, default 8000 | wrapped `{text,annotations}` for this page, excluding sent pins and screenshot paths |
+| `browser_chat_send` | `{threadId,message,includeContext,maxChars?}` | message ID |
+| `browser_vault_list`, `browser_vault_match` | `{origin?}` for list, `{origin}` for match | metadata array |
+| `browser_vault_add`, `browser_vault_update` | `{entry,password}` or `{id,entry,password?}` | metadata only |
+| `browser_vault_remove` | `{id}` | void |
+| `browser_vault_fill_login` | `{credentialRef,expectedOrigin}` or `{credentialId,expectedOrigin}` | login result below |
+
+Choose from `agents_list` (installed providers have a path) and `bots_list` (saved bot slugs). The persisted choice is `{kind:"cli"|"bot",id,model?}`. For CLI agents use a registered workspace path with `thread_create({kind:"worktree",scope,agentId,mode})`. For bots use `kind:"bot"`, the slug as scope and the bot's agent and mode. Keep the thread ID per choice. Use `thread_messages({id})` and the existing agent events. Sending with context acquires the wrapped excerpt in Rust and passes it to the regular chat service without granting approval. Bot configuration and the thread's AccessMode still govern the turn. Model preferences do not override a provider's active account or a bot's model chain.
+
+Vault input contains `name`, `origin`, `username` and optional `username_selector`, `password_selector`, `submit_selector`. Keep the password separate and clear the input after submission. Omitted or empty update passwords retain the current secret. Use a pipe with `vault add --password-stdin` (one terminal newline removed, 2400 UTF-8 bytes maximum). CLI vault administration uses the same private index and OS store even while the browser is closed. Never record the value, the management command payload or an injection script.
+
+## Phase 10B playback contract
+
+Send one authenticated Phase 9 request with exactly one identifier. IDs match `[A-Za-z0-9_-]{1,64}`. Keep only the reference and exact expected origin in a recording.
+
+```json
+{"action":"fill_login","credential_ref":"vault://demo_1","expected_origin":"https://example.com"}
+```
+
+The alternative field is `credential_id:"demo_1"`. CLI equivalent is `orca-lite browser fill-login --vault-ref vault://demo_1 --expected-origin https://example.com --json`. Agent mutation requires edit or full. No RPC writes vault entries. The current top document, expected origin and metadata must agree before any keychain access. Only HTTPS and HTTP on localhost or 127.0.0.1 qualify. A change in port, scheme, subdomain, document generation or browser session invalidates the attempt. A native credential also binds the allowed origin so index tampering cannot redirect a secret.
+
+- `{status:"submitted",credentialId,origin,username}` confirms a submission attempt. Check application state separately for authentication success.
+- `{status:"takeover_required",reason}` stops automation for `two_factor_detected`, `captcha_detected` or `login_form_ambiguous_or_missing`. Let the user finish manually.
+- `{status:"blocked",reason}` includes `origin_mismatch` and `frame_or_origin_mismatch`. Stop on a block, timeout or transport failure. Never replay automatically.
+
+The destination site's own scripts can read its form during submission. Trust only sites authorized to receive that credential. No descendant frame is searched. A GET must never carry the password in a URL. Snapshot and context collectors skip password content and the host accepts only fixed login status strings.
+
+Other RPC actions are `zoom` with `op: "get"|"set"|"reset"` and a fractional `factor` for set, `bookmarks` with `op: "list"|"add"|"remove"|"open"` and the corresponding bookmark fields, `page_context` with optional `max_chars`, `vault_list` with optional `origin` and `vault_match` with required `origin`. The CLI uses percentages for zoom. Live operations need an open browser session.
+
+Run `node --test scripts/browser-security.test.mjs` to exercise the DOM checks with synthetic data. On a host with an unlocked native store, run `cargo test --locked -p orca-lite-core --lib browser_native_vault_roundtrip -- --ignored` to create, update, read and remove a random disposable record. Ordinary unit tests use only a test-scoped memory backend.
 
 ## CLI and trust boundaries
 

@@ -14,7 +14,7 @@ pub const AGENT_ENV: &str = "ORCA_LITE_AGENT";
 const DEFAULT_DIR_NAME: &str = ".orca-lite";
 const DATABASE: &str = "orca-lite.db";
 /// `run` holds the daemon's socket, which can exist before the database does.
-const OWN_ENTRIES: [&str; 13] = [
+const OWN_ENTRIES: [&str; 16] = [
     DATABASE,
     "orca-lite.db-wal",
     "orca-lite.db-shm",
@@ -28,6 +28,9 @@ const OWN_ENTRIES: [&str; 13] = [
     "sidecars",
     "browser-profile",
     "browser-captures",
+    "browser-prefs.json",
+    "browser-bookmarks.json",
+    "browser-vault.json",
 ];
 
 #[derive(Debug, Clone)]

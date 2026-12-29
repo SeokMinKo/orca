@@ -887,7 +887,7 @@ describe('Phase 9 browser boundaries', () => {
     [child, 'if self.sync_url(&view) {', 'if true {', 'synchronize before pin selection'],
     [child, 'if self.state.borrow().url != previous {\n                            self.publish(handle);', 'if false {', 'synchronize before pin selection'],
     [child, 'self.sync_url(&view);', '', 'publish the live URL'],
-    [child, 'session.sync_url(view) &&', 'true &&', 'refresh RPC origin'],
+    [child, 'let synced = session.sync_url(view);', 'let synced = true;', 'refresh RPC origin'],
     [child, 'if !session.sync_url(&view) {', 'if false {', 'refresh snapshot origin'],
     [child, 'if !session.sync_url(&browser.view) && enabled', 'if false', 'refresh picker origin'],
     [child, 'render_picker(&browser, enabled)?;\n        session.draft.take();', 'render_picker(&browser, enabled)?;', 'drop discarded drafts'],
@@ -982,5 +982,32 @@ describe('icacls arguments', () => {
     for (const good of ['"/remove:g", &format!("{},{}", a, b), "/deny", c', '"/inheritance:r", "/grant", "a,b:(R)", "/T",', '"/setowner", a']) {
       expect(run(good)).toBe('')
     }
+  })
+})
+
+describe('Phase 10A browser security', () => {
+  const core = 'crates/orca-lite-core/src/'
+  const vault = core + 'browser_vault.rs'
+  const store = core + 'browser_store.rs'
+  const child = 'src-tauri/src/sidecar_browser.rs'
+  it.each([
+    [vault, 'pub struct VaultEntryMeta {', 'pub struct VaultEntryMeta { pub password: String,', 'metadata only'],
+    [vault, 'pub struct VaultSecret(', '#[derive(Serialize)]\npub struct VaultSecret(', 'opaque secret'],
+    [vault, 'browser_policy::validate_navigation_url(raw)?;', '', 'vault origin'],
+    [vault, 'if left==right', 'if true', 'exact origin'],
+    [vault, '#[cfg(test)]\nmod backend', 'mod backend', 'native storage'],
+    [core + 'browser_keychain.rs', 'match SecItemAdd(', 'match fake(', 'Keychain'],
+    [core + 'browser_credentials.rs', 'CredWriteW(', 'fake(', 'Credential Manager'],
+    [store, 'let url = checked_url(&url)?;', '', 'bookmark save'],
+    [store, 'checked_url(&item.url)\n}', 'Ok(item.url)\n}', 'bookmark open'],
+    [child, 'if status != "ready"', 'if false', 'before keychain'],
+    [child, 'vault::origins_strictly_match(&current, &entry.origin)', 'true', 'live origin'],
+    [child, 'view.evaluate_script_with_callback(script', 'println!("{script}"); view.evaluate_script_with_callback(script', 'private evaluation'],
+    [child, '.wrap(json!({"text":excerpt.text', '.send(json!({"text":excerpt.text', 'wrap page context'],
+    ['src-tauri/src/commands.rs', 'data["untrusted_web_content"]["untrusted"] != true', 'false', 'chat context'],
+    [core + 'browser_login.js', 'window === window.top', 'true', 'top document'],
+    ['crates/orca-lite-cli/src/browser.rs', '("password-stdin", "stdin", Switch)', '("password", "stdin", Text)', 'stdin only']
+  ])('rejects a weakened browser boundary', (path, from, to, reason) => {
+    expect(edited(path, from, to)).toContain(reason)
   })
 })

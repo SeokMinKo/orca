@@ -244,13 +244,32 @@ const BROWSER_VIEW = COMPONENTS + 'sidecar/SidecarBrowser.tsx'
 const BROWSER_CHILD = 'src-tauri/src/sidecar_browser.rs'
 const BROWSER_POLICY = CORE + 'browser_policy.rs'
 const BROWSER_RPC = CORE + 'browser_rpc.rs'
+const VAULT = CORE + 'browser_vault.rs'
+const STORE = CORE + 'browser_store.rs'
 const REQUIRED_CODE = [
+  [VAULT, null, /#\[serde\(deny_unknown_fields\)\]\s*pub struct VaultEntryMeta \{(?:\s*pub (?:id|name|username|origin|username_selector|password_selector|submit_selector|created_at|updated_at|last_used_at): (?:String|Option<String>|i64|Option<i64>),)+\s*\}/, 'Phase 10A vault metadata only'],
+  [VAULT, null, /^(?![\s\S]*impl\s+(?:\w+::)?Serialize for VaultSecret)[\s\S]*const MAX_SECRET:[^;]+;\s*pub struct VaultSecret\(Zeroizing<String>\);[\s\S]*f\.write_str\("\[REDACTED\]"\)/, 'Phase 10A opaque secret'],
+  [VAULT, 'validate_vault_origin', /browser_policy::validate_navigation_url\(raw\)\?;[\s\S]*authority\.contains[\s\S]*!normalized\.starts_with\("https:\/\/"\)[\s\S]*Some\("localhost" \| "127\.0\.0\.1"\)/, 'Phase 10A vault origin'],
+  [VAULT, 'origins_strictly_match', /validate_vault_origin\(a\),\s*validate_vault_origin\(b\)[\s\S]*if left\s*==\s*right/, 'Phase 10A exact origin'],
+  [VAULT, null, /#\[cfg\(target_os = "macos"\)\]\s*#\[path = "browser_keychain.rs"\]\s*mod native;\s*#\[cfg\(windows\)\]\s*#\[path = "browser_credentials.rs"\]\s*mod native;[\s\S]*#\[cfg\(not\(test\)\)\]\s*use native as backend;[\s\S]*#\[cfg\(test\)\]\s*mod backend/, 'Phase 10A native storage'],
+  [CORE + 'browser_keychain.rs', null, /^(?![\s\S]*Command::)[\s\S]*match SecItemAdd\([\s\S]*SecItemUpdate\([\s\S]*SecItemCopyMatching\([\s\S]*SecItemDelete\(/, 'Phase 10A native Keychain'],
+  [CORE + 'browser_credentials.rs', null, /^(?![\s\S]*Command::)[\s\S]*CRED_PERSIST_LOCAL_MACHINE[\s\S]*CredWriteW\([\s\S]*CredReadW\([\s\S]*CredFree\([\s\S]*CredDeleteW\(/, 'Phase 10A native Credential Manager'],
+  [STORE, 'checked_url', /browser_policy::validate_navigation_url\(url\)\?;[\s\S]*browser_policy::destination\(url\)/, 'Phase 10A safe bookmark URLs'],
+  [STORE, 'save_bookmark', /let url = checked_url\(&url\)\?;[\s\S]*persist_bookmarks\(/, 'Phase 10A bookmark save'],
+  [STORE, 'bookmark_url', /checked_url\(&item.url\)/, 'Phase 10A bookmark open'],
+  [BROWSER_CHILD, 'fill_login', /!vault::origins_strictly_match\(&entry.origin, &expected\)[\s\S]*!login_origin\([\s\S]*vault::preflight\([\s\S]*if status != "ready"[\s\S]*login_origin\([\s\S]*vault::prepare_submission\([\s\S]*!login_origin\([\s\S]*submission.evaluate\(/, 'Phase 10A preflight before keychain'],
+  [BROWSER_CHILD, 'login_origin', /!session\.sync_url\(&browser.view\)[\s\S]*vault::origins_strictly_match\(&current, &entry.origin\)/, 'Phase 10A live origin'],
+  [BROWSER_CHILD, 'login_eval', /^(?![\s\S]*(?:print\w*!|format!|json!|log)\s*\([^)]*script)[\s\S]*view\.evaluate_script_with_callback\(script[\s\S]*\.map_err\(\|_\|/, 'Phase 10A private evaluation'],
+  [BROWSER_CHILD, 'finish_context', /!session\.sync_url\([\s\S]*\.wrap\(json!\(\{"text":excerpt.text,"annotations":pins\}/, 'Phase 10A wrap page context'],
+  ['src-tauri/src/commands.rs', 'browser_chat_send', /browser_page_context\([\s\S]*data\["untrusted_web_content"\]\["untrusted"\] != true[\s\S]*app.send\(&thread, &message, false, None,/, 'Phase 10A chat context'],
+  [CORE + 'browser_login.js', null, /^(?![\s\S]*console\.)[\s\S]*window === window\.top && window\.location.origin === entry.origin[\s\S]*if \(!secret\) return 'ready'[\s\S]*!topOrigin\(\)[\s\S]*set.call\(password, secret\(\)\)/, 'Phase 10A top document'],
+  ['crates/orca-lite-cli/src/browser.rs', 'vault', /^(?![\s\S]*\("password",)[\s\S]*\("password-stdin", "stdin", Switch\)[\s\S]*require_user\(\)[\s\S]*VaultSecret::from_stdin\(/, 'Phase 10A stdin only'],
   [BROWSER_CHILD, 'sync_url', /match view\.url\(\) \{\s*Ok\(live\) => self\.accept_engine_url\(live\)/, 'Phase 9 read the engine URL'],
   [BROWSER_CHILD, 'accept_engine_url', /if browser_policy::validate_navigation_url\(&live\)\.is_err\(\) \{[\s\S]*return false;[\s\S]*state\.url = live;\s*self\.draft\.take\(\);\s*self\.refs\.borrow_mut\(\)\.clear\(\)/, 'Phase 9 validate live URLs and expire stale selections'],
   [BROWSER_CHILD, 'accepts_pin', /state\.picker_enabled && pin\.url == state\.url\s*\}$/, 'Phase 9 verify pin origin'],
   [BROWSER_CHILD, 'receive', /Message::PinSelect[\s\S]*if self\.sync_url\(&view\) \{\s*if self\.state\.borrow\(\)\.url != previous \{\s*self\.publish\(handle\);\s*\}\s*if self\.accepts_pin\(&pin\) \{\s*emit\(handle, "browser:pin-selected"/, 'Phase 9 synchronize before pin selection'],
   [BROWSER_CHILD, 'publish', /self\.sync_url\(&view\);[\s\S]*emit\(handle, "browser:state"/, 'Phase 9 publish the live URL'],
-  [BROWSER_CHILD, 'start', /session\.sync_url\(view\)[\s\S]*Request::Annotations \{ all \}[\s\S]*\.wrap\(/, 'Phase 9 refresh RPC origin'],
+  [BROWSER_CHILD, 'start', /let synced = session\.sync_url\(view\);\s*if !synced && matches!\(request, Request::Zoom \{ \.\. \} \| Request::PageContext \{ \.\. \}\)[\s\S]*if synced && session\.state\.borrow\(\)\.url != previous[\s\S]*Request::Annotations \{ all \}[\s\S]*\.wrap\(/, 'Phase 9 refresh RPC origin'],
   [BROWSER_CHILD, 'finish_dom', /if !session\.sync_url\(&view\)[\s\S]*\.wrap\(/, 'Phase 9 refresh snapshot origin'],
   [BROWSER_CHILD, 'render_picker', /!session\.sync_url\(&browser\.view\) && enabled[\s\S]*a\.pin\.url == url/, 'Phase 9 refresh picker origin'],
   [BROWSER_CHILD, 'browser_picker_set', /session\.sync_url\(&browser\.view\);\s*render_picker\(&browser, enabled\)\?;\s*session\.draft\.take\(\);/, 'Phase 9 drop discarded drafts'],

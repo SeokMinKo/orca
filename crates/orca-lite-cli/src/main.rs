@@ -26,6 +26,12 @@ const USAGE: &str = "\
 orca-lite <command> [flags]        Every command prints one JSON object.
   browser open URL | navigate URL | status | close | snapshot [--max-elements N] | screenshot --out FILE.png
   browser click TARGET | type TARGET [TEXT | --value-stdin] [--clear] | scroll [--dx N] [--dy N] [--target TARGET]
+  browser zoom [--set PERCENT | --reset] | context [--max-chars N]
+  browser bookmarks list [--folder F] | add --title T --url U [--folder F] | remove ID | open ID
+  browser vault list [--origin ORIGIN] | remove ID
+  browser vault add --name NAME --origin ORIGIN --username USER --password-stdin
+                    [--username-selector CSS] [--password-selector CSS] [--submit-selector CSS]
+  browser fill-login --vault-ref vault://ID --expected-origin ORIGIN
   browser annotations [--all]    TARGET is @e1 or a CSS selector. All commands accept --json.
   daemon schema
   daemon autostart status|enable|disable [--dir PATH]

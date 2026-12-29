@@ -6,7 +6,7 @@
     while (encoder.encode(result).length > bytes) result = result.slice(0, Math.floor(result.length * 0.8))
     return result
   }
-  const label = (el) => text(el.getAttribute('aria-label') || el.getAttribute('placeholder') ||
+  const label = (el) => el.matches('input[type="password" i]') ? '' : text(el.getAttribute('aria-label') || el.getAttribute('placeholder') ||
     el.innerText || el.getAttribute('title'), 512)
   const selector = (el) => {
     const parts = []
@@ -92,6 +92,26 @@
   }
   try {
     if (request.action === 'picker') return picker()
+    if (request.action === 'page_context') {
+      const limit = request.max_chars
+      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
+      const parts = []
+      let count = 0
+      let scanned = 0
+      for (let node = walker.nextNode(); node && count <= limit && ++scanned <= 20000; node = walker.nextNode()) {
+        const parent = node.parentElement
+        if (!parent || parent.closest('script,style,noscript,input,textarea,select,[hidden],[aria-hidden="true" i]')) continue
+        const style = getComputedStyle(parent)
+        if (!parent.getClientRects().length || style.visibility === 'hidden' || style.display === 'none' || style.opacity === '0') continue
+        const content = node.data.replace(/\s+/g, ' ').trim()
+        if (!content) continue
+        const piece = Array.from(content.slice(0, (limit + 1) * 2)).slice(0, limit + 1)
+        if (parts.length) count++
+        count += piece.length
+        parts.push(piece.join(''))
+      }
+      return reply({ text: Array.from(parts.join(' ')).slice(0, limit).join(''), truncated: count > limit || scanned > 20000 })
+    }
     if (request.action === 'snapshot') {
       const nodes = document.querySelectorAll(interactive)
       const elements = []

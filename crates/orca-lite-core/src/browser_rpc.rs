@@ -27,21 +27,81 @@ const WAIT: Duration = Duration::from_secs(10);
 const MAX_FRAME: usize = 128 * 1024;
 
 #[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ZoomOp {
+    Get,
+    Set,
+    Reset,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BookmarkOp {
+    List,
+    Add,
+    Remove,
+    Open,
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
-    Open { url: String },
-    Navigate { url: String },
+    Open {
+        url: String,
+    },
+    Navigate {
+        url: String,
+    },
     Close,
     Status,
-    Snapshot { max_elements: usize },
+    Snapshot {
+        max_elements: usize,
+    },
     Screenshot,
-    Click { target: String },
-    Type { target: String, text: String, clear: bool },
-    Scroll { dx: f64, dy: f64, target: Option<String> },
-    Annotations { all: bool },
+    Click {
+        target: String,
+    },
+    Type {
+        target: String,
+        text: String,
+        clear: bool,
+    },
+    Scroll {
+        dx: f64,
+        dy: f64,
+        target: Option<String>,
+    },
+    Annotations {
+        all: bool,
+    },
     Back,
     Forward,
     Reload,
+    Zoom {
+        op: ZoomOp,
+        factor: Option<f64>,
+    },
+    Bookmarks {
+        op: BookmarkOp,
+        id: Option<String>,
+        title: Option<String>,
+        url: Option<String>,
+        folder: Option<String>,
+    },
+    PageContext {
+        max_chars: Option<usize>,
+    },
+    VaultList {
+        origin: Option<String>,
+    },
+    VaultMatch {
+        origin: String,
+    },
+    FillLogin {
+        credential_ref: Option<String>,
+        credential_id: Option<String>,
+        expected_origin: String,
+    },
 }
 
 pub fn caller_mode() -> String {
@@ -54,6 +114,28 @@ pub fn caller_mode() -> String {
 
 impl Request {
     pub fn validate(&self, mode: &str) -> Res<()> {
+        use crate::browser_vault::{validate_vault_origin, VaultRef};
+        match self {
+            Self::Zoom {
+                op: ZoomOp::Get,
+                factor: None,
+            }
+            | Self::VaultList { origin: None }
+            | Self::Bookmarks {
+                op: BookmarkOp::List, ..
+            } => return Ok(()),
+            Self::VaultList { origin: Some(raw) } | Self::VaultMatch { origin: raw } => {
+                return validate_vault_origin(raw).map(drop)
+            }
+            Self::PageContext { max_chars } => {
+                return if (1..=32000).contains(&max_chars.unwrap_or(8000)) {
+                    Ok(())
+                } else {
+                    Err("Use 1 to 32000 characters".into())
+                }
+            }
+            _ => {}
+        }
         if !matches!(
             self,
             Self::Status | Self::Snapshot { .. } | Self::Screenshot | Self::Annotations { .. }
@@ -63,6 +145,38 @@ impl Request {
         }
         let valid = |s: &str| !s.trim().is_empty() && s.len() <= 1024 && !s.contains('\0');
         match self {
+            Self::FillLogin {
+                credential_ref,
+                credential_id,
+                expected_origin,
+            } => {
+                VaultRef::resolve(credential_ref.as_deref(), credential_id.as_deref())?;
+                if expected_origin.len() > 4096 {
+                    return Err("Invalid vault origin".into());
+                }
+                Ok(())
+            }
+            Self::Zoom {
+                op: ZoomOp::Set,
+                factor: Some(f),
+            } if f.is_finite() => Ok(()),
+            Self::Zoom {
+                op: ZoomOp::Reset,
+                factor: None,
+            } => Ok(()),
+            Self::Zoom { .. } => Err("Invalid zoom operation".into()),
+            Self::Bookmarks {
+                op: BookmarkOp::Add,
+                title: Some(t),
+                url: Some(url),
+                ..
+            } if valid(t) => destination(url).map(drop),
+            Self::Bookmarks {
+                op: BookmarkOp::Remove | BookmarkOp::Open,
+                id: Some(id),
+                ..
+            } if valid(id) => Ok(()),
+            Self::Bookmarks { .. } => Err("Invalid bookmark operation".into()),
             Self::Open { url } | Self::Navigate { url } => destination(url).map(drop),
             Self::Snapshot { max_elements } if !(1..=MAX_ELEMENTS).contains(max_elements) => {
                 Err("Use 1 to 200 elements".into())
@@ -313,7 +427,10 @@ mod tests {
         let config = Config::at(dir.path()).unwrap();
         let token = config.run_dir().join("browser.token");
         config::write_private(&token, crate::random_hex(32).as_bytes()).unwrap();
-        assert_eq!(call(&config, Request::Status).unwrap(), json!({"open":false,"rpcReady":false}));
+        assert_eq!(
+            call(&config, Request::Status).unwrap(),
+            json!({"open":false,"rpcReady":false})
+        );
         assert!(call(&config, Request::Screenshot).is_err());
         assert!(token.exists());
     }

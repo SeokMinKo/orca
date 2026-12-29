@@ -24,6 +24,21 @@ const LOG_LINES: usize = 200;
 pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
     tauri::generate_handler![
         browser_open,
+        browser_set_zoom,
+        browser_preferences,
+        browser_preferences_save,
+        browser_bookmarks_list,
+        browser_bookmark_save,
+        browser_bookmark_remove,
+        browser_bookmark_open,
+        browser_page_context,
+        browser_vault_add,
+        browser_vault_update,
+        browser_vault_remove,
+        browser_vault_list,
+        browser_vault_match,
+        browser_vault_fill_login,
+        browser_chat_send,
         browser_navigate,
         browser_status,
         browser_close,
@@ -880,6 +895,19 @@ fn thread_messages(app: Ctx<'_>, id: i64) -> Res<Vec<Message>> {
 #[tauri::command]
 async fn chat_send(app: Ctx<'_>, thread_id: i64, message: String) -> Res<i64> {
     let thread = app.db.thread(thread_id)?;
+    app.send(&thread, &message, false, None, |_| {}).await
+}
+
+#[tauri::command]
+async fn browser_chat_send(app: Ctx<'_>, handle: tauri::AppHandle, thread_id: i64, mut message: String, include_context: bool, max_chars: Option<usize>) -> Res<i64> {
+    let thread = app.db.thread(thread_id)?;
+    if message.trim().is_empty() { return Err("Enter a message".into()); }
+    if include_context {
+        let data = browser_page_context(handle, max_chars).await?;
+        if data["untrusted_web_content"]["untrusted"] != true { return Err("Missing browser context boundary".into()); }
+        message.push_str("\n\n");
+        message.push_str(&data.to_string());
+    }
     app.send(&thread, &message, false, None, |_| {}).await
 }
 

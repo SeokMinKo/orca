@@ -2285,6 +2285,7 @@ dependencies = [
 name = "orca-lite-core"
 version = "0.1.0"
 dependencies = [
+ "core-foundation",
  "flate2",
  "libc",
  "rusqlite",
@@ -2299,6 +2300,7 @@ dependencies = [
  "ureq",
  "url",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
