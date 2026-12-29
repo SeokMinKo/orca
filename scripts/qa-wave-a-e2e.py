@@ -56,11 +56,26 @@ with log_path.open("a") as log:
 if "You are repairing one failed browser automation step." in stdin:
     # Verify untrusted_web_content envelope is present and locate the mutated V2 button ref.
     has_envelope = '"untrusted_web_content"' in stdin and '"untrusted":true' in stdin.replace(" ", "")
-    m = re.search(r'"ref"\s*:\s*"(@e\d+)"[^}]*?"text"\s*:\s*"Proceed V2"', stdin)
-    if not m:
-        m = re.search(r'"text"\s*:\s*"Proceed V2"[^}]*?"ref"\s*:\s*"(@e\d+)"', stdin)
-    if has_envelope and m:
-        answer = json.dumps({"ref": m.group(1)})
+    ref = None
+    if has_envelope:
+        idx = stdin.find('{"untrusted_web_content"')
+        if idx >= 0:
+            try:
+                snap, _ = json.JSONDecoder().raw_decode(stdin, idx)
+                for el in snap.get("untrusted_web_content", {}).get("content", {}).get("elements", []):
+                    if "Proceed V2" in str(el.get("text", "")):
+                        ref = el.get("ref")
+                        break
+            except Exception:
+                pass
+        if not ref:
+            m = re.search(r'"ref"\s*:\s*"(@e\d+)"[^}]*?"text"\s*:\s*"Proceed V2"', stdin)
+            if not m:
+                m = re.search(r'"text"\s*:\s*"Proceed V2"[^}]*?"ref"\s*:\s*"(@e\d+)"', stdin)
+            if m:
+                ref = m.group(1)
+    if has_envelope and ref:
+        answer = json.dumps({"ref": ref})
     else:
         heal_count = sum(1 for row in prior if "You are repairing one failed browser automation step." in row["stdin"])
         answer = json.dumps({"selector": f"#decoy-fail-{heal_count + 1}"})
@@ -297,7 +312,7 @@ def run_wave_a(stage):
     posts = []
     stage.run_cli("bot", "create", "--name", "qa-bot", "--workspace", stage.profile.repo, "--agent", "claude", "--json")
     stage.start_daemon()
-    stage.profile.settings("workspaces", "chat", agentId="claude", sidecarOpen=True, sidecarTab="browser", sidecarWidth=480)
+    stage.profile.settings("workspaces", "chat", agentId="claude", sidecarWidth=480)
 
     before_procs = set(probe["all_processes"]()) - stage.tracked
     app_output = stage.profile.root / "app-output.log"
@@ -332,6 +347,7 @@ def run_wave_a(stage):
 
             rec_state = stage.bcli("record", "start", "--url", origin_a + "/login")
             stage.check("live recorder started", rec_state["status"] == "recording")
+            stage.wait_loaded(origin_a + "/login", "QA Login")
 
             # Typing into password field while recording MUST mask to vault://<id> with 0B plaintext!
             stage.bcli("type", "#pw", "--value-stdin", "--clear", stdin_bytes=stage.vault_secret.encode())

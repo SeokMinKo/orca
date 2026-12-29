@@ -1,8 +1,8 @@
 // Only navigate real controls on the hidden fixture profile. No DOM replacement.
 async (scene) => {
   const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
-  const wait = async (label, read = () => document.body.innerText.includes(label)) => {
-    const deadline = Date.now() + 12000
+  const wait = async (label, read = () => document.body.innerText.includes(label), ms = 12000) => {
+    const deadline = Date.now() + ms
     while (Date.now() < deadline) {
       const value = await read()
       if (value) return value
@@ -66,12 +66,15 @@ async (scene) => {
         const node = await get(label, within)
         await wait(label + ' offers ' + value, () => node.tagName !== 'SELECT' || [...node.options].some(o => o.value === value))
         Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), 'value').set.call(node, value)
-        if (node.tagName !== 'SELECT') node.setSelectionRange(value.length, value.length)
+        if (node.tagName !== 'SELECT' && node.type !== 'number' && typeof node.setSelectionRange === 'function') {
+          try { node.setSelectionRange(value.length, value.length) } catch {}
+        }
         node.dispatchEvent(new Event(node.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }))
         return node
       }
       const key = (node, value) => node.dispatchEvent(new KeyboardEvent('keydown', { key: value, bubbles: true, cancelable: true }))
       const main = () => document.querySelector('main') ?? document
+      const dialog = () => document.querySelector('[role=dialog]')
       const waitTitle = (expected, ms = 120000) => new Promise((resolve, reject) => {
         const deadline = Date.now() + ms
         const tick = async () => {
@@ -83,7 +86,7 @@ async (scene) => {
         void tick()
       })
 
-      await wait('browser dock', () => document.querySelector('section[aria-label="Browser"]'))
+      // A new session starts with the browser closed; signal readiness before Python opens it.
       await record('qa_wave_a_ready', { scene })
 
       // Stage 2: Python finished live recording + deterministic replay and navigated to /stage2.
@@ -174,15 +177,20 @@ async (scene) => {
       if (!beforeAction) throw Error('Missing recorded wave-a-report action')
 
       await set('브라우저 액션 검색', 'WaveA 리포트')
-      await wait('filtered action', () => document.body.innerText.includes('@wave-a-report'))
+      await wait('filtered action', () =>
+        document.body.innerText.includes('@wave-a-report') && !document.body.innerText.includes('@wave-a-heal'))
       await set('브라우저 액션 검색', '')
+      await wait('restored action list', () => document.body.innerText.includes('@wave-a-heal'))
 
       // Rename from Settings Action List UI
       await click('이름 변경 WaveA 리포트')
       await set('변경할 표시 이름', '일일 매출 리포트')
       await set('변경할 슬러그', 'daily-sales-report')
-      await click('이름 변경 저장')
-      await wait('renamed action visible', () => document.body.innerText.includes('일일 매출 리포트') && document.body.innerText.includes('@daily-sales-report'))
+      await click('이름 변경 저장', dialog)
+      await wait('renamed action visible', () =>
+        !dialog() &&
+        document.body.innerText.includes('일일 매출 리포트') &&
+        document.body.innerText.includes('@daily-sales-report'))
 
       const afterActions = await invoke('browser_actions_list')
       const afterAction = afterActions.find(a => a.name === 'daily-sales-report')
@@ -194,17 +202,20 @@ async (scene) => {
 
       // Edit description + inspect step editor
       await click('편집 일일 매출 리포트')
-      await wait('step editor vault ref', () => document.body.innerText.includes('vault://'))
+      await wait('step editor vault ref', () =>
+        document.querySelector('[aria-label="액션 편집기 일일 매출 리포트"]')?.textContent.includes('vault://'))
       await set('편집 설명', 'Updated WaveA report description')
       await click('변경 사항 저장')
-      await wait('updated description visible', () => document.body.innerText.includes('Updated WaveA report description'))
+      await wait('updated description visible', () =>
+        !document.querySelector('[aria-label="액션 편집기 일일 매출 리포트"]') &&
+        document.body.innerText.includes('Updated WaveA report description'))
 
       // Test Run + outputs JSON preview
       await click('테스트 실행 일일 매출 리포트')
       const previewJson = await wait('outputs json preview', () => {
         const pre = document.querySelector('[aria-label="추출 결과 JSON"]')
         return pre && pre.textContent.includes('142.50') ? pre.textContent : null
-      })
+      }, 30000)
 
       // Export JSON
       await click('내보내기 일일 매출 리포트')
@@ -212,7 +223,8 @@ async (scene) => {
         const area = document.querySelector('textarea[aria-label="내보낸 액션 JSON"]')
         return area && area.value.includes('orca-lite-browser-action') ? area.value : null
       })
-      await click('닫기')
+      await click('닫기', dialog)
+      await wait('export dialog closed', () => !dialog())
 
       // Import tampered JSON -> rejected; then import clean exported JSON -> succeeds
       await click('JSON 가져오기')
@@ -227,17 +239,18 @@ async (scene) => {
         }
       })
       await set('가져올 액션 JSON', tampered)
-      await click('가져오기')
+      await click('가져오기', dialog)
       const tamperRejected = await wait('tamper rejection alert', () =>
         document.querySelector('[role=dialog] [role=alert]')?.textContent)
       await set('가져올 액션 JSON', exportedJson)
-      await click('가져오기')
-      await wait('imported duplicate action', () => document.body.innerText.includes('@daily-sales-report-2'))
+      await click('가져오기', dialog)
+      await wait('imported duplicate action', () =>
+        !dialog() && document.body.innerText.includes('@daily-sales-report-2'))
 
       // 3b. Skills page real-time Browser group check
       await click('Skills & MCP')
       await wait('browser skill on skills page', () =>
-        document.querySelector('section[aria-label="Browser"]')?.textContent.includes('일일 매출 리포트'))
+        main().querySelector('section[aria-label="Browser"]')?.textContent.includes('일일 매출 리포트'))
 
       // 3c. Chat @브라우저스킬 selection + automatic run + untrusted_web_content agent turn
       await click('Workspaces')
@@ -248,13 +261,15 @@ async (scene) => {
       })
       key(box, 'Enter')
       await wait('skill chip picked', () => main().querySelector('[aria-label="Picked skills"]')?.textContent.includes('일일 매출 리포트'))
+      if (!box.value.includes('@daily-sales-report ')) throw Error('Not inserted: ' + box.value)
       await click('Send', main)
       await wait('browser skill chat answer', () =>
         main().querySelector('[role=log]')?.textContent.includes('answered_browser_skill wrapped_ok') &&
-        ![...document.querySelectorAll('button')].some(el => name(el) === 'Stop'))
+        ![...document.querySelectorAll('button')].some(el => name(el) === 'Stop'), 30000)
 
       // 4. Track A2 Automation Visual Schedule Builder UI
       await click('Local Bots')
+      await wait('qa-bot loaded', () => document.body.innerText.includes('qa-bot'))
       await click('Automations')
       await set('Schedule', 'cron')
       await wait('default visual summary', () => document.body.innerText.includes('매주 월~금 오전 9:00 실행 (로컬 시간)'))
@@ -285,8 +300,7 @@ async (scene) => {
       // Impossible Cron blocked before save
       await set('Cron expression', '0 0 30 2 *')
       const impossibleError = await wait('impossible cron alert', () =>
-        document.querySelector('[role=alert]')?.textContent.includes('불가능한 스케줄')
-          ? document.querySelector('[role=alert]').textContent : null)
+        [...document.querySelectorAll('[role=alert]')].map(el => el.textContent).find(t => t?.includes('불가능한 스케줄')))
       const saveBtn = [...document.querySelectorAll('button')].find(el => name(el) === 'Create automation')
       if (!saveBtn || !saveBtn.disabled) throw Error('Impossible cron did not disable Create automation button')
 
