@@ -92,7 +92,11 @@ impl Db {
             let on = a.enabled == Some(true) && !old.enabled;
             match &a.cron {
                 // The times it was off for are not made up for.
-                Some(cron) if on => crate::cron::Cron::parse(cron)?.next_after(now_ms()),
+                Some(cron) if on => Some(
+                    crate::cron::Cron::parse(cron)?
+                        .next_after(now_ms())
+                        .ok_or("Schedule never occurs")?,
+                ),
                 None if on && old.next_run_at.is_none() && a.git.is_none() && a.watch.is_none() => {
                     return Err("This automation has already run; give it a new time".into());
                 }
@@ -495,5 +499,37 @@ mod phase7 {
         assert_eq!(db.scheduled().unwrap(), (Some(12500), 1));
         fs::write(git.join("HEAD"), "ref: refs/heads/../../../outside").unwrap();
         assert!(fingerprint(&a).is_err());
+    }
+
+    #[test]
+    fn impossible_and_invalid_cron_schedules_are_rejected_on_create_and_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("db")).unwrap();
+        let base = |cron: &str| NewAutomation {
+            name: "cron-job".into(),
+            bot: Some("test".into()),
+            prompt: "go".into(),
+            cron: Some(cron.into()),
+            ..Default::default()
+        };
+        for impossible in ["0 0 30 2 *", "0 0 31 2 *", "0 0 31 4 *", "0 0 31 6 *", "0 0 31 9 *", "0 0 31 11 *"] {
+            assert_eq!(db.create_automation(&base(impossible)).unwrap_err(), "Schedule never occurs");
+        }
+        for invalid in ["", "* * * *", "60 * * * *", "0 25 * * *", "*/0 * * * *"] {
+            assert!(db.create_automation(&base(invalid)).is_err(), "{invalid}");
+        }
+        let job = db.create_automation(&base("0 9 * * 1-5")).unwrap();
+        assert_eq!(job.cron.as_deref(), Some("0 9 * * 1-5"));
+        assert!(job.next_run_at.is_some());
+        for impossible in ["0 0 30 2 *", "0 0 31 4 *"] {
+            assert_eq!(
+                db.edit_automation(job.id, json!({"cron": impossible})).unwrap_err(),
+                "Schedule never occurs"
+            );
+        }
+        assert!(db.edit_automation(job.id, json!({"cron": "60 * * * *"})).is_err());
+        let updated = db.edit_automation(job.id, json!({"cron": "30 20 * * 0,6"})).unwrap();
+        assert_eq!(updated.cron.as_deref(), Some("30 20 * * 0,6"));
+        assert!(updated.next_run_at.is_some());
     }
 }

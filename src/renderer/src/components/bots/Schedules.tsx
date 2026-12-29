@@ -1,10 +1,13 @@
 import { useEffect, useState } from 'react'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
+import { describeCron, formatNextRun, nextCronRuns, validateCron } from '@/lib/cron'
 import { call, errorText, log, type Bot } from '@/lib/ipc'
 import { useLoad } from '@/lib/use-load'
 import { ContentHeader, ErrorNote, Field, FormDialog } from '../shell/common'
+import { ScheduleBuilder } from './ScheduleBuilder'
 
 type Schedule = {
   id: number; name: string; bot?: string; prompt: string; command: string[]; nextRunAt?: number
@@ -28,20 +31,28 @@ function Editor({ bots, job, busy, cancel, save }: {
   const [command, setCommand] = useState(job?.command.length ? JSON.stringify(job.command) : '')
   const [kind, setKind] = useState(job ? trigger(job) : 'once')
   const [when, setWhen] = useState(job ? job.watch ?? job.git ?? job.cron ?? '' : '60')
+  const [cronValid, setCronValid] = useState(() => (job?.cron ? validateCron(job.cron).ok : true))
   const [debounceMs, setDebounce] = useState(job?.debounceMs ?? 1000)
   const [concurrency, setConcurrency] = useState(job?.concurrency ?? 1)
   const [enabled, setEnabled] = useState(job?.enabled ?? true)
   const event = kind === 'git' || kind === 'watch'
+  const cronValidation = kind === 'cron' ? validateCron(when) : null
+  const invalidCron = kind === 'cron' && (!cronValid || !cronValidation?.ok)
   function fields() {
     const argv: unknown = custom ? JSON.parse(command) : []
     if (!Array.isArray(argv) || (custom && !argv.length) || argv.some((v) => typeof v !== 'string')) {
       throw new Error('Enter a JSON array of program and arguments')
     }
+    if (kind === 'cron') {
+      const check = validateCron(when)
+      if (!check.ok) throw new Error(check.error)
+    }
     const spec = { name: name.trim() || bot, bot: bot || null, prompt, command: argv, debounceMs, concurrency, enabled }
-    if (job && trigger(job) === kind && when === (job.watch ?? job.git ?? job.cron ?? '')) return spec
-    return { ...spec, ...(kind === 'once' ? { at: Date.now() + Number(when) * 1000 } : { [kind]: when }) }
+    const normalizedWhen = kind === 'cron' ? when.trim() : when
+    if (job && trigger(job) === kind && normalizedWhen === (job.watch ?? job.git ?? job.cron ?? '')) return spec
+    return { ...spec, ...(kind === 'once' ? { at: Date.now() + Number(when) * 1000 } : { [kind]: normalizedWhen }) }
   }
-  return <form className={panel} onSubmit={(e) => { e.preventDefault(); save(fields) }}>
+  return <form className={panel} onSubmit={(e) => { e.preventDefault(); if (!invalidCron) save(fields) }}>
     <strong>{job ? 'Edit automation' : 'Create automation'}</strong>
     <p className="text-xs text-muted-foreground">The local daemon runs this automation even after the window closes.</p>
     <div className="grid grid-cols-2 gap-3">
@@ -65,16 +76,17 @@ function Editor({ bots, job, busy, cancel, save }: {
         <option value="once">Once</option><option value="cron">Cron</option>
         <option value="git">Git HEAD or branch</option><option value="watch">File change</option>
       </select></Field>
-      <Field label={kind === 'git' ? 'Repository path' : kind === 'watch' ? 'File or folder path' : kind === 'cron' ? 'Cron expression' : 'Delay in seconds'}>
+      {kind !== 'cron' && <Field label={kind === 'git' ? 'Repository path' : kind === 'watch' ? 'File or folder path' : 'Delay in seconds'}>
         <Input type={kind === 'once' ? 'number' : 'text'} min={1} required={!job || kind !== 'once' || trigger(job) !== 'once'}
           placeholder={event ? 'Absolute path' : job && kind === 'once' ? 'Keep existing time' : ''}
           value={when} onChange={(e) => setWhen(e.target.value)} />
-      </Field>
+      </Field>}
       {event && <Field label="Debounce (ms)"><Input type="number" required min={100} max={3600000}
         value={debounceMs} onChange={(e) => setDebounce(Number(e.target.value))} /></Field>}
       <Field label="Concurrency"><Input type="number" required min={1} max={8}
         value={concurrency} onChange={(e) => setConcurrency(Number(e.target.value))} /></Field>
     </div>
+    {kind === 'cron' && <ScheduleBuilder value={when} onChange={setWhen} onValidityChange={setCronValid} />}
     <Field label={custom ? 'Prompt environment (optional)' : 'Prompt'}>
       <Textarea rows={custom ? 1 : 3} required={!custom} value={prompt} onChange={(e) => setPrompt(e.target.value)} />
     </Field>
@@ -86,7 +98,7 @@ function Editor({ bots, job, busy, cancel, save }: {
       <label className="mr-auto flex items-center gap-2"><input type="checkbox" checked={enabled}
         onChange={(e) => setEnabled(e.target.checked)} />Enabled</label>
       {job && <Button type="button" variant="ghost" disabled={busy} onClick={cancel}>Cancel</Button>}
-      <Button type="submit" disabled={busy}>{job ? 'Save changes' : 'Create automation'}</Button>
+      <Button type="submit" disabled={busy || invalidCron}>{job ? 'Save changes' : 'Create automation'}</Button>
     </div>
   </form>
 }
@@ -129,32 +141,82 @@ export function Schedules({ bots }: { bots: Bot[] }) {
           })} />
         {(loadError || error) && <ErrorNote retry={reload}>{loadError || error}</ErrorNote>}
         <strong>Schedules</strong>
-        {data?.[0].map((job) => <div className="grid gap-2 border-b pb-2" key={job.id}>
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="min-w-0 flex-1 break-all">{job.name} · {job.bot ?? 'Command'}
-              <div className="text-xs text-muted-foreground">{trigger(job)} · {!job.enabled ? 'Disabled' :
-                job.nextRunAt ? new Date(job.nextRunAt).toLocaleString() : job.watch ?? job.git ?? 'Inactive'}</div>
+        {data?.[0].map((job) => {
+          const nextRun = job.nextRunAt ? new Date(job.nextRunAt) : (job.cron && job.enabled ? nextCronRuns(job.cron, new Date(), 1)[0] : undefined)
+          const detailRuns = detail?.id === job.id && detail.cron && detail.enabled ? nextCronRuns(detail.cron, new Date(), 3) : []
+          return <div className="grid gap-2 border-b pb-2" key={job.id}>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="min-w-0 flex-1 break-all">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span>{job.name} · {job.bot ?? 'Command'}</span>
+                  {job.cron && (
+                    <Badge variant="compactMuted" className="font-mono" title={job.cron}>
+                      {job.cron}
+                    </Badge>
+                  )}
+                </div>
+                {job.cron ? (
+                  <div className="text-xs text-muted-foreground">
+                    <span className="text-foreground/90">{describeCron(job.cron)}</span>
+                    {' · '}
+                    {!job.enabled ? 'Disabled' : nextRun ? `다음 실행: ${formatNextRun(nextRun)}` : 'Inactive'}
+                  </div>
+                ) : (
+                  <div className="text-xs text-muted-foreground">{trigger(job)} · {!job.enabled ? 'Disabled' :
+                    job.nextRunAt ? new Date(job.nextRunAt).toLocaleString() : job.watch ?? job.git ?? 'Inactive'}</div>
+                )}
+              </div>
+              <Button size="xs" variant="outline" disabled={busy} onClick={() => void perform(async () =>
+                setDetail(detail?.id === job.id ? undefined : await call<Schedule>('automation_show', { id: job.id })))}>
+                {detail?.id === job.id ? 'Hide' : 'Details'}
+              </Button>
+              <Button size="xs" variant="outline" disabled={busy} onClick={() => setEditing(job)}>Edit</Button>
+              <Button size="xs" disabled={busy || !job.approved} onClick={() => void perform(() => call('automation_run', { id: job.id }))}>Run now</Button>
+              <Button size="xs" variant="ghost" disabled={busy} onClick={() => { setError(''); setRemove(job) }}>Remove</Button>
             </div>
-            <Button size="xs" variant="outline" disabled={busy} onClick={() => void perform(async () =>
-              setDetail(detail?.id === job.id ? undefined : await call<Schedule>('automation_show', { id: job.id })))}>
-              {detail?.id === job.id ? 'Hide' : 'Details'}
-            </Button>
-            <Button size="xs" variant="outline" disabled={busy} onClick={() => setEditing(job)}>Edit</Button>
-            <Button size="xs" disabled={busy || !job.approved} onClick={() => void perform(() => call('automation_run', { id: job.id }))}>Run now</Button>
-            <Button size="xs" variant="ghost" disabled={busy} onClick={() => { setError(''); setRemove(job) }}>Remove</Button>
+            {detail?.id === job.id && <div className={panel}>
+              {detail.cron ? (
+                <div className="grid gap-1.5 text-xs select-text">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-medium text-foreground">{describeCron(detail.cron)}</span>
+                    <Badge variant="compactMuted" className="font-mono" title={detail.cron}>
+                      {detail.cron}
+                    </Badge>
+                  </div>
+                  <p className="text-muted-foreground">
+                    {!detail.enabled
+                      ? 'Disabled'
+                      : detail.nextRunAt
+                        ? `다음 실행: ${formatNextRun(new Date(detail.nextRunAt))}`
+                        : detailRuns[0]
+                          ? `다음 실행: ${formatNextRun(detailRuns[0])}`
+                          : 'Inactive'}
+                    {' · '}Debounce {detail.debounceMs} ms · Concurrency {detail.concurrency}
+                  </p>
+                  {detailRuns.length > 0 && (
+                    <ol className="grid gap-0.5 text-muted-foreground tabular-nums">
+                      {detailRuns.map((run, idx) => (
+                        <li key={run.getTime()}>
+                          {idx + 1}. {formatNextRun(run)}
+                        </li>
+                      ))}
+                    </ol>
+                  )}
+                </div>
+              ) : (
+                <p className="break-all text-xs select-text">{detail.watch ?? detail.git ?? 'Once'} · Debounce {detail.debounceMs} ms · Concurrency {detail.concurrency}</p>
+              )}
+              <pre className="text-xs whitespace-pre-wrap break-all select-text">{detail.command.length ? JSON.stringify({ command: detail.command, bot: detail.bot, prompt: detail.prompt }, null, 2) : detail.prompt}</pre>
+              {detail.sha256 && <>
+                <code className="break-all text-xs select-text">SHA-256 · {detail.sha256}</code>
+                {detail.approved ? 'Approved' : <Button size="sm" disabled={busy} onClick={() => void perform(async () => {
+                  await call('automation_approve', { id: detail.id, sha256: detail.sha256 })
+                  setDetail(undefined)
+                })}>Approve SHA-256</Button>}
+              </>}
+            </div>}
           </div>
-          {detail?.id === job.id && <div className={panel}>
-            <p className="break-all text-xs select-text">{detail.cron ?? detail.watch ?? detail.git ?? 'Once'} · Debounce {detail.debounceMs} ms · Concurrency {detail.concurrency}</p>
-            <pre className="text-xs whitespace-pre-wrap break-all select-text">{detail.command.length ? JSON.stringify({ command: detail.command, bot: detail.bot, prompt: detail.prompt }, null, 2) : detail.prompt}</pre>
-            {detail.sha256 && <>
-              <code className="break-all text-xs select-text">SHA-256 · {detail.sha256}</code>
-              {detail.approved ? 'Approved' : <Button size="sm" disabled={busy} onClick={() => void perform(async () => {
-                await call('automation_approve', { id: detail.id, sha256: detail.sha256 })
-                setDetail(undefined)
-              })}>Approve SHA-256</Button>}
-            </>}
-          </div>}
-        </div>)}
+        })}
         <strong>Recent runs</strong>
         {data?.[1].map((run) => <div key={run.id} className="flex gap-2">
           <details className="min-w-0 flex-1 text-xs">

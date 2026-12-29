@@ -90,6 +90,17 @@ impl Cron {
         })
     }
 
+    fn has_possible_date(&self) -> bool {
+        if self.either_day {
+            return true;
+        }
+        const MAX_DAY: [u32; 13] = [0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+        (1..=12).any(|month| {
+            (self.months >> month) & 1 == 1
+                && (1..=MAX_DAY[month as usize]).any(|day| (self.days >> day) & 1 == 1)
+        })
+    }
+
     fn day_matches(&self, tm: &tm) -> bool {
         let has = |bits: u64, value: i32| bits >> value & 1 == 1;
         let (day, weekday) = (has(self.days, tm.tm_mday), has(self.weekdays, tm.tm_wday));
@@ -98,8 +109,11 @@ impl Cron {
 
     /// The first matching minute after `ms`, or None when there is none in the next years.
     pub fn next_after(&self, ms: i64) -> Option<i64> {
+        if !self.has_possible_date() {
+            return None;
+        }
         let mut at = (ms.div_euclid(MINUTE_MS) + 1) * MINUTE_MS;
-        let end = at + HORIZON_DAYS * 24 * 60 * MINUTE_MS;
+        let end = at.saturating_add(HORIZON_DAYS * 24 * 60 * MINUTE_MS);
         while at < end {
             let tm = local(at);
             let next = if !self.day_matches(&tm) {
@@ -115,6 +129,25 @@ impl Cron {
             at = next.max(at + MINUTE_MS);
         }
         None
+    }
+
+    /// Up to `count` matching minutes after `ms`, bounded by `HORIZON_DAYS` per occurrence.
+    pub fn next_n_after(&self, ms: i64, count: usize) -> Vec<i64> {
+        if count == 0 || !self.has_possible_date() {
+            return Vec::new();
+        }
+        let mut runs = Vec::with_capacity(count);
+        let mut cursor = ms;
+        for _ in 0..count {
+            match self.next_after(cursor) {
+                Some(next) => {
+                    runs.push(next);
+                    cursor = next;
+                }
+                None => break,
+            }
+        }
+        runs
     }
 }
 
@@ -157,6 +190,50 @@ mod tests {
         ] {
             assert!(Cron::parse(bad).is_err(), "{bad}");
         }
-        assert_eq!(Cron::parse("0 0 31 2 *").unwrap().next_after(0), None);
+        for impossible in ["0 0 30 2 *", "0 0 31 2 *", "0 0 31 4 *", "0 0 31 6 *", "0 0 31 9 *", "0 0 31 11 *"] {
+            let parsed = Cron::parse(impossible).unwrap();
+            assert_eq!(parsed.next_after(0), None, "{impossible}");
+            assert!(parsed.next_n_after(0, 3).is_empty(), "{impossible}");
+        }
+        assert!(Cron::parse("* * * * *").unwrap().next_n_after(0, 0).is_empty());
+    }
+
+    #[test]
+    fn matches_shared_cross_language_parity_fixtures() {
+        #[derive(serde::Deserialize)]
+        struct ValidCase {
+            name: String,
+            cron: String,
+            from: [i32; 5],
+            count: usize,
+            expected: Vec<[i32; 5]>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Fixtures {
+            valid: Vec<ValidCase>,
+            invalid: Vec<String>,
+        }
+        let fixtures: Fixtures =
+            serde_json::from_str(include_str!("../tests/fixtures/cron-parity.json")).unwrap();
+        assert!(!fixtures.valid.is_empty());
+        assert!(!fixtures.invalid.is_empty());
+        for case in fixtures.valid {
+            let parsed = Cron::parse(&case.cron)
+                .unwrap_or_else(|e| panic!("expected valid cron '{}' ({}): {e}", case.cron, case.name));
+            let [y, m, d, hh, mm] = case.from;
+            let from = stamp(y, m, d, hh, mm);
+            let actual: Vec<[i32; 5]> = parsed
+                .next_n_after(from, case.count)
+                .into_iter()
+                .map(|ms| {
+                    let t = local(ms);
+                    [t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min]
+                })
+                .collect();
+            assert_eq!(actual, case.expected, "case '{}' ({})", case.name, case.cron);
+        }
+        for bad in fixtures.invalid {
+            assert!(Cron::parse(&bad).is_err(), "expected invalid cron '{bad}'");
+        }
     }
 }
