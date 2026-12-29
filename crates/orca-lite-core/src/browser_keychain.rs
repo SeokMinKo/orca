@@ -1,4 +1,4 @@
-use super::{Res, VaultSecret};
+use super::{Res, VaultRef, VaultSecret, MAX_SECRET};
 use core_foundation::{
     array::{CFArray, CFArrayRef},
     base::{CFType, CFTypeRef, TCFType},
@@ -10,10 +10,14 @@ use core_foundation::{
 use std::{
     ffi::{c_char, CString},
     fs,
-    os::unix::ffi::OsStrExt,
+    io::{Read, Write},
+    os::{fd::AsRawFd, unix::ffi::OsStrExt},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     ptr,
+    time::{Duration, Instant},
 };
+use zeroize::Zeroizing;
 
 #[link(name = "Security", kind = "framework")]
 extern "C" {
@@ -35,6 +39,7 @@ extern "C" {
         trusted: CFArrayRef,
         access: *mut CFTypeRef,
     ) -> i32;
+    fn SecKeychainSetUserInteractionAllowed(state: u8) -> i32;
     fn SecItemAdd(attributes: CFDictionaryRef, result: *mut CFTypeRef) -> i32;
     fn SecItemUpdate(query: CFDictionaryRef, attributes: CFDictionaryRef) -> i32;
     fn SecItemCopyMatching(query: CFDictionaryRef, result: *mut CFTypeRef) -> i32;
@@ -58,6 +63,109 @@ fn sibling_executable(current: &Path) -> Option<PathBuf> {
     };
     let path = current.parent()?.join(sibling);
     fs::symlink_metadata(&path).ok()?.is_file().then_some(path)
+}
+
+fn disable_ui_prompts() -> Res<()> {
+    // SAFETY: file keychains need this process setting in addition to the per-query UI flag.
+    status(unsafe { SecKeychainSetUserInteractionAllowed(0) })
+}
+
+const STORE: &str = "--internal-vault-store";
+const REMOVE: &str = "--internal-vault-remove";
+const FRAME_LIMIT: usize = 8192;
+
+fn internal_frame(flag: &str, input: impl Read) -> Res<(String, VaultRef, Option<VaultSecret>)> {
+    const INVALID: &str = "Invalid Keychain request";
+    let mut frame = Zeroizing::new(Vec::with_capacity(FRAME_LIMIT + 2));
+    input
+        .take(FRAME_LIMIT as u64 + 1)
+        .read_to_end(&mut frame)
+        .map_err(|_| INVALID)?;
+    if frame.len() > FRAME_LIMIT {
+        return Err(INVALID.into());
+    }
+    let text = std::str::from_utf8(&frame).map_err(|_| INVALID)?;
+    let (ns, rest) = text.split_once('\n').ok_or(INVALID)?;
+    let (id, blob) = rest.split_once('\n').ok_or(INVALID)?;
+    let hex = |s: &str, n| s.len() == n && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    if !hex(ns, 32) {
+        return Err(INVALID.into());
+    }
+    let id = VaultRef::from_id(id)?;
+    let value = match flag {
+        STORE => {
+            let (binding, secret) = blob.split_once('\n').ok_or(INVALID)?;
+            if !hex(binding, 64) || secret.is_empty() || secret.len() > MAX_SECRET || secret.contains('\0') {
+                return Err(INVALID.into());
+            }
+            Some(VaultSecret::new(blob.into()))
+        }
+        REMOVE if blob.is_empty() => None,
+        _ => return Err(INVALID.into()),
+    };
+    Ok((ns.into(), id, value))
+}
+
+pub fn run_internal_keychain_op(flag: &str, input: impl Read) -> Res<()> {
+    crate::require_user()?;
+    let (ns, id, value) = internal_frame(flag, input)?;
+    match value {
+        Some(value) => write(&ns, id.id(), &value),
+        None => remove(&ns, id.id()),
+    }
+}
+
+// File keychains bind a partition to the creating executable's code hash.
+fn gui_owner() -> Res<Option<PathBuf>> {
+    let current = std::env::current_exe().map_err(|_| "Cannot locate the vault executable")?;
+    if current.file_name().and_then(|name| name.to_str()) == Some("orca-lite") {
+        return Ok(sibling_executable(&current));
+    }
+    Ok(None)
+}
+
+fn delegate(sibling: &Path, ns: &str, id: &str, value: Option<&VaultSecret>) -> Res<()> {
+    crate::require_user()?;
+    let flag = if value.is_some() { STORE } else { REMOVE };
+    let mut frame = Zeroizing::new(Vec::with_capacity(FRAME_LIMIT));
+    frame.extend_from_slice(ns.as_bytes());
+    frame.push(b'\n');
+    frame.extend_from_slice(id.as_bytes());
+    frame.push(b'\n');
+    if let Some(value) = value {
+        frame.extend_from_slice(value.0.as_bytes());
+    }
+    let keys = ["HOME", "CFFIXED_USER_HOME", "TMPDIR", "USER", "PATH"];
+    let mut child = Command::new(sibling)
+        .env_clear()
+        .envs(
+            keys.into_iter()
+                .filter_map(|key| std::env::var_os(key).map(|v| (key, v))),
+        )
+        .arg(flag)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "Cannot start Keychain owner")?;
+    let sent = child.stdin.take().is_some_and(|mut pipe| {
+        // SAFETY: this live pipe's write end is private to the parent. Never wait on a stuck child.
+        let result = unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+        result == 0 && pipe.write_all(&frame).is_ok()
+    });
+    drop(frame);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while sent && Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(_)) => return Err("Keychain owner denied the operation".into()),
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Err("Keychain owner unavailable or timed out".into())
 }
 
 unsafe fn owned(result: CFTypeRef) -> Res<CFType> {
@@ -123,6 +231,10 @@ fn query(namespace: &str, id: &str) -> Vec<(CFString, CFType)> {
 }
 
 pub(super) fn write(ns: &str, id: &str, value: &VaultSecret) -> Res<()> {
+    disable_ui_prompts()?;
+    if let Some(sibling) = gui_owner()? {
+        return delegate(&sibling, ns, id, Some(value));
+    }
     let mut pairs = query(ns, id);
     let filter = CFDictionary::from_CFType_pairs(&pairs);
     let data = CFData::from_buffer(value.0.as_bytes()).into_CFType();
@@ -147,6 +259,7 @@ pub(super) fn write(ns: &str, id: &str, value: &VaultSecret) -> Res<()> {
 }
 
 pub(super) fn read(ns: &str, id: &str) -> Res<VaultSecret> {
+    disable_ui_prompts()?;
     let mut pairs = query(ns, id);
     let mut result = ptr::null();
     // SAFETY: the query requests a single retained result, released by CFType after copying.
@@ -168,6 +281,10 @@ pub(super) fn read(ns: &str, id: &str) -> Res<VaultSecret> {
 }
 
 pub(super) fn remove(ns: &str, id: &str) -> Res<()> {
+    disable_ui_prompts()?;
+    if let Some(sibling) = gui_owner()? {
+        return delegate(&sibling, ns, id, None);
+    }
     let filter = CFDictionary::from_CFType_pairs(&query(ns, id));
     // SAFETY: the retained query names one service and account.
     match unsafe { SecItemDelete(filter.as_concrete_TypeRef()) } {
@@ -180,6 +297,42 @@ pub(super) fn remove(ns: &str, id: &str) -> Res<()> {
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::symlink};
+
+    #[test]
+    fn internal_frames_accept_only_bound_stores_and_empty_removals() {
+        let ns = "a1".repeat(16);
+        let binding = "de".repeat(32);
+        let header = format!("{ns}\na_B-9\n");
+        let payload = format!("{binding}\nline one\nline two");
+        let store = format!("{header}{payload}");
+        let (namespace, id, value) = internal_frame("--internal-vault-store", store.as_bytes()).unwrap();
+        assert_eq!(namespace, ns);
+        assert_eq!(id.id(), "a_B-9");
+        assert_eq!(value.unwrap().0.as_str(), payload);
+        assert!(internal_frame("--internal-vault-remove", header.as_bytes())
+            .unwrap()
+            .2
+            .is_none());
+        assert!(internal_frame("--internal-vault-remove", store.as_bytes()).is_err());
+        assert!(internal_frame("--internal-vault-read", header.as_bytes()).is_err());
+        for invalid in [
+            String::new(),
+            header.clone(),
+            format!("{header}{binding}\n"),
+            format!("{header}{binding}\nx\0y"),
+            format!("{header}{binding}\n{}", "x".repeat(2401)),
+            format!("{header}raw"),
+            store.replace(&ns, "a"),
+            store.replace(&ns, &"z".repeat(32)),
+            store.replace("a_B-9", "../item"),
+            store.replace("a_B-9", ""),
+        ] {
+            assert!(internal_frame("--internal-vault-store", invalid.as_bytes()).is_err());
+        }
+        let mut oversized = std::io::repeat(b'a').take(10000);
+        assert!(internal_frame("--internal-vault-store", &mut oversized).is_err());
+        assert_eq!(oversized.limit(), 1807);
+    }
 
     #[test]
     fn sibling_trust_is_limited_to_the_other_regular_executable() {

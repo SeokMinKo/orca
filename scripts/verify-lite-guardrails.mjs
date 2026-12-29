@@ -267,7 +267,19 @@ const REQUIRED_CODE = [
   [KEYCHAIN, 'write', /let mut pairs = query\(ns, id\);\s*let filter = CFDictionary::from_CFType_pairs\(&pairs\)[\s\S]*-25299 => status\(SecItemUpdate\(\s*filter\.as_concrete_TypeRef\(\),\s*CFDictionary::from_CFType_pairs\(&\[value_data\]\)/, 'Phase 10A Keychain noninteractive add and data-only update'],
   [KEYCHAIN, 'read', /let mut pairs = query\(ns, id\);[\s\S]*let lookup = CFDictionary::from_CFType_pairs\(&pairs\)[\s\S]*SecItemCopyMatching\(\s*lookup\.as_concrete_TypeRef\(\)/, 'Phase 10A Keychain noninteractive lookup'],
   [KEYCHAIN, 'remove', /CFDictionary::from_CFType_pairs\(&query\(ns, id\)\)[\s\S]*SecItemDelete\(filter\.as_concrete_TypeRef\(\)/, 'Phase 10A Keychain noninteractive deletion'],
-  [KEYCHAIN, null, /^(?![\s\S]*Command::)[\s\S]*match SecItemAdd\([\s\S]*SecItemUpdate\([\s\S]*SecItemCopyMatching\([\s\S]*SecItemDelete\(/, 'Phase 10A native Keychain'],
+  [KEYCHAIN, 'disable_ui_prompts', /status\(unsafe \{ SecKeychainSetUserInteractionAllowed\(0\) \}\)/, 'Phase 10A Keychain owner disables file keychain prompts'],
+  [KEYCHAIN, 'write', /\{\s*disable_ui_prompts\(\)\?;\s*if let Some\(sibling\) = gui_owner\(\)\? \{\s*return delegate\(&sibling, ns, id, Some\(value\)\);/, 'Phase 10A Keychain owner stores'],
+  [KEYCHAIN, 'remove', /\{\s*disable_ui_prompts\(\)\?;\s*if let Some\(sibling\) = gui_owner\(\)\? \{\s*return delegate\(&sibling, ns, id, None\);/, 'Phase 10A Keychain owner removes'],
+  [KEYCHAIN, 'read', /^(?![\s\S]*delegate\()[\s\S]*\{\s*disable_ui_prompts\(\)\?;\s*let mut pairs = query\(/, 'Phase 10A Keychain owner reads locally without prompts'],
+  [KEYCHAIN, 'gui_owner', /std::env::current_exe\(\)[\s\S]*current\.file_name\(\)[^\n]* == Some\("orca-lite"\) \{\s*return Ok\(sibling_executable\(&current\)\);/, 'Phase 10A Keychain owner is the GUI sibling'],
+  [KEYCHAIN, 'delegate', /crate::require_user\(\)\?;\s*let flag = if value\.is_some\(\) \{ STORE \} else \{ REMOVE \};\s*let mut frame = Zeroizing::new[\s\S]*let keys = \["HOME", "CFFIXED_USER_HOME", "TMPDIR", "USER", "PATH"\];\s*let mut child = Command::new\(sibling\)\s*\.env_clear\(\)\s*\.envs\(\s*keys\.into_iter\(\)\s*\.filter_map\(\|key\| std::env::var_os\(key\)\.map\(\|v\| \(key, v\)\)\),?\s*\)\s*\.arg\(flag\)\s*\.stdin\(Stdio::piped\(\)\)\s*\.stdout\(Stdio::null\(\)\)\s*\.stderr\(Stdio::null\(\)\)\s*\.spawn\(\)/, 'Phase 10A Keychain owner stdin only'],
+  [KEYCHAIN, 'delegate', /pipe\.write_all\(&frame\)[\s\S]*drop\(frame\);[\s\S]*Instant::now\(\) < deadline[\s\S]*child\.try_wait\(\)[\s\S]*child\.kill\(\)[\s\S]*child\.wait\(\)/, 'Phase 10A Keychain owner timeout and cleanup'],
+  [KEYCHAIN, 'internal_frame', /Zeroizing::new[\s\S]*\.take\(FRAME_LIMIT as u64 \+ 1\)[\s\S]*frame\.len\(\) > FRAME_LIMIT[\s\S]*!hex\(ns, 32\)[\s\S]*VaultRef::from_id\(id\)\?;[\s\S]*match flag \{\s*STORE => \{[\s\S]*REMOVE if blob\.is_empty\(\) => None,\s*_ => return Err/, 'Phase 10A Keychain owner bounded frame'],
+  [KEYCHAIN, 'run_internal_keychain_op', /\{\s*crate::require_user\(\)\?;\s*let \(ns, id, value\) = internal_frame\(flag, input\)\?;\s*match value \{\s*Some\(value\) => write\(&ns, id\.id\(\), &value\),\s*None => remove\(&ns, id\.id\(\)\),\s*\}\s*\}$/, 'Phase 10A Keychain owner accepts only user writes and removals'],
+  [CORE + 'lib.rs', 'require_user', /if \[config::AGENT_ENV, "ORCA_LITE_SENDER"\]\s*\.iter\(\)\s*\.any\(\|key\| std::env::var_os\(key\)\.is_some\(\)\)\s*\{\s*return Err/, 'Phase 10A Keychain owner excludes agents and senders'],
+  ['src-tauri/src/main.rs', 'main', /^(?![\s\S]*(?:--internal-vault-(?:read|get)|\bread\(|\bprintln!))[\s\S]*!matches!\(flag, "--internal-vault-store" \| "--internal-vault-remove"\)\s*\|\| args\.next\(\)\.is_some\(\)\s*\|\| orca_lite_core::require_user\(\)\.is_err\(\)\s*\|\| orca_lite_core::browser_vault::run_internal_keychain_op\(flag, std::io::stdin\(\)\.lock\(\)\)\.is_err\(\)[\s\S]*std::process::exit\(1\);[\s\S]*return;[\s\S]*orca_lite_lib::run\(\)/, 'Phase 10A Keychain owner user-only entry point'],
+  [KEYCHAIN, null, /const STORE: &str = "--internal-vault-store";\s*const REMOVE: &str = "--internal-vault-remove";\s*const FRAME_LIMIT: usize = 8192;/, 'Phase 10A Keychain owner operations'],
+  [KEYCHAIN, null, /^(?![\s\S]*Command::[\s\S]*Command::)[\s\S]*Command::new\(sibling\)[\s\S]*match SecItemAdd\([\s\S]*SecItemUpdate\([\s\S]*SecItemCopyMatching\([\s\S]*SecItemDelete\(/, 'Phase 10A native Keychain'],
   [CORE + 'browser_credentials.rs', null, /^(?![\s\S]*Command::)[\s\S]*CRED_PERSIST_LOCAL_MACHINE[\s\S]*CredWriteW\([\s\S]*CredReadW\([\s\S]*CredFree\([\s\S]*CredDeleteW\(/, 'Phase 10A native Credential Manager'],
   [STORE, 'checked_url', /browser_policy::validate_navigation_url\(url\)\?;[\s\S]*browser_policy::destination\(url\)/, 'Phase 10A safe bookmark URLs'],
   [STORE, 'save_bookmark', /let url = checked_url\(&url\)\?;[\s\S]*persist_bookmarks\(/, 'Phase 10A bookmark save'],
@@ -833,6 +845,11 @@ export function check(files) {
   if (createHash('sha256').update(text('AGENTS.md')).digest('hex') !== AGENTS_MD_SHA256) fail('AGENTS.md', 'was changed')
   text('package-lock.json')
   text('Cargo.lock')
+  for (const path of [KEYCHAIN, 'src-tauri/src/main.rs']) {
+    if (/--internal-vault-(?!store"|remove")[^"]/.test(shipped(text(path)))) {
+      fail(path, 'Phase 10A Keychain owner only accepts store and remove')
+    }
+  }
   checkSidecarPlatform(text, fail)
   checkSidecarStartup(files, fail)
   checkPhase7(files, text, fail)

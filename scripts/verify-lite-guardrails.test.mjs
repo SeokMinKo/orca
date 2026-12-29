@@ -993,6 +993,29 @@ describe('Phase 10A browser security', () => {
   const ui = 'src/renderer/src/components/sidecar/'
   const editor = ui + 'SidecarBrowserVault.tsx'
   const chat = ui + 'SidecarBrowserChat.tsx'
+  const keychain = core + 'browser_keychain.rs'
+  const main = 'src-tauri/src/main.rs'
+  it.each([
+    [keychain, 'SecKeychainSetUserInteractionAllowed(0)', 'SecKeychainSetUserInteractionAllowed(1)'],
+    [keychain, 'disable_ui_prompts()?;', ''],
+    [keychain, 'disable_ui_prompts()?;\n    let mut pairs', 'let mut pairs'],
+    [keychain, 'return delegate(&sibling, ns, id, None);', 'return Ok(());'],
+    [keychain, 'None => remove(&ns, id.id())', 'None => read(&ns, id.id()).map(drop)'],
+    [keychain, '--internal-vault-store', '--internal-vault-get'],
+    [keychain, 'const STORE:', 'const EXTRA: &str = "--internal-vault-read"; const STORE:'],
+    [keychain, 'crate::require_user()?;', ''],
+    [keychain, '.arg(flag)', '.arg(flag).arg(ns)'],
+    [keychain, '.arg(flag)', '.env("EXTRA", id).arg(flag)'],
+    [keychain, '.stdin(Stdio::piped())', '.stdin(Stdio::inherit())'],
+    [keychain, '.stdout(Stdio::null())', '.stdout(Stdio::piped())'],
+    [keychain, 'Instant::now() < deadline', 'true'],
+    [main, 'orca_lite_core::require_user().is_err()', 'false'],
+    [main, 'args.next().is_some()', 'false'],
+    [main, '--internal-vault-remove"', '--internal-vault-remove" | "--internal-vault-read"'],
+    [core + 'lib.rs', 'config::AGENT_ENV, "ORCA_LITE_SENDER"', 'config::AGENT_ENV']
+  ])('rejects unsafe Keychain owner delegation', (path, from, to) => {
+    expect(edited(path, from, to)).toContain('Keychain owner')
+  })
   it.each([
     ['src/renderer/src/assets/sidecar.css', 'SidecarBrowser*.tsx', 'SidecarBrowser.tsx', 'lazy browser styles'],
     ['src/renderer/src/lib/browser.ts', 'call<number>(\'browser_chat_send\'', 'call<number>(\'chat_send\'', 'typed chat endpoint'],

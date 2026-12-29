@@ -37,6 +37,8 @@ mod native {
 }
 #[cfg(not(test))]
 use native as backend;
+#[cfg(target_os = "macos")]
+pub use native::run_internal_keychain_op;
 type Res<T> = Result<T, String>;
 const INDEX: &str = "browser-vault.json";
 const LOGIN: &str = include_str!("browser_login.js");
@@ -358,6 +360,31 @@ mod backend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn internal_keychain_rejects_agent_before_parsing() {
+        if std::env::var_os("TEST_VAULT_CALLER").is_some() {
+            let denied = run_internal_keychain_op("--internal-vault-store", std::io::empty());
+            assert_eq!(denied.unwrap_err(), "Only the user can change this setting");
+            return;
+        }
+        for key in ["ORCA_LITE_AGENT", "ORCA_LITE_SENDER"] {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .env_clear()
+                .env("ORCA_BACKGROUND_LAUNCH", "1")
+                .env("TEST_VAULT_CALLER", "1")
+                .env(key, "1")
+                .args([
+                    "--exact",
+                    "browser_vault::tests::internal_keychain_rejects_agent_before_parsing",
+                ])
+                .output()
+                .unwrap();
+            assert!(result.status.success());
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+        }
+    }
 
     #[test]
     fn browser_vault_metadata_never_carries_secrets() {
