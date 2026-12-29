@@ -67,9 +67,9 @@ async (scene) => {
       window.addEventListener('error', (ev) => consoleErrors.push(String(ev.message || ev.error || 'window error').slice(0, 240)))
       window.addEventListener('unhandledrejection', (ev) => consoleErrors.push(String(ev.reason || 'unhandled rejection').slice(0, 240)))
 
-      // Hidden WebKit freezes ::details-content transitions; disable so disclosures settle synchronously.
+      // Hidden WebKit freezes CSS exit transitions/animations; disable on disclosures and closed overlays so Radix Presence unmounts synchronously.
       const detailsSheet = new CSSStyleSheet()
-      detailsSheet.replaceSync('details::details-content { transition: none !important }')
+      detailsSheet.replaceSync('details::details-content { transition: none !important } [data-slot="select-content"][data-state="closed"], [data-slot="popover-content"][data-state="closed"], [data-slot="dropdown-menu-content"][data-state="closed"] { animation: none !important; transition: none !important }')
       document.adoptedStyleSheets = [...document.adoptedStyleSheets, detailsSheet]
 
       const name = el => (
@@ -111,7 +111,7 @@ async (scene) => {
             if (Number.isFinite(anim.effect?.getComputedTiming().endTime)) anim.finish()
           }
           const cur = within()?.querySelector('[role="combobox"][aria-label="' + label + '"]')
-          return !document.querySelector('[role="listbox"]:not([data-state="closed"])') && cur?.textContent.includes(optionPrefix)
+          return !document.querySelector('[role="listbox"]') && !document.querySelector('[data-slot="select-content"]') && cur?.textContent.includes(optionPrefix)
         })
       }
 
@@ -613,6 +613,9 @@ async (scene) => {
         skillsDisabled: checkDisabled('button[aria-label="Skills"]')
       }
       sidechatConfirmPickers.allLocked = Object.values(sidechatConfirmPickers).every(Boolean)
+      await wait('confirm popovers closed', () =>
+        !document.querySelector('[data-slot="select-content"], [role="listbox"], [role="dialog"][aria-label="Model and effort"]')
+      )
       await captureShot('ux-sidechat-confirm-1280', { group: 'conversation_ux', sidechatConfirmPickers })
       await click('Deny', () => side()?.querySelector('[role="group"][aria-label="사이드 챗 승인"]'))
       await wait('side chat confirm dismissed', () => !side()?.querySelector('[role="group"][aria-label="사이드 챗 승인"]'))
@@ -767,7 +770,7 @@ async (scene) => {
             if (Number.isFinite(anim.effect?.getComputedTiming().endTime)) anim.finish()
           }
           const cur = within()?.querySelector('[role="combobox"][aria-label="' + label + '"]')
-          return !document.querySelector('[role="listbox"]:not([data-state="closed"])') && cur?.textContent.includes(optionPrefix)
+          return !document.querySelector('[role="listbox"]') && !document.querySelector('[data-slot="select-content"]') && cur?.textContent.includes(optionPrefix)
         })
       }
       const main = () => document.querySelector('main') ?? document

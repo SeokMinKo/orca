@@ -579,3 +579,44 @@ it('forgets the side chat draft of a deleted chat and keeps the others', async (
   await pickOption('Chat', 'Main Chat 1')
   await until('cleared directly', () => sideTextarea()?.value === '')
 })
+
+it('closes open AgentPicker, ModePicker, and ModelPicker popovers immediately when locked becomes truthy', async () => {
+  const { states } = await setupWorkspace()
+  await press('사이드 챗  Ctrl+Shift+S')
+  await until('side chat opened', () => sidePanel() !== null)
+
+  const openAndLock = async (openFn: () => Promise<void>, findPopover: () => Element | null) => {
+    await openFn()
+    await until('popover opened', findPopover)
+    states[1] = { ...emptySideState(1), exists: true, running: true, runningMessageId: 777 }
+    await act(async () => emit('side-chat:state', { mainThreadId: 1, state: 'running' }))
+    await until('popover closed on lock', () => findPopover() === null)
+    states[1] = { ...emptySideState(1), exists: true, running: false, runningMessageId: null }
+    await act(async () => emit('side-chat:state', { mainThreadId: 1, state: 'idle' }))
+    await until('controls unlocked', () => !sidePanel()!.querySelector<HTMLButtonElement>('[role=combobox][aria-label="사이드 챗 에이전트"]')!.disabled)
+    expect(findPopover()).toBeNull()
+  }
+
+  await openAndLock(
+    async () => {
+      const trigger = sidePanel()!.querySelector<HTMLButtonElement>('[role=combobox][aria-label="사이드 챗 에이전트"]')!
+      await act(async () => trigger.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })))
+    },
+    () => document.querySelector('[data-slot="select-content"]')
+  )
+
+  await openAndLock(
+    async () => {
+      const trigger = sidePanel()!.querySelector<HTMLButtonElement>('[role=combobox][aria-label="Access"]')!
+      await act(async () => trigger.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })))
+    },
+    () => document.querySelector('[data-slot="select-content"]')
+  )
+
+  await openAndLock(
+    async () => {
+      await press('Model and effort', sidePanel()!)
+    },
+    () => document.querySelector('[role="dialog"][aria-label="Model and effort"]')
+  )
+})

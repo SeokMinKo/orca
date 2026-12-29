@@ -316,7 +316,7 @@ function Agents() {
             {agent.custom ? (
               <span className="max-w-48 truncate font-mono text-xs text-muted-foreground">{joinArgs(agent.args)}</span>
             ) : null}
-            <Badge variant="compactMuted">{agent.path ? (agent.version ?? 'Installed') : 'Not installed'}</Badge>
+            <Badge variant="compactMuted" className="tabular-nums">{agent.path ? (agent.version ?? 'Installed') : 'Not installed'}</Badge>
             {agent.custom ? (
               <IconButton
                 label={`Remove ${agent.name}`}

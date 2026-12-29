@@ -1,15 +1,22 @@
 mark[data-match] {
   background: color-mix(in srgb, var(--markdown-search-match) 40%, transparent);
-  color: inherit;
+  color: var(--foreground);
   border-radius: 2px;
+}
+
+.dark mark[data-match] {
+  background: color-mix(in srgb, var(--markdown-search-match) 28%, transparent);
+  color: #ffffff;
 }
 
 mark[data-match][data-active] {
   background: var(--markdown-search-match);
+  color: var(--foreground);
   outline: 1px solid var(--foreground);
 }
 
 .dark mark[data-match][data-active] {
+  background: var(--markdown-search-match);
   color: var(--primary-foreground);
 }
 

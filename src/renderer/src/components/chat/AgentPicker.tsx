@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { ShieldAlert } from 'lucide-react'
 import {
   Select,
@@ -33,8 +33,18 @@ export function AgentPicker({
   const agents = useApp((state) => state.agents)
   const installed = installedAgents(agents)
   const known = installed.some((agent) => agent.id === value)
+  const [open, setOpen] = useState(false)
+  useEffect(() => {
+    if (disabled) setOpen(false)
+  }, [disabled])
   return (
-    <Select value={value} onValueChange={onChange} disabled={disabled}>
+    <Select
+      value={value}
+      open={disabled ? false : open}
+      onOpenChange={(next) => setOpen(disabled ? false : next)}
+      onValueChange={onChange}
+      disabled={disabled}
+    >
       <SelectTrigger size={size} aria-label={label}>
         <SelectValue placeholder="Choose an agent" />
       </SelectTrigger>
@@ -103,9 +113,19 @@ export function ModePicker({
   offerFull?: boolean
 }) {
   const { choose, dialog } = useModeChoice(onChange)
+  const [open, setOpen] = useState(false)
+  useEffect(() => {
+    if (disabled) setOpen(false)
+  }, [disabled])
   return (
     <>
-      <Select value={value} onValueChange={(mode) => choose(mode as AccessMode)} disabled={disabled}>
+      <Select
+        value={value}
+        open={disabled ? false : open}
+        onOpenChange={(next) => setOpen(disabled ? false : next)}
+        onValueChange={(mode) => choose(mode as AccessMode)}
+        disabled={disabled}
+      >
         <SelectTrigger size={size} aria-label="Access">
           <SelectValue />
         </SelectTrigger>

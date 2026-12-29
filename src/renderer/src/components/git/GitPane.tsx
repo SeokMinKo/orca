@@ -233,7 +233,7 @@ export function GitPane({ workspace }: { workspace: string }) {
                 aria-label="Commit message"
                 placeholder="Commit message"
                 rows={2}
-                className="scrollbar-sleek field-sizing-content max-h-40 min-h-14 resize-none rounded-md border border-input bg-background px-2 py-1.5 text-xs outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50"
+                className="scrollbar-sleek field-sizing-content max-h-40 min-h-14 resize-none rounded-md border border-input bg-background px-2 py-1.5 text-xs outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50"
                 onKeyDown={(event) => {
                   if (event.key === 'Enter' && isPrimaryMod(event) && message.trim() && staged.length > 0 && !busy) {
                     event.preventDefault()

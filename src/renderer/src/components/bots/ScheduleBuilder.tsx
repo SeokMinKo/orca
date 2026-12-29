@@ -449,7 +449,7 @@ export function ScheduleBuilder({
         <div className="grid gap-2 rounded-lg bg-muted/50 p-3" aria-label="스케줄 미리보기">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="text-xs font-medium text-foreground">{validation.summary}</p>
-            <Badge variant="compactMuted" className="font-mono" title={value.trim()}>
+            <Badge variant="compactMuted" className="font-mono tabular-nums" title={value.trim()}>
               {value.trim()}
             </Badge>
           </div>

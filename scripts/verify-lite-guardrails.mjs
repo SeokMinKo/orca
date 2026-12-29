@@ -286,11 +286,20 @@ const PICKERS_LOCKED = 'Impeccable: nothing of a request changes while it waits 
 const NARROW = 'Impeccable: at 900px the page keeps 360px beside the sidebar and the sidecar'
 const REQUIRED_CODE = [
   [COMPONENTS + 'chat/SideChatPanel.tsx', null, /aria-label="최근 메인 맥락 스냅샷"\s[^>]*?disabled=\{!!skillLocked\}[\s\S]*<QuoteChips\s[^>]*?disabled=\{!!skillLocked\}[\s\S]*<AgentPicker\s[^>]*?disabled=\{!!skillLocked\}[\s\S]*<ModePicker\s[^>]*?disabled=\{!!skillLocked\}[\s\S]*<ModelPicker\s[\s\S]*?locked=\{skillLocked\}/, PICKERS_LOCKED],
+  [COMPONENTS + 'chat/AgentPicker.tsx', null, /export function AgentPicker[\s\S]*?if \(disabled\) setOpen\(false\)[\s\S]*?open=\{disabled \? false : open\}[\s\S]*?export function ModePicker[\s\S]*?if \(disabled\) setOpen\(false\)[\s\S]*?open=\{disabled \? false : open\}/, PICKERS_LOCKED],
+  [COMPONENTS + 'chat/ModelEffort.tsx', null, /export function ModelPicker[\s\S]*?if \(locked\) setOpen\(false\)[\s\S]*?aria-expanded=\{open && !locked\}/, PICKERS_LOCKED],
   [PAGE_CHAT, null, /const pickers = \(locked: string \| undefined\) =>[\s\S]*\{pickers\(skillLocked\)\}/, PICKERS_LOCKED],
   [COMPONENTS + 'chat/ChatPane.tsx', null, /^(?![\s\S]*(?:from|import) '\.\/SideChatPanel')[\s\S]*call\('thread_delete', \{ id: deleting\.id \}\)\s*\.then\(\(\) => \{\s*clearSideChatDraft\(deleting\.id\)/, 'Impeccable: a deleted chat takes its side chat draft along, without loading the panel'],
+  ['src-tauri/src/commands.rs', 'delete_thread_checked', /if app\.agents\.is_running\(id\)[\s\S]*if app\.side_chats\.is_running\(id\)[\s\S]*app\.side_chats\.guard_idle\(id, \|\| app\.db\.delete_thread\(id\)\)\?;/, 'Impeccable: deleting a chat stops if its side chat is still running'],
+  ['src-tauri/src/commands.rs', 'thread_delete', /delete_thread_checked\(&app, id\)/, 'Impeccable: deleting a chat stops if its side chat is still running'],
+  ['src-tauri/src/commands.rs', 'worktree_remove', /app\.agents\.is_running\(t\.id\) \|\| app\.side_chats\.is_running\(t\.id\)/, 'Impeccable: removing a worktree stops if a side chat is still running'],
   [COMPONENTS + 'chat/ChatNavigator.tsx', null, /aria-pressed=\{pinned\} disabled=\{!ready\}[\s\S]*ready=\{pins\.data !== null\}/, 'Impeccable: a star pressed before the saved ones are loaded would be taken away'],
   [COMPONENTS + 'sidecar/SidecarDock.tsx', null, /const MIN_PAGE = 360\b[\s\S]*<aside aria-label="Sidecar" className="[^"]*\boverflow-x-hidden\b[\s\S]*role="tablist" aria-label="Sidecars"[\s\S]{0,160}\bflex-nowrap\b[^"]*\boverflow-x-auto\b/, NARROW],
+  [COMPONENTS + 'shell/primitives.tsx', null, /export function ContentHeader[\s\S]*?\bflex-wrap\b[^'"]*\bpy-1\b/, NARROW],
   ['src/renderer/src/assets/main.css', null, /@media \(max-width: 960px\) \{\s*\.app-shell-frame\[data-sidecar-open\] \{[^}]*--effective-sidebar-width: min\(var\(--sidebar-width\), 224px\);\s*--sidecar-max-width: 288px;/, NARROW],
+  ['src/renderer/src/assets/main.css', null, /input::placeholder,\s*textarea::placeholder \{\s*color: var\(--muted-foreground\);\s*opacity: 1;\s*\}/, 'Impeccable: placeholders stay at WCAG AA contrast'],
+  [COMPONENTS + 'sidecar/SidecarAskBar.tsx', null, /<ImeTextarea aria-label="Question"[\s\S]*?placeholder:text-muted-foreground/, 'Impeccable: placeholders stay at WCAG AA contrast'],
+  ['src/renderer/src/assets/chat-find.css', null, /\.dark mark\[data-match\] \{[^}]*color: #ffffff;[\s\S]*\.dark mark\[data-match\]\[data-active\] \{[^}]*color: var\(--primary-foreground\);/, 'Impeccable: dark FindBar mark highlights stay at WCAG AA contrast'],
   ['src/renderer/src/assets/main.css', null, /select:focus-visible \{[^}]*border-color: var\(--ring\);\s*box-shadow:/, 'Impeccable: a native select shows a focus ring'],
   [BROWSER_ACTIONS, null, /pub fn check\(&self\) -> Res<\(\)> \{[\s\S]*Self::Type \{ \.\. \} if secret => return Err\([\s\S]*no_secret\(&json!\(self\)\)/, ACTION_NO_SECRET],
   [BROWSER_ACTIONS, 'export_json', /no_secret\(&file\)\?;/, ACTION_NO_SECRET],
@@ -710,7 +719,8 @@ const REGRESSIONS = {
     'web_content_is_always_marked_as_untrusted',
     'matches_shared_cross_language_parity_fixtures',
     'browser_replay_deterministic_extracts_wrapped_outputs_and_regex',
-    'browser_replay_blocks_cross_origin_redirect_and_pauses_on_2fa_and_captcha'
+    'browser_replay_blocks_cross_origin_redirect_and_pauses_on_2fa_and_captcha',
+    'thread_delete_blocks_running_side_chat_and_cascades_cleanly_when_idle'
   ],
   'src/renderer/src/': {
     'App.test.tsx': [
@@ -785,6 +795,14 @@ const REGRESSIONS = {
     ],
     'components/settings/SettingsPage.test.tsx': [
       'reloads agent defaults immediately after adding or removing a custom agent'
+    ],
+    'assets/contrast.test.ts': [
+      'keeps text at 4.5:1 and focus rings at 3:1 in %s',
+      'keeps diff, warning badge, placeholder, and FindBar mark highlights at WCAG AA in %s'
+    ],
+    'components/chat/SideChatPanel.test.tsx': [
+      'locks every control of the request while it waits for a yes, and keeps a quote made meanwhile for the next one',
+      'closes open AgentPicker, ModePicker, and ModelPicker popovers immediately when locked becomes truthy'
     ]
   }
 }

@@ -51,7 +51,7 @@ export function SidecarAskBar({ preferred, view }: { preferred: string | null; v
             void send()
           }
         }}
-        className="scrollbar-sleek field-sizing-content max-h-32 min-h-12 resize-none rounded-md border border-input bg-background px-2 py-1.5 text-xs outline-none focus-visible:border-ring" />
+        className="scrollbar-sleek field-sizing-content max-h-32 min-h-12 resize-none rounded-md border border-input bg-background px-2 py-1.5 text-xs outline-none placeholder:text-muted-foreground focus-visible:border-ring" />
       <div className="flex items-center gap-1.5">
         {/* The system's own menu; the styled one would add megabytes to this small window. */}
         <select aria-label="Send to" value={target} onChange={(event) => setChosen(event.target.value)}

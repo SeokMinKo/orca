@@ -129,6 +129,9 @@ export function ModelEffort({ name, agentId, bot, settings, value, inherited = {
 /** The same for a composer: a button that says what applies, and the choice behind it. */
 export function ModelPicker({ locked, ...props }: Omit<Parameters<typeof ModelEffort>[0], 'name' | 'disabled'> & { locked?: string }) {
   const [open, setOpen] = useState(false)
+  useEffect(() => {
+    if (locked) setOpen(false)
+  }, [locked])
   const trigger = useRef<HTMLButtonElement>(null)
   const { value, inherited, settings } = props
   const effort = settings?.supportsEffort === false ? null : value.effort ?? inherited?.effort
@@ -136,7 +139,7 @@ export function ModelPicker({ locked, ...props }: Omit<Parameters<typeof ModelEf
   return (
     <span title={locked}>
       <Button ref={trigger} type="button" size="xs" variant="outline" className="h-7 max-w-44 font-normal" aria-label="Model and effort" aria-haspopup="dialog"
-        aria-expanded={open} disabled={!!locked || !props.agentId} onClick={() => setOpen(!open)}>
+        aria-expanded={open && !locked} disabled={!!locked || !props.agentId} onClick={() => setOpen(!open)}>
         <span className="truncate">{model ?? 'Default model'}{effort && effort !== 'default' ? ` · ${effort}` : ''}</span>
         <ChevronDown className="opacity-50" />
       </Button>

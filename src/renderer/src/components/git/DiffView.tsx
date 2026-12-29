@@ -26,7 +26,7 @@ function Lines({ file, review }: Props) {
   return (
     <>
       <div className="scrollbar-sleek overflow-x-auto select-text">
-        <table className="min-w-full border-collapse font-mono text-xs leading-5">
+        <table className="min-w-full border-collapse font-mono text-xs leading-5 tabular-nums">
           {file.hunks.map((hunk, index) => {
             const lines = hunk.lines.slice(0, Math.max(0, left))
             left -= lines.length

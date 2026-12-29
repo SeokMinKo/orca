@@ -1362,19 +1362,34 @@ describe('Wave B search, overflow, and isolated side chat guardrails', () => {
 describe('Impeccable polish', () => {
   const components = 'src/renderer/src/components/'
   const css = 'src/renderer/src/assets/main.css'
+  const findCss = 'src/renderer/src/assets/chat-find.css'
+  const commands = 'src-tauri/src/commands.rs'
   it.each([
     [components + 'bots/Orchestration.tsx', '            Keep open', '            ✓ Keep open', 'never as an emoji'],
     [components + 'shell/primitives.tsx', 'font-semibold text-muted-foreground', 'font-semibold text-muted-foreground/80', 'under 4.5:1'],
+    [components + 'shell/primitives.tsx', 'px-1.5 py-1 select-none', 'px-1.5 select-none', 'keeps 360px'],
     [components + 'chat/SideChatPanel.tsx', "<AgentPicker\n                label=\"사이드 챗 에이전트\"\n                value={agentId}\n                disabled={!!skillLocked}", "<AgentPicker\n                label=\"사이드 챗 에이전트\"\n                value={agentId}\n                disabled={!!locked}", 'waits for a yes'],
     [components + 'chat/SideChatPanel.tsx', 'locked={skillLocked}', 'locked={locked}', 'waits for a yes'],
+    [components + 'chat/AgentPicker.tsx', 'open={disabled ? false : open}', 'open={open}', 'waits for a yes'],
+    [components + 'chat/ModelEffort.tsx', 'if (locked) setOpen(false)', '', 'waits for a yes'],
     [components + 'sidecar/SidecarBrowserChat.tsx', '{pickers(skillLocked)}', '{pickers(locked)}', 'waits for a yes'],
     [components + 'chat/ChatPane.tsx', 'clearSideChatDraft(deleting.id)', '', 'takes its side chat draft along'],
     [components + 'chat/ChatPane.tsx', "import { RailButtons } from './ChatRail'", "import { RailButtons } from './ChatRail'\nimport './SideChatPanel'", 'without loading the panel'],
+    [commands, 'if app.side_chats.is_running(id) {', 'if false {', 'side chat is still running'],
+    [commands, 'app.side_chats.guard_idle(id, || app.db.delete_thread(id))?;', 'app.db.delete_thread(id)?;', 'side chat is still running'],
+    [commands, 'delete_thread_checked(&app, id)', 'app.db.delete_thread(id)', 'side chat is still running'],
+    [commands, 'app.agents.is_running(t.id) || app.side_chats.is_running(t.id)', 'app.agents.is_running(t.id)', 'removing a worktree stops if a side chat is still running'],
+    [commands, 'fn thread_delete_blocks_running_side_chat_and_cascades_cleanly_when_idle(', 'fn gone(', 'lost the regression test'],
     [components + 'chat/ChatNavigator.tsx', ' disabled={!ready}', '', 'would be taken away'],
     [components + 'sidecar/SidecarDock.tsx', 'flex-col overflow-x-hidden', 'flex-col', 'keeps 360px'],
     [components + 'sidecar/SidecarDock.tsx', 'flex-nowrap', 'flex-wrap', 'keeps 360px'],
     [css, '--sidecar-max-width: 288px;', '', 'keeps 360px'],
-    [css, 'select:focus-visible', 'select:focus', 'shows a focus ring']
+    [css, 'input::placeholder,\n  textarea::placeholder {\n    color: var(--muted-foreground);\n    opacity: 1;\n  }', '', 'placeholders stay at WCAG AA'],
+    [components + 'sidecar/SidecarAskBar.tsx', 'placeholder:text-muted-foreground ', '', 'placeholders stay at WCAG AA'],
+    [findCss, 'color: #ffffff;', 'color: inherit;', 'dark FindBar mark highlights'],
+    [css, 'select:focus-visible', 'select:focus', 'shows a focus ring'],
+    ['src/renderer/src/assets/contrast.test.ts', 'keeps diff, warning badge, placeholder, and FindBar mark highlights at WCAG AA in %s', 'gone', 'lost the regression test'],
+    [components + 'chat/SideChatPanel.test.tsx', 'closes open AgentPicker, ModePicker, and ModelPicker popovers immediately when locked becomes truthy', 'gone', 'lost the regression test']
   ])('rejects %s', (path, from, to, why) => {
     expect(edited(path, from, to)).toContain(why)
   })
