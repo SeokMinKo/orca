@@ -38,7 +38,7 @@ const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
 const STDERR_TAIL: usize = 4 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Kind {
+pub(crate) enum Kind {
     Claude,
     Codex,
     Antigravity,
@@ -129,7 +129,7 @@ pub fn known(db: &Db, id: &str) -> Res<()> {
     Err(format!("Unknown agent: {id}"))
 }
 
-fn agent_program(db: &Db, env: &ChildEnv, id: &str) -> Res<(Kind, PathBuf, Vec<String>)> {
+pub(crate) fn agent_program(db: &Db, env: &ChildEnv, id: &str) -> Res<(Kind, PathBuf, Vec<String>)> {
     if let Some(agent) = built_in(id) {
         let path = agent.programs.iter().find_map(|p| env.find(p)).ok_or_else(|| {
             format!(
@@ -1710,6 +1710,297 @@ impl AgentRunner {
             }));
         });
         Ok(message_id)
+    }
+}
+
+/// Everything needed to run a single isolated CLI turn (used by Side Chat).
+pub(crate) struct IsolatedExec<'a> {
+    pub db: &'a Db,
+    pub env: &'a ChildEnv,
+    pub config: Option<&'a Config>,
+    pub bot: Option<&'a str>,
+    pub target: &'a ModelTarget,
+    pub profile: &'a crate::accounts::Profile,
+    pub cwd: &'a Path,
+    pub access: AccessMode,
+    pub session: Option<&'a str>,
+    pub prompt: &'a str,
+    pub mcp: (&'a [McpServer], &'a Path),
+    pub extra_env: &'a [(String, String)],
+    pub cancel: Arc<Notify>,
+    pub tree: Arc<Mutex<Option<ProcessTree>>>,
+}
+
+/// Result of a single isolated CLI turn.
+pub(crate) struct IsolatedOutcome {
+    pub status: &'static str,
+    pub content: String,
+    pub tools: Vec<String>,
+    pub calls: Vec<Value>,
+    pub session: Option<String>,
+    pub usage: Usage,
+    pub error: Option<String>,
+}
+
+/// Runs one isolated CLI turn with the exact same permission, MCP, profile, streaming, and process-tree
+/// cleanup rules as `AgentRunner`, without touching the main chat tables or `agent://` events.
+pub(crate) async fn run_isolated(
+    exec: IsolatedExec<'_>,
+    mut on_text: impl FnMut(&str) + Send,
+    mut on_tool: impl FnMut(&str) + Send,
+    mut on_checkpoint: impl FnMut(&str, &[String], Option<&str>) + Send,
+) -> IsolatedOutcome {
+    let fail = |error: String| IsolatedOutcome {
+        status: "failed",
+        content: String::new(),
+        tools: Vec::new(),
+        calls: Vec::new(),
+        session: None,
+        usage: Usage { agent_id: Some(exec.target.agent_id.clone()), model: exec.target.model.clone(), ..Usage::default() },
+        error: Some(error),
+    };
+    let (kind, program, base) = match agent_program(exec.db, exec.env, &exec.target.agent_id) {
+        Ok(found) => found,
+        Err(e) => return fail(e),
+    };
+    let prompt = if !exec.access.can_edit() && matches!(kind, Kind::Custom | Kind::Gemini) {
+        format!("Read only. Do not write files or run changes.\n{}", exec.prompt)
+    } else {
+        exec.prompt.to_owned()
+    };
+    let base = with_placeholders(base, exec.target);
+    let mut call = invocation(kind, &base, &prompt, exec.access, exec.session, exec.mcp);
+    choose_model(kind, exec.target, &mut call);
+
+    let skill_folders = exec
+        .config
+        .map(|config| SkillFolders::find(config, exec.db, exec.bot, exec.cwd, None))
+        .unwrap_or_default();
+
+    if exec.access == AccessMode::Edit && matches!(kind, Kind::Claude | Kind::OpenCode) {
+        let verify = match exec.db.setting("workspaceVerifyBash") {
+            Ok(value) => value != Some(json!(false)),
+            Err(_) => false,
+        };
+        let mut rules = Vec::new();
+        if verify {
+            rules.extend(WORKSPACE_VERIFY_BASH_TOOLS.iter().map(|&rule| rule.to_owned()));
+        }
+        if kind == Kind::OpenCode {
+            let commands: Vec<String> = rules
+                .iter()
+                .filter_map(|r| Some(r.strip_prefix("Bash(")?.strip_suffix(')')?.to_owned()))
+                .collect();
+            call.env.retain(|(key, _)| key != OPENCODE_RULES);
+            call.env.push((
+                OPENCODE_RULES.into(),
+                opencode_rules(exec.access, false, &commands, exec.mcp.0, &skill_folders),
+            ));
+            rules.clear();
+        }
+        for server in exec.mcp.0.iter().filter(|s| kind == Kind::Claude && s.enabled && s.allow_tools) {
+            let namespace = format!("{}__", server.name);
+            if exec.mcp.0.iter().any(|other| other.enabled && !other.allow_tools && other.name.starts_with(&namespace)) {
+                continue;
+            }
+            rules.push(format!("mcp__{namespace}*"));
+        }
+        if !rules.is_empty() {
+            call.args.push("--allowedTools".into());
+            call.args.extend(rules);
+        }
+    }
+    if kind == Kind::OpenCode && !exec.access.can_edit() {
+        call.env.retain(|(key, _)| key != OPENCODE_RULES);
+        call.env.push((
+            OPENCODE_RULES.into(),
+            opencode_rules(exec.access, false, &[], exec.mcp.0, &skill_folders),
+        ));
+    }
+
+    let mut vars = exec.env.vars();
+    vars.extend(call.env);
+    if let Err(error) = crate::child_env::apply_profile(&mut vars, &exec.target.agent_id, exec.profile) {
+        return fail(error);
+    }
+    let clean_extra: Vec<(String, String)> = exec
+        .extra_env
+        .iter()
+        .filter(|(k, _)| {
+            !crate::child_env::is_stale_dir(k)
+                && !k.eq_ignore_ascii_case("CODEX_HOME")
+                && !k.eq_ignore_ascii_case("CLAUDE_CONFIG_DIR")
+        })
+        .cloned()
+        .collect();
+    let mut command = Command::new(&program);
+    command
+        .args(&call.args)
+        .current_dir(exec.cwd)
+        .env_clear()
+        .envs(vars)
+        .envs(clean_extra)
+        .env("ORCA_LITE_ACCESS_MODE", exec.access.as_str())
+        .env(AGENT_ENV, "1")
+        .env("NO_COLOR", "1")
+        .env("TERM", "dumb")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let (mut child, tree) = match ProcessTree::spawn_async(&mut command) {
+        Ok(started) => started,
+        Err(e) => return fail(format!("Could not start {}: {e}", program.display())),
+    };
+    *lock(&exec.tree) = Some(tree.clone());
+
+    let mut stdin = child.stdin.take();
+    let stdin_data = call.stdin;
+    let feed = tokio::spawn(async move {
+        if let Some(pipe) = stdin.as_mut() {
+            let _ = pipe.write_all(stdin_data.as_bytes()).await;
+        }
+    });
+    let stderr = child.stderr.take();
+    let mut errors = tokio::spawn(async move { read_tail(stderr).await });
+
+    #[derive(Default)]
+    struct IsolatedBuffer {
+        content: String,
+        tools: Vec<String>,
+        session_seen: Option<String>,
+        unsaved: bool,
+    }
+
+    let buf: Mutex<IsolatedBuffer> = Mutex::default();
+    let mut calls = crate::tool_calls::Calls::default();
+    let mut usage = Usage {
+        agent_id: Some(exec.target.agent_id.clone()),
+        model: exec.target.model.clone(),
+        ..Usage::default()
+    };
+    let mut failure: Option<String> = None;
+    let mut cancelled = false;
+
+    if let Some(stdout) = child.stdout.take() {
+        let parser = Parser::new(kind);
+        let mut on_line = |value: &Value| {
+            calls.accept(value);
+            usage.accept(&exec.target.agent_id, value);
+        };
+        let mut on_event = |event| match event {
+            Event::Started => {}
+            Event::Text(text) => {
+                let mut state = lock(&buf);
+                if state.content.len() + text.len() <= MAX_REPLY_BYTES {
+                    state.content.push_str(&text);
+                    state.unsaved = true;
+                    drop(state);
+                    on_text(&text);
+                }
+            }
+            Event::Tool(label) => {
+                let mut state = lock(&buf);
+                state.tools.push(label.clone());
+                state.unsaved = true;
+                drop(state);
+                on_tool(&label);
+            }
+            Event::Session(id) => {
+                lock(&buf).session_seen = Some(id);
+            }
+            Event::Failed(reason) => failure = Some(reason),
+        };
+        let reply = read_reply(stdout, parser, &mut on_line, &mut on_event);
+        tokio::pin!(reply);
+        tokio::select! {
+            () = &mut reply => {}
+            result = child.wait() => {
+                if let Err(e) = result {
+                    diagnostics::log("warn", "side_chat_wait_error", json!({"error": e.to_string()}));
+                }
+                if let Some(tree) = lock(&exec.tree).take() {
+                    tree.kill();
+                }
+                let _ = tokio::time::timeout(KILL_GRACE, &mut reply).await;
+            }
+            () = exec.cancel.notified() => cancelled = true,
+            () = async {
+                loop {
+                    tokio::time::sleep(CHECKPOINT_EVERY).await;
+                    let snapshot = {
+                        let mut state = lock(&buf);
+                        if state.unsaved {
+                            state.unsaved = false;
+                            Some((state.content.clone(), state.tools.clone(), state.session_seen.clone()))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((c, t, s)) = snapshot {
+                        on_checkpoint(&c, &t, s.as_deref());
+                    }
+                }
+            } => {}
+        }
+    }
+    if cancelled {
+        tree.terminate();
+    }
+    let status = tokio::select! {
+        status = child.wait() => status,
+        () = async {
+            if !cancelled {
+                exec.cancel.notified().await;
+                cancelled = true;
+                tree.terminate();
+            }
+            tokio::time::sleep(KILL_GRACE).await;
+        } => {
+            tree.kill();
+            child.wait().await
+        }
+    };
+    if let Some(tree) = lock(&exec.tree).take() {
+        tree.kill();
+    }
+    feed.abort();
+    let stderr = match tokio::time::timeout(KILL_GRACE, &mut errors).await {
+        Ok(Ok(text)) => text,
+        _ => {
+            errors.abort();
+            String::new()
+        }
+    };
+    let final_buf = buf.into_inner().unwrap_or_else(|e| e.into_inner());
+    let content = final_buf.content;
+    let tools = final_buf.tools;
+    let session_seen = final_buf.session_seen;
+    if kind == Kind::Gemini {
+        if let Ok(value) = serde_json::from_str(content.trim()) {
+            usage.accept(&exec.target.agent_id, &value);
+        }
+    }
+    let ok = status.as_ref().is_ok_and(|s| s.success());
+    let (status, error) = if cancelled {
+        ("cancelled", None)
+    } else if let Some(reason) = failure {
+        ("failed", Some(reason))
+    } else if ok && !content.trim().is_empty() {
+        ("done", None)
+    } else if ok {
+        ("failed", Some(if stderr.is_empty() { "The agent finished without a reply".into() } else { stderr }))
+    } else {
+        let code = status.map_or_else(|e| e.to_string(), |s| s.to_string());
+        ("failed", Some(if stderr.is_empty() { format!("The agent stopped: {code}") } else { stderr }))
+    };
+    IsolatedOutcome {
+        status,
+        content: content.trim().to_owned(),
+        tools,
+        calls: calls.rows,
+        session: session_seen,
+        usage,
+        error,
     }
 }
 

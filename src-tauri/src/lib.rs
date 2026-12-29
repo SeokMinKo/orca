@@ -32,6 +32,7 @@ pub(crate) struct App {
     pub workspaces: git::Workspaces,
     pub ptys: pty::PtyManager,
     pub agents: Arc<agents::AgentRunner>,
+    pub side_chats: Arc<orca_lite_core::side_chat::SideChatRunner>,
     pub watch: fs_watch::WatchManager,
     pub sidecar: sidecar_window::SidecarWindow,
     pub sidecar_watch: sidecar_watch::Control,
@@ -48,6 +49,7 @@ impl App {
         sidecar_browser::shutdown();
         self.status_line.stop();
         self.events.stop();
+        self.side_chats.shutdown();
         self.agents.shutdown();
         self.ptys.shutdown();
     }
@@ -59,6 +61,7 @@ fn open_core() -> Result<(config::Config, storage::Db), String> {
     let db = storage::Db::open(&config.database())?;
     let instance = db.claim_instance("app")?;
     let interrupted = db.interrupt_stale_messages()?;
+    let _ = db.cleanup_stale_side_chats()?;
     diagnostics::log("info", "app_start", json!({
         "version": env!("CARGO_PKG_VERSION"),
         "pid": std::process::id(),
@@ -182,6 +185,7 @@ pub fn run() {
                 env: child_env::ChildEnv::start(),
                 workspaces: git::Workspaces::default(),
                 agents: Arc::default(),
+                side_chats: Arc::default(),
                 watch: fs_watch::WatchManager::default(),
                 sidecar: sidecar_window::SidecarWindow::default(),
                 sidecar_watch: sidecar_watch::Control::default(),
@@ -310,7 +314,7 @@ mod tests {
         for name in [
             "account_change", "cooldown_reset", "event_hook_trust", "event_hook_test", "notifications_set", "reference_refresh",
             "ports_list", "models_list", "settings_save", "statusline_approve", "fs_write", "pty_write", "mcp_put",
-            "chat_send", "custom_agent_add", "agent_defaults_set", "thread_model_set", "user_skill_save", "user_skill_delete", "browser_page_context", "browser_action_run", "browser_action_import", "browser_record_start", "sidecar_install", "sidecar_remove", "a_command_nobody_thought_of",
+            "chat_send", "chat_search", "list_turn_pins", "toggle_turn_pin", "side_chat_get", "side_chat_send", "side_chat_cancel", "side_chat_decide", "side_chat_reset", "side_chat_promote", "custom_agent_add", "agent_defaults_set", "thread_model_set", "user_skill_save", "user_skill_delete", "browser_page_context", "browser_action_run", "browser_action_import", "browser_record_start", "sidecar_install", "sidecar_remove", "a_command_nobody_thought_of",
         ] {
             assert!(super::allowed_command("main", name));
             assert!(!super::allowed_command("sidecar", name), "{name}");

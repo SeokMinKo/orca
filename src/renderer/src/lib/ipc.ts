@@ -366,6 +366,23 @@ type Events = {
   'agent://chunk': { threadId: number; messageId: number; text?: string; tool?: string }
   'agent://done': { threadId: number; messageId: number; status: string; error: string | null }
   'agent://fallback': { threadId: number; messageId: number; from: ModelTarget; to: ModelTarget; category: string }
+  'side-chat:chunk': { mainThreadId: number; messageId: number; text?: string; tool?: string }
+  'side-chat:state': {
+    mainThreadId: number
+    messageId?: number | null
+    state: 'idle' | 'running' | 'confirm' | 'done' | 'failed' | 'cancelled' | 'interrupted'
+    error?: string | null
+    toolIssues?: { kind: string; id: string; name: string }[]
+  }
+  'side-chat:done': {
+    mainThreadId: number
+    messageId: number
+    status: string
+    error: string | null
+    toolIssues?: { kind: string; id: string; name: string }[]
+  }
+  'side-chat:usage': { mainThreadId: number; messageId: number; usage: Usage }
+  'side-chat:limits': { mainThreadId: number; limits: string[]; details: Limit[] }
   'bots://changed': { item: number }
   'sidecar://changed': { ids: string[]; all: boolean; error?: string; disabled?: string | null; invalidated?: string[]; checkAll?: boolean }
   'sidecar://window': unknown

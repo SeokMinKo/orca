@@ -3,7 +3,9 @@
 use crate::sidecar_browser::*;
 use crate::storage::{BotItem, Draft, Handoff, Message, Thread};
 use crate::{agents, bots, child_env, diagnostics, fs_watch, git, sidecar_watch, sidecar_window, skills_mcp, App};
+use orca_lite_core::chat_search::{ChatSearchHit, ChatSearchQuery, ToggleTurnPinResult, TurnPin};
 use orca_lite_core::context;
+use orca_lite_core::side_chat::{SideChatSendInput, SideChatState, SideChatTurn};
 use orca_lite_core::agent_defaults::{self, AgentSettings};
 use orca_lite_core::fallback::{self, ModelTarget};
 use orca_lite_core::skill_registry::{self, Place, SkillInput, SkillScope, UnifiedSkill};
@@ -160,6 +162,15 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         search_query,
         search_memory_note,
         search_index_status,
+        chat_search,
+        list_turn_pins,
+        toggle_turn_pin,
+        side_chat_get,
+        side_chat_send,
+        side_chat_cancel,
+        side_chat_decide,
+        side_chat_reset,
+        side_chat_promote,
         automation_show,
         automation_edit,
         automation_run,
@@ -986,6 +997,94 @@ impl App {
             finished(v)
         })
     }
+
+    async fn send_side_chat(
+        &self,
+        main_thread: &Thread,
+        input: &SideChatSendInput,
+        approved: bool,
+        action_results: &[String],
+        finished: impl FnOnce(&agents::Outcome) + Send + 'static,
+    ) -> Res<i64> {
+        let message = input.message.trim();
+        if message.is_empty() {
+            return Err("Enter a message".into());
+        }
+        let cwd = self.thread_cwd(&main_thread.kind, &main_thread.scope).await?;
+        let slug = (main_thread.kind == "bot").then_some(main_thread.scope.as_str());
+        let existing = self.db.side_chat_thread(main_thread.id)?;
+        let agent_id = input
+            .agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| existing.as_ref().map(|r| r.agent_id.clone()))
+            .unwrap_or_else(|| main_thread.agent_id.clone());
+        let mode = input
+            .mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| existing.as_ref().map(|r| r.mode.clone()))
+            .unwrap_or_else(|| orca_lite_core::access::AccessMode::Read.as_str().to_owned());
+        let model = input.model.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let effort = input.effort.as_deref().map(str::trim).filter(|s| !s.is_empty());
+
+        self.known_agent(&agent_id)?;
+        let parsed_mode = orca_lite_core::access::AccessMode::parse(&mode)?;
+        agent_defaults::check_choice(&self.db, &agent_id, model, effort)?;
+        let access = parsed_mode.approved(approved);
+
+        let place = Place { root: Some(&cwd), bot: slug, shared: None };
+        let skills_block = skill_registry::bind(&self.config, &self.db, &place, &input.skills, message)?.map(|b| b.text);
+        let discovered = skills_mcp::discover(&self.config, &self.db, Some(&cwd), slug, None)?;
+        let skills_prompt = skills_mcp::skills_prompt(&discovered);
+        let skills_hash = skills_mcp::skills_fingerprint_of(&skills_prompt);
+        let session = Arc::new(skills_mcp::session_for_bot(
+            &self.config,
+            &self.db,
+            &cwd,
+            &agent_id,
+            slug,
+            Some(access),
+        )?);
+        let cleanup = Arc::clone(&session);
+        let extra_env = vec![
+            (
+                crate::config::DATA_DIR_ENV.into(),
+                self.config.data_dir.to_string_lossy().into_owned(),
+            ),
+            ("ORCA_LITE_SIDE_CHAT".into(), "1".into()),
+        ];
+        let turn = SideChatTurn {
+            main_thread_id: main_thread.id,
+            message,
+            agent_id: &agent_id,
+            mode: &mode,
+            model,
+            effort,
+            quotes: &input.quotes,
+            include_main_snapshot: input.include_main_snapshot,
+            skills_block: skills_block.as_deref(),
+            action_results,
+            bot: slug,
+            skills_hash: Some(&skills_hash),
+            skills_prompt: &skills_prompt,
+            cwd: &cwd,
+            approved,
+            extra_env,
+            mcp: (&session.servers, &session.path),
+            limits: &session.limits,
+            config: Some(&self.config),
+        };
+        self.side_chats
+            .start(&self.db, &self.env, &self.emit, &turn, move |v| {
+                drop(cleanup);
+                finished(v);
+            })
+    }
 }
 
 #[tauri::command(async)]
@@ -1805,6 +1904,137 @@ fn search_index_status(app: Ctx<'_>) -> Res<Value> {
     app.db.index_status(&app.config)
 }
 
+// --- cross-chat local search, turn pins, and isolated side chat
+
+#[tauri::command(async)]
+fn chat_search(app: Ctx<'_>, query: ChatSearchQuery) -> Res<Vec<ChatSearchHit>> {
+    app.db.chat_search(&query)
+}
+
+#[tauri::command(async)]
+fn list_turn_pins(app: Ctx<'_>, thread_id: i64) -> Res<Vec<TurnPin>> {
+    app.db.list_turn_pins(thread_id)
+}
+
+#[tauri::command(async)]
+fn toggle_turn_pin(app: Ctx<'_>, thread_id: i64, message_id: i64) -> Res<ToggleTurnPinResult> {
+    app.db.toggle_turn_pin(thread_id, message_id)
+}
+
+#[tauri::command(async)]
+fn side_chat_get(app: Ctx<'_>, main_thread_id: i64) -> Res<SideChatState> {
+    app.db.side_chat_state(main_thread_id, &app.side_chats)
+}
+
+#[tauri::command]
+async fn side_chat_send(app: Ctx<'_>, handle: tauri::AppHandle, input: SideChatSendInput) -> Res<i64> {
+    let main_thread = app.db.thread(input.main_thread_id)?;
+    let message = input.message.trim();
+    if message.is_empty() {
+        return Err("Enter a message".into());
+    }
+    let mut skill_opts = TurnOptions {
+        skills: input.skills.clone(),
+        ..Default::default()
+    };
+    skill_opts.run_skills(&app, &handle, &main_thread, message).await?;
+    app.send_side_chat(&main_thread, &input, false, &skill_opts.action_results, |_| {})
+        .await
+}
+
+#[tauri::command(async)]
+fn side_chat_cancel(app: Ctx<'_>, main_thread_id: i64) -> Res<()> {
+    app.side_chats.cancel(main_thread_id)
+}
+
+#[tauri::command]
+async fn side_chat_decide(
+    app: Ctx<'_>,
+    handle: tauri::AppHandle,
+    main_thread_id: i64,
+    message_id: i64,
+    accept: bool,
+    input: Option<SideChatSendInput>,
+) -> Res<i64> {
+    let main_thread = app.db.thread(main_thread_id)?;
+    if app.side_chats.is_running(main_thread_id) {
+        return Err("Side chat is still replying".into());
+    }
+    if message_id > 0 {
+        let existing = app
+            .db
+            .side_chat_thread(main_thread_id)?
+            .ok_or("No pending side chat approval")?;
+        if existing.mode != "ask" || !agents::asks_natively(&existing.agent_id) {
+            return Err("No pending side chat approval".into());
+        }
+        app.db.side_chat_decide(main_thread_id, message_id, accept)?;
+        if !accept {
+            (app.emit)(
+                "side-chat:state",
+                json!({ "mainThreadId": main_thread_id, "messageId": message_id, "state": "idle" }),
+            );
+            return Ok(0);
+        }
+        let follow = SideChatSendInput {
+            main_thread_id,
+            message: "Execute only the approved plan in this workspace.".into(),
+            agent_id: Some(existing.agent_id),
+            mode: Some("ask".into()),
+            model: existing.model,
+            effort: existing.effort,
+            skills: input.map(|i| i.skills).unwrap_or_default(),
+            quotes: Vec::new(),
+            include_main_snapshot: false,
+        };
+        let mut skill_opts = TurnOptions {
+            skills: follow.skills.clone(),
+            ..Default::default()
+        };
+        skill_opts.run_skills(&app, &handle, &main_thread, &follow.message).await?;
+        return app
+            .send_side_chat(&main_thread, &follow, true, &skill_opts.action_results, |_| {})
+            .await;
+    }
+
+    if !accept {
+        (app.emit)(
+            "side-chat:state",
+            json!({ "mainThreadId": main_thread_id, "state": "idle" }),
+        );
+        return Ok(0);
+    }
+    let mut req = input.ok_or("Review and confirm the requested action first")?;
+    req.main_thread_id = main_thread_id;
+    let message = req.message.trim().to_owned();
+    if message.is_empty() {
+        return Err("Enter a message".into());
+    }
+    let mut skill_opts = TurnOptions {
+        skills: req.skills.clone(),
+        ..Default::default()
+    };
+    skill_opts.run_skills(&app, &handle, &main_thread, &message).await?;
+    app.send_side_chat(&main_thread, &req, true, &skill_opts.action_results, |_| {})
+        .await
+}
+
+#[tauri::command]
+async fn side_chat_reset(app: Ctx<'_>, main_thread_id: i64) -> Res<()> {
+    app.side_chats.cancel_and_wait(main_thread_id).await;
+    app.db.side_chat_reset(main_thread_id)?;
+    (app.emit)(
+        "side-chat:state",
+        json!({ "mainThreadId": main_thread_id, "state": "idle" }),
+    );
+    Ok(())
+}
+
+#[tauri::command(async)]
+fn side_chat_promote(app: Ctx<'_>, main_thread_id: i64, message_id: Option<i64>) -> Res<Thread> {
+    app.db.side_chat_promote(main_thread_id, message_id)
+}
+
 #[tauri::command(async)]
 fn automation_show(app: Ctx<'_>, id: i64) -> Res<Value> {
     let mut job = json!(app.db.automation(id)?);
@@ -2174,6 +2404,7 @@ mod tests {
             env: child_env::ChildEnv::with_path("/usr/bin:/bin"),
             workspaces: Default::default(),
             agents: Arc::default(),
+            side_chats: Arc::default(),
             watch: Default::default(),
             sidecar: Default::default(),
             sidecar_watch: Default::default(),
@@ -2310,6 +2541,47 @@ mod tests {
         let prompt = std::fs::read_to_string(tmp.path().join("claude.prompt")).unwrap();
         assert!(prompt.contains("\"untrusted\":true") && prompt.contains("\"$42\""), "{prompt}");
         assert!(app.db.messages(thread.id).unwrap().iter().filter(|m| m.role == "user").all(|m| m.content == "Summarize @daily"));
+    }
+
+    #[test]
+    fn side_chat_uses_independent_agent_model_default_read_mode_and_untrusted_browser_action() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, main_thread) = asking(tmp.path());
+        // Main thread uses claude; send one side chat with codex, model, effort, default read mode, and browser action output.
+        let outputs = serde_json::Map::from_iter([("price".to_owned(), json!("$99"))]);
+        let wrapped = orca_lite_core::browser_actions::wrap_action_outputs("https://example.org/p", "Shop", &outputs, false);
+        let action_json = json!({
+            "browser_action": {"id": "act-s1", "name": "check-price", "displayName": "Check Price", "status": "completed"},
+            "untrusted_web_content": wrapped["untrusted_web_content"],
+        })
+        .to_string();
+        let input = SideChatSendInput {
+            main_thread_id: main_thread.id,
+            message: "Summarize @check-price".into(),
+            agent_id: Some("codex".into()),
+            mode: None, // Must default to AccessMode::Read!
+            model: Some("gpt-5".into()),
+            effort: Some("high".into()),
+            skills: vec![],
+            quotes: vec![],
+            include_main_snapshot: false,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        tauri::async_runtime::block_on(app.send_side_chat(&main_thread, &input, false, &[action_json], move |outcome| {
+            let _ = tx.send(outcome.clone());
+        }))
+        .unwrap();
+        let outcome = rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert_eq!(outcome.status, "done", "{:?}", outcome.error);
+        let args = std::fs::read_to_string(tmp.path().join("codex.args")).unwrap();
+        assert!(args.contains("read-only") && args.contains("-m\ngpt-5\n") && args.contains("model_reasoning_effort=high"), "{args}");
+        let prompt = std::fs::read_to_string(tmp.path().join("codex.prompt")).unwrap();
+        assert!(prompt.contains("\"untrusted\":true") && prompt.contains("\"$99\""), "{prompt}");
+        // Main thread remains 100% untouched (still claude, 0 messages).
+        assert_eq!(app.db.thread(main_thread.id).unwrap().agent_id, "claude");
+        assert!(app.db.messages(main_thread.id).unwrap().is_empty());
+        let state = app.db.side_chat_state(main_thread.id, &app.side_chats).unwrap();
+        assert_eq!((state.agent_id.as_str(), state.mode.as_str(), state.messages.len()), ("codex", "read", 2));
     }
 
     #[test]
