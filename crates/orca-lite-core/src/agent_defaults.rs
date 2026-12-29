@@ -110,6 +110,18 @@ pub fn set(db: &Db, agent: &str, model: Option<&str>, effort: Option<&str>) -> R
     get(db, agent)
 }
 
+/// Whether this agent exists and takes this model and effort.
+pub fn check_choice(db: &Db, agent: &str, model: Option<&str>, effort: Option<&str>) -> Res<()> {
+    agents::known(db, agent)?;
+    model.map_or(Ok(()), validate_model_id)?;
+    let Some(effort) = effort.filter(|e| *e != DEFAULT_EFFORT) else { return Ok(()) };
+    validate_effort(effort)?;
+    if !agents::supported_efforts(agent).contains(&effort) && !custom_takes_effort(db, agent)? {
+        return Err(format!("{agent} does not take the effort {effort}"));
+    }
+    Ok(())
+}
+
 pub(crate) fn forget(db: &Db, agent: &str) -> Res<()> {
     db.set_setting(&key(agent), &json!({}))
 }

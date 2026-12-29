@@ -101,7 +101,8 @@ Custom commands require local user approval via `automations approve ID --sha256
     },
     "automation_run": {
       "params": {
-        "id": "i64"
+        "id": "i64",
+        "input?": "string"
       },
       "result": "{runId:i64}"
     },

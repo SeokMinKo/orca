@@ -1202,3 +1202,39 @@ describe('Item 525 composer, skills and context', () => {
     expect(edited(path, from, to)).toContain('lost the regression test')
   })
 })
+
+describe('Phase 10B browser actions', () => {
+  const actions = 'crates/orca-lite-core/src/browser_actions.rs'
+  const replay = 'src-tauri/src/browser_replay.rs'
+  const dom = 'src-tauri/src/browser_dom.js'
+  const cli = 'crates/orca-lite-cli/src/browser.rs'
+  const commands = 'src-tauri/src/commands.rs'
+
+  it.each([
+    [actions, 'Self::Type { .. } if secret => return Err(', 'Self::Type { .. } if false => return Err('],
+    [actions, 'no_secret(&json!(self))', 'Ok(())'],
+    [actions, 'no_secret(&file)?;', ''],
+    [dom, "return sayOnce('password_detected')", 'return'],
+    [dom, "if (secret(el)) return fail('password_field')", '']
+  ])('rejects secrets in recordings or exports (%s)', (path, from, to) => {
+    expect(edited(path, from, to)).toContain('Phase 10B recorded actions and exports hold zero plaintext passwords')
+  })
+
+  it.each([
+    [actions, '*tries >= MAX_HEAL_RETRIES_PER_STEP || self.total >= MAX_TOTAL_HEAL_ATTEMPTS', 'false'],
+    [actions, 'self.visited.insert((step, url.into(), action.into()))', 'true'],
+    [replay, 'state.guard.attempt(i)', 'Ok::<(), &str>(())'],
+    [replay, 'state.guard.visit(i, &live.url, &selector)', 'Ok::<(), &str>(())']
+  ])('rejects missing self-healing loop guards (%s)', (path, from, to) => {
+    expect(edited(path, from, to)).toContain('Phase 10B self-healing enforces per-step, total, and visited-state loop guards')
+  })
+
+  it.each([
+    [actions, 'untrusted_web_content(url, title, json!(outputs), truncated)', 'json!(outputs)'],
+    [replay, 'browser_actions::wrap_action_outputs(&info.url, &info.title, &state.outputs, state.truncated)', 'json!({"untrusted_web_content": state.outputs})'],
+    [cli, 'if runs && std::env::var_os(AGENT_ENV).is_some() {\n        for_agent(&mut result);\n    }', ''],
+    [commands, 'result["untrusted_web_content"]["untrusted"] != true', 'false']
+  ])('rejects unwrapped action outputs (%s)', (path, from, to) => {
+    expect(edited(path, from, to)).toContain('Phase 10B extracted action outputs always cross boundaries inside untrusted_web_content')
+  })
+})

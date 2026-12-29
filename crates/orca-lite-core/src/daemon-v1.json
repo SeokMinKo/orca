@@ -284,7 +284,8 @@
     },
     "automation_run": {
       "params": {
-        "id": "i64"
+        "id": "i64",
+        "input?": "string"
       },
       "result": "{runId:i64}"
     },

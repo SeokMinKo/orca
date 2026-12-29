@@ -32,6 +32,11 @@ orca-lite <command> [flags]        Every command prints one JSON object.
   browser vault add --name NAME --origin ORIGIN --username USER --password-stdin
                     [--username-selector CSS] [--password-selector CSS] [--submit-selector CSS]
   browser fill-login --vault-ref vault://ID --expected-origin ORIGIN
+  browser run ACTION [--agent ID] [--model M] [--effort E] [--mode hybrid|deterministic|agent]
+    ACTION is the id or the name of a recorded action. status is completed, takeover_required, blocked, failed or cancelled.
+  browser actions list | status | resume RUN_ID [--skip] | cancel
+  browser record start [--url URL] | pause | resume | status | discard | extract STEP_JSON
+  browser record stop [--name NAME [--title T] [--description D] [--mode MODE]]
   browser annotations [--all]    TARGET is @e1 or a CSS selector. All commands accept --json.
   daemon schema
   daemon autostart status|enable|disable [--dir PATH]

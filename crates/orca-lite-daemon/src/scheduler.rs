@@ -15,13 +15,14 @@ const RUN_LIMIT: Duration = Duration::from_secs(60 * 60);
 pub fn run_due(daemon: &Arc<Daemon>) -> Res<Option<Duration>> {
     daemon.db.poll_automations(now_ms())?;
     for (run, automation) in daemon.db.claim_due_automations(now_ms())? {
-        start(daemon, run, automation);
+        start(daemon, run, automation, None);
     }
     let next = daemon.db.scheduled()?.0;
     Ok(next.map(|at| Duration::from_millis((at - now_ms()).max(0) as u64)))
 }
 
-pub fn start(daemon: &Arc<Daemon>, run: i64, automation: Automation) {
+/// `input` comes from what started the run by hand, such as a recorded browser action.
+pub fn start(daemon: &Arc<Daemon>, run: i64, automation: Automation, input: Option<String>) {
     // Taken before the thread starts, so the daemon never looks idle in between.
     let ticket_holder = Arc::clone(daemon);
     let (ready, started) = std::sync::mpsc::channel();
@@ -30,7 +31,7 @@ pub fn start(daemon: &Arc<Daemon>, run: i64, automation: Automation) {
         let ticket = daemon.jobs.ticket();
         let _ = ready.send(());
         log("info", "automation_start", json!({ "automation": automation.id, "run": run }));
-        let outcome = execute(&daemon, run, &automation).unwrap_or_else(|error| RunOutcome {
+        let outcome = execute(&daemon, run, &automation, input.as_deref()).unwrap_or_else(|error| RunOutcome {
             error: Some(error),
             ..RunOutcome::default()
         });
@@ -55,7 +56,7 @@ pub fn start(daemon: &Arc<Daemon>, run: i64, automation: Automation) {
 }
 
 /// Commands and bot turns share the scheduler and shutdown accounting.
-fn execute(daemon: &Arc<Daemon>, run: i64, automation: &Automation) -> Res<RunOutcome> {
+fn execute(daemon: &Arc<Daemon>, run: i64, automation: &Automation, input: Option<&str>) -> Res<RunOutcome> {
     let cancelled = || match daemon.db.run_status(run) {
         Ok(s) => s != "running",
         Err(error) => {
@@ -67,7 +68,8 @@ fn execute(daemon: &Arc<Daemon>, run: i64, automation: &Automation) -> Res<RunOu
         return Err("Run not authorized or cancelled".into());
     }
     let Some((program, args)) = automation.command.split_first() else {
-        let (accepted, result) = daemon.submit(json!({"bot":automation.bot,"body":automation.prompt,"chat":"new"}))?;
+        let body = input.map_or_else(|| automation.prompt.clone(), |input| format!("{}\n\n{input}", automation.prompt));
+        let (accepted, result) = daemon.submit(json!({"bot":automation.bot,"body":body,"chat":"new"}))?;
         let thread = accepted["threadId"].as_i64().ok_or("Scheduled chat missing")?;
         let message = accepted["messageId"].as_i64().ok_or("Scheduled message missing")?;
         loop {
@@ -100,6 +102,7 @@ fn execute(daemon: &Arc<Daemon>, run: i64, automation: &Automation) -> Res<RunOu
         .env(AGENT_ENV, "1")
         .env("ORCA_LITE_AUTOMATION_ID", automation.id.to_string())
         .env("ORCA_LITE_BOT", automation.bot.as_deref().unwrap_or_default())
-        .env("ORCA_LITE_PROMPT", &automation.prompt);
+        .env("ORCA_LITE_PROMPT", &automation.prompt)
+        .env("ORCA_LITE_INPUT", input.unwrap_or_default());
     daemon.jobs.run_until(&mut command, RUN_LIMIT, cancelled)
 }

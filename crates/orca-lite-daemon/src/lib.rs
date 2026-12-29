@@ -30,6 +30,7 @@ pub(crate) type ClientId = u64;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HELLO_BYTES: u64 = 4 * 1024;
 const MAX_REQUEST_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_AUTOMATION_INPUT: usize = 64 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -577,8 +578,12 @@ impl Daemon {
                 to_json(created)
             }
             "automation_run" => {
+                let input = params["input"].as_str().map(str::to_owned);
+                if input.as_ref().is_some_and(|i| i.len() > MAX_AUTOMATION_INPUT || i.contains('\0')) {
+                    return Err(format!("The input exceeds {MAX_AUTOMATION_INPUT} bytes or is not text"));
+                }
                 let (run, automation) = self.db.claim_manual(params["id"].as_i64().ok_or("id is missing")?)?;
-                scheduler::start(self, run, automation);
+                scheduler::start(self, run, automation, input);
                 Ok(json!({"runId":run}))
             }
             "automation_cancel" => {

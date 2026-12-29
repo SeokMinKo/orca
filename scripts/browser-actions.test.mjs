@@ -1,0 +1,224 @@
+import { createRequire } from 'node:module'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { JSDOM } from 'jsdom'
+
+const { test } = process.env.VITEST ? await import('vitest') : createRequire(import.meta.url)('node:test')
+const dom = readFileSync('src-tauri/src/browser_dom.js', 'utf8')
+const token = 'a'.repeat(32)
+
+function page(html) {
+  const { window } = new JSDOM(html, { url: 'https://example.com/list', runScripts: 'outside-only' })
+  window.HTMLElement.prototype.getClientRects = function () { return this.closest('[hidden]') ? [] : [{}] }
+  window.HTMLElement.prototype.scrollIntoView = () => {}
+  // A test cannot make trusted events; only this copy of the script takes the others.
+  const run = window.eval(dom.replaceAll('.isTrusted', '.type'))
+  const sent = []
+  window.ipc = { postMessage: (body) => sent.push(JSON.parse(body)) }
+  const $ = (css) => window.document.querySelector(css)
+  const fire = (el, type, init = {}, Kind = 'Event') => el.dispatchEvent(new window[Kind](type, { bubbles: true, cancelable: true, composed: true, ...init }))
+  return {
+    window, run, sent, $, fire,
+    act: (op, extra = {}) => { sent.length = 0; run({ action: 'act', op, ...extra }, 'id'); return sent.find((m) => m.type === 'rpc_reply').result },
+    record: (fresh = true) => run({ action: 'recorder', token, enabled: true, fresh }, null),
+    events: () => sent.filter((m) => m.type === 'record').map((m) => m.event),
+    type: (el, value) => { el.focus(); el.value = value; fire(el, 'input') },
+    press: (el, key = 'Enter') => fire(el, 'keydown', { key }, 'KeyboardEvent'),
+  }
+}
+
+const login = '<form method="post"><label>User <input name="user" type="email"></label><input id="pw" name="pw" type="password" aria-label="hunter2-label"><button>Sign in</button></form>'
+
+test('a recording never holds what is typed into a password field, whatever the page makes of the field', async () => {
+  for (const change of [
+    (p) => p,
+    (p) => { p.$('#pw').type = 'text' },
+    (p) => { p.$('#pw').setAttribute('autocomplete', 'current-password'); p.$('#pw').type = 'text' },
+  ]) {
+    const p = page(login)
+    p.record()
+    change(p)
+    await new Promise((done) => setTimeout(done))
+    p.type(p.$('[name=user]'), 'alice@example.com')
+    p.fire(p.$('[name=user]'), 'change')
+    p.type(p.$('#pw'), 'hunter2')
+    p.fire(p.$('#pw'), 'change')
+    p.fire(p.$('#pw'), 'focusout')
+    p.press(p.$('#pw'))
+    p.fire(p.$('button'), 'click')
+    p.window.dispatchEvent(new p.window.Event('pagehide'))
+    assert.deepEqual(p.events(), [{ kind: 'password_detected' }], p.window.document.body.innerHTML)
+    assert.ok(!JSON.stringify(p.sent).includes('hunter2') && !JSON.stringify(p.sent).includes('alice'))
+    p.window.close()
+  }
+})
+
+test('a password field that appears later and a login without a form are covered too', async () => {
+  const p = page('<div id="root"><input name="user"></div><button id="go">Go</button><input autocomplete="one-time-code" id="otp"><input autocomplete="cc-number" id="card">')
+  p.record()
+  p.$('#root').insertAdjacentHTML('beforeend', '<input type="password" id="late">')
+  await new Promise((done) => setTimeout(done))
+  p.$('#late').type = 'text'
+  await new Promise((done) => setTimeout(done))
+  p.type(p.$('#late'), 'hunter2')
+  p.fire(p.$('#go'), 'click')
+  p.type(p.$('#otp'), '123456')
+  p.type(p.$('#card'), '4111')
+  p.fire(p.$('#card'), 'focusout')
+  assert.deepEqual(p.events(), [{ kind: 'password_detected' }, { kind: 'skipped' }])
+  p.window.close()
+})
+
+test('a recording names every element in several ways and says each thing once', () => {
+  const p = page(`<form><label for="q">Search for</label><input id="q" name="q" data-testid="search"><button id="go">Find</button></form>
+    <select name="size"><option value="s">Small</option><option value="l">Large</option></select>
+    <label><input type="checkbox" name="agree"> I agree</label><div><a href="/x" aria-label="Next page"><b>Next</b></a></div>`)
+  p.record()
+  p.record(false)
+  p.type(p.$('#q'), 'sa')
+  p.type(p.$('#q'), 'sales')
+  p.press(p.$('#q'))
+  p.fire(p.$('#go'), 'click', { detail: 0 }, 'MouseEvent')
+  p.$('select').value = 'l'
+  p.fire(p.$('select'), 'change')
+  p.fire(p.$('label:last-of-type'), 'click')
+  p.$('[name=agree]').checked = true
+  p.fire(p.$('[name=agree]'), 'change')
+  p.fire(p.$('b'), 'click', { detail: 1 }, 'MouseEvent')
+  const [typed, key, selected, checked, click, ...more] = p.events()
+  assert.equal(more.length, 0)
+  assert.deepEqual([typed.kind, typed.text], ['type', 'sales'])
+  assert.deepEqual(typed.anchor, { css: '#q', testId: 'search', name: 'q', labelText: 'Search for', role: 'textbox', urlPattern: 'https://example.com/list' })
+  assert.deepEqual([key.kind, key.key, key.submit], ['key', 'Enter', true])
+  assert.deepEqual([selected.kind, selected.value, checked.kind, checked.checked, checked.anchor.labelText], ['select', 'l', 'check', true, 'I agree'])
+  assert.deepEqual([click.kind, click.anchor.ariaLabel, click.anchor.role, click.anchor.text], ['click', 'Next page', 'link', 'Next'])
+  p.sent.length = 0
+  p.run({ action: 'recorder', token, enabled: false }, null)
+  p.fire(p.$('a'), 'click')
+  assert.equal(p.sent.length, 0)
+  p.window.close()
+})
+
+test('what the app itself does on the page is recorded only when asked to', () => {
+  const p = page('<input id="q"><button id="b">B</button><input id="pw" type="password">')
+  p.run({ action: 'type', target: '#q', text: 'x', clear: true }, 'id')
+  assert.equal(p.events().length, 0)
+  p.run({ action: 'type', target: '#q', text: 'y', clear: true, record: token }, 'id')
+  p.run({ action: 'click', target: '#b', record: token }, 'id')
+  p.run({ action: 'type', target: '#pw', text: 'hunter2', clear: true, record: token }, 'id')
+  assert.deepEqual(p.events().map((e) => [e.kind, e.text]), [['type', 'y'], ['click', undefined], ['password_detected', undefined]])
+  assert.ok(!JSON.stringify(p.sent).includes('hunter2'))
+  p.window.close()
+})
+
+test('an element is found by its selector, then by what it is, and never by a guess', () => {
+  const p = page(`<div><button data-testid="save" name="s1">Save</button><button name="s2" aria-label="Store">Save</button></div>
+    <button id="only">Only</button><label>City <input name="city"></label><p hidden><button name="gone">Gone</button></p>`)
+  const hit = (anchor) => {
+    let clicked = null
+    const seen = (e) => { clicked = e.target.name || e.target.id }
+    p.window.addEventListener('click', seen, { once: true })
+    const reply = p.act({ kind: 'click', anchor })
+    p.window.removeEventListener('click', seen)
+    return reply.ok ? clicked : reply.reason
+  }
+  assert.equal(hit({ css: '#only', text: 'Renamed' }), 'only')
+  assert.equal(hit({ css: '#lost', testId: 'save', name: 's2' }), 's1')
+  assert.equal(hit({ css: 'button', name: 's2', text: 'Save' }), 's2')
+  assert.equal(hit({ css: '#lost', ariaLabel: 'Store', role: 'button' }), 's2')
+  assert.equal(hit({ css: '#lost', labelText: 'City' }), 'city')
+  assert.equal(hit({ css: '#lost', role: 'button', text: 'Only' }), 'only')
+  assert.equal(hit({ css: '#lost', role: 'button', text: 'Save' }), 'ambiguous')
+  assert.equal(hit({ css: '#lost', role: 'button' }), 'not_found')
+  assert.equal(hit({ css: '#lost', name: 'gone' }), 'not_found')
+  assert.equal(hit({ css: ':nth-child(1)>:nth-child(2)>:nth-child(1)>:nth-child(1)', name: 's2' }), 's2', 'a position whose element became another one')
+  assert.equal(hit({ css: '[[[', text: 'Only' }), 'only')
+  p.window.close()
+})
+
+test('steps type, choose, check, press and wait, but not in a password field', () => {
+  const p = page(`<form><input id="t" value="a"><input id="pw" type="password"><select id="s"><option value="1">One</option><option value="2">Two</option></select>
+    <input type="checkbox" id="c"><input id="off" disabled></form>`)
+  let submits = 0
+  p.window.document.addEventListener('submit', (e) => { e.preventDefault(); submits++ })
+  const at = (css) => ({ css })
+  assert.ok(p.act({ kind: 'type', anchor: at('#t'), text: 'b', clear: false }).ok && p.$('#t').value === 'ab')
+  assert.ok(p.act({ kind: 'type', anchor: at('#t'), text: 'b', clear: true }).ok && p.$('#t').value === 'b')
+  assert.ok(p.act({ kind: 'select', anchor: at('#s'), value: 'Two' }).ok && p.$('#s').value === '2')
+  assert.equal(p.act({ kind: 'select', anchor: at('#s'), value: 'Ten' }).reason, 'no_option')
+  assert.ok(p.act({ kind: 'check', anchor: at('#c'), checked: true }).ok && p.$('#c').checked)
+  assert.ok(p.act({ kind: 'check', anchor: at('#c'), checked: true }).ok && p.$('#c').checked)
+  assert.ok(p.act({ kind: 'key', anchor: at('#t'), key: 'Enter', submit: true }).ok && submits === 1)
+  assert.equal(p.act({ kind: 'type', anchor: at('#pw'), text: 'x', clear: true }).reason, 'password_field')
+  assert.equal(p.act({ kind: 'key', anchor: at('#pw'), key: 'x' }).reason, 'password_field')
+  assert.equal(p.act({ kind: 'type', anchor: at('#t'), text: 'x', clear: true }, { selector: '#pw' }).reason, 'password_field')
+  assert.equal(p.$('#pw').value, '')
+  assert.equal(p.act({ kind: 'click', anchor: at('#off') }).reason, 'not_ready')
+  assert.ok(p.act({ kind: 'wait', text: 'Two', urlContains: '/list', anchor: at('#t') }).ok)
+  assert.equal(p.act({ kind: 'wait', text: 'Three' }).ok, false)
+  assert.equal(p.act({ kind: 'click', anchor: at('#x') }, { selector: 'a[' }).reason, 'not_found')
+  p.window.close()
+})
+
+test('values are read as text, attribute, list and table, and never from a password field', () => {
+  const p = page(`<h1 id="h"> Total
+    12 </h1><a id="a" href="/doc">Doc</a><ul id="l"><li><b>A</b><i title="1">x</i></li><li><b>B</b></li></ul>
+    <table id="t"><thead><tr><th>Name</th><th>Name</th><th></th></tr></thead><tbody><tr><td>Kim</td><td>3</td><td>z</td></tr><tr><td>Lee</td><td>4</td></tr></tbody></table>
+    <table id="bare"><tr><td>1</td><td>2</td></tr></table><input id="pw" type="password" value="hunter2"><div id="box"><input id="v" value="seen"></div>`)
+  const read = (css, mode, more = {}) => p.act({ kind: 'extract', key: 'k', anchor: { css }, mode, ...more })
+  assert.equal(read('#h', 'single_text').value, 'Total 12')
+  assert.equal(read('#a', 'single_attr', { attribute: 'href' }).value, 'https://example.com/doc')
+  assert.equal(read('#v', 'single_text').value, 'seen')
+  assert.deepEqual(read('#l', 'list').value, ['Ax', 'B'])
+  assert.deepEqual(read('#l', 'list', { itemSelector: 'li', columns: [{ key: 'n', selector: 'b' }, { key: 't', selector: 'i', attribute: 'title' }] }).value,
+    [{ n: 'A', t: '1' }, { n: 'B', t: null }])
+  assert.deepEqual(read('#t', 'table').value, { headers: ['Name', 'Name_2', 'column3'], rows: [{ Name: 'Kim', Name_2: '3', column3: 'z' }, { Name: 'Lee', Name_2: '4', column3: null }] })
+  assert.deepEqual(read('#bare', 'table').value, { headers: ['column1', 'column2'], rows: [{ column1: '1', column2: '2' }] })
+  assert.equal(read('#pw', 'single_attr', { attribute: 'value' }).reason, 'password_field')
+  assert.ok(!JSON.stringify([read('body', 'single_text'), read('body', 'list', { itemSelector: 'input', columns: [{ key: 'v', attribute: 'value' }] })]).includes('hunter2'))
+  p.$('#l').innerHTML = '<li>' + '가'.repeat(5000) + '</li>'.repeat(1) + ('<li>' + '가'.repeat(5000) + '</li>').repeat(60)
+  const large = read('#l', 'list')
+  assert.ok(large.truncated && new TextEncoder().encode(JSON.stringify(large)).length < 300 * 1024)
+  p.window.close()
+})
+
+test('a value to read is picked once, with a guess how to read it', async () => {
+  for (const [html, css, mode, found] of [
+    ['<table id="t"><tr><td id="c">1</td></tr></table>', '#c', 'table', '#t'],
+    ['<ul id="l"><li id="c">1</li></ul>', '#c', 'list', '#l'],
+    ['<p id="c">1</p>', '#c', 'single_text', '#c'],
+  ]) {
+    const p = page(html)
+    p.record()
+    p.run({ action: 'picker', enabled: true, selectors: [], extract: token }, null)
+    p.fire(p.$(css), 'click')
+    await new Promise((done) => setTimeout(done))
+    assert.equal(p.$('[data-orca-lite-picker]'), null)
+    p.fire(p.$(css), 'click', { detail: 1 }, 'MouseEvent')
+    const picks = p.sent.filter((m) => m.type === 'extract_pick')
+    assert.equal(picks.length, 1)
+    assert.deepEqual([picks[0].token, picks[0].mode, picks[0].anchor.css], [token, mode, found])
+    assert.deepEqual(p.events().map((e) => e.kind), ['click'], 'only the click after the pick is part of the recording')
+    p.window.close()
+  }
+  const p = page('<input id="pw" type="password" value="hunter2">')
+  p.run({ action: 'picker', enabled: true, selectors: [], extract: token }, null)
+  p.fire(p.$('#pw'), 'click')
+  assert.equal(p.sent.length, 0)
+  p.window.close()
+})
+
+test('challenge check detects CAPTCHA and 2FA/OTP pages without false positives', () => {
+  const check = (html) => {
+    const p = page(html)
+    p.run({ action: 'challenge' }, 'id')
+    const result = p.sent.find((m) => m.type === 'rpc_reply').result.challenge
+    p.window.close()
+    return result
+  }
+  assert.equal(check('<main><h1>Dashboard</h1><p>Sales: $120</p></main>'), null)
+  assert.equal(check('<div class="cf-turnstile"></div>'), 'captcha_detected')
+  assert.equal(check('<p>Verify that you are human</p>'), 'captcha_detected')
+  assert.equal(check('<input autocomplete="one-time-code" name="otp">'), 'two_factor_detected')
+  assert.equal(check('<h2>Two-factor authentication</h2>'), 'two_factor_detected')
+})

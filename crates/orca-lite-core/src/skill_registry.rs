@@ -1,6 +1,7 @@
 //! Every skill a person can pick for a turn: the `SKILL.md` files and what they made in the app.
 
 use crate::{
+    browser_actions,
     browser_store::{self as store, lock},
     browser_vault::VaultRef,
     bots,
@@ -121,7 +122,7 @@ pub fn validate_skill_id(id: &str) -> Res<()> {
     Ok(())
 }
 
-fn line(text: &str, max: usize, what: &str) -> Res<()> {
+pub(crate) fn line(text: &str, max: usize, what: &str) -> Res<()> {
     if text.trim() != text || text.is_empty() || text.chars().count() > max || text.chars().any(char::is_control) {
         return Err(format!("{what} must be one line of 1 to {max} characters"));
     }
@@ -202,7 +203,7 @@ pub fn register(config: &Config, input: SkillInput) -> Res<UnifiedSkill> {
     if let (SkillScope::Bot, Some(slug)) = (input.scope, &input.scope_id) {
         bots::dir(config, slug)?;
     }
-    change(config, "register", |own| {
+    let (before, skill) = change(config, "register", |own| {
         let known = input.id.as_deref().map(|id| find(own, id).cloned()).transpose()?;
         let now = now_ms();
         let skill = UnifiedSkill {
@@ -220,21 +221,64 @@ pub fn register(config: &Config, input: SkillInput) -> Res<UnifiedSkill> {
             created_at: known.as_ref().map_or(Some(now), |s| s.created_at),
             updated_at: Some(now),
         };
-        check(&skill)?;
-        unique(own, &skill)?;
-        match known {
-            Some(_) => *find(own, &skill.id)? = skill.clone(),
-            None if own.len() >= MAX_OWN => return Err(format!("Keep at most {MAX_OWN} skills")),
-            None => own.push(skill.clone()),
-        }
-        Ok(skill)
+        insert(own, &skill)?;
+        Ok((known, skill))
+    })?;
+    follow(config, before, skill)
+}
+
+fn insert(own: &mut Vec<UnifiedSkill>, skill: &UnifiedSkill) -> Res<()> {
+    check(skill)?;
+    unique(own, skill)?;
+    match own.iter().position(|s| s.id == skill.id) {
+        Some(i) => own[i] = skill.clone(),
+        None if own.len() >= MAX_OWN => return Err(format!("Keep at most {MAX_OWN} skills")),
+        None => own.push(skill.clone()),
+    }
+    Ok(())
+}
+
+/// The recorded action of a skill is called like it, or neither changes.
+fn follow(config: &Config, before: Option<UnifiedSkill>, skill: UnifiedSkill) -> Res<UnifiedSkill> {
+    if let Err(error) = browser_actions::follow(config, &skill) {
+        restore(config, &skill.id, before);
+        return Err(error);
+    }
+    Ok(skill)
+}
+
+/// Writes the skill of a recorded action, which knows its own id. Returns the one before.
+pub(crate) fn put(config: &Config, id: &str, make: impl FnOnce(Option<&UnifiedSkill>) -> Res<UnifiedSkill>) -> Res<Option<UnifiedSkill>> {
+    change(config, "put", |own| {
+        let before = own.iter().find(|s| s.id == id).cloned();
+        insert(own, &make(before.as_ref())?)?;
+        Ok(before)
     })
+}
+
+/// Takes a change back after its other half failed.
+pub(crate) fn restore(config: &Config, id: &str, before: Option<UnifiedSkill>) {
+    let undone = change(config, "restore", |own| {
+        own.retain(|s| s.id != id);
+        own.extend(before);
+        Ok(())
+    });
+    log(if undone.is_ok() { "info" } else { "error" }, "user_skill_restored", json!({"skill":id,"error":undone.err()}));
+}
+
+pub(crate) fn exists(config: &Config, id: &str) -> Res<bool> {
+    Ok(read(config)?.iter().any(|s| s.id == id))
+}
+
+pub(crate) fn names(config: &Config) -> Res<Vec<String>> {
+    Ok(read(config)?.into_iter().map(|s| s.name).collect())
 }
 
 /// Changes the title, and with `name` also what is typed after `@`. The id stays.
 pub fn rename(config: &Config, id: &str, display_name: &str, name: Option<&str>) -> Res<UnifiedSkill> {
-    change(config, "rename", |own| {
+    let (before, skill) = change(config, "rename", |own| {
         let skill = find(own, id)?;
+        let before = skill.clone();
         skill.display_name = display_name.trim().into();
         if let Some(name) = name {
             skill.name = name.into();
@@ -243,28 +287,33 @@ pub fn rename(config: &Config, id: &str, display_name: &str, name: Option<&str>)
         let skill = skill.clone();
         check(&skill)?;
         unique(own, &skill)?;
-        Ok(skill)
-    })
+        Ok((before, skill))
+    })?;
+    follow(config, Some(before), skill)
 }
 
 pub fn delete(config: &Config, id: &str) -> Res<()> {
-    change(config, "delete", |own| {
-        find(own, id)?;
+    let before = change(config, "delete", |own| {
+        let before = find(own, id)?.clone();
         own.retain(|s| s.id != id);
-        Ok(())
-    })
+        Ok(before)
+    })?;
+    browser_actions::forget(config, &[id]).inspect_err(|_| restore(config, id, Some(before)))
 }
 
 /// A later bot of the same name must not inherit them.
 pub(crate) fn forget_bot(config: &Config, slug: &str) -> Res<()> {
     let of_bot = |s: &UnifiedSkill| s.scope == SkillScope::Bot && s.scope_id.as_deref() == Some(slug);
-    if !read(config)?.iter().any(of_bot) {
+    let own = read(config)?;
+    let ids: Vec<&str> = own.iter().filter(|s| of_bot(s)).map(|s| s.id.as_str()).collect();
+    if ids.is_empty() {
         return Ok(());
     }
     change(config, "forget_bot", |own| {
         own.retain(|s| !of_bot(s));
         Ok(())
-    })
+    })?;
+    browser_actions::forget(config, &ids)
 }
 
 fn from_file(skill: &Skill, place: &Place) -> UnifiedSkill {
@@ -333,9 +382,15 @@ fn mentions(message: &str) -> Vec<&str> {
     }).collect()
 }
 
+pub struct Bound {
+    pub text: String,
+    /// The recorded actions among them, by skill id.
+    pub actions: Vec<String>,
+}
+
 /// The skills picked for this turn, as part of what the agent reads. `ids` come from the picker and must exist;
 /// an `@word` that is no skill is just a word.
-pub fn bind(config: &Config, db: &Db, place: &Place, ids: &[String], message: &str) -> Res<Option<String>> {
+pub fn bind(config: &Config, db: &Db, place: &Place, ids: &[String], message: &str) -> Res<Option<Bound>> {
     ids.iter().try_for_each(|id| validate_skill_id(id))?;
     // A web page that goes along with the question picks nothing.
     let own = message.split("\"untrusted_web_content\"").next().unwrap_or_default();
@@ -382,7 +437,8 @@ pub fn bind(config: &Config, db: &Db, place: &Place, ids: &[String], message: &s
     }
     block.push_str("</selected_skills>");
     log("info", "turn_skills_bound", json!({"skills":picked.iter().map(|(s, _)| &s.id).collect::<Vec<_>>(),"bytes":block.len()}));
-    Ok(Some(block))
+    let recorded = picked.iter().filter(|(s, _)| s.source == SkillSource::BrowserAction);
+    Ok(Some(Bound { text: block, actions: recorded.map(|(s, _)| s.id.clone()).collect() }))
 }
 
 #[cfg(test)]
@@ -420,7 +476,7 @@ mod tests {
         }
         fn bind(&self, ids: &[&str], message: &str) -> Res<Option<String>> {
             let ids: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
-            bind(&self.config, &self.db, &Place { root: None, bot: None, shared: Some(self.tmp.path()) }, &ids, message)
+            bind(&self.config, &self.db, &Place { root: None, bot: None, shared: Some(self.tmp.path()) }, &ids, message).map(|b| b.map(|b| b.text))
         }
     }
 

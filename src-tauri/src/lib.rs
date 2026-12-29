@@ -309,7 +309,7 @@ mod tests {
         for name in [
             "account_change", "cooldown_reset", "event_hook_trust", "event_hook_test", "notifications_set", "reference_refresh",
             "ports_list", "models_list", "settings_save", "statusline_approve", "fs_write", "pty_write", "mcp_put",
-            "chat_send", "custom_agent_add", "agent_defaults_set", "thread_model_set", "user_skill_save", "user_skill_delete", "browser_page_context", "sidecar_install", "sidecar_remove", "a_command_nobody_thought_of",
+            "chat_send", "custom_agent_add", "agent_defaults_set", "thread_model_set", "user_skill_save", "user_skill_delete", "browser_page_context", "browser_action_run", "browser_action_import", "browser_record_start", "sidecar_install", "sidecar_remove", "a_command_nobody_thought_of",
         ] {
             assert!(super::allowed_command("main", name));
             assert!(!super::allowed_command("sidecar", name), "{name}");

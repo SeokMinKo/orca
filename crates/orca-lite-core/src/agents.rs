@@ -1713,6 +1713,70 @@ impl AgentRunner {
     }
 }
 
+/// One question, one answer: no chat, no tools of the app, no session, nothing written. Dropping it ends the CLI.
+pub async fn ask_once(config: &Config, db: &Db, env: &ChildEnv, target: &ModelTarget, prompt: &str, limit: Duration) -> Res<String> {
+    struct Tree(ProcessTree);
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            self.0.kill();
+        }
+    }
+    let access = AccessMode::Read;
+    let (kind, program, base) = agent_program(db, env, &target.agent_id)?;
+    let cwd = config.run_dir().join("browser-agent");
+    crate::platform::create_private_dir(&cwd).map_err(|e| e.to_string())?;
+    let prompt = format!("Read only. Do not write files, run commands or open pages.\n{prompt}");
+    let mut call = invocation(kind, &with_placeholders(base, target), &prompt, access, None, (&[], &cwd));
+    choose_model(kind, target, &mut call);
+    let mut vars = env.vars();
+    vars.extend(call.env);
+    let profile = crate::accounts::selected(db, &target.agent_id, None)?;
+    crate::child_env::apply_profile(&mut vars, &target.agent_id, &profile)?;
+    let mut command = Command::new(&program);
+    command
+        .args(&call.args)
+        .current_dir(&cwd)
+        .env_clear()
+        .envs(vars)
+        .env("ORCA_LITE_ACCESS_MODE", access.as_str())
+        .env(AGENT_ENV, "1")
+        .env("NO_COLOR", "1")
+        .env("TERM", "dumb")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let (mut child, tree) = ProcessTree::spawn_async(&mut command).map_err(|e| format!("Could not start {}: {e}", program.display()))?;
+    let _tree = Tree(tree);
+    diagnostics::log("info", "agent_asked_once", json!({"agent":target.agent_id,"model":target.model,"effort":target.effort,"pid":child.id()}));
+    let (mut stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take().ok_or("The agent has no output")?, child.stderr.take());
+    let (mut answer, mut failure) = (String::new(), None);
+    let mut on_event = |event| match event {
+        Event::Text(text) if answer.len() + text.len() <= MAX_REPLY_BYTES => answer.push_str(&text),
+        Event::Failed(reason) => failure = Some(reason),
+        _ => {}
+    };
+    let work = async {
+        let feed = async {
+            if let Some(mut pipe) = stdin.take() {
+                let _ = pipe.write_all(call.stdin.as_bytes()).await;
+            }
+        };
+        let mut on_line = |_: &Value| {};
+        let ((), (), errors) = tokio::join!(feed, read_reply(stdout, Parser::new(kind), &mut on_line, &mut on_event), read_tail(stderr));
+        (child.wait().await, errors)
+    };
+    let (status, errors) = tokio::time::timeout(limit, work)
+        .await
+        .map_err(|_| format!("{} did not answer within {} s", target.agent_id, limit.as_secs()))?;
+    let ok = status.as_ref().is_ok_and(|s| s.success());
+    match failure {
+        None if ok && !answer.trim().is_empty() => Ok(answer),
+        Some(reason) => Err(reason),
+        None if errors.is_empty() => Err("The agent finished without a reply".into()),
+        None => Err(errors),
+    }
+}
+
 async fn read_reply(
     mut stdout: tokio::process::ChildStdout,
     mut parser: Parser,
@@ -2193,6 +2257,38 @@ echo '{"type":"result","is_error":false}'"#,
         let calls: Vec<_> = calls.lines().collect();
         assert!(!calls[0].contains("--resume") && calls[1].contains("--resume abc"), "{calls:?}");
         assert!(lock(&f.events).iter().any(|(n, v)| n == "agent://chunk" && v["text"] == "got ping"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_single_question_is_read_only_and_leaves_nothing_behind() {
+        let f = fixture(
+            "claude",
+            r#"prompt=$(cat)
+case "$prompt" in *hang*) sleep 60 & echo $! > "$PWD/pid"; wait;; *fail*) echo nope >&2; exit 3;; esac
+args=$(echo "$*" | tr -d "\"")
+echo "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"$ORCA_LITE_ACCESS_MODE $ORCA_LITE_AGENT $args\"}]}}"
+echo "{\"type\":\"result\",\"is_error\":false}""#,
+        );
+        let config = Config::at(&f.tmp.path().join("data")).unwrap();
+        let target = ModelTarget { agent_id: "claude".into(), model: Some("opus".into()), effort: Some("low".into()) };
+        let ask = |prompt: &str, limit| {
+            let (config, db, env, target, prompt) = (config.clone(), f.db.clone(), f.env.clone(), target.clone(), prompt.to_owned());
+            async move { ask_once(&config, &db, &env, &target, &prompt, limit).await }
+        };
+        let said = ask("hi", Duration::from_secs(20)).await.unwrap();
+        assert!(said.starts_with("read 1 ") && said.contains("--permission-mode plan") && said.contains("--model opus --effort low"), "{said}");
+        assert!(!said.contains("--resume") && !said.contains("--mcp-config"), "{said}");
+        assert_eq!(ask("fail", Duration::from_secs(20)).await.unwrap_err(), "nope");
+        assert!(ask("hang", Duration::from_secs(2)).await.unwrap_err().contains("did not answer"));
+        let pid = fs::read_to_string(config.run_dir().join("browser-agent/pid")).unwrap();
+        // SAFETY: signal 0 only asks whether the process is there.
+        let alive = || unsafe { libc::kill(pid.trim().parse().unwrap(), 0) } == 0;
+        for _ in 0..50 {
+            if !alive() { break }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!alive());
     }
 
     #[cfg(unix)]

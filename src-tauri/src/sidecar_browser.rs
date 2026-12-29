@@ -2,6 +2,7 @@
 use crate::{browser_native, diagnostics::log, App};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use orca_lite_core::{
+    browser_actions::{ExtractMode, StepAnchor},
     browser_policy::{self, clip, untrusted_web_content, Pin},
     browser_rpc::{self, BookmarkOp, Request, Server, ZoomOp},
     browser_store::{self as store, Bookmark, BrowserPrefs},
@@ -22,6 +23,10 @@ use std::{
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::oneshot;
 use wry::{PageLoadEvent, WebContext, WebView, WebViewBuilder};
+
+#[path = "browser_replay.rs"]
+mod replay;
+pub use replay::*;
 
 type Res<T> = Result<T, String>;
 type Pending = HashMap<String, oneshot::Sender<Value>>;
@@ -118,6 +123,15 @@ enum Message {
     PinSelect {
         pin: Pin,
     },
+    Record {
+        token: String,
+        event: replay::Recorded,
+    },
+    ExtractPick {
+        token: String,
+        anchor: StepAnchor,
+        mode: ExtractMode,
+    },
 }
 
 fn parse_message(body: &str) -> Option<Message> {
@@ -125,10 +139,10 @@ fn parse_message(body: &str) -> Option<Message> {
         return None;
     }
     let msg: Message = serde_json::from_str(body).ok()?;
+    let id = |id: &str| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit());
     match &msg {
-        Message::RpcReply { req_id, .. } if req_id.len() == 32 && req_id.bytes().all(|b| b.is_ascii_hexdigit()) => {
-            Some(msg)
-        }
+        Message::RpcReply { req_id, .. } if id(req_id) => Some(msg),
+        Message::Record { token, .. } | Message::ExtractPick { token, .. } if id(token) && body.len() <= 65536 => Some(msg),
         Message::PinSelect { pin } if body.len() <= 16384 && pin.validate().is_ok() => Some(msg),
         _ => None,
     }
@@ -175,6 +189,7 @@ pub fn shutdown() {
         browser.session.closed.set(true);
         browser.session.annotations.borrow_mut().clear();
         browser.session.pending.borrow_mut().clear();
+        replay::closed();
         log("info", "browser_closed", json!({}));
     }
 }
@@ -234,6 +249,10 @@ impl Session {
         true
     }
 
+    fn is_current(&self) -> bool {
+        self.view.borrow().upgrade().is_some_and(|view| self.sync_url(&view))
+    }
+
     fn accepts_pin(&self, pin: &Pin) -> bool {
         let state = self.state.borrow();
         state.picker_enabled && pin.url == state.url
@@ -285,6 +304,16 @@ impl Session {
                             return;
                         }
                     }
+                }
+            }
+            Some(Message::Record { token, event }) => {
+                if self.is_current() && replay::record(self, handle, &token, event) {
+                    return;
+                }
+            }
+            Some(Message::ExtractPick { token, anchor, mode }) => {
+                if self.is_current() && replay::picked(handle, &token, anchor, mode) {
+                    return;
                 }
             }
             None => {}
@@ -396,8 +425,9 @@ fn build(handle: &AppHandle) -> Res<Rc<Browser>> {
                 return;
             }
             let mut state = page.state.borrow_mut();
-            state.url = url;
+            state.url.clone_from(&url);
             state.loading = matches!(event, PageLoadEvent::Started);
+            let done = !state.loading;
             if !state.loading {
                 page.zoom_origin.take();
             }
@@ -413,6 +443,7 @@ fn build(handle: &AppHandle) -> Res<Rc<Browser>> {
             }
             drop(state);
             page.publish(&ph);
+            replay::loaded(&page, &ph, done.then_some(url.as_str()));
         })
         .with_document_title_changed_handler(move |text| {
             let mut state = title.state.borrow_mut();
@@ -540,6 +571,21 @@ fn checked(key: Option<&str>) -> Res<Rc<Browser>> {
     Ok(browser)
 }
 
+fn evaluate(browser: &Browser, payload: &Value) -> Res<(String, oneshot::Receiver<Value>)> {
+    let pending = &browser.session.pending;
+    let id = random_hex(16);
+    let (tx, rx) = oneshot::channel();
+    if pending.borrow().len() >= 8 {
+        return Err("Too many pending browser requests".into());
+    }
+    pending.borrow_mut().insert(id.clone(), tx);
+    if let Err(e) = browser.view.evaluate_script(&format!("{}({},'{}')", SCRIPT, payload, id)) {
+        pending.borrow_mut().remove(&id);
+        return Err(error(e));
+    }
+    Ok((id, rx))
+}
+
 fn start(handle: &AppHandle, request: Request, key: Option<String>) -> Res<Response> {
     if key.is_some() {
         checked(key.as_deref())?;
@@ -564,6 +610,7 @@ fn start(handle: &AppHandle, request: Request, key: Option<String>) -> Res<Respo
         Request::VaultList { .. } => "vault_list",
         Request::VaultMatch { .. } => "vault_match",
         Request::FillLogin { .. } => "fill_login",
+        _ => return Err("Invalid action dispatch".into()),
     };
     log(
         "info",
@@ -646,6 +693,7 @@ fn start(handle: &AppHandle, request: Request, key: Option<String>) -> Res<Respo
         Request::Open { url } | Request::Navigate { url } => {
             let url = browser_policy::destination(&url)?;
             view.load_url(&url).map_err(error)?;
+            replay::moved(Some(&url));
             let mut state = session.state.borrow_mut();
             state.url = url;
             state.title.clear();
@@ -656,8 +704,14 @@ fn start(handle: &AppHandle, request: Request, key: Option<String>) -> Res<Respo
             session.draft.take();
             session.refs.borrow_mut().clear();
         }
-        Request::Back => view.go_back().map_err(error)?,
-        Request::Forward => view.go_forward().map_err(error)?,
+        Request::Back => {
+            replay::moved(None);
+            view.go_back().map_err(error)?;
+        }
+        Request::Forward => {
+            replay::moved(None);
+            view.go_forward().map_err(error)?;
+        }
         Request::Reload => view.reload().map_err(error)?,
         Request::Status => {}
         Request::Zoom { op, factor } => {
@@ -716,16 +770,10 @@ fn start(handle: &AppHandle, request: Request, key: Option<String>) -> Res<Respo
                     .ok_or("Unknown element ref. Take a new snapshot")?;
                 payload["target"] = json!(target);
             }
-            let id = random_hex(16);
-            let (tx, rx) = oneshot::channel();
-            if session.pending.borrow().len() >= 8 {
-                return Err("Too many pending browser requests".into());
+            if let (Some(token), "click" | "type") = (replay::token(), operation) {
+                payload["record"] = json!(token);
             }
-            session.pending.borrow_mut().insert(id.clone(), tx);
-            if let Err(e) = view.evaluate_script(&format!("{}({},'{}')", SCRIPT, payload, id)) {
-                session.pending.borrow_mut().remove(&id);
-                return Err(error(e));
-            }
+            let (id, rx) = evaluate(&browser, &payload)?;
             return Ok(Response::Dom {
                 id,
                 rx,
@@ -804,6 +852,10 @@ fn finish_dom(session: &Session, result: Value, max: Option<usize>) -> Res<Value
 }
 
 async fn dispatch(app: AppHandle, request: Request, key: Option<String>) -> Res<Value> {
+    let request = match replay::serve(&app, request).await {
+        Ok(answer) => return answer,
+        Err(request) => request,
+    };
     if let Request::FillLogin {
         credential_ref,
         credential_id,
@@ -1265,6 +1317,12 @@ async fn fill_login(app: &AppHandle, key: Option<String>, reference: VaultRef, e
         log("warn", "browser_login_timestamp_failed", json!({}));
     }
     log("info", "browser_login_submitted", json!({}));
+    let recorded = entry.clone();
+    main_thread(app, move |handle| {
+        replay::signed_in(handle, document, &recorded);
+        Ok(())
+    })
+    .await?;
     Ok(json!({"status":"submitted","credentialId":entry.id,"origin":entry.origin,"username":entry.username}))
 }
 

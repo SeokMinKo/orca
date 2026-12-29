@@ -243,11 +243,17 @@ function strayIcaclsArgument(array) {
 /** Lines that once were missing. A function is looked at alone; without one the whole file counts. */
 const BROWSER_VIEW = COMPONENTS + 'sidecar/SidecarBrowser.tsx'
 const BROWSER_CHILD = 'src-tauri/src/sidecar_browser.rs'
+const BROWSER_REPLAY = 'src-tauri/src/browser_replay.rs'
+const BROWSER_DOM = 'src-tauri/src/browser_dom.js'
+const BROWSER_ACTIONS = CORE + 'browser_actions.rs'
 const BROWSER_POLICY = CORE + 'browser_policy.rs'
 const BROWSER_RPC = CORE + 'browser_rpc.rs'
 const VAULT = CORE + 'browser_vault.rs'
 const KEYCHAIN = CORE + 'browser_keychain.rs'
 const STORE = CORE + 'browser_store.rs'
+const ACTION_NO_SECRET = 'Phase 10B recorded actions and exports hold zero plaintext passwords or secrets'
+const ACTION_LOOP_GUARD = 'Phase 10B self-healing enforces per-step, total, and visited-state loop guards'
+const ACTION_UNTRUSTED = 'Phase 10B extracted action outputs always cross boundaries inside untrusted_web_content'
 const CHOICES = 'Item 525 agent, access, model and skills can be chosen in every chat, and nothing clips or covers their lists'
 const MENTION = 'Item 525 @ opens the skill list only for a word of its own, and what was picked reaches the turn'
 const OWN_WORDS = 'Item 525 web content that goes along with a question picks no skill'
@@ -264,6 +270,17 @@ const DEFAULTS = CORE + 'agent_defaults.rs'
 const REGISTRY = CORE + 'skill_registry.rs'
 const VIEW = CORE + 'view_context.rs'
 const REQUIRED_CODE = [
+  [BROWSER_ACTIONS, null, /pub fn check\(&self\) -> Res<\(\)> \{[\s\S]*Self::Type \{ \.\. \} if secret => return Err\([\s\S]*no_secret\(&json!\(self\)\)/, ACTION_NO_SECRET],
+  [BROWSER_ACTIONS, 'export_json', /no_secret\(&file\)\?;/, ACTION_NO_SECRET],
+  [BROWSER_DOM, null, /if \(hidden\(el\)\) \{\s*typing = null\s*loose = !el\.form\s*return sayOnce\('password_detected'\)\s*\}/, ACTION_NO_SECRET],
+  [BROWSER_DOM, null, /if \(secret\(el\)\) return fail\('password_field'\)/, ACTION_NO_SECRET],
+  [BROWSER_ACTIONS, 'attempt', /\*tries >= MAX_HEAL_RETRIES_PER_STEP \|\| self\.total >= MAX_TOTAL_HEAL_ATTEMPTS/, ACTION_LOOP_GUARD],
+  [BROWSER_ACTIONS, 'visit', /self\.visited\.insert\(\(step, url\.into\(\), action\.into\(\)\)\)/, ACTION_LOOP_GUARD],
+  [BROWSER_REPLAY, 'execute_engine', /state\.guard\.attempt\(i\)[\s\S]*state\.guard\.visit\(i, &live\.url, &selector\)[\s\S]*state\.guard\.attempt\(i\)[\s\S]*state\.guard\.visit\(i, &live\.url, &selector\)/, ACTION_LOOP_GUARD],
+  [BROWSER_ACTIONS, 'wrap_action_outputs', /untrusted_web_content\(url, title, json!\(outputs\), truncated\)/, ACTION_UNTRUSTED],
+  [BROWSER_REPLAY, 'build_result', /browser_actions::wrap_action_outputs\(&info\.url, &info\.title, &state\.outputs, state\.truncated\)/, ACTION_UNTRUSTED],
+  ['crates/orca-lite-cli/src/browser.rs', 'run', /if runs && std::env::var_os\(AGENT_ENV\)\.is_some\(\) \{\s*for_agent\(&mut result\);\s*\}/, ACTION_UNTRUSTED],
+  ['src-tauri/src/commands.rs', 'run_skills', /result\["untrusted_web_content"\]\["untrusted"\] != true/, ACTION_UNTRUSTED],
   [COMPONENTS + 'chat/ChatPane.tsx', null, /^(?![\s\S]*<(?:Agent|Mode|Model)Picker [^\n]*(?:disabled|locked)=\{[^}\n]*\bkind\b)[\s\S]*const locked = thread\?\.fenced \? '[^'\n]+' : running \? '[^'\n]+' : undefined\n[\s\S]*<AgentPicker value=\{agentId\} disabled=\{!!locked\}[^\n]*\n\s*<ModePicker value=\{mode\} disabled=\{!!locked\}[\s\S]*<ModelPicker [^\n]*locked=\{locked\} save=\{setModel\} \/>\n\s*\{skillPicker\.button\}/, CHOICES],
   [PAGE_CHAT, null, /const locked = running \? '[^'\n]+' : undefined\n[\s\S]*<ModePicker value=\{mode\} disabled=\{!selected \|\| !!locked\}[\s\S]*<ModelPicker [^\n]*locked=\{locked\}[\s\S]*\{skills\.button\}/, CHOICES],
   [COMPONENTS + 'shell/Floating.tsx', null, /createPortal\([\s\S]*role="dialog"[\s\S]*className="fixed z-\[60\] [^"]*"[\s\S]*document\.body\)/, CHOICES],
@@ -562,6 +579,14 @@ const REGRESSIONS = {
     'browser_bridge_rejects_unknown_nested_fields_and_extra_commands',
     'browser_snapshot_cannot_smuggle_fields_or_install_invalid_refs',
     'browser_replies_are_consumed_only_once',
+    'browser_action_files_hold_references_and_no_secret',
+    'browser_action_steps_never_type_or_read_a_password',
+    'browser_action_loop_guard_ends_every_circle',
+    'browser_action_outputs_always_say_they_are_untrusted',
+    'browser_replay_deterministic_extracts_wrapped_outputs_and_regex',
+    'browser_replay_blocks_cross_origin_redirect_and_pauses_on_2fa_and_captcha',
+    'browser_recorder_masks_passwords_and_never_stores_secrets',
+    'browser_action_outputs_reach_the_turn_wrapped_as_untrusted',
     'every_agent_is_told_that_it_is_one_whatever_its_chat',
     'scenes_require_a_hidden_throwaway_profile',
     'phase8_a_broken_project_file_is_a_limit_and_still_stops_a_launch',

@@ -348,6 +348,10 @@ type Events = {
   'browser:zoom-key': -1 | 0 | 1
   'browser:state': import('./browser').BrowserState
   'browser:pin-selected': import('./browser').BrowserPin
+  'browser:recorder-state': import('./browser').RecorderState
+  'browser:extract-picked': import('./browser').ExtractPickEvent
+  'browser:playback-state': import('./browser').PlaybackState
+  'browser:actions-changed': { actionId?: string; skillId?: string }
   'file://request': FileRequest
   'interrupted://changed': null
   'app://quit': null

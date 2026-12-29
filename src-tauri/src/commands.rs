@@ -42,6 +42,25 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         browser_vault_match,
         browser_vault_fill_login,
         browser_chat_send,
+        browser_record_start,
+        browser_record_pause,
+        browser_record_resume,
+        browser_record_stop,
+        browser_record_state,
+        browser_record_add_extract,
+        browser_record_discard,
+        browser_actions_list,
+        browser_action_get,
+        browser_action_save,
+        browser_action_rename,
+        browser_action_delete,
+        browser_action_duplicate,
+        browser_action_export,
+        browser_action_import,
+        browser_action_run,
+        browser_action_resume,
+        browser_action_cancel,
+        browser_action_status,
         browser_navigate,
         browser_status,
         browser_close,
@@ -800,9 +819,51 @@ struct TurnOptions {
     include_context: Option<bool>,
     #[serde(skip)]
     page: Option<String>,
+    #[serde(skip)]
+    action_results: Vec<String>,
 }
 
 impl TurnOptions {
+    /// Runs any recorded `@browser_action` skills picked for this message before handing off to the agent.
+    async fn run_skills(&mut self, app: &App, handle: &tauri::AppHandle, thread: &Thread, message: &str) -> Res<()> {
+        let cwd = app.thread_cwd(&thread.kind, &thread.scope).await?;
+        let slug = (thread.kind == "bot").then_some(thread.scope.as_str());
+        let place = Place { root: Some(&cwd), bot: slug, shared: None };
+        let Some(bound) = skill_registry::bind(&app.config, &app.db, &place, &self.skills, message)? else {
+            return Ok(());
+        };
+        for skill_id in bound.actions {
+            let Ok(action) = orca_lite_core::browser_actions::resolve_action(&app.config, &skill_id) else {
+                continue;
+            };
+            let result = crate::sidecar_browser::run_action_for_turn(handle, action.clone()).await?;
+            let status = result["status"].as_str().unwrap_or("failed");
+            if status != "completed" {
+                let why = result["error"]
+                    .as_str()
+                    .or_else(|| result["reason"].as_str())
+                    .unwrap_or(status);
+                return Err(format!("Browser action @{} stopped ({status}): {why}", action.name));
+            }
+            if result["untrusted_web_content"]["untrusted"] != true {
+                return Err("Missing browser action content boundary".into());
+            }
+            self.action_results.push(
+                json!({
+                    "browser_action": {
+                        "id": action.id,
+                        "name": action.name,
+                        "displayName": action.display_name,
+                        "status": status,
+                    },
+                    "untrusted_web_content": result["untrusted_web_content"],
+                })
+                .to_string(),
+            );
+        }
+        Ok(())
+    }
+
     /// A question about the browser gets the page that is open now, as the browser itself reports it.
     async fn look(&mut self, handle: tauri::AppHandle) -> Res<()> {
         if self.include_context != Some(false) && self.context.as_ref().is_some_and(|c| c.kind == ViewKind::Browser) {
@@ -817,9 +878,10 @@ impl TurnOptions {
             Some(page) => Some(page),
             None => view_context::attach(&app.config, self.context, self.include_context)?,
         };
-        let skills = skill_registry::bind(&app.config, &app.db, place, &self.skills, message)?;
-        let parts = [Some(message.to_owned()), context, skills];
-        Ok(parts.into_iter().flatten().collect::<Vec<_>>().join("\n\n"))
+        let skills = skill_registry::bind(&app.config, &app.db, place, &self.skills, message)?.map(|b| b.text);
+        let mut parts: Vec<String> = [Some(message.to_owned()), context, skills].into_iter().flatten().collect();
+        parts.extend(self.action_results);
+        Ok(parts.join("\n\n"))
     }
 }
 
@@ -993,6 +1055,7 @@ fn thread_messages(app: Ctx<'_>, id: i64) -> Res<Vec<Message>> {
 async fn chat_send(app: Ctx<'_>, handle: tauri::AppHandle, thread_id: i64, message: String, options: Option<TurnOptions>) -> Res<i64> {
     let thread = app.db.thread(thread_id)?;
     let mut options = options.unwrap_or_default();
+    options.run_skills(&app, &handle, &thread, &message).await?;
     options.look(handle).await?;
     app.send(&thread, &message, false, None, options, |_| {}).await
 }
@@ -1004,14 +1067,15 @@ async fn browser_chat_send(
 ) -> Res<i64> {
     let thread = app.db.thread(thread_id)?;
     if message.trim().is_empty() { return Err("Enter a message".into()); }
+    // The page goes in below; a second view would only repeat it.
+    let mut options = TurnOptions { context: None, include_context: None, ..options.unwrap_or_default() };
+    options.run_skills(&app, &handle, &thread, &message).await?;
     if include_context {
         let data = browser_page_context(handle, max_chars).await?;
         if data["untrusted_web_content"]["untrusted"] != true { return Err("Missing browser context boundary".into()); }
         message.push_str("\n\n");
         message.push_str(&data.to_string());
     }
-    // The page went in above; a second view would only repeat it.
-    let options = TurnOptions { context: None, include_context: None, ..options.unwrap_or_default() };
     app.send(&thread, &message, false, None, options, |_| {}).await
 }
 
@@ -1331,6 +1395,7 @@ async fn chat_decide(
         return Ok(0);
     }
     let mut options = options.unwrap_or_default();
+    options.run_skills(&app, &handle, &thread, &prompt).await?;
     options.look(handle).await?;
     app.send(&thread, &prompt, true, None, options, |_| {}).await
 }
@@ -1364,17 +1429,23 @@ async fn user_skill_save(app: Ctx<'_>, mut skill: SkillInput) -> Res<UnifiedSkil
     if let (SkillScope::Workspace, Some(path)) = (skill.scope, &skill.scope_id) {
         skill.scope_id = Some(app.workspace(path).await?.to_string_lossy().into_owned());
     }
-    skill_registry::register(&app.config, skill)
+    let saved = skill_registry::register(&app.config, skill)?;
+    (app.emit)("browser:actions-changed", json!({"skillId":saved.id}));
+    Ok(saved)
 }
 
 #[tauri::command(async)]
 fn user_skill_rename(app: Ctx<'_>, id: &str, display_name: &str, name: Option<&str>) -> Res<UnifiedSkill> {
-    skill_registry::rename(&app.config, id, display_name, name)
+    let renamed = skill_registry::rename(&app.config, id, display_name, name)?;
+    (app.emit)("browser:actions-changed", json!({"skillId":renamed.id}));
+    Ok(renamed)
 }
 
 #[tauri::command(async)]
 fn user_skill_delete(app: Ctx<'_>, id: &str) -> Res<()> {
-    skill_registry::delete(&app.config, id)
+    skill_registry::delete(&app.config, id)?;
+    (app.emit)("browser:actions-changed", json!({"skillId":id}));
+    Ok(())
 }
 
 #[tauri::command]
@@ -2214,6 +2285,31 @@ mod tests {
             assert!(ask(&app, tmp.path(), &thread, "hi", bad.clone()).is_err(), "{bad}");
         }
         assert_eq!(app.db.messages(thread.id).unwrap().len(), before, "nothing was sent");
+    }
+
+    #[test]
+    fn browser_action_outputs_reach_the_turn_wrapped_as_untrusted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, thread) = asking(tmp.path());
+        let outputs = serde_json::Map::from_iter([("total".to_owned(), json!("$42"))]);
+        let wrapped = orca_lite_core::browser_actions::wrap_action_outputs("https://example.com/r", "Report", &outputs, false);
+        let mut options = TurnOptions::default();
+        options.action_results.push(
+            json!({
+                "browser_action": {"id": "act-1", "name": "daily", "displayName": "Daily", "status": "completed"},
+                "untrusted_web_content": wrapped["untrusted_web_content"],
+            })
+            .to_string(),
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        tauri::async_runtime::block_on(app.send(&thread, "Summarize @daily", false, None, options, move |outcome| {
+            let _ = tx.send(outcome.clone());
+        }))
+        .unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(20)).unwrap().status, "done");
+        let prompt = std::fs::read_to_string(tmp.path().join("claude.prompt")).unwrap();
+        assert!(prompt.contains("\"untrusted\":true") && prompt.contains("\"$42\""), "{prompt}");
+        assert!(app.db.messages(thread.id).unwrap().iter().filter(|m| m.role == "user").all(|m| m.content == "Summarize @daily"));
     }
 
     #[test]

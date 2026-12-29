@@ -55,6 +55,11 @@ fn status(code: i32) -> Res<()> {
     }
 }
 
+/// Started through a link, the other program still lies next to the real one.
+fn unlinked(current: PathBuf) -> PathBuf {
+    crate::platform::canonicalize(&current).unwrap_or(current)
+}
+
 fn sibling_executable(current: &Path) -> Option<PathBuf> {
     let sibling = match current.file_name()?.to_str()? {
         "orca-lite" => "OrcaLite",
@@ -118,6 +123,7 @@ pub fn run_internal_keychain_op(flag: &str, input: impl Read) -> Res<()> {
 // File keychains bind a partition to the creating executable's code hash.
 fn gui_owner() -> Res<Option<PathBuf>> {
     let current = std::env::current_exe().map_err(|_| "Cannot locate the vault executable")?;
+    let current = unlinked(current);
     if current.file_name().and_then(|name| name.to_str()) == Some("orca-lite") {
         return Ok(sibling_executable(&current));
     }
@@ -178,6 +184,7 @@ unsafe fn owned(result: CFTypeRef) -> Res<CFType> {
 
 fn access() -> Res<CFType> {
     let current = std::env::current_exe().map_err(|_| "Cannot locate the vault executable")?;
+    let current = unlinked(current);
     let label = CFString::new("OrcaLite Browser Vault");
     // SAFETY: the path and array live through their calls. Each Create result transfers once to CFType.
     unsafe {
@@ -353,5 +360,22 @@ mod tests {
         assert_eq!(sibling_executable(&cli), Some(gui.clone()));
         assert_eq!(sibling_executable(&gui), Some(cli));
         assert_eq!(sibling_executable(&other), None);
+    }
+
+    #[test]
+    fn a_linked_command_still_finds_the_program_that_owns_the_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = crate::platform::canonicalize(dir.path()).unwrap().join("app");
+        let bin = dir.path().join("bin");
+        fs::create_dir(&app).unwrap();
+        fs::create_dir(&bin).unwrap();
+        fs::write(app.join("orca-lite"), b"cli").unwrap();
+        fs::write(app.join("OrcaLite"), b"gui").unwrap();
+        let link = bin.join("orca-lite");
+        symlink(app.join("orca-lite"), &link).unwrap();
+        assert_eq!(sibling_executable(&link), None);
+        assert_eq!(sibling_executable(&unlinked(link)), Some(app.join("OrcaLite")));
+        let gone = bin.join("gone");
+        assert_eq!(unlinked(gone.clone()), gone);
     }
 }
