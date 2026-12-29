@@ -11,6 +11,7 @@ import { PANELS, QuickPanel } from './SidecarPanels'
 /** The column right of the page. It sits beside the page, so opening it disturbs no chat or terminal. */
 export function SidecarDock() {
   const width = useApp((state) => state.settings.sidecarWidth)
+  const sidebarWidth = useApp((state) => state.settings.sidebarWidth)
   const wanted = useApp((state) => state.settings.sidecarTab)
   const sidecars = useSidecars()
   const floating = useSidecarWindow()
@@ -19,7 +20,8 @@ export function SidecarDock() {
   const sidecar = panel ? undefined : pickSidecar(all, wanted)
   const select = (sidecarTab: string): void => updateSettings({ sidecarTab })
   return (
-    <aside aria-label="Sidecar" className="relative mb-(--shell-card-inset) ml-(--shell-card-inset) flex shrink-0 flex-col rounded-md border border-t-0 border-sidebar-border bg-background" style={{ width }}>
+    <aside aria-label="Sidecar" className="relative mb-(--shell-card-inset) ml-(--shell-card-inset) flex shrink-0 flex-col rounded-md border border-t-0 border-sidebar-border bg-background" style={{ width: panel?.tab === ':browser'
+      ? 'min(calc(100% - ' + (sidebarWidth + 64) + 'px), calc(' + width + 'px + var(--browser-chat-space, 0px)))' : width }}>
       <ResizeHandle label="Resize sidecar" side="left" width={width} min={260} max={560} onResize={(sidecarWidth) => updateSettings({ sidecarWidth })} />
       <div className="flex min-h-9 shrink-0 items-start gap-1 py-1 border-b border-sidebar-border px-1.5 select-none">
         <div role="tablist" aria-label="Sidecars" className="flex min-w-0 flex-1 flex-wrap items-center gap-1">

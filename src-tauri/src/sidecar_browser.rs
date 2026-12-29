@@ -308,6 +308,53 @@ fn attach(handle: &AppHandle) -> Res<Rc<Browser>> {
     Ok(browser)
 }
 
+// The focused child has a separate event loop. Never accept a zoom command supplied by a page.
+struct ZoomKeys {
+    increase: String,
+    decrease: String,
+    reset: String,
+}
+
+impl ZoomKeys {
+    fn new() -> Self {
+        Self { increase: random_hex(16), decrease: random_hex(16), reset: random_hex(16) }
+    }
+
+    fn direction(&self, message: &str) -> Option<i8> {
+        if message == self.increase {
+            Some(1)
+        } else if message == self.decrease {
+            Some(-1)
+        } else if message == self.reset {
+            Some(0)
+        } else {
+            None
+        }
+    }
+
+    fn script(&self) -> String {
+        let (bridge, modifier) = if cfg!(target_os = "macos") {
+            ("window.webkit.messageHandlers.ipc", "e.metaKey && !e.ctrlKey")
+        } else {
+            ("window.chrome.webview", "e.ctrlKey && !e.metaKey")
+        };
+        format!(r#"(() => {{
+          if (window !== window.top) return
+          const bridge = {bridge}
+          const send = bridge.postMessage.bind(bridge)
+          window.addEventListener('keydown', e => {{
+            if (!e.isTrusted || !({modifier}) || e.altKey || e.isComposing) return
+            const key = e.key
+            const signal = key === '0' ? '{}' : key === '-' ? '{}' : key === '=' || key === '+' ? '{}' : null
+            if (!signal) return
+            e.preventDefault()
+            e.stopImmediatePropagation()
+            send(signal)
+          }}, true)
+        }})()"#, self.reset, self.decrease, self.increase)
+    }
+}
+
 fn build(handle: &AppHandle) -> Res<Rc<Browser>> {
     let parent_window = handle.get_webview_window("main").ok_or("Main window missing")?;
     let app = handle.state::<App>();
@@ -325,7 +372,9 @@ fn build(handle: &AppHandle) -> Res<Rc<Browser>> {
     let (page, ph) = (session.clone(), handle.clone());
     let (title, th) = (session.clone(), handle.clone());
     let (ipc, ih) = (session.clone(), handle.clone());
+    let keys = ZoomKeys::new();
     let builder = WebViewBuilder::new_with_web_context(&mut web_context)
+        .with_initialization_script_for_main_only(keys.script(), true)
         .with_visible(false)
         .with_focused(false)
         .with_devtools(false)
@@ -372,7 +421,15 @@ fn build(handle: &AppHandle) -> Res<Rc<Browser>> {
             drop(state);
             title.publish(&th);
         })
-        .with_ipc_handler(move |message| ipc.receive(&ih, message.body()));
+        .with_ipc_handler(move |message| {
+            if let Some(direction) = keys.direction(message.body()) {
+                if !ipc.closed.get() {
+                    emit(&ih, "browser:zoom-key", json!(direction));
+                }
+            } else {
+                ipc.receive(&ih, message.body());
+            }
+        });
     #[cfg(target_os = "macos")]
     let builder = browser_native::profile(builder, &profile).with_initialization_script_for_main_only(
         r#"(() => {
@@ -834,11 +891,16 @@ pub async fn browser_reload(app: AppHandle) -> Res<Value> {
 
 #[tauri::command]
 pub async fn browser_set_bounds(app: AppHandle, x: f64, y: f64, width: f64, height: f64, scale_factor: f64) -> Res<()> {
-    main_thread(&app, move |_| {
-        active()?
-            .view
-            .set_bounds(bounds(x, y, width, height, scale_factor)?)
-            .map_err(error)
+    main_thread(&app, move |handle| {
+        let browser = active()?;
+        browser.view.set_bounds(bounds(x, y, width, height, scale_factor)?).map_err(error)?;
+        if handle.state::<App>().qa_scene == Some(crate::qa::BROWSER_TOOLS) {
+            let actual = browser.view.bounds().map_err(error)?;
+            let pos = actual.position.to_logical::<f64>(scale_factor);
+            let size = actual.size.to_logical::<f64>(scale_factor);
+            log("info", "qa_browser_bounds", json!({"x":pos.x,"y":pos.y,"width":size.width,"height":size.height}));
+        }
+        Ok(())
     })
     .await
 }
@@ -1364,6 +1426,16 @@ mod tests {
         drop(kept);
         assert!(path.is_file());
         assert!(Capture::save(root.path(), b"bad png").is_err());
+    }
+
+    #[test]
+    fn browser_zoom_keys_reject_page_commands() {
+        let keys = ZoomKeys::new();
+        assert_eq!(keys.direction("zoom_in"), None);
+        assert_eq!(keys.direction(&ZoomKeys::new().increase), None);
+        assert_eq!(keys.direction(&keys.increase), Some(1));
+        assert_eq!(keys.direction(&keys.reset), Some(0));
+        assert_eq!(keys.direction(&keys.decrease), Some(-1));
     }
 
     #[test]

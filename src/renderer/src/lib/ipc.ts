@@ -271,6 +271,7 @@ export type FileRequest = {
 }
 
 type Events = {
+  'browser:zoom-key': -1 | 0 | 1
   'browser:state': import('./browser').BrowserState
   'browser:pin-selected': import('./browser').BrowserPin
   'file://request': FileRequest

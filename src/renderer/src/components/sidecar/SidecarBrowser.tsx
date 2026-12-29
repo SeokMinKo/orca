@@ -1,5 +1,5 @@
-import { ArrowLeft, ArrowRight, MousePointer2, RotateCw, Trash2, X } from 'lucide-react'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { ArrowLeft, ArrowRight, BookMarked, MessageSquare, Minus, Plus, MousePointer2, RotateCw, Trash2, X } from 'lucide-react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
@@ -7,11 +7,17 @@ import { LoadingSpinner } from '@/components/ui/LoadingSpinner'
 import { Textarea } from '@/components/ui/textarea'
 import { browser, type BrowserAnnotation, type BrowserPin, type BrowserState } from '@/lib/browser'
 import { beforeHandoff } from '@/lib/chat-handoff'
-import { call, errorText, log, type Bot } from '@/lib/ipc'
+import { call, errorText, log, on, type Bot } from '@/lib/ipc'
 import { askBot } from '@/lib/sidecar'
+import { isPrimaryMod } from '@/lib/keyboard/shortcut-platform'
 import { useLoad } from '@/lib/use-load'
 import { findWorktree, updateSettings, useApp } from '@/store/app-store'
 import { IconButton } from '../shell/IconButton'
+import { ResizeHandle } from '../shell/ResizeHandle'
+import { usePreferences } from './SidecarBrowserAgents'
+import { useBookmarks } from './SidecarBrowserBookmarks'
+import { PageChat } from './SidecarBrowserChat'
+import { siteOrigin, VaultMenu } from './SidecarBrowserVault'
 
 const overlay = ':is([data-slot="dialog-overlay"],[data-slot="dialog-content"],[data-slot="popover-content"],[role="dialog"],[role="alertdialog"],[role="menu"],[role="listbox"],[cmdk-dialog]):not([data-state="closed"]):not([hidden])'
 
@@ -87,7 +93,7 @@ function Viewport({ open, fail }: { open: boolean; fail: (error: unknown) => voi
     resize.observe(node)
     window.addEventListener('resize', sync)
     const observer = new MutationObserver(sync)
-    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-state', 'hidden', 'role', 'data-slot'] })
+    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-state', 'hidden', 'role', 'data-slot', 'style'] })
     const stop = useApp.subscribe((s, old) => {
       if (s.paletteOpen !== old.paletteOpen || s.dialog !== old.dialog || s.quitting !== old.quitting) sync()
     })
@@ -101,7 +107,7 @@ function Viewport({ open, fail }: { open: boolean; fail: (error: unknown) => voi
     }
   }, [open, fail])
   return (
-    <div ref={slot} aria-label="Browser viewport" className="relative min-h-0 flex-1 overflow-hidden bg-muted/30">
+    <div ref={slot} aria-label="Browser viewport" className="relative min-h-0 min-w-0 flex-1 overflow-hidden bg-muted/30">
       {image && <img className="absolute inset-0 size-full object-cover object-top" src={image} alt="Last browser preview" />}
     </div>
   )
@@ -210,16 +216,72 @@ function Comments({ pin, dismiss, fail }: { pin: BrowserPin | null; dismiss: () 
   )
 }
 
+const steps = [0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2]
+
+function Zoom({ factor, enabled, fail }: { factor: number; enabled: boolean; fail: (reason: unknown) => void }) {
+  const [scale, setScale] = useState(factor)
+  useEffect(() => setScale(factor), [factor])
+  const zoom = useCallback((direction: number) => {
+    const next = direction === 0 ? 1 : direction > 0
+      ? steps.find(x => x > scale) ?? 2 : steps.findLast(x => x < scale) ?? 0.5
+    setScale(next)
+    void browser.setZoom(next).catch(error => { setScale(factor); fail(error) })
+  }, [factor, scale, fail])
+  useEffect(() => {
+    if (!enabled) return
+    const shortcut = (e: KeyboardEvent) => {
+      if (!isPrimaryMod(e) || e.altKey || e.isComposing || document.querySelector(overlay)) return
+      if (!['=', '+', '-', '0'].includes(e.key)) return
+      e.preventDefault()
+      e.stopImmediatePropagation()
+      zoom(e.key === '0' ? 0 : e.key === '-' ? -1 : 1)
+    }
+    window.addEventListener('keydown', shortcut, true)
+    const stop = on('browser:zoom-key', direction => {
+      if (!document.querySelector(overlay)) zoom(direction)
+    })
+    return () => { stop(); window.removeEventListener('keydown', shortcut, true) }
+  }, [enabled, zoom])
+  return <>
+    <IconButton label="Zoom out" disabled={!enabled || scale <= 0.5} onClick={() => zoom(-1)}><Minus /></IconButton>
+    <Button size="xs" variant="ghost" className="px-1 tabular-nums" aria-label="Reset zoom" disabled={!enabled}
+      onClick={() => zoom(0)}>{Math.round(scale * 100)}%</Button>
+    <IconButton label="Zoom in" disabled={!enabled || scale >= 2} onClick={() => zoom(1)}><Plus /></IconButton>
+  </>
+}
+
 export default function SidecarBrowser() {
   const [state, setState] = useState<BrowserState>()
   const [address, setAddress] = useState('')
   const [error, setError] = useState('')
   const [pin, setPin] = useState<BrowserPin | null>(null)
   const closing = useRef(false)
+  const root = useRef<HTMLElement>(null)
+  const prefs = usePreferences()
+  const [chat, setChat] = useState<boolean>()
+  const [width, setWidth] = useState<number>()
+  const panelWidth = Math.min(520, Math.max(280, width ?? prefs.data?.chat_panel_width ?? 320))
+  const bar = !!prefs.data?.bookmarks_bar_visible
+  const origin = siteOrigin(state?.url ?? '')
+  useLayoutEffect(() => {
+    const dock = root.current?.closest<HTMLElement>('aside[aria-label="Sidecar"]')
+    if (!chat || !dock) return
+    dock.style.setProperty('--browser-chat-space', '360px')
+    return () => { dock.style.removeProperty('--browser-chat-space') }
+  }, [chat])
   const fail = useCallback((reason: unknown) => {
     log('warn', 'browser_ui_failed', { reason: errorText(reason) })
     setError(errorText(reason))
   }, [])
+  const bookmarks = useBookmarks(state?.url ?? '', state?.title ?? '', fail)
+  const persist = (patch: Parameters<typeof prefs.save>[0]) => void prefs.save(patch).catch(fail)
+  const timer = useRef<number | undefined>(undefined)
+  const resize = (value: number) => {
+    const next = Math.min(520, Math.max(280, Math.round(value)))
+    setWidth(next)
+    window.clearTimeout(timer.current)
+    timer.current = window.setTimeout(() => persist({ chat_panel_width: next }), 150)
+  }
   useEffect(() => {
     let active = true
     const changed = browser.onState((value) => {
@@ -258,7 +320,7 @@ export default function SidecarBrowser() {
     }
   }
   return (
-    <section aria-label="Browser" className="flex min-h-0 flex-1 flex-col">
+    <section ref={root} aria-label="Browser" className="flex min-h-0 min-w-0 flex-1 flex-col">
       <div className="grid shrink-0 gap-1 border-b border-border p-1.5">
         <div className="flex items-center gap-0.5">
           <IconButton label="Back" disabled={!state?.canGoBack} onClick={() => navigate(browser.back)}><ArrowLeft /></IconButton>
@@ -277,11 +339,32 @@ export default function SidecarBrowser() {
         }}>
           <Input density="compact" aria-label="Browser address" spellCheck={false} autoComplete="off" placeholder="Enter an HTTP or HTTPS URL"
             value={address} onChange={(e) => setAddress(e.target.value)} />
+          {bookmarks.star}
           <Button size="xs" type="submit" disabled={!address.trim()}>Go</Button>
         </form>
+        <div className="flex flex-wrap items-center gap-0.5">
+          <Zoom key={'zoom:' + origin} factor={state?.zoomFactor ?? 1} enabled={!!state?.open && state.url !== 'about:blank'} fail={fail} />
+          <IconButton label="Bookmarks bar" aria-pressed={bar} className="aria-pressed:bg-accent"
+            onClick={() => {
+              if (!bar) void bookmarks.reload()
+              persist({ bookmarks_bar_visible: !bar })
+            }}><BookMarked /></IconButton>
+          <IconButton label="Page chat" aria-pressed={!!chat} className="aria-pressed:bg-accent"
+            onClick={() => setChat(!chat)}><MessageSquare /></IconButton>
+          <VaultMenu key={origin} origin={origin} />
+        </div>
+        {(prefs.error || bookmarks.error) && <p role="alert" className="text-xs">{prefs.error || bookmarks.error}</p>}
         {(state?.blockedReason || error) && <p role="alert" className="break-words px-1 text-xs text-status-warning-text">{state?.blockedReason || error}</p>}
       </div>
-      <Viewport open={!!state?.open} fail={fail} />
+      {bar && bookmarks.bar}
+      <div className="flex min-h-0 min-w-0 flex-1">
+        <Viewport open={!!state?.open} fail={fail} />
+        {chat !== undefined && <div className="relative ml-1 min-w-0 shrink-0"
+          style={{ display: chat ? 'flex' : 'none', width: panelWidth, maxWidth: 'calc(100% - 84px)' }}>
+          <ResizeHandle label="Resize page chat" side="left" width={panelWidth} min={280} max={520} onResize={resize} />
+          <PageChat initial={prefs.data?.default_chat_agent ?? null} save={agent => persist({ default_chat_agent: agent })} />
+        </div>}
+      </div>
       {state?.open && <Comments pin={pin} dismiss={() => setPin(null)} fail={fail} />}
     </section>
   )

@@ -18,7 +18,7 @@ test('preflight stops on ambiguous, cross-origin, challenge and hidden forms', (
   for (const [html, reason] of [
     [form + form, 'login_form_ambiguous_or_missing'],
     ['<input type="password" hidden>', 'login_form_ambiguous_or_missing'],
-    ['<iframe src="https://example.org"></iframe>', 'login_form_ambiguous_or_missing'],
+    ['<iframe src="https://example.org"></iframe>', 'frame_or_origin_mismatch'],
     [form.replace('<form ', '<form action="https://example.org" '), 'frame_or_origin_mismatch'],
     [form.replace('<button>', '<button formaction="https://example.org">'), 'frame_or_origin_mismatch'],
     [form + '<input required autocomplete="one-time-code">', 'two_factor_detected'],

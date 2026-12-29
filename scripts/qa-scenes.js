@@ -4,7 +4,7 @@ async (scene) => {
   const wait = async (label, read = () => document.body.innerText.includes(label)) => {
     const deadline = Date.now() + 12000
     while (Date.now() < deadline) {
-      const value = read()
+      const value = await read()
       if (value) return value
       await delay(60)
     }
@@ -51,6 +51,80 @@ async (scene) => {
     return
   }
   try {
+    if (scene === 22) {
+      const record = (event, data) => invoke('log_event', { level: 'info', event, data })
+      const agentId = await invoke('custom_agent_add', { name: 'QA Echo', command: '/bin/cat', args: [] })
+      const bot = await invoke('bot_create', { meta: { name: 'QA Local', agentId, mode: 'read' } })
+      await record('qa_tools_ready', { scene })
+      const host = () => document.querySelector('section[aria-label="Browser"]')
+      const field = label => host()?.querySelector('[aria-label="' + label + '"]')
+      const click = async label => (await wait(label, () => {
+        const target = field(label) ?? [...host().querySelectorAll('button')].find(el => el.textContent.trim() === label)
+        return target && !target.disabled && target
+      })).click()
+      const set = (label, value) => {
+        const node = field(label)
+        Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), 'value').set.call(node, value)
+        node.dispatchEvent(new Event(node.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }))
+      }
+      // The harness runs the navigation and login cases before triggering this page.
+      const deadline = Date.now() + 180000
+      while (!host()?.querySelector('[title="QA dock"]')) {
+        if (Date.now() > deadline) throw Error('Missing dock fixture')
+        await delay(100)
+      }
+      const [item] = await invoke('browser_bookmarks_list')
+      if (item.title !== 'Original') throw Error('Missing bookmark')
+      await invoke('browser_bookmark_save', { id: item.id, title: 'Edited', url: item.url, folder: 'Local', position: 0 })
+      await click('Bookmarks bar')
+      await wait('updated bookmark', () => field('Bookmarks')?.textContent.includes('Edited'))
+      await click('Zoom in')
+      await wait('toolbar zoom', () => field('Reset zoom').textContent === '110%')
+      await wait('native toolbar zoom', async () => (await invoke('browser_status')).zoomFactor === 1.1)
+      for (const [key, value] of [['=', '125%'], ['-', '110%'], ['0', '100%']]) {
+        const event = new KeyboardEvent('keydown', { key, metaKey: true, cancelable: true })
+        window.dispatchEvent(event)
+        if (!event.defaultPrevented) throw Error('Missed browser zoom shortcut')
+        await wait('zoom ' + value, () => field('Reset zoom').textContent === value)
+        await wait('persisted zoom ' + value, async () => (await invoke('browser_status')).zoomFactor === parseInt(value) / 100)
+      }
+      await click('Page chat')
+      const handle = await wait('chat resize handle', () => field('Resize page chat'))
+      const measure = () => {
+        const rect = el => {
+          const { x, y, width, height } = el.getBoundingClientRect()
+          return { x, y, width, height }
+        }
+        const slot = rect(field('Browser viewport'))
+        const chat = rect(host().querySelector('section[aria-label="Page chat"]'))
+        if (!slot.width || !slot.height || !chat.width || slot.x + slot.width > chat.x) throw Error('Dock overlap')
+        return { slot, chat }
+      }
+      const before = measure()
+      handle.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }))
+      await wait('resize', () => handle.getAttribute('aria-valuenow') === '336')
+      const after = measure()
+      if (after.slot.width >= before.slot.width || after.chat.width <= before.chat.width) throw Error('Dock did not resize')
+      await wait('registered providers', () => {
+        const ids = Array.from(field('Page agent').options, o => o.value)
+        return ids.includes('cli:' + agentId) && ids.includes('bot:' + bot.slug)
+      })
+      for (const choice of ['cli:' + agentId, 'bot:' + bot.slug, 'cli:' + agentId]) {
+        set('Page agent', choice)
+        await wait('agent selection', () => field('Page agent').value === choice)
+      }
+      await wait('selected CLI', () => field('Page agent').value === 'cli:' + agentId)
+      await click('Set default')
+      await wait('default agent', () => [...host().querySelectorAll('button')].some(el => el.textContent === 'Default'))
+      set('Question', 'QA context check')
+      await click('Include page context')
+      await wait('context enabled', () => field('Include page context').getAttribute('aria-checked') === 'true')
+      await click('Send question')
+      await wait('local response', () => host().querySelector('[role=log]')?.textContent.includes('untrusted_web_content'))
+      await wait('chat width saved', async () => (await invoke('browser_preferences')).chat_panel_width === 336)
+      await record('qa_tools_complete', { before, after, agentId, bot: bot.slug, shortcuts: true })
+      return
+    }
     if (scene === 21) {
       await invoke('log_event', { level: 'info', event: 'qa_browser_ready', data: { scene } })
       const title = '[aria-label="Browser"] [title="Browser QA pins"]'

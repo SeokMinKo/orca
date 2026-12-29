@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useState } from 'react'
-import { Activity, Bell, Bot, KeyRound, Monitor, Moon, Palette, PanelBottom, Plus, RefreshCw, Sun, Trash2 } from 'lucide-react'
+import { Activity, Bell, Bot, Globe, KeyRound, Monitor, Moon, Palette, PanelBottom, Plus, RefreshCw, Sun, Trash2 } from 'lucide-react'
 import mark from '@/assets/app-icons/orca-blue-preview.webp'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -20,6 +20,7 @@ import { Group, Row } from './rows'
 import { StatusLineSettings } from './StatusLineSettings'
 import { SidecarPluginSettings } from './SidecarPluginSettings'
 
+const BrowserSettings = lazy(() => import('./BrowserSettings'))
 const AccountSettings = lazy(() => import('./AccountSettings').then(({ AccountSettings }) => ({ default: AccountSettings })))
 const EventSettings = lazy(() => import('./EventSettings').then(({ EventSettings }) => ({ default: EventSettings })))
 
@@ -28,6 +29,7 @@ const SECTIONS: { section: SettingsSection; label: string; icon: typeof Bot }[] 
   { section: 'status', label: 'Status bar', icon: PanelBottom },
   { section: 'agents', label: 'Agents', icon: Bot },
   { section: 'accounts', label: 'Accounts', icon: KeyRound },
+  { section: 'browser', label: 'Browser & Vault', icon: Globe },
   { section: 'events', label: 'Notifications', icon: Bell },
   { section: 'computer', label: 'Computer Use', icon: Monitor },
   { section: 'diagnostics', label: 'Diagnostics', icon: Activity }
@@ -423,6 +425,7 @@ export function SettingsPage() {
           {section === 'status' ? <StatusLineSettings /> : null}
           {section === 'agents' ? <Agents /> : null}
           <Suspense fallback={<p role="status" className="text-sm text-muted-foreground">Loading settings…</p>}>
+            {section === 'browser' ? <BrowserSettings /> : null}
             {section === 'accounts' ? <AccountSettings /> : null}
             {section === 'events' ? <EventSettings /> : null}
           </Suspense>

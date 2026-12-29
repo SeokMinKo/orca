@@ -60,6 +60,7 @@ const WINDOWS = ['main', 'sidecar']
 const UNLIMITED = /dangerously|bypassPermissions|yolo|danger-full-access|--mode(?:=|["']\s*,\s*["'])auto\b/i
 /** Each one was a real defect or a promise the app makes; see the message. */
 const BANNED_CODE = [
+  [/^src\/renderer\/src\/(?:lib\/browser\.ts|components\/(?:sidecar\/SidecarBrowser\w*|settings\/BrowserSettings)\.tsx)$/, /\b(?:console\.\w+|log|report|(?:local|session)Storage\.setItem|browser\.chatSend|JSON\.stringify)\s*\([^)]*\b(?:password|secret|field\.value)\b/i, 'Phase 10A credential sink'],
   [/^src-tauri\/src\/.*\.rs$/, /\badd_child\s*\(|\bWebviewBuilder\s*::\s*new\s*\(/, 'Phase 9 direct wry child only'],
   [/^src\/renderer\/src\/(?:.*\.(?:test|spec)|(?:.*\/)?test-[^/]+)\.tsx?$/, /\b(?:settle|sleep|delay)\s*\(\s*\d|\bsetTimeout\s*\([^,]*,\s*\d/, 'wait for a rendered condition with until() instead of sleeping through Suspense'],
   [/^src\/renderer\/src\/(?!components\/skills\/)/, /\blocal\s*\.\s*inspect\s*\(/, 'never invoke the inspector outside the explicit tools view'],
@@ -183,7 +184,7 @@ function checkSidecarStartup(files, fail) {
         const base = name.startsWith('@/') ? root + name.slice(2) :
           name.startsWith('.') ? posix.normalize(posix.join(posix.dirname(path), name)) : null
         const local = base && [base, base + '.ts', base + '.tsx', base + '/index.ts', base + '/index.tsx'].find((target) => files.has(target))
-        if (blockedPackage.test(name) || blocked.has(local)) {
+        if (blockedPackage.test(name) || blocked.has(local) || local?.startsWith(sidecar + 'SidecarBrowser')) {
           fail(entry, 'sidecar window eagerly loads ' + name + ' through ' + path)
         } else if (local) {
           scan(local)
@@ -249,6 +250,12 @@ const STORE = CORE + 'browser_store.rs'
 const REQUIRED_CODE = [
   [VAULT, null, /#\[serde\(deny_unknown_fields\)\]\s*pub struct VaultEntryMeta \{(?:\s*pub (?:id|name|username|origin|username_selector|password_selector|submit_selector|created_at|updated_at|last_used_at): (?:String|Option<String>|i64|Option<i64>),)+\s*\}/, 'Phase 10A vault metadata only'],
   [VAULT, null, /^(?![\s\S]*impl\s+(?:\w+::)?Serialize for VaultSecret)[\s\S]*const MAX_SECRET:[^;]+;\s*pub struct VaultSecret\(Zeroizing<String>\);[\s\S]*f\.write_str\("\[REDACTED\]"\)/, 'Phase 10A opaque secret'],
+  ['src/renderer/src/assets/sidecar.css', null, /@source not '\.\.\/components\/sidecar\/SidecarBrowser\*\.tsx'/, 'Phase 10A lazy browser styles'],
+  ['src/renderer/src/lib/browser.ts', null, /call<number>\('browser_chat_send', \{ threadId, message, includeContext, maxChars \}\)/, 'Phase 10A typed chat endpoint'],
+  [COMPONENTS + 'sidecar/SidecarBrowserVault.tsx', null, /^(?![\s\S]*(?:console\.|localStorage|sessionStorage|indexedDB|JSON\.stringify|setPassword\(|(?:log|call|report)\([^\n]*(?:password|field\.value)|browser\.chatSend))[\s\S]*const password = field\.value\s+field\.value = ''[\s\S]*browser\.vaultUpdate\(initial.id, entry, password \|\| undefined\)[\s\S]*browser\.vaultAdd\(entry, password\)[\s\S]*type="password"[^>]*autoComplete="new-password"/, 'Phase 10A private credential input'],
+  [COMPONENTS + 'sidecar/SidecarBrowserChat.tsx', null, /^(?![\s\S]*(?:browser\.(?:pageContext|snapshot|vault\w+)|document\.|innerHTML|innerText|textContent|chat_send['"]|dangerouslySetInnerHTML))[\s\S]*const question = current\.draft\?\.trim\(\)[\s\S]*await browser\.chatSend\(id, question, includeContext\)/, 'Phase 10A page chat boundary'],
+  [COMPONENTS + 'sidecar/SidecarBrowserBookmarks.tsx', null, /validate\(url\)\s+await browser\.saveBookmark\([\s\S]*validate\(item.url\)\s+await browser\.openBookmark\(item.id\)[\s\S]*validate\(url\)\s+await browser\.saveBookmark\(/, 'Phase 10A bookmark commands'],
+  [CORE + 'browser_login.js', null, /getAttribute\('formaction'\)[\s\S]*\.origin === entry.origin[\s\S]*if \(!safeDestination\(\)\) return mismatch[\s\S]*getAttribute\('formmethod'\)[\s\S]*method\.toLowerCase\(\) === 'post'[\s\S]*if \(!submitted\) event\.preventDefault\(\)[\s\S]*addEventListener\('submit', guard\)[\s\S]*set\.call\(password, ''\)/, 'Phase 10A safe form submission'],
   [VAULT, 'validate_vault_origin', /browser_policy::validate_navigation_url\(raw\)\?;[\s\S]*authority\.contains[\s\S]*!normalized\.starts_with\("https:\/\/"\)[\s\S]*Some\("localhost" \| "127\.0\.0\.1"\)/, 'Phase 10A vault origin'],
   [VAULT, 'origins_strictly_match', /validate_vault_origin\(a\),\s*validate_vault_origin\(b\)[\s\S]*if left\s*==\s*right/, 'Phase 10A exact origin'],
   [VAULT, null, /#\[cfg\(target_os = "macos"\)\]\s*#\[path = "browser_keychain.rs"\]\s*mod native;\s*#\[cfg\(windows\)\]\s*#\[path = "browser_credentials.rs"\]\s*mod native;[\s\S]*#\[cfg\(not\(test\)\)\]\s*use native as backend;[\s\S]*#\[cfg\(test\)\]\s*mod backend/, 'Phase 10A native storage'],
@@ -264,6 +271,7 @@ const REQUIRED_CODE = [
   ['src-tauri/src/commands.rs', 'browser_chat_send', /browser_page_context\([\s\S]*data\["untrusted_web_content"\]\["untrusted"\] != true[\s\S]*app.send\(&thread, &message, false, None,/, 'Phase 10A chat context'],
   [CORE + 'browser_login.js', null, /^(?![\s\S]*console\.)[\s\S]*window === window\.top && window\.location.origin === entry.origin[\s\S]*if \(!secret\) return 'ready'[\s\S]*!topOrigin\(\)[\s\S]*set.call\(password, secret\(\)\)/, 'Phase 10A top document'],
   ['crates/orca-lite-cli/src/browser.rs', 'vault', /^(?![\s\S]*\("password",)[\s\S]*\("password-stdin", "stdin", Switch\)[\s\S]*require_user\(\)[\s\S]*VaultSecret::from_stdin\(/, 'Phase 10A stdin only'],
+  [BROWSER_CHILD, null, /window !== window\.top[\s\S]*if \(!e\.isTrusted \|\|[\s\S]*with_initialization_script_for_main_only\(keys\.script\(\), true\)[\s\S]*if let Some\(direction\) = keys\.direction\(message\.body\(\)\)[\s\S]*emit\(&ih, "browser:zoom-key"/, 'Phase 10A trusted child shortcuts'],
   [BROWSER_CHILD, 'sync_url', /match view\.url\(\) \{\s*Ok\(live\) => self\.accept_engine_url\(live\)/, 'Phase 9 read the engine URL'],
   [BROWSER_CHILD, 'accept_engine_url', /if browser_policy::validate_navigation_url\(&live\)\.is_err\(\) \{[\s\S]*return false;[\s\S]*state\.url = live;\s*self\.draft\.take\(\);\s*self\.refs\.borrow_mut\(\)\.clear\(\)/, 'Phase 9 validate live URLs and expire stale selections'],
   [BROWSER_CHILD, 'accepts_pin', /state\.picker_enabled && pin\.url == state\.url\s*\}$/, 'Phase 9 verify pin origin'],

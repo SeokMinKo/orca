@@ -24,6 +24,7 @@
         (otp.test(hint) && (!passwords.length || el.required || el === document.activeElement || !el.disabled && !el.readOnly))
     })
     if (challenge || (!passwords.length && all('h1,h2,h3,h4,h5,h6,[role="heading"]').some(el => otp.test(el.textContent)))) return 'two_factor_detected'
+    if (!passwords.length && all('iframe[src]').some(frame => new URL(frame.src, document.baseURI).origin !== entry.origin)) return mismatch
     const password = entry.password_selector ? single(entry.password_selector) : passwords.length === 1 && passwords[0]
     const writable = el => el instanceof HTMLInputElement && el.isConnected && visible(el) && !el.matches(':disabled') && !el.readOnly
     if (!writable(password) || password.type !== 'password' || password.autocomplete === 'new-password') return ambiguous

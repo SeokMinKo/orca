@@ -990,7 +990,28 @@ describe('Phase 10A browser security', () => {
   const vault = core + 'browser_vault.rs'
   const store = core + 'browser_store.rs'
   const child = 'src-tauri/src/sidecar_browser.rs'
+  const ui = 'src/renderer/src/components/sidecar/'
+  const editor = ui + 'SidecarBrowserVault.tsx'
+  const chat = ui + 'SidecarBrowserChat.tsx'
   it.each([
+    ['src/renderer/src/assets/sidecar.css', 'SidecarBrowser*.tsx', 'SidecarBrowser.tsx', 'lazy browser styles'],
+    ['src/renderer/src/lib/browser.ts', 'call<number>(\'browser_chat_send\'', 'call<number>(\'chat_send\'', 'typed chat endpoint'],
+    ['src/renderer/src/lib/browser.ts', 'export const browser =', "console.info(password)\nexport const browser =", 'credential sink'],
+    ['src/renderer/src/lib/browser.ts', 'export const browser =', "localStorage.setItem('cache', password)\nexport const browser =", 'credential sink'],
+    [child, 'if (!e.isTrusted ||', 'if (', 'trusted child shortcuts'],
+    [child, 'keys.direction(message.body())', 'Some(1)', 'trusted child shortcuts'],
+    [editor, 'field.value = \'\'', 'console.log(password)', 'private credential input'],
+    [editor, 'const password = field.value', 'const password = field.value; localStorage.setItem("pw", password)', 'private credential input'],
+    [editor, 'type="password"', 'type="text"', 'private credential input'],
+    [editor, 'field.value = \'\'', '', 'private credential input'],
+    [chat, 'browser.chatSend(id, question, includeContext)', 'call("chat_send", { id, question })', 'page chat boundary'],
+    [chat, 'const question =', 'await browser.pageContext(); const question =', 'page chat boundary'],
+    [chat, 'const question =', 'const page = document.body.innerText; const question =', 'page chat boundary'],
+    [ui + 'SidecarWindowApp.tsx', 'import ', "import './SidecarBrowserChat'\nimport ", 'sidecar window eagerly loads'],
+    [core + 'browser_login.js', "getAttribute('formaction')", "getAttribute('unused')", 'safe form submission'],
+    [core + 'browser_login.js', "method.toLowerCase() === 'post'", 'true', 'safe form submission'],
+    [core + 'browser_login.js', 'if (!submitted) event.preventDefault()', '', 'safe form submission'],
+    [ui + 'SidecarBrowserBookmarks.tsx', 'await browser.openBookmark(item.id)', 'await browser.navigate(item.url)', 'bookmark commands'],
     [vault, 'pub struct VaultEntryMeta {', 'pub struct VaultEntryMeta { pub password: String,', 'metadata only'],
     [vault, 'pub struct VaultSecret(', '#[derive(Serialize)]\npub struct VaultSecret(', 'opaque secret'],
     [vault, 'browser_policy::validate_navigation_url(raw)?;', '', 'vault origin'],

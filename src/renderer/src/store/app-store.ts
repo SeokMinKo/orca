@@ -70,7 +70,7 @@ export type ActiveChat = {
   mode: AccessMode
   fallback: { from: string; to: ModelTarget; category: string } | null
 }
-export type SettingsSection = 'appearance' | 'status' | 'agents' | 'accounts' | 'events' | 'computer' | 'diagnostics'
+export type SettingsSection = 'appearance' | 'status' | 'agents' | 'accounts' | 'browser' | 'events' | 'computer' | 'diagnostics'
 
 export type Dialog =
   | { kind: 'add-repo' }
