@@ -1,4 +1,4 @@
-import { call, on } from './ipc'
+import { call, on, type TurnOptions } from './ipc'
 
 export type BrowserState = {
   open: boolean
@@ -68,8 +68,8 @@ export const browser = {
   removeBookmark: (id: string) => call('browser_bookmark_remove', { id }),
   openBookmark: (id: string) => call<BrowserState>('browser_bookmark_open', { id }),
   pageContext: (maxChars?: number) => call<PageContext>('browser_page_context', { maxChars }),
-  chatSend: (threadId: number, message: string, includeContext: boolean, maxChars?: number) =>
-    call<number>('browser_chat_send', { threadId, message, includeContext, maxChars }),
+  chatSend: (threadId: number, message: string, includeContext: boolean, options?: Omit<TurnOptions, 'context' | 'includeContext'>, maxChars?: number) =>
+    call<number>('browser_chat_send', { threadId, message, includeContext, maxChars, options }),
   vaultList: (origin?: string) => call<VaultEntryMeta[]>('browser_vault_list', { origin }),
   vaultMatch: (origin: string) => call<VaultEntryMeta[]>('browser_vault_match', { origin }),
   vaultAdd: (entry: VaultInput, password: string) => call<VaultEntryMeta>('browser_vault_add', { entry, password }),

@@ -92,6 +92,30 @@ fn kind_of(id: &str) -> Kind {
     built_in(id).map_or(Kind::Custom, |a| a.kind)
 }
 
+/// The id an agent is stored under. None for the user's own.
+pub(crate) fn built_in_name(id: &str) -> Option<&'static str> {
+    built_in(id).map(|a| a.id)
+}
+
+pub(crate) fn built_in_names() -> impl Iterator<Item = (&'static str, &'static str)> {
+    BUILT_IN.iter().map(|a| (a.id, a.name))
+}
+
+/// The efforts this CLI accepts; none when it has no such option.
+pub fn supported_efforts(id: &str) -> &'static [&'static str] {
+    efforts(kind_of(id))
+}
+
+fn efforts(kind: Kind) -> &'static [&'static str] {
+    match kind {
+        Kind::Claude | Kind::Antigravity => &["low", "medium", "high", "xhigh", "max"],
+        Kind::Codex => &["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+        // Which of these variants exist depends on the model.
+        Kind::OpenCode => &["minimal", "low", "medium", "high", "xhigh", "max"],
+        Kind::Gemini | Kind::Custom => &[],
+    }
+}
+
 /// Whether the CLI itself keeps a plan from changing anything, so a plan can be approved afterwards.
 pub fn asks_natively(id: &str) -> bool {
     !matches!(kind_of(id), Kind::Gemini | Kind::Custom)
@@ -553,14 +577,19 @@ fn with_placeholders(base: Vec<String>, target: &ModelTarget) -> Vec<String> {
 /// Adds the model and effort in the words of this CLI. Without them it uses its own defaults.
 fn choose_model(kind: Kind, target: &ModelTarget, call: &mut Invocation) {
     let model = target.model.as_deref();
-    let effort = target.effort.as_deref();
-    // Only Codex knows an effort of `none`.
-    let some_effort = effort.filter(|e| *e != "none");
+    // A CLI refuses to start with an effort it does not know. The user's own programs read theirs from the environment.
+    let (effort, unknown) = match target.effort.as_deref() {
+        Some(effort) if kind != Kind::Custom && !efforts(kind).contains(&effort) => (None, Some(effort)),
+        effort => (effort, None),
+    };
+    if let Some(effort) = unknown {
+        diagnostics::log("info", "agent_effort_left_out", json!({"agent":target.agent_id,"effort":effort}));
+    }
     let mut args: Vec<String> = Vec::new();
     match kind {
         Kind::Claude => {
             args.extend(model.into_iter().flat_map(|m| ["--model".into(), m.into()]));
-            args.extend(some_effort.into_iter().flat_map(|e| ["--effort".into(), e.into()]));
+            args.extend(effort.into_iter().flat_map(|e| ["--effort".into(), e.into()]));
         }
         Kind::Codex => {
             args.extend(model.into_iter().flat_map(|m| ["-m".into(), m.into()]));
@@ -568,12 +597,12 @@ fn choose_model(kind: Kind, target: &ModelTarget, call: &mut Invocation) {
         }
         Kind::Antigravity => {
             args.extend(model.map(|m| format!("--model={m}")));
-            args.extend(some_effort.map(|e| format!("--effort={e}")));
+            args.extend(effort.map(|e| format!("--effort={e}")));
         }
         Kind::Gemini => args.extend(model.into_iter().flat_map(|m| ["-m".into(), m.into()])),
         Kind::OpenCode => {
             args.extend(model.into_iter().flat_map(|m| ["--model".into(), m.into()]));
-            args.extend(some_effort.into_iter().flat_map(|e| ["--variant".into(), e.into()]));
+            args.extend(effort.into_iter().flat_map(|e| ["--variant".into(), e.into()]));
         }
         Kind::Custom => {
             call.env.extend(model.map(|m| ("ORCA_LITE_MODEL".into(), m.into())));
@@ -1523,8 +1552,7 @@ impl AgentRunner {
         finished: impl FnOnce(&Outcome) + Send + 'static,
     ) -> Res<i64> {
         let thread = db.thread(turn.thread_id)?;
-        let targets = if chain.0.is_empty() { vec![ModelTarget::agent(&thread.agent_id)] } else { chain.0.to_vec() };
-        targets.iter().try_for_each(ModelTarget::check)?;
+        let targets = crate::agent_defaults::resolve_chain(db, &thread, chain.0)?;
         let first = &targets[0];
         if targets.len() == 1 {
             agent_program(db, env, &first.agent_id)?;
@@ -2746,6 +2774,43 @@ sleep 60 & echo $! > child; wait"#;
         choose_model(Kind::Custom, &target, &mut call);
         assert_eq!(call.args, ["-m", "m1", "say {model}"], "the prompt stays as typed");
         assert_eq!(call.env, [("ORCA_LITE_MODEL".into(), "m1".into()), ("ORCA_LITE_EFFORT".into(), "low".into())]);
+    }
+
+    #[test]
+    fn an_effort_the_cli_does_not_know_never_reaches_it() {
+        for (kind, id) in KINDS {
+            for effort in ["none", "minimal", "low", "medium", "high", "xhigh", "max"] {
+                let target = ModelTarget { effort: Some(effort.into()), ..ModelTarget::agent(id) };
+                let mut call = call(kind, AccessMode::Read, None);
+                let plain = call.args.clone();
+                choose_model(kind, &target, &mut call);
+                let knows = supported_efforts(id).contains(&effort);
+                assert_eq!(call.args != plain, knows, "{id} {effort}: {:?}", call.args);
+                assert_eq!(call.args.iter().any(|a| a.contains(effort) && !plain.contains(a)), knows, "{id} {effort}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn every_agent_asked_uses_its_own_defaults_and_the_first_what_the_chat_chose() {
+        use crate::agent_defaults::set;
+        let f = fixture("claude", &format!("printf '%s\\n' \"$@\" > claude-args\n{BUSY}"));
+        f.install("codex", CODEX);
+        set(&f.db, "claude", Some("haiku"), Some("low")).unwrap();
+        set(&f.db, "codex", Some("gpt-5"), Some("minimal")).unwrap();
+        let thread = f.thread("claude");
+        f.db.set_thread_model(thread, Some("opus"), Some("max")).unwrap();
+        let (outcome, message) = f.chain_in(thread, &[ModelTarget::agent("claude"), ModelTarget::agent("codex")]).await;
+        assert_eq!((outcome.status, outcome.content.as_str()), ("done", "from codex"));
+        let args = fs::read_to_string(f.tmp.path().join("claude-args")).unwrap();
+        assert!(args.starts_with("--model\nopus\n--effort\nmax\n"), "{args}");
+        let args = fs::read_to_string(f.tmp.path().join("calls")).unwrap();
+        assert!(args.starts_with("exec -m gpt-5 -c model_reasoning_effort=minimal --json"), "{args}");
+        assert_eq!(message.fallback.unwrap()["primary"], json!({"agentId":"claude","model":"opus","effort":"max"}));
+        // A model belongs to its agent.
+        let thread = f.db.update_thread(thread, "codex", "read").unwrap();
+        assert_eq!((thread.model, thread.effort), (None, None));
     }
 
     const KINDS: [(Kind, &str); 6] = [

@@ -44,7 +44,9 @@ orca-lite <command> [flags]        Every command prints one JSON object.
   account remove --agent ID --name NAME
   cooldown list | reset (--all | --agent ID [--model MODEL] [--account NAME])
   agent models [--agent ID] [--bot SLUG] | capabilities --agent ID [--repo PATH] [--bot SLUG]
-  agent installed | list | launch [AGENT --worktree PATH | --bot SLUG] --body TEXT
+  agent settings get [--agent ID] | set --agent ID [--model M] [--effort E] | clear --agent ID
+    What an agent uses when neither the chat nor the bot says otherwise. get also lists the efforts each CLI takes.
+  agent installed | list | launch [AGENT --worktree PATH [--model M] [--effort E] | --bot SLUG] --body TEXT
   agent read ID [--limit N] [--max-bytes N] | send ID --body TEXT | wait ID [--timeout-ms N]
   worktree ps
   search QUERY [--scope all|messages|items|memory] [--bot SLUG] [--workspace PATH] [--since ISO|2h] [--limit N]
@@ -96,11 +98,13 @@ orca-lite <command> [flags]        Every command prints one JSON object.
     Replies that were cut off when the app or the daemon ended. Nothing resumes by itself.
 
   worktree list|config|trust|create|remove [--repo path] [--branch branch] [--path dir] [--force]
+  skill list [--query TEXT] [--repo PATH | --bot SLUG]    What @ offers in a chat.
+  skill register --file <json> | rename --id ID --title TEXT [--name NAME] | delete --id ID    Recorded skills only.
   bot list | delete <slug> | update <slug>
   bot create --name name | import --from dir [--name name]
     [--slug slug] [--agent claude|codex|antigravity|gemini|opencode|<own>] [--workspace path]
     [--mode read|ask|edit|full]    full: no sandbox and no questions, on the whole computer. Only you can give it.
-    Also for orchestration worker-start: [--mode ...] [--model <m>] [--effort none|low|medium|high|xhigh|max]
+    Also for orchestration worker-start: [--mode ...] [--model <m>] [--effort default|none|minimal|low|medium|high|xhigh|max]
       [--fallback '<agent>[,<model>[,<effort>]]']...   Asked in this order when the agent cannot answer.
       [--fallback-json '[{\"agentId\":\"codex\",\"model\":\"m\",\"effort\":\"high\"}]']
   bot item add|list|show|set|comment|link|done|cancel|answer [id] [--bot slug]
@@ -227,9 +231,12 @@ fn run(args: &[String]) -> Res<Value> {
     let (area, args) = args.split_first().ok_or_else(|| invalid("a command is missing"))?;
     if area == "browser" { return browser::run(args); }
     if matches!(area.as_str(), "account" | "cooldown")
-        || area == "agent" && matches!(args.first().map(String::as_str), Some("models" | "capabilities"))
+        || area == "agent" && matches!(args.first().map(String::as_str), Some("models" | "capabilities" | "settings"))
     {
-        return agent_settings(area, args);
+        return if args.first().is_some_and(|a| a == "settings") { agent_defaults(&args[1..]) } else { agent_settings(area, args) };
+    }
+    if area == "skill" {
+        return skill(args);
     }
     if matches!(area.as_str(), "terminal" | "agent") {
         return live::run(area, args);
@@ -509,6 +516,91 @@ fn automations(config: &Config, command: &str, args: &Args) -> Res<Value> {
             Ok(json!({ "removed": id }))
         }
         _ => Err(invalid(format!("unknown automations command: {command}"))),
+    }
+}
+
+/// `agent settings get|set|clear`: the model and effort of an agent that nobody chose others for.
+fn agent_defaults(args: &[String]) -> Res<Value> {
+    use orca_lite_core::agent_defaults;
+    let (action, tail) = args.split_first().ok_or_else(|| invalid("Use get, set or clear"))?;
+    let mut flags = vec![("agent", "agent", Text)];
+    match action.as_str() {
+        "get" | "clear" => {}
+        "set" => flags.extend([("model", "model", Text), ("effort", "effort", Text)]),
+        _ => return Err(invalid("Use get, set or clear")),
+    }
+    if action != "get" {
+        only_the_user("change the defaults of agents")?;
+    }
+    let p = args::parse(tail, &flags, &mut std::io::empty()).map_err(invalid)?;
+    if !p.rest.is_empty() || !p.words.is_empty() {
+        return Err(invalid("Unexpected argument"));
+    }
+    let cfg = Config::from_env().map_err(failed)?;
+    log::init(&cfg.runtime_log());
+    let db = Db::open(&cfg.database()).map_err(failed)?;
+    if action == "get" {
+        return Ok(json!(agent_defaults::list(&db, p.text("agent")).map_err(invalid)?));
+    }
+    let agent = p.text("agent").ok_or_else(|| invalid("--agent required"))?;
+    let (mut model, mut effort) = (None, None);
+    if action == "set" {
+        if p.text("model").or(p.text("effort")).is_none() {
+            return Err(invalid("Use --model, --effort or both"));
+        }
+        let now = agent_defaults::get(&db, agent).map_err(failed)?;
+        (model, effort) = (p.text("model").map(Into::into).or(now.model), p.text("effort").map(Into::into).or(now.effort));
+    }
+    agent_defaults::set(&db, agent, model.as_deref(), effort.as_deref()).map_err(invalid)?;
+    Ok(json!(agent_defaults::list(&db, Some(agent)).map_err(failed)?[0]))
+}
+
+/// `skill list|register|rename|delete`: what `@` offers in a chat.
+fn skill(args: &[String]) -> Res<Value> {
+    use orca_lite_core::{bots, platform, skill_registry};
+    let (action, tail) = args.split_first().ok_or_else(|| invalid("Use list, register, rename or delete"))?;
+    let id = ("id", "id", Text);
+    let flags = match action.as_str() {
+        "list" => vec![("query", "query", Text), ("repo", "repo", Text), ("bot", "bot", Text)],
+        "register" => vec![("file", "file", Text)],
+        "rename" => vec![id, ("title", "title", Text), ("name", "name", Text)],
+        "delete" => vec![id],
+        _ => return Err(invalid("Use list, register, rename or delete")),
+    };
+    if action != "list" {
+        only_the_user("change skills")?;
+    }
+    let p = args::parse(tail, &flags, &mut std::io::empty()).map_err(invalid)?;
+    if !p.rest.is_empty() || !p.words.is_empty() {
+        return Err(invalid("Unexpected argument"));
+    }
+    let need = |key: &str| p.text(key).ok_or_else(|| invalid(format!("--{key} required")));
+    let cfg = Config::from_env().map_err(failed)?;
+    log::init(&cfg.runtime_log());
+    match action.as_str() {
+        "list" => {
+            let db = Db::open(&cfg.database()).map_err(failed)?;
+            let root = match (p.text("repo"), p.text("bot")) {
+                (Some(_), Some(_)) => return Err(invalid("Use --repo or --bot, not both")),
+                (Some(path), None) => Some(platform::canonicalize(std::path::Path::new(path)).map_err(|e| failed(e.to_string()))?),
+                (None, Some(slug)) => Some(bots::workspace(&cfg, &db, slug).map_err(failed)?),
+                (None, None) => None,
+            };
+            let place = skill_registry::Place { root: root.as_deref(), bot: p.text("bot"), shared: None };
+            Ok(json!(skill_registry::list(&cfg, &db, &place, p.text("query")).map_err(failed)?))
+        }
+        "register" => {
+            let text = std::fs::read_to_string(need("file")?).map_err(|e| failed(e.to_string()))?;
+            let mut input: skill_registry::SkillInput = serde_json::from_str(&text).map_err(|e| invalid(e.to_string()))?;
+            if let (skill_registry::SkillScope::Workspace, Some(path)) = (input.scope, &input.scope_id) {
+                // Chats know their workspace by its real path.
+                let real = platform::canonicalize(std::path::Path::new(path)).map_err(|e| failed(e.to_string()))?;
+                input.scope_id = Some(real.to_string_lossy().into_owned());
+            }
+            Ok(json!(skill_registry::register(&cfg, input).map_err(invalid)?))
+        }
+        "rename" => Ok(json!(skill_registry::rename(&cfg, need("id")?, need("title")?, p.text("name")).map_err(invalid)?)),
+        _ => skill_registry::delete(&cfg, need("id")?).map(|()| json!({"deleted":true})).map_err(invalid),
     }
 }
 

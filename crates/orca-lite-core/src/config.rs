@@ -14,7 +14,7 @@ pub const AGENT_ENV: &str = "ORCA_LITE_AGENT";
 const DEFAULT_DIR_NAME: &str = ".orca-lite";
 const DATABASE: &str = "orca-lite.db";
 /// `run` holds the daemon's socket, which can exist before the database does.
-const OWN_ENTRIES: [&str; 16] = [
+const OWN_ENTRIES: [&str; 17] = [
     DATABASE,
     "orca-lite.db-wal",
     "orca-lite.db-shm",
@@ -31,6 +31,7 @@ const OWN_ENTRIES: [&str; 16] = [
     "browser-prefs.json",
     "browser-bookmarks.json",
     "browser-vault.json",
+    "user-skills.json",
 ];
 
 #[derive(Debug, Clone)]
@@ -205,7 +206,7 @@ mod tests {
     #[test]
     fn every_entry_we_ever_wrote_still_counts_as_our_own() {
         let phase_1 = ["orca-lite.db-wal", "orca-lite.db-shm", "bots", "skills", "logs", "worktrees", "mcp.json"];
-        for name in phase_1.into_iter().chain(["run", "mcp", "sidecars", "browser-profile", "browser-captures"]) {
+        for name in phase_1.into_iter().chain(["run", "mcp", "sidecars", "browser-profile", "browser-captures", "user-skills.json"]) {
             let tmp = tempfile::tempdir().unwrap();
             // Before the database exists, as when the daemon starts first.
             if name.contains('.') {

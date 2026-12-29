@@ -121,6 +121,9 @@ export type Thread = {
   title: string
   agentId: string
   mode: AccessMode
+  /** Chosen in this chat; null follows the bot and then the agent's default. */
+  model?: string | null
+  effort?: string | null
   sessionRef: string | null
   updatedAt: number
   usage?: ThreadUsage | null
@@ -144,6 +147,77 @@ export type Message = {
 }
 /** An agent with the model and effort it should use; null leaves the CLI's own default. */
 export type ModelTarget = { agentId: string; model?: string | null; effort?: string | null }
+export type Effort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+/** An agent's defaults, and what its CLI takes. Without `supportsEffort` an effort is left out. */
+export type AgentSettings = {
+  agentId: string
+  name: string
+  custom: boolean
+  supportsEffort: boolean
+  supportedEfforts: { value: Effort; description: string }[]
+  modelArgument: string
+  effortArgument: string | null
+  model: string | null
+  effort: Effort | null
+}
+export type SkillScope = 'global' | 'user' | 'bot' | 'workspace'
+export type SkillExecution =
+  | { kind: 'prompt_markdown'; path: string }
+  /** `vaultRefs` are `vault://<id>`, never a login itself. */
+  | { kind: 'browser_action'; recordingId: string; stepsRef: string; allowedOrigins: string[]; vaultRefs: string[] }
+export type UnifiedSkill = {
+  id: string
+  /** What is typed after `@`. */
+  name: string
+  displayName: string
+  description: string
+  source: 'bot' | 'workspace' | 'browser_action' | 'skill_md' | 'shared' | 'builtin'
+  scope: SkillScope
+  scopeId: string | null
+  readonly: boolean
+  enabled: boolean
+  path: string | null
+  execution: SkillExecution
+  createdAt: number | null
+  updatedAt: number | null
+}
+/** With `id` the next version of that skill. */
+export type SkillInput = Pick<UnifiedSkill, 'name' | 'description' | 'scope'> & {
+  id?: string
+  displayName?: string
+  scopeId?: string
+  execution: Extract<SkillExecution, { kind: 'browser_action' }>
+}
+/** What the user sees in the sidecar. A plugin needs only its `sidecarId`; the core reads what it shows. */
+export type SidecarViewContext = {
+  kind: 'file' | 'diff' | 'terminal' | 'browser' | 'plugin' | 'preview' | 'card' | 'other'
+  title?: string | null
+  label?: string | null
+  path?: string | null
+  language?: string | null
+  startLine?: number | null
+  endLine?: number | null
+  terminalId?: number | null
+  cwd?: string | null
+  url?: string | null
+  sidecarId?: string | null
+  metadata?: unknown
+  content?: string | null
+  pinComments?: string[]
+  truncated?: boolean
+}
+export type SidecarContextPreview = {
+  kind: SidecarViewContext['kind']; label: string; text: string; chars: number; truncated: boolean; redacted: boolean
+}
+/** What the composer adds to one message. `agentId` and `mode` are for a bot's chat, for this message only. */
+export type TurnOptions = {
+  agentId?: string
+  mode?: AccessMode
+  /** Ids of `UnifiedSkill`; an unknown one refuses the message. */
+  skills?: string[]
+  context?: SidecarViewContext
+  includeContext?: boolean
+}
 export type FallbackTrace = {
   fellBack: boolean
   primary: ModelTarget
@@ -291,7 +365,7 @@ type Events = {
   'bots://changed': { item: number }
   'sidecar://changed': { ids: string[]; all: boolean; error?: string; disabled?: string | null; invalidated?: string[]; checkAll?: boolean }
   'sidecar://window': unknown
-  'sidecar://ask-bot': { bot: string | null; prompt: string }
+  'sidecar://ask-bot': { bot: string | null; prompt: string; context?: SidecarViewContext; includeContext?: boolean }
   'ui://changed': Record<string, unknown>
 }
 

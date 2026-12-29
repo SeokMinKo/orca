@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { call, on, report } from './ipc'
+import { call, on, report, type SidecarViewContext, type TurnOptions } from './ipc'
 import { useLoad } from './use-load'
 
 export type SidecarMode = 'cards' | 'markdown' | 'html' | 'panel'
@@ -186,10 +186,23 @@ export function useSidecarWindow() {
 export const changeWindow = (change: WindowChange): Promise<void> =>
   call('sidecar_window_set', { change }).catch((e) => report('Could not change the sidecar window', e))
 
+/** Something on screen that a question can take along. `read` runs when it is sent or previewed, so it is what shows then. */
+export type View = { label: string; read: () => SidecarViewContext | Promise<SidecarViewContext> }
+
+/** The core reads what a sidecar shows, so its id is enough. None while the page shows no data of it. */
+export function sidecarView(sidecar: Sidecar | undefined): View | null {
+  if (!sidecar || sidecar.checking || sidecar.problem || sidecar.mode === 'panel' && (sidecarBlocked(sidecar) || !sidecar.trusted)) return null
+  const { id, title, mode } = sidecar
+  return {
+    label: title,
+    read: () => ({ kind: mode === 'panel' ? 'plugin' : mode === 'markdown' || mode === 'html' ? 'preview' : 'card', sidecarId: id, title, label: title })
+  }
+}
+
 /** Both windows ask through the core, so the main one comes to the front either way. */
-export async function askBot(bot: string | null, prompt: string): Promise<boolean> {
+export async function askBot(bot: string | null, prompt: string, view?: Pick<TurnOptions, 'context' | 'includeContext'>): Promise<boolean> {
   try {
-    await call('sidecar_ask_bot', { bot, prompt })
+    await call('sidecar_ask_bot', { bot, prompt, ...view })
     return true
   } catch (error) {
     report('Could not send this to a chat', error)

@@ -5,6 +5,9 @@ All commands produce the usual JSON envelope and accept `--json`. Model discover
 ```sh
 orca-lite agent models [--agent codex] [--bot reviewer]
 orca-lite agent capabilities --agent codex [--repo PATH] [--bot reviewer]
+orca-lite agent settings get [--agent codex]
+orca-lite agent settings set --agent codex [--model MODEL] [--effort high]
+orca-lite agent settings clear --agent codex
 orca-lite account add --agent codex --name work --home ABSOLUTE_PATH
 orca-lite account select --agent codex --name work [--bot reviewer]
 orca-lite account unselect --agent codex [--bot reviewer]
@@ -24,6 +27,41 @@ The bot's choice for each agent takes precedence over its global choice. Without
 Only Claude receives `CLAUDE_CONFIG_DIR` and only Codex receives `CODEX_HOME`. Agent launches remove both inherited overrides first. Turns capture their selected homes and validate them again before spawning. A missing, linked, shared-writable or conflicting home fails the launch. Use physical paths, including on macOS where some system paths are links. Windows requires local drive paths and an ACL that lets in nobody but the user, `SYSTEM` and `Administrators`, as in a user profile. A home made by an elevated program belongs to `Administrators` and works only while OrcaLite is elevated too. The CLI manages its own credentials. Shared Orca skills and stored usage remain workspace and chat data.
 
 A session and its checkpoints carry a fingerprint of the home that created them. Switching homes starts a fresh session with the chat history. For a terminal resume after a switch, first send a chat message to establish the new session.
+
+## Default model and effort
+
+Each agent, built in or your own, has a default `model` and `effort`. Every turn fills in each value on its own, in this order: chosen in the chat, the bot or fallback entry, the agent's default, the provider's default. The agents of a fallback chain use their own defaults; what a chat chose applies to the first agent only and is dropped when the chat changes its agent. The effort `default` stops the search and leaves the choice to the provider.
+
+| Agent | Model | Effort | Efforts |
+| --- | --- | --- | --- |
+| `claude` | `--model M` | `--effort E` | low, medium, high, xhigh, max |
+| `codex` | `-m M` | `-c model_reasoning_effort=E` | none, minimal, low, medium, high, xhigh, max |
+| `antigravity` | `--model=M` | `--effort=E` | low, medium, high, xhigh, max |
+| `opencode` | `--model provider/M` | `--variant E` | minimal, low, medium, high, xhigh, max, if the model has that variant |
+| `gemini` | `-m M` | left out | none |
+| your own | `{model}` and `ORCA_LITE_MODEL` | `{effort}` and `ORCA_LITE_EFFORT` | all, once its arguments contain `{effort}` |
+
+An effort a CLI does not know is left out and logged as `agent_effort_left_out`. Model names take letters, digits and `._:/@-`, up to 128, without a leading `-` or a `..` part. Terminals opened for an agent use the CLI's own settings.
+
+Settings → Agents sets the model and effort of each agent. A bot's form and the `Model and effort` button of a chat override them and show what they inherit. An agent without an effort setting shows `미지원 (기본값)`. The agent and access picked in a bot's chat last until the app closes; the model and effort stay with the chat.
+
+In the app: `agent_settings_list({agent?})`, `agent_defaults_set({agent,model,effort})` and `thread_model_set({id,model,effort})` for one chat. Both setters replace both values; null clears one. `thread_create` also takes `model` and `effort`.
+
+## Skills in a message
+
+Typing `@` in a chat, or its Skills button, opens the list. Each picked skill is an `@name` in the message and a chip above it. Skills recorded in the browser can be renamed in the list and on the Skills page.
+
+`skill_registry_list({workspace?|bot?,query?})` returns the `SKILL.md` files and the skills recorded in the app as one list. `readonly` is true for files. Ids never change: `md-…` comes from the path of a file, `ba-…` is given out once. `user_skill_save({skill})` adds a recorded skill, or replaces the one whose `id` it names. `user_skill_rename({id,displayName,name?})` changes the title and optionally the word after `@`. `user_skill_delete({id})` removes it. They live in `user-skills.json`, readable only by the user.
+
+```json
+{"name":"login-flow","displayName":"Sign in","description":"Signs in to the shop","scope":"global",
+ "execution":{"kind":"browser_action","recordingId":"rec_1","stepsRef":"rec_1/steps.json",
+              "allowedOrigins":["https://example.org"],"vaultRefs":["vault://demo_1"]}}
+```
+
+`scope` is `global`, `user`, `bot` or `workspace`; the last two need `scopeId`, a slug or a path. Unknown fields, logins that are not `vault://<id>` and text that looks like a secret are refused.
+
+`chat_send({threadId,message,options?})`, `browser_chat_send` and `chat_decide` take `options.skills`, a list of ids. An unknown or switched-off id refuses the message. An `@name` at the start of a line or after a space picks the skill too; one that fits none stays a word. Names inside `untrusted_web_content` pick nothing. A file's text goes to the agent with the message, up to 16 KB each and 40 KB together, and a recorded skill as its `execution`. At most eight per message. `options.agentId` and `options.mode` choose the agent and access of a bot's chat for that message only.
 
 ## Models and MCP
 

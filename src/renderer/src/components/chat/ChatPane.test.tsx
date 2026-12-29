@@ -58,13 +58,14 @@ it('offers a bot chat the skills of that bot, looked up in its own workspace', a
   await mount(<BotChat />, (command, args) => {
     if (command === 'threads_list') return [thread]
     if (command === 'thread_messages') return []
-    if (command === 'skill_catalog') {
+    if (command === 'skill_registry_list') {
       asked.push(args)
-      return [{ name: 'triage', path: '/b/triage/SKILL.md', source: 'bot', enabled: true }]
+      return [{ id: 'bot:triage', name: 'triage', displayName: 'triage', description: '', source: 'bot', enabled: true, readonly: true }]
     }
   })
   expect(asked).toEqual([{ bot: 'rev' }])
-  expect(document.querySelector('[aria-label="Reference a skill"]')).not.toBeNull()
+  await press('Skills')
+  expect(document.querySelector('[aria-label="Skill list"]')!.textContent).toContain('triage')
 })
 
 it('says which tools an agent goes without, during the turn and afterwards', async () => {

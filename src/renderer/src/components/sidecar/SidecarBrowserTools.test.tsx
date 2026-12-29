@@ -103,7 +103,7 @@ it('shrinks the measured native slot and sends only the question and context cho
   await press('Include page context')
   await press('Send question')
   expect(ipc).toHaveBeenCalledWith('thread_create', { kind: 'bot', scope: 'review', agentId: 'codex', mode: 'read' })
-  expect(ipc).toHaveBeenCalledWith('browser_chat_send', { threadId: 7, message: 'Explain', includeContext: true, maxChars: undefined })
+  expect(ipc).toHaveBeenCalledWith('browser_chat_send', { threadId: 7, message: 'Explain', includeContext: true, maxChars: undefined, options: { agentId: 'codex', mode: 'read' } })
   await fill('Page agent', 'cli:codex')
   expect(field('Question').value).toBe('Draft')
   await press('Send question')

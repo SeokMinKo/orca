@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { TriangleAlert, ArrowUp, ChevronRight, Copy, MessageSquarePlus, Square, SquareTerminal, Trash2, Wrench } from 'lucide-react'
+import { TriangleAlert, ArrowUp, ChevronRight, Copy, Lock, MessageSquarePlus, Square, SquareTerminal, Trash2, Wrench } from 'lucide-react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { LoadingSpinner } from '@/components/ui/LoadingSpinner'
@@ -23,8 +23,10 @@ import {
   type McpStatus,
   type Message,
   type ModelTarget,
+  type SidecarViewContext,
   type Thread,
   type ThreadKind,
+  type TurnOptions,
   type Usage
 } from '@/lib/ipc'
 import { local, skillContext } from '@/lib/local'
@@ -34,11 +36,16 @@ import { useLoad } from '@/lib/use-load'
 import { goTo, installedAgents, preferredAgent, updateSettings, useApp, type ActiveChat } from '@/store/app-store'
 import { ContentHeader, Empty, ErrorNote, FormDialog, IconButton } from '../shell/common'
 import { InterruptedBar } from '../shell/Interrupted'
-import { AgentPicker, FullAccessBadge, ModePicker } from './AgentPicker'
+import { ContextChip } from '../sidecar/ContextChip'
+import { AgentPicker, asksItself, FullAccessBadge, ModePicker } from './AgentPicker'
 import { DeferredMarkdown as Markdown } from './DeferredMarkdown'
+import { checkModel, ModelPicker, useAgentSettings, type Choice } from './ModelEffort'
+import { useSkills } from './SkillPicker'
 
 // Text typed but not sent, kept while the user looks at another tab.
 const unsent = new Map<string, string>()
+// What the user saw while asking, for a question that waits as such a text.
+const views = new Map<string, SidecarViewContext>()
 const CHUNK_REFRESH_MS = 120
 
 function Tools({ tools }: { tools: string[] }) {
@@ -293,8 +300,8 @@ export function ChatPane({
 }: {
   kind: ThreadKind
   scope: string
-  /** A bot's agent and access, which its chats always follow. */
-  defaults?: { agentId: string; mode: AccessMode }
+  /** A bot's agent, access and model, which its chats follow until others are picked in one. */
+  defaults?: { agentId: string; mode: AccessMode } & Choice
   placeholder: string
   openThread?: number | null
   onChanged?: () => void
@@ -318,9 +325,11 @@ export function ChatPane({
   const messages = useLoad(`messages:${thread?.id}`, () =>
     thread ? call<Message[]>('thread_messages', { id: thread.id }) : Promise.resolve([])
   )
-  const [fresh, setFresh] = useState<{ agentId: string; mode: AccessMode } | null>(null)
-  const agentId = defaults?.agentId ?? thread?.agentId ?? preferredAgent(agents, fresh?.agentId ?? settings.agentId)?.id ?? ''
-  const mode = defaults?.mode ?? thread?.mode ?? fresh?.mode ?? settings.mode
+  const [fresh, setFresh] = useState<({ agentId: string; mode: AccessMode } & Choice) | null>(null)
+  const kept = useApp((state) => (thread ? state.picks[thread.id] : undefined))
+  const pick = kind === 'bot' ? (thread ? kept : fresh) : undefined
+  const agentId = pick?.agentId ?? defaults?.agentId ?? thread?.agentId ?? preferredAgent(agents, fresh?.agentId ?? settings.agentId)?.id ?? ''
+  const mode = pick?.mode ?? defaults?.mode ?? thread?.mode ?? fresh?.mode ?? settings.mode
   const nameOf = (id: string): string => agents?.find((a) => a.id === id)?.name ?? id
   const agentName = nameOf(agentId)
   const [switched, setSwitched] = useState<{ messageId: number; agentId: string; model?: string | null; category: string } | null>(null)
@@ -384,62 +393,104 @@ export function ChatPane({
   }
 
   const configure = async (next: { agentId: string; mode: AccessMode }): Promise<void> => {
-    updateSettings(next.mode === 'full' ? { agentId: next.agentId } : next)
+    // What is picked in the chat of a bot is for that chat, not for new ones elsewhere.
+    if (kind !== 'bot') updateSettings(next.mode === 'full' ? { agentId: next.agentId } : next)
     if (!thread) {
-      setFresh(next)
+      // A model belongs to its agent.
+      setFresh({ ...(next.agentId === agentId && fresh), ...next })
       return
     }
     try {
       await call('thread_update', { id: thread.id, ...next })
+      if (kind === 'bot') keepPick(thread.id, next)
       await threads.reload()
     } catch (error) {
       report('Could not change this chat', error)
     }
   }
 
+  const chosenHere: Choice = !thread ? fresh ?? {} : thread.agentId === agentId ? thread : {}
+  const setModel = async (next: { model: string | null; effort: string | null }): Promise<void> => {
+    if (!thread) {
+      if (next.model) checkModel(next.model)
+      setFresh({ agentId, mode, ...next })
+      return
+    }
+    // The bot has another agent than this chat had: the model is for the one shown.
+    if (thread.agentId !== agentId) await call('thread_update', { id: thread.id, agentId, mode })
+    await local.threadModel(thread.id, next.model, next.effort)
+    await threads.reload()
+  }
+
   /** The text as it is now; `draft` is the one of the last render, which is old after a wait. */
   const typed = (): string => unsent.get(draftKey) ?? ''
 
-  const send = async (text = draft): Promise<void> => {
+  const [view, setView] = useState(views.get(draftKey))
+  const [withView, setWithView] = useState(true)
+  const attach = (next: SidecarViewContext | undefined): void => {
+    if (next) views.set(draftKey, next)
+    else views.delete(draftKey)
+    setView(next)
+    setWithView(true)
+  }
+  /** Everything picked for this message, or nothing when nothing was. */
+  const optionsFor = (message: string, context?: SidecarViewContext): TurnOptions | undefined => {
+    const skills = skillPicker.idsIn(message)
+    const options: TurnOptions = {
+      ...(pick && { agentId, mode }),
+      ...(skills.length > 0 && { skills }),
+      ...(context && { context, includeContext: true })
+    }
+    return Object.keys(options).length > 0 ? options : undefined
+  }
+
+  const send = async (text = draft, context = withView ? view : undefined): Promise<void> => {
     const message = text.trim()
     if (thread?.fenced || !message || running || sending || !agentId) {
       return
     }
+    const own = text === draft
+    const options = optionsFor(message, context)
     setSending(true)
     try {
       let target = thread
       if (!target) {
-        target = await call<Thread>('thread_create', { kind, scope, agentId, mode })
+        target = await call<Thread>('thread_create', { kind, scope, agentId, mode, ...(chosenHere.model && { model: chosenHere.model }), ...(chosenHere.effort && { effort: chosenHere.effort }) })
+        if (pick) keepPick(target.id, { agentId, mode })
         await threads.reload()
         setChosen(target.id)
         // What was chosen for this chat is not for the next one.
         setFresh(null)
       }
       if (mode === 'ask' && !native) {
-        setConfirm(message)
+        setConfirm({ message, options })
         return
       }
       forgetLimits(target.id)
-      await call('chat_send', { threadId: target.id, message })
+      await call('chat_send', { threadId: target.id, message, ...(options && { options }) })
       // What was typed while it was sent stays.
-      if (text === draft && typed() === draft) type('')
+      if (own && typed() === draft) type('')
+      if (own) attach(undefined)
       await Promise.all([messages.reload(), threads.reload()])
     } catch (error) {
       report('Could not send the message', error)
-      if (text !== draft) type([typed(), text].filter(Boolean).join('\n\n'))
+      if (!own) {
+        type([typed(), text].filter(Boolean).join('\n\n'))
+        if (context) attach(context)
+      }
       await messages.reload()
     } finally {
       setSending(false)
     }
   }
 
-  const [confirm, setConfirm] = useState('')
+  const [confirm, setConfirm] = useState<{ message: string; options?: TurnOptions } | null>(null)
   useEffect(() => {
     if (kind !== 'bot') return
     const timer = setInterval(() => { void reloadThreads(); void reloadMessages() }, 2200)
     return () => clearInterval(timer)
   }, [kind, reloadThreads, reloadMessages])
-  const native = ['claude', 'codex', 'agy', 'antigravity', 'opencode'].includes(agentId)
+  const native = asksItself(agentId)
   const last = messages.data?.at(-1)
   const said = last?.fallback?.limits?.map((limit) => limit.message) ?? []
   const limits = useApp((state) => (threadId === undefined ? undefined : state.limits[threadId]))?.filter((limit) => !said.includes(limit.message))
@@ -450,9 +501,13 @@ export function ChatPane({
     setSending(true)
     try {
       forgetLimits(thread.id)
-      await local.approve(thread.id, confirm ? 0 : last!.id, accept, confirm || undefined)
-      if (accept && confirm && confirm === typed().trim()) type('')
-      setConfirm('')
+      const asked = messages.data?.findLast((message) => message.role === 'user')?.content ?? ''
+      await local.approve(thread.id, confirm ? 0 : last!.id, accept, confirm?.message, accept ? confirm ? confirm.options : optionsFor(asked) : undefined)
+      if (accept && confirm && confirm.message === typed().trim()) {
+        type('')
+        attach(undefined)
+      }
+      setConfirm(null)
     } catch (e) {
       report('Could not apply decision', e)
     } finally {
@@ -461,20 +516,27 @@ export function ChatPane({
     }
   }
   const ask = useApp((state) => state.ask)
-  const asked = ask?.kind === kind && ask.scope === scope ? ask.prompt : null
+  const asked = ask?.kind === kind && ask.scope === scope ? ask : null
   const ready = agents !== null && threads.data !== null && messages.data !== null
     && (typeof selection !== 'number' || !!thread)
   useEffect(() => {
     if (asked === null || !ready) return
     useApp.setState({ ask: null })
     if (thread?.fenced || running || sending || !agentId) {
-      type(draft ? `${draft}\n\n${asked}` : asked)
+      type(draft ? `${draft}\n\n${asked.prompt}` : asked.prompt)
+      if (asked.context) attach(asked.context)
       toast.info('Added to your message', { description: agentId ? 'Send it when this reply is done.' : 'Choose an agent first.' })
     } else {
-      void send(asked)
+      void send(asked.prompt, asked.context)
     }
   })
-  const skills = useLoad('quick:' + draftKey, () => local.skills(skillContext(kind, scope)))
+  const locked = thread?.fenced ? 'Worker fenced: this chat is read-only' : running ? 'Locked until this reply is done' : undefined
+  const field = useRef<HTMLTextAreaElement>(null)
+  const skillPicker = useSkills({ context: skillContext(kind, scope), text: draft, onText: type, field, locked: thread?.fenced ? locked : undefined })
+  const settingsOf = useAgentSettings()
+  const agentSettings = settingsOf.of(agentId)
+  const ofBot = defaults?.agentId === agentId ? defaults : undefined
+  const inherited: Choice = { model: ofBot?.model ?? agentSettings?.model, effort: ofBot?.effort ?? agentSettings?.effort }
   const trace = last?.fallback
   const fallback: ActiveChat['fallback'] = trace?.fellBack && trace.actual
     ? { from: trace.primary.agentId, to: trace.actual, category: trace.category }
@@ -577,8 +639,8 @@ export function ChatPane({
         </div>
       )}
       {confirm && !thread?.fenced && <FormDialog title="Allow this CLI to run?" description="This agent has no native permission controls."
-        onClose={() => setConfirm('')} busy={sending} submit="Approve & Apply" onSubmit={() => void decide(true)}>
-        <p className="max-h-48 overflow-auto whitespace-pre-wrap text-sm">{confirm}</p>
+        onClose={() => setConfirm(null)} busy={sending} submit="Approve & Apply" onSubmit={() => void decide(true)}>
+        <p className="max-h-48 overflow-auto whitespace-pre-wrap text-sm">{confirm.message}</p>
       </FormDialog>}
       <form
         className="mx-auto w-full max-w-(--chat-content-max-width) px-6 pb-4"
@@ -588,11 +650,24 @@ export function ChatPane({
         }}
       >
         <div className="rounded-xl border border-chat-composer-border bg-chat-composer-surface shadow-xs focus-within:border-ring">
+          {view || skillPicker.chips ? (
+            <div className="grid gap-1.5 px-3 pt-2.5">
+              {view && <ContextChip key={view.label ?? view.title ?? view.kind} view={{ label: view.label ?? view.title ?? view.kind, read: () => view }} included={withView} toggle={() => setWithView(!withView)} />}
+              {skillPicker.chips}
+            </div>
+          ) : null}
           <ImeTextarea
+            ref={field}
             aria-label="Message"
+            {...skillPicker.aria}
             value={draft}
-            onChange={(event) => type(event.target.value)}
+            onChange={(event) => {
+              type(event.target.value)
+              skillPicker.look(event.target)
+            }}
+            onSelect={(event) => skillPicker.look(event.currentTarget)}
             onKeyDown={(event) => {
+              if (skillPicker.onKeyDown(event)) return
               if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
                 event.preventDefault()
                 void send()
@@ -602,25 +677,19 @@ export function ChatPane({
             rows={2}
             className="scrollbar-sleek field-sizing-content block max-h-60 min-h-16 w-full resize-none bg-transparent px-3.5 pt-3 text-sm outline-none placeholder:text-chat-hint"
           />
-          <div className="flex items-center gap-1.5 p-2">
-            <AgentPicker value={agentId} disabled={running || kind === 'bot'} onChange={(id) => void configure({ agentId: id, mode })} />
-            <ModePicker value={mode} disabled={running || kind === 'bot'} onChange={(next) => void configure({ agentId, mode: next })} />
-            {skills.data?.some((s) => s.enabled) && (
-              <Select value="" onValueChange={(path) => {
-                const skill = skills.data?.find((s) => s.path === path)
-                if (skill) type(draft + (draft ? ' ' : '') + '$' + skill.name + ' ')
-              }}>
-                <SelectTrigger size="xs" aria-label="Reference a skill">Skills</SelectTrigger>
-                <SelectContent>{skills.data.filter((s) => s.enabled).map((s) => (
-                  <SelectItem key={s.path} value={s.path}>{s.name} · {s.source}</SelectItem>
-                ))}</SelectContent>
-              </Select>
-            )}
+          <div className="flex flex-wrap items-center gap-1.5 p-2">
+            <span title={locked} className="contents">
+              <AgentPicker value={agentId} disabled={!!locked} onChange={(id) => void configure({ agentId: id, mode })} />
+              <ModePicker value={mode} disabled={!!locked} onChange={(next) => void configure({ agentId, mode: next })} />
+            </span>
+            <ModelPicker agentId={agentId} bot={kind === 'bot' ? scope : null} settings={agentSettings} value={chosenHere} inherited={inherited} locked={locked} save={setModel} />
+            {skillPicker.button}
             {kind === 'worktree' && agentId && !thread ? (
               <IconButton label={`Open ${agentName} in a terminal`} onClick={() => void openInTerminal(scope, agentId, thread)}>
                 <SquareTerminal />
               </IconButton>
             ) : null}
+            {locked ? <span role="status" className="inline-flex items-center gap-1 text-2xs text-muted-foreground"><Lock className="size-3" aria-hidden="true" />{locked}</span> : null}
             <div className="flex-1" />
             {running ? (
               <Button
@@ -676,6 +745,10 @@ async function serverNames(kind: ThreadKind, scope: string): Promise<string[]> {
   const [own, project] = await Promise.all([call<McpStatus[]>('mcp_list'), local.projectMcp(scope)])
   return [...own.map(({ name }) => name), ...(project?.names ?? [])]
 }
+
+/** Every later turn of this chat says it again, or the bot would decide. */
+const keepPick = (threadId: number, pick: { agentId: string; mode: AccessMode }): void =>
+  useApp.setState(({ picks }) => ({ picks: { ...picks, [threadId]: { agentId: pick.agentId, mode: pick.mode } } }))
 
 /** The next turn says again what it does without. */
 const forgetLimits = (threadId: number): void => useApp.setState(({ limits }) => ({ limits: { ...limits, [threadId]: [] } }))

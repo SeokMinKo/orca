@@ -1,6 +1,6 @@
 use super::*;
 use orca_lite_core::{
-    agents,
+    agent_defaults, agents,
     child_env::{self, ChildEnv},
     daemon_proto::Launch,
 };
@@ -27,6 +27,8 @@ fn flags(area: &str, cmd: &str) -> Res<Vec<Flag>> {
             ("worktree", "worktree", Text),
             ("bot", "bot", Text),
             ("mode", "mode", Text),
+            ("model", "model", Text),
+            ("effort", "effort", Text),
         ],
         ("agent", "send") => vec![],
         (_, "list") => vec![("limit", "limit", Whole)],
@@ -128,15 +130,20 @@ pub fn run(area: &str, args: &[String]) -> Res<Value> {
                     || a.text("worktree").is_some()
                     || a.text("agent").is_some()
                     || a.text("mode").is_some()
+                    || a.text("model").is_some()
+                    || a.text("effort").is_some()
                 {
-                    return Err(invalid("Bot launches use the bot's workspace, agent and mode"));
+                    return Err(invalid("Bot launches use the bot's workspace, agent, model and mode"));
                 }
                 request["bot"] = json!(bot);
                 request["chat"] = json!("new");
             } else {
                 let path = platform::canonicalize(Path::new(a.text("worktree").unwrap_or(".")))
                     .map_err(|e| failed(e.to_string()))?;
-                request = json!({"body":body,"agent":a.text("agent").or(word),"worktree":path,"mode":a.text("mode").unwrap_or("edit")});
+                a.text("model").map_or(Ok(()), agent_defaults::validate_model_id).map_err(invalid)?;
+                a.text("effort").map_or(Ok(()), agent_defaults::validate_effort).map_err(invalid)?;
+                request = json!({"body":body,"agent":a.text("agent").or(word),"worktree":path,"mode":a.text("mode").unwrap_or("edit"),
+                    "model":a.text("model"),"effort":a.text("effort")});
             }
             "agent_start"
         }

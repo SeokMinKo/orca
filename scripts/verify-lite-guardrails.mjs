@@ -169,7 +169,7 @@ function checkSidecarStartup(files, fail) {
   const blocked = new Set([
     root + 'assets/main.css',
     sidecar + 'SidecarBrowser.tsx', sidecar + 'SidecarCards.tsx', sidecar + 'SidecarPanelFrame.tsx', sidecar + 'SidecarTrustReview.tsx',
-    COMPONENTS + 'chat/Markdown.tsx', COMPONENTS + 'ui/dialog.tsx',
+    COMPONENTS + 'chat/Markdown.tsx', COMPONENTS + 'chat/SkillPicker.tsx', COMPONENTS + 'chat/ModelEffort.tsx', COMPONENTS + 'shell/Floating.tsx', COMPONENTS + 'ui/dialog.tsx',
     COMPONENTS + 'ui/tooltip.tsx', COMPONENTS + 'ui/sonner.tsx'
   ])
   const blockedPackage = /^(?:radix-ui\/(?:dialog|tooltip|popper)|@radix-ui\/react-(?:dialog|tooltip|popper)|sonner|tailwind-merge)(?:\/|$)|^@floating-ui\//
@@ -248,13 +248,77 @@ const BROWSER_RPC = CORE + 'browser_rpc.rs'
 const VAULT = CORE + 'browser_vault.rs'
 const KEYCHAIN = CORE + 'browser_keychain.rs'
 const STORE = CORE + 'browser_store.rs'
+const CHOICES = 'Item 525 agent, access, model and skills can be chosen in every chat, and nothing clips or covers their lists'
+const MENTION = 'Item 525 @ opens the skill list only for a word of its own, and what was picked reaches the turn'
+const OWN_WORDS = 'Item 525 web content that goes along with a question picks no skill'
+const NO_EFFORT = 'Item 525 a CLI without an effort setting is offered none and gets none'
+const NO_FLAGS = 'Item 525 a model, an effort and a skill id can never become an option of a CLI'
+const SEEN = 'Item 525 a question takes along what the user saw, or does not go out'
+const MASKED = 'Item 525 what goes along is bounded, without secrets, and web content stays marked as untrusted'
+const OWN_FILE = 'Item 525 the list of recorded skills belongs to this app and only its user can read it'
+const TYPES = 'Item 525 the Windows code is checked with every warning as an error'
+const DRAWN = 'Item 525 a hidden window draws no frames, so every scene that reads a terminal gets timers instead'
+const PICKER = COMPONENTS + 'chat/SkillPicker.tsx'
+const PAGE_CHAT = COMPONENTS + 'sidecar/SidecarBrowserChat.tsx'
+const DEFAULTS = CORE + 'agent_defaults.rs'
+const REGISTRY = CORE + 'skill_registry.rs'
+const VIEW = CORE + 'view_context.rs'
 const REQUIRED_CODE = [
+  [COMPONENTS + 'chat/ChatPane.tsx', null, /^(?![\s\S]*<(?:Agent|Mode|Model)Picker [^\n]*(?:disabled|locked)=\{[^}\n]*\bkind\b)[\s\S]*const locked = thread\?\.fenced \? '[^'\n]+' : running \? '[^'\n]+' : undefined\n[\s\S]*<AgentPicker value=\{agentId\} disabled=\{!!locked\}[^\n]*\n\s*<ModePicker value=\{mode\} disabled=\{!!locked\}[\s\S]*<ModelPicker [^\n]*locked=\{locked\} save=\{setModel\} \/>\n\s*\{skillPicker\.button\}/, CHOICES],
+  [PAGE_CHAT, null, /const locked = running \? '[^'\n]+' : undefined\n[\s\S]*<ModePicker value=\{mode\} disabled=\{!selected \|\| !!locked\}[\s\S]*<ModelPicker [^\n]*locked=\{locked\}[\s\S]*\{skills\.button\}/, CHOICES],
+  [COMPONENTS + 'shell/Floating.tsx', null, /createPortal\([\s\S]*role="dialog"[\s\S]*className="fixed z-\[60\] [^"]*"[\s\S]*document\.body\)/, CHOICES],
+  [PICKER, null, /^(?![\s\S]*(?:className="[^"]*\babsolute\b|pointer-events-none))[\s\S]*<Floating anchor=\{mode === 'word' \? field : trigger\} label="Skills"[\s\S]*aria-label="Skills"[^>]*\n\s*disabled=\{!!locked\}/, CHOICES],
+  [COMPONENTS + 'chat/ModelEffort.tsx', null, /<Floating anchor=\{trigger\} label="Model and effort"/, CHOICES],
+  ['src/renderer/src/lib/skill-mention.ts', null, /export function mentionAt\b[\s\S]*?\/\(\?:\^\|\\s\)@\(\[[^\]]*\]\*\)\$\/u\.exec\(text\.slice\(0, caret\)\)/, MENTION],
+  ['src/renderer/src/lib/skill-mention.ts', null, /function wordsOf\b[\s\S]*?\(at === 0 \|\| \/\\s\/\.test\(text\[at - 1\]\)\) && !\/\^\(\?:/, MENTION],
+  [REGISTRY, 'mentions', /next_back\(\)\.is_none_or\(char::is_whitespace\)/, MENTION],
+  [PICKER, null, /insertMention\(text, skill\.name, word\.start,[\s\S]*idsIn: \(message\) => skillsIn\(message, all, chosen\)\.map\(\(skill\) => skill\.id\)/, MENTION],
+  [COMPONENTS + 'chat/ChatPane.tsx', null, /const skills = skillPicker\.idsIn\(message\)\n[\s\S]*\.\.\.\(skills\.length > 0 && \{ skills \}\)[\s\S]*call\('chat_send', \{ threadId: target\.id, message, \.\.\.\(options && \{ options \}\) \}\)/, MENTION],
+  [PAGE_CHAT, null, /const ids = skills\.idsIn\(question\)\n[^\n]*\{ agentId, mode, \.\.\.\(ids\.length > 0 && \{ skills: ids \}\) \}/, MENTION],
+  ['src/renderer/src/lib/skill-mention.ts', null, /export function skillsIn\b[\s\S]*?text\.split\('"untrusted_web_content"'\)[\s\S]*mentions\(own, skill\.name\)/, OWN_WORDS],
+  [REGISTRY, 'bind', /message\.split\("\\"untrusted_web_content\\""\)\.next\(\)[^\n]*\n\s*let words = mentions\(own\);/, OWN_WORDS],
+  [`${CORE}agents.rs`, 'efforts', /\bKind::Gemini \| Kind::Custom => &\[\]/, NO_EFFORT],
+  [`${CORE}agents.rs`, 'choose_model', /!efforts\(kind\)\.contains\(&effort\) => \(None, Some\(effort\)\)[\s\S]*Kind::Gemini => args\.extend\(model\.[^\n]*\),\n/, NO_EFFORT],
+  [DEFAULTS, 'set', /!supported\.contains\(&effort\) && !custom_takes_effort\(db, agent\)\?/, NO_EFFORT],
+  [COMPONENTS + 'chat/ModelEffort.tsx', null, /const none = settings\?\.supportsEffort === false\n[\s\S]*disabled=\{disabled \|\| none \|\| !settings\}[\s\S]*\{none \? null : efforts\.map/, NO_EFFORT],
+  [COMPONENTS + 'bots/BotForm.tsx', null, /^(?![\s\S]*'xhigh')[\s\S]*<EffortSelect [^\n]*settings=\{settings\}/, NO_EFFORT],
+  [DEFAULTS, 'validate_model_id', /model\.len\(\) > 128 \|\| model\.starts_with\('-'\) \|\| climbs \|\| !model\.bytes\(\)\.all\(allowed\)/, NO_FLAGS],
+  [DEFAULTS, 'validate_effort', /EFFORTS\.iter\(\)\.any\(/, NO_FLAGS],
+  [DEFAULTS, 'get', /field\("model", validate_model_id\), effort: field\("effort", validate_effort\)/, NO_FLAGS],
+  [DEFAULTS, 'set', /model\.map_or\(Ok\(\(\)\), validate_model_id\)\?;[\s\S]*validate_effort\(effort\)\?;/, NO_FLAGS],
+  [`${CORE}storage.rs`, 'set_thread_model', /agent_defaults::validate_model_id\)\?;[\s\S]*agent_defaults::validate_effort\)\?;/, NO_FLAGS],
+  [`${CORE}fallback.rs`, 'check', /agent_defaults::validate_model_id\)\?;[\s\S]*agent_defaults::validate_effort\)/, NO_FLAGS],
+  [REGISTRY, 'validate_skill_id', /id\.starts_with\('-'\) \|\| !id\.bytes\(\)\.all\(allowed\)/, NO_FLAGS],
+  [REGISTRY, 'bind', /ids\.iter\(\)\.try_for_each\(\|id\| validate_skill_id\(id\)\)\?;/, NO_FLAGS],
+  ['src/renderer/src/lib/sidecar.ts', null, /export async function askBot\b[\s\S]*?call\('sidecar_ask_bot', \{ bot, prompt, \.\.\.view \}\)/, SEEN],
+  [COMPONENTS + 'sidecar/SidecarAskBar.tsx', null, /included \? \{ context: await view\.read\(\), includeContext: true \} : \{ includeContext: false \}/, SEEN],
+  [COMPONENTS + 'sidecar/SidecarAskBar.tsx', null, /<ContextChip key=\{view\.label\}/, SEEN],
+  [COMPONENTS + 'sidecar/SidecarDock.tsx', null, /<SidecarAskBar [^\n]*view=\{panel \? panelView : sidecarView\(sidecar\)\}/, SEEN],
+  [COMPONENTS + 'sidecar/SidecarWindowApp.tsx', null, /<SidecarAskBar [^\n]*view=\{sidecarView\(sidecar\)\}/, SEEN],
+  [COMPONENTS + 'terminal/TerminalPane.tsx', null, /content: screenText\(screen\)[\s\S]*<SidecarAskBar [^\n]*view=\{terminalView\(current\)\}/, SEEN],
+  ['src/renderer/src/App.tsx', null, /on\('sidecar:\/\/ask-bot', \(\{ bot, prompt, context, includeContext \}\) =>\s*receiveHandoff\(prompt, \(\) => askInChat\(bot, prompt, \{ context, includeContext \}\)\)\)/, SEEN],
+  ['src/renderer/src/store/app-store.ts', null, /export function askInChat\b[\s\S]*?if \(view\.includeContext && !context\) \{\n\s*report\([\s\S]*\breturn\n[\s\S]*ask: \{[^}\n]*\bcontext \}/, SEEN],
+  [COMPONENTS + 'chat/ChatPane.tsx', null, /\.\.\.\(context && \{ context, includeContext: true \}\)[\s\S]*void send\(asked\.prompt, asked\.context\)/, SEEN],
+  ['src-tauri/src/commands.rs', 'ask_handoff', /handoff\["context"\] = json!\(context\.normalize\(config\)\?\.0\);\s*handoff\["includeContext"\] = json!\(true\);[\s\S]*include == Some\(true\) => return Err\(/, SEEN],
+  [VIEW, 'attach', /if include == Some\(true\) \{ Err\(/, SEEN],
+  [VIEW, 'block', /self\.kind == ViewKind::Browser \|\| self\.url\.is_some\(\)[\s\S]*untrusted_web_content\(/, MASKED],
+  [VIEW, 'live_page', /page\["untrusted_web_content"\]\["untrusted"\] != true/, MASKED],
+  [VIEW, 'normalize', /let named = self\.hides_names\(\);[\s\S]*let content = clean\([^\n]*, named\);[\s\S]*\bcut\(/, MASKED],
+  [VIEW, 'hides_names', /ViewKind::Diff && [\s\S]*\bpatched \|\| !matches!\(self\.kind, ViewKind::File \| ViewKind::Diff \| ViewKind::Browser\)/, MASKED],
+  [REGISTRY, 'line', /redact\(text, true\) != text/, MASKED],
+  [REGISTRY, 'check', /vault_refs\.iter\(\)\.try_for_each\(\|reference\| reference\.parse::<VaultRef>\(\)/, MASKED],
+  [`${CORE}config.rs`, null, /const OWN_ENTRIES: [^=]*= \[[^\]]*"user-skills\.json",[^\]]*\];/, OWN_FILE],
+  [REGISTRY, null, /const FILE: &str = "user-skills\.json";[\s\S]*store::load\(config, FILE\)[\s\S]*store::save\(config, FILE, &own\)/, OWN_FILE],
+  [STORE, 'save', /config::write_private\(/, OWN_FILE],
+  [`${CORE}platform.rs`, 'check_private', /\[user, SYSTEM, ADMINISTRATORS\]\.contains\(&sid\.as_str\(\)\)[\s\S]*=> return Err\(/, OWN_FILE],
+  [`${CORE}platform_windows.rs`, null, /\bcheck_private\(&user_sid\(me\)\?/, OWN_FILE],
+  ['scripts/check-windows-types.sh', null, /^set -euo pipefail\n[\s\S]*cargo clippy --locked --target x86_64-pc-windows-gnu --workspace --all-targets -- -D warnings\s*$/m, TYPES],
   [VAULT, null, /#\[serde\(deny_unknown_fields\)\]\s*pub struct VaultEntryMeta \{(?:\s*pub (?:id|name|username|origin|username_selector|password_selector|submit_selector|created_at|updated_at|last_used_at): (?:String|Option<String>|i64|Option<i64>),)+\s*\}/, 'Phase 10A vault metadata only'],
   [VAULT, null, /^(?![\s\S]*impl\s+(?:\w+::)?Serialize for VaultSecret)[\s\S]*const MAX_SECRET:[^;]+;\s*pub struct VaultSecret\(Zeroizing<String>\);[\s\S]*f\.write_str\("\[REDACTED\]"\)/, 'Phase 10A opaque secret'],
   ['src/renderer/src/assets/sidecar.css', null, /@source not '\.\.\/components\/sidecar\/SidecarBrowser\*\.tsx'/, 'Phase 10A lazy browser styles'],
-  ['src/renderer/src/lib/browser.ts', null, /call<number>\('browser_chat_send', \{ threadId, message, includeContext, maxChars \}\)/, 'Phase 10A typed chat endpoint'],
+  ['src/renderer/src/lib/browser.ts', null, /call<number>\('browser_chat_send', \{ threadId, message, includeContext, maxChars, options \}\)/, 'Phase 10A typed chat endpoint'],
   [COMPONENTS + 'sidecar/SidecarBrowserVault.tsx', null, /^(?![\s\S]*(?:console\.|localStorage|sessionStorage|indexedDB|JSON\.stringify|setPassword\(|(?:log|call|report)\([^\n]*(?:password|field\.value)|browser\.chatSend))[\s\S]*const password = field\.value\s+field\.value = ''[\s\S]*browser\.vaultUpdate\(initial.id, entry, password \|\| undefined\)[\s\S]*browser\.vaultAdd\(entry, password\)[\s\S]*type="password"[^>]*autoComplete="new-password"/, 'Phase 10A private credential input'],
-  [COMPONENTS + 'sidecar/SidecarBrowserChat.tsx', null, /^(?![\s\S]*(?:browser\.(?:pageContext|snapshot|vault\w+)|document\.|innerHTML|innerText|textContent|chat_send['"]|dangerouslySetInnerHTML))[\s\S]*const question = current\.draft\?\.trim\(\)[\s\S]*await browser\.chatSend\(id, question, includeContext\)/, 'Phase 10A page chat boundary'],
+  [COMPONENTS + 'sidecar/SidecarBrowserChat.tsx', null, /^(?![\s\S]*(?:browser\.(?:pageContext|snapshot|vault\w+)|document\.|innerHTML|innerText|textContent|chat_send['"]|dangerouslySetInnerHTML))[\s\S]*const question = current\.draft\?\.trim\(\)[\s\S]*await browser\.chatSend\(id, question, includeContext, options\)/, 'Phase 10A page chat boundary'],
   [COMPONENTS + 'sidecar/SidecarBrowserBookmarks.tsx', null, /validate\(url\)\s+await browser\.saveBookmark\([\s\S]*validate\(item.url\)\s+await browser\.openBookmark\(item.id\)[\s\S]*validate\(url\)\s+await browser\.saveBookmark\(/, 'Phase 10A bookmark commands'],
   [CORE + 'browser_login.js', null, /getAttribute\('formaction'\)[\s\S]*\.origin === entry.origin[\s\S]*if \(!safeDestination\(\)\) return mismatch[\s\S]*getAttribute\('formmethod'\)[\s\S]*method\.toLowerCase\(\) === 'post'[\s\S]*if \(!submitted\) event\.preventDefault\(\)[\s\S]*addEventListener\('submit', guard\)[\s\S]*set\.call\(password, ''\)/, 'Phase 10A safe form submission'],
   [VAULT, 'validate_vault_origin', /browser_policy::validate_navigation_url\(raw\)\?;[\s\S]*authority\.contains[\s\S]*!normalized\.starts_with\("https:\/\/"\)[\s\S]*Some\("localhost" \| "127\.0\.0\.1"\)/, 'Phase 10A vault origin'],
@@ -336,7 +400,7 @@ const REQUIRED_CODE = [
   ['native/orca-terminal-host/src/windows_conpty.rs', null, /if job\.is_none\(\) \{[\s\S]*?TerminateProcess[\s\S]*?return Err[\s\S]*?ResumeThread/, 'never resume an uncontained ConPTY child'],
   [`${CORE}storage.rs`, 'forget_bot_rows', /DELETE FROM settings[^"]*'skills:bot:' \|\| \?1/, 'a new bot with the name of a deleted one would get its skill switches'],
   [`${COMPONENTS}skills/SkillsPage.tsx`, null, /\bskillContext\('bot', /, SKILL_ROOT],
-  [`${COMPONENTS}chat/ChatPane.tsx`, null, /\blocal\.skills\(skillContext\(kind, scope\)\)/, SKILL_ROOT],
+  [`${COMPONENTS}chat/ChatPane.tsx`, null, /\buseSkills\(\{ context: skillContext\(kind, scope\),/, SKILL_ROOT],
   ['src/renderer/src/lib/local.ts', null, /\bskillContext = [^\n]*kind === 'bot' \? \{ bot: scope \}/, SKILL_ROOT],
   ['src-tauri/src/commands.rs', 'skill_root', /\bbots::workspace\(/, SKILL_ROOT],
   ['src-tauri/src/commands.rs', 'skill_catalog', /\bskill_root\([^\n]*\bbot\b/, SKILL_ROOT],
@@ -552,10 +616,34 @@ const REGRESSIONS = {
     'only_real_files_and_places_in_a_workspace_pass',
     'only_registered_worktrees_are_answered',
     'the_texts_are_arguments_and_no_script',
-    'what_a_hook_does_calls_no_hook_and_wakes_nobody'
+    'what_a_hook_does_calls_no_hook_and_wakes_nobody',
+    'an_effort_the_cli_does_not_know_never_reaches_it',
+    'nothing_that_could_be_an_option_or_a_command_is_a_model_or_an_effort',
+    'web_content_in_a_message_picks_no_skill',
+    'a_recording_holds_no_secret_and_no_way_out',
+    'a_question_never_goes_out_without_the_view_it_promised',
+    'web_content_is_always_marked_as_untrusted'
   ],
   'src/renderer/src/': {
-    'App.test.tsx': ['selects the browser dock on CLI wake without reopening the child'],
+    'App.test.tsx': [
+      'never shows the preview of one view under the name of another',
+      'selects the browser dock on CLI wake without reopening the child',
+      'takes along what shows in $tab from the question to the chat, unless it is left out',
+      'sends nothing when what shows cannot be read, or when a question lost it on the way'
+    ],
+    'components/chat/Composer.test.tsx': [
+      'lets every choice be made in an idle $name and sends it with the next turn',
+      'keeps the Skills button and its list outside anything that could clip or cover them in a $name',
+      'finds a skill after @ by keyboard in a $name',
+      'shows what a chat inherits and refuses a model name that would be a flag'
+    ],
+    'components/settings/AgentDefaults.test.tsx': [
+      'gives every agent its own models and efforts, saves them and shows what the core refuses',
+      'offers a bot only the efforts of its provider, also for its fallbacks'
+    ],
+    'lib/terminal-text.test.ts': [
+      'gives a line the screen broke in one piece, so a secret in it is recognized'
+    ],
     'components/sidecar/SidecarBrowser.test.tsx': [
       'keeps a matching SPA pin through URL sync and drops it on the next route',
       'redraws saved pins on discard and closes again after reopening',
@@ -787,6 +875,23 @@ function checkPhase8(files, text, fail) {
 }
 
 /** `files` maps every tracked path to its text, or to null for a binary file. */
+function checkScenes(text, fail) {
+  const named = Object.fromEntries([...text('src-tauri/src/qa.rs').matchAll(/\bpub const (\w+): u8 = (\d+);/g)].map(([, name, id]) => [`qa::${name}`, id]))
+  const listed = /\bqa_scene, Some\(([^)]*)\)\) \{[^{}]*?"delete window\.IntersectionObserver;\s*window\.requestAnimationFrame = cb => setTimeout\(/.exec(text('src-tauri/src/lib.rs'))?.[1] ?? ''
+  const timed = listed.split('|').map((one) => named[one.trim()] ?? one.trim())
+  let scenes = []
+  let labels = false
+  for (const line of text('scripts/qa-scenes.js').split('\n')) {
+    const label = /^\s*case (\d+):/.exec(line)?.[1]
+    const block = /^\s*if \(scene === (\d+)\) \{$/.exec(line)?.[1]
+    if (block) scenes = [block]
+    else if (label) scenes = labels ? [...scenes, label] : [label]
+    labels = !!label
+    if (!line.includes("querySelector('.xterm-rows')")) continue
+    for (const id of scenes) if (!timed.includes(id)) fail('src-tauri/src/lib.rs', `${DRAWN}: scene ${id}`)
+  }
+}
+
 export function check(files) {
   const found = []
   const fail = (path, message) => found.push(`${path}: ${message}`)
@@ -854,6 +959,7 @@ export function check(files) {
   checkSidecarStartup(files, fail)
   checkPhase7(files, text, fail)
   checkPhase8(files, text, fail)
+  checkScenes(text, fail)
 
   const permissions = [...files].filter(([path]) => /^src-tauri\/capabilities\//.test(path)).flatMap(([path]) => json(path).permissions)
   for (const permission of permissions) {
@@ -950,12 +1056,12 @@ export function check(files) {
     if (!builtIn.some((agent) => agent.id === id)) fail(`${CORE}agents.rs`, `BUILT_IN lost the agent "${id}"`)
   }
   const arms = new Set([...rustFn(text(`${CORE}skills.rs`), 'mcp_support').matchAll(/^ *((?:"\w+"(?: \| )?)+) =>/gm)].flatMap((m) => m[1].match(/\w+/g)))
-  const native = new Set(/\bconst native = \[([^\]]*)\]/.exec(text(`${COMPONENTS}chat/ChatPane.tsx`))?.[1].match(/\w+/g))
+  const native = new Set(/\bconst native = \[([^\]]*)\]/.exec(text(`${COMPONENTS}chat/AgentPicker.tsx`))?.[1].match(/\w+/g))
   const guests = /!matches!\(kind_of\(id\), ([^)]*)\)/.exec(rustFn(agents, 'asks_natively'))?.[1].match(/(?<=Kind::)\w+/g) ?? []
   const guide = text('docs/access-modes.md')
   for (const { id, kind } of builtIn) {
     if (!arms.has(id)) fail(`${CORE}skills.rs`, `mcp_support does not say what "${id}" supports`)
-    if (native.has(id) === guests.includes(kind)) fail(`${COMPONENTS}chat/ChatPane.tsx`, `disagrees with asks_natively about "${id}"`)
+    if (native.has(id) === guests.includes(kind)) fail(`${COMPONENTS}chat/AgentPicker.tsx`, `disagrees with asks_natively about "${id}"`)
     if (!guide.includes(`| \`${id}\` |`)) fail('docs/access-modes.md', `does not say what full access means for "${id}"`)
   }
   if (!/\bbuilt_in\(id\)\.is_some\(\)/.test(rustFn(agents, 'known')) || !/\{\s*agents::known\(&self\.db, id\)\s*\}/.test(rustFn(text('src-tauri/src/commands.rs'), 'known_agent'))) {

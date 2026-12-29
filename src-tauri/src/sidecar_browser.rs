@@ -906,7 +906,14 @@ pub async fn browser_set_bounds(app: AppHandle, x: f64, y: f64, width: f64, heig
 }
 #[tauri::command]
 pub async fn browser_set_visible(app: AppHandle, visible: bool) -> Res<()> {
-    main_thread(&app, move |_| active()?.view.set_visible(visible).map_err(error)).await
+    main_thread(&app, move |handle| {
+        active()?.view.set_visible(visible).map_err(error)?;
+        if handle.state::<App>().qa_scene == Some(crate::qa::COMPOSER) {
+            log("info", "qa_browser_visible", json!({"visible":visible}));
+        }
+        Ok(())
+    })
+    .await
 }
 #[tauri::command]
 pub async fn browser_screenshot(app: AppHandle) -> Res<Value> {

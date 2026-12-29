@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { BookOpen, Plug, Plus, Trash2 } from 'lucide-react'
+import { BookOpen, Pencil, Plug, Plus, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -8,10 +8,11 @@ import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { thisComputer } from '@/lib/keyboard/shortcut-platform'
 import { joinArgs, splitArgs } from '@/lib/format'
-import { call, errorText, report, type Bot, type McpServer, type McpStatus, type Skill } from '@/lib/ipc'
+import { call, errorText, report, type Bot, type McpServer, type McpStatus, type Skill, type UnifiedSkill } from '@/lib/ipc'
 import { local, skillContext, type Context } from '@/lib/local'
 import { useLoad } from '@/lib/use-load'
 import { findWorktree, useApp } from '@/store/app-store'
+import { RenameSkill } from '../chat/SkillPicker'
 import { ContentHeader, Empty, ErrorNote, Field, FormDialog, IconButton, SideHeading, SideRow } from '../shell/common'
 import { Frame } from '../shell/Frame'
 
@@ -117,6 +118,43 @@ export function SkillEditor({ skill, context, onClose, onSaved }: { skill: Skill
   )
 }
 
+/** Skills recorded in the browser. They have no file, so nothing here opens one. */
+function Recorded({ list, reload }: { list: UnifiedSkill[]; reload: () => Promise<void> }) {
+  const [renaming, setRenaming] = useState<string | null>(null)
+  const [deleting, setDeleting] = useState<UnifiedSkill | null>(null)
+  return (
+    <section className="min-w-0" aria-label="Browser">
+      <h2 className="text-settings-heading font-semibold">Browser</h2>
+      <p className="mb-3 text-settings-detail text-muted-foreground">Recorded in the browser. Type @ in a chat to use one.</p>
+      <ul className="divide-y divide-border rounded-xl border border-border bg-card">
+        {list.map((skill) => (
+          <li key={skill.id} className="px-4 py-2.5 text-xs">
+            {renaming === skill.id
+              ? <RenameSkill skill={skill} onClose={() => setRenaming(null)} onSaved={() => { setRenaming(null); void reload() }} />
+              : <div className="flex items-center gap-3">
+                <div className="min-w-0 flex-1">
+                  <span className="block truncate text-sm font-medium">{skill.displayName}</span>
+                  <span className="line-clamp-2 break-words text-muted-foreground">@{skill.name}{skill.description && ` · ${skill.description}`}</span>
+                </div>
+                <Badge variant="compactMuted">Browser</Badge>
+                <IconButton label={'Rename ' + skill.displayName} onClick={() => setRenaming(skill.id)}><Pencil /></IconButton>
+                <IconButton label={'Delete ' + skill.displayName} onClick={() => setDeleting(skill)}><Trash2 /></IconButton>
+              </div>}
+          </li>
+        ))}
+      </ul>
+      {deleting ? (
+        <FormDialog title={`Delete ${deleting.displayName}?`} description="Chats that name it no longer find it." submit="Delete" destructive
+          onClose={() => setDeleting(null)}
+          onSubmit={() => {
+            setDeleting(null)
+            local.userSkill.remove(deleting.id).catch((e) => report('Could not delete the skill', e)).finally(() => void reload())
+          }} />
+      ) : null}
+    </section>
+  )
+}
+
 function Skills() {
   const workspace = useApp((state) => findWorktree(state.repos, state.settings.workspace)?.tree.path ?? null)
   const [scope, setScope] = useState(workspace ? 'project' : 'global')
@@ -126,6 +164,8 @@ function Skills() {
   const context: Context = scope.startsWith('bot:') ? skillContext('bot', scope.slice(4))
     : scope !== 'global' && workspace ? skillContext('worktree', workspace) : {}
   const skills = useLoad('catalog:' + JSON.stringify(context), () => local.skills(context))
+  const picked = useLoad('recorded:' + JSON.stringify(context), () => local.pickSkills(context))
+  const recorded = picked.data?.filter((skill) => !skill.readonly) ?? []
   const [creating, setCreating] = useState(false)
   const [open, setOpen] = useState<Skill | null>(null)
   const [deleting, setDeleting] = useState<Skill | null>(null)
@@ -161,7 +201,8 @@ function Skills() {
         </Button>
       </ContentHeader>
       {skills.error ? <ErrorNote retry={reload}>{skills.error}</ErrorNote> : null}
-      {skills.data?.length === 0 ? (
+      {picked.error ? <ErrorNote retry={picked.reload}>{picked.error}</ErrorNote> : null}
+      {skills.data?.length === 0 && recorded.length === 0 ? (
         <Empty icon={<BookOpen />} title="No skills">
           A skill is a SKILL.md file with instructions for one kind of task.
         </Empty>
@@ -197,6 +238,7 @@ function Skills() {
                 </section>
               ) : null
             )}
+            {recorded.length > 0 && <Recorded list={recorded} reload={picked.reload} />}
           </div>
         </div>
       )}

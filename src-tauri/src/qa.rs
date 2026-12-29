@@ -8,6 +8,8 @@ pub const SIDECAR_WINDOW: u8 = 16;
 pub const LIVE: u8 = 20;
 pub const BROWSER: u8 = 21;
 pub const BROWSER_TOOLS: u8 = 22;
+/// Chooses and asks in every kind of chat, about every kind of view.
+pub const COMPOSER: u8 = 23;
 
 pub fn scene(hidden: bool, data: &Path, value: &str) -> Option<u8> {
     let folder = data.parent()?;
@@ -17,7 +19,7 @@ pub fn scene(hidden: bool, data: &Path, value: &str) -> Option<u8> {
     {
         return None;
     }
-    value.parse().ok().filter(|n| *n <= BROWSER_TOOLS)
+    value.parse().ok().filter(|n| *n <= COMPOSER)
 }
 
 #[cfg(target_os = "macos")]

@@ -46,3 +46,23 @@ it('names every agent that follows the tool permissions of a server', async () =
   await act(async () => useApp.setState({ skillsSection: 'mcp' }))
   expect(document.body.textContent).toMatch(/without a prompt in Claude, Codex or OpenCode Workspace Edit\. Tool access is off by default/)
 })
+
+it('lists, renames and deletes what was recorded in the browser', async () => {
+  const skill = (id: string, readonly: boolean) => ({ id, name: 'login', displayName: '로그인', description: 'Signs in', source: 'browser_action', readonly, enabled: true })
+  const calls: [string, unknown][] = []
+  await mount(<SkillsPage />, (command, args) => {
+    calls.push([command, args])
+    if (command === 'skill_catalog') return []
+    if (command === 'skill_registry_list') return [skill('user:1', false), { ...skill('md:1', true), displayName: 'A file' }]
+  })
+  const group = document.querySelector<HTMLElement>('section[aria-label=Browser]')!
+  expect(group.querySelectorAll('li')).toHaveLength(1)
+  await press('Rename 로그인')
+  await fill('Skill title', '사내 로그인')
+  await press('Rename')
+  await press('Delete 로그인')
+  await press('Delete')
+  expect(calls.filter(([name]) => name.startsWith('user_skill_'))).toEqual([
+    ['user_skill_rename', { id: 'user:1', displayName: '사내 로그인', name: 'login' }], ['user_skill_delete', { id: 'user:1' }]
+  ])
+})

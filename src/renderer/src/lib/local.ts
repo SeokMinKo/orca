@@ -1,17 +1,24 @@
 import {
   call,
   type AccessMode,
+  type AgentSettings,
   type BotMcp,
   type BotSkills,
   type Limit,
+  type ModelTarget,
+  type SidecarContextPreview,
+  type SidecarViewContext,
   type Skill,
+  type SkillInput,
   type StatusLineConfig,
   type StatusLineRun,
   type StatusLineState,
   type TerminalInfo,
   type Thread,
   type ThreadKind,
-  type ThreadUsage
+  type ThreadUsage,
+  type TurnOptions,
+  type UnifiedSkill
 } from './ipc'
 
 export type HookLog = { phase: string; status: string; output: string; workspace: string }
@@ -69,8 +76,9 @@ export const local = {
     call<unknown>('diff_comments', { workspace, action, input }),
   toTerminal: (threadId: number, cols: number, rows: number, decisionId?: number) => call<TerminalInfo>('chat_to_terminal', { threadId, cols, rows, decisionId }),
   toChat: (id: number) => call<Thread>('terminal_to_chat', { id }),
-  approve: (threadId: number, messageId: number, accept: boolean, message?: string) =>
-    call<number>('chat_decide', { threadId, messageId, accept, message }),
+  /** `options` as for the message that is approved, or its picks would be gone in the turn that acts. */
+  approve: (threadId: number, messageId: number, accept: boolean, message?: string, options?: TurnOptions) =>
+    call<number>('chat_decide', { threadId, messageId, accept, message, ...(options && { options }) }),
   skills: (context: Context) => call<Skill[]>('skill_catalog', context),
   asset: (context: Context, path: string, name: string) => call<string>('skill_asset', { ...context, path, name }),
   toggle: (context: Context, path: string, enabled: boolean) => call('skill_set_enabled', { ...context, path, enabled }),
@@ -105,6 +113,21 @@ export const local = {
     call<number>('cooldown_reset', { agent: one?.agentId ?? null, model: one?.model ?? '', account: one?.account ?? '' }),
   models: (agent: string, bot: string | null) =>
     call<{ models: { model: string; source: string }[]; warnings: { reason: string }[] }>('models_list', { agent, bot }),
+  agentSettings: (agent?: string) => call<AgentSettings[]>('agent_settings_list', { agent }),
+  /** Replaces both; null leaves the choice to the provider. */
+  saveAgentDefaults: (agent: string, model: string | null, effort: string | null) =>
+    call<ModelTarget>('agent_defaults_set', { agent, model, effort }),
+  /** Replaces both for one chat; null follows the bot and then the agent's default. */
+  threadModel: (id: number, model: string | null, effort: string | null) => call<Thread>('thread_model_set', { id, model, effort }),
+  /** Everything `@` and the Skills button can offer here. */
+  pickSkills: (context: Context, query?: string) => call<UnifiedSkill[]>('skill_registry_list', { ...context, query }),
+  userSkill: {
+    save: (skill: SkillInput) => call<UnifiedSkill>('user_skill_save', { skill }),
+    rename: (id: string, displayName: string, name?: string) => call<UnifiedSkill>('user_skill_rename', { id, displayName, name }),
+    remove: (id: string) => call('user_skill_delete', { id })
+  },
+  /** Exactly the text that would go out with a question. */
+  previewContext: (context: SidecarViewContext) => call<SidecarContextPreview>('sidecar_context_preview', { context }),
   capabilities: (agent: string, bot: string) => call<{ limits: Limit[] }>('capabilities_show', { agent, bot }),
   ports: (workspace: string) => call<Ports>('ports_list', { workspace }),
   references: {

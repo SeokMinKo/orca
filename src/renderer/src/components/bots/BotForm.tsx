@@ -2,23 +2,23 @@ import { useId, useRef, useState } from 'react'
 import { ArrowDown, ArrowUp, Plus, Trash2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
-import { errorText, log, type BotMeta, type ModelTarget } from '@/lib/ipc'
+import { errorText, log, type AgentSettings, type BotMeta, type ModelTarget } from '@/lib/ipc'
 import { local } from '@/lib/local'
 import { preferredAgent, useApp } from '@/store/app-store'
 import { AgentPicker, FullAccessBadge, ModePicker } from '../chat/AgentPicker'
-import { Field, IconButton } from '../shell/common'
+import { EffortSelect, useAgentSettings } from '../chat/ModelEffort'
+import { ErrorNote, Field, IconButton } from '../shell/common'
 
-const EFFORTS = ['none', 'low', 'medium', 'high', 'xhigh', 'max']
-const DEFAULT = 'default'
+type SettingsOf = (agent: string) => AgentSettings | undefined
 const MAX_FALLBACKS = 8
 
 /** Any name is fine. The suggestions come from files on this computer, read when the field is first used. */
-function ModelInput({ label, agentId, bot, value, onChange }: {
+function ModelInput({ label, agentId, bot, value, inherited, onChange }: {
   label: string
   agentId: string
   bot: string | null
   value: string
+  inherited?: string | null
   onChange: (model: string) => void
 }) {
   const id = useId()
@@ -44,7 +44,7 @@ function ModelInput({ label, agentId, bot, value, onChange }: {
         list={`${id}-names`}
         value={value}
         maxLength={128}
-        placeholder="Default model"
+        placeholder={inherited ? `기본값 (${inherited})` : 'Default model'}
         spellCheck={false}
         autoCapitalize="off"
         autoCorrect="off"
@@ -61,30 +61,20 @@ function ModelInput({ label, agentId, bot, value, onChange }: {
 }
 
 /** Agent, model and effort. A model belongs to its agent, so a new agent starts without one. */
-function Target({ name, value, bot, onChange }: { name: string; value: ModelTarget; bot: string | null; onChange: (next: ModelTarget) => void }) {
+function Target({ name, value, bot, settingsOf, onChange }: { name: string; value: ModelTarget; bot: string | null; settingsOf: SettingsOf; onChange: (next: ModelTarget) => void }) {
+  const settings = settingsOf(value.agentId)
   return (
     <>
       <AgentPicker size="sm" label={`${name} agent`} value={value.agentId} onChange={(agentId) => onChange({ agentId, model: null, effort: null })} />
-      <ModelInput key={value.agentId} label={`${name} model`} agentId={value.agentId} bot={bot} value={value.model ?? ''}
+      <ModelInput key={value.agentId} label={`${name} model`} agentId={value.agentId} bot={bot} value={value.model ?? ''} inherited={settings?.model}
         onChange={(model) => onChange({ ...value, model: model.trim() || null })} />
-      <Select value={value.effort ?? DEFAULT} onValueChange={(effort) => onChange({ ...value, effort: effort === DEFAULT ? null : effort })}>
-        <SelectTrigger size="sm" aria-label={`${name} effort`}>
-          <SelectValue />
-        </SelectTrigger>
-        <SelectContent>
-          <SelectItem value={DEFAULT}>Default effort</SelectItem>
-          {EFFORTS.map((effort) => (
-            <SelectItem key={effort} value={effort}>
-              {effort}
-            </SelectItem>
-          ))}
-        </SelectContent>
-      </Select>
+      <EffortSelect label={`${name} effort`} settings={settings} value={value.effort ?? null} inherited={settings?.effort}
+        onChange={(effort) => onChange({ ...value, effort })} />
     </>
   )
 }
 
-function Fallbacks({ value, bot, onChange }: { value: ModelTarget[]; bot: string | null; onChange: (next: ModelTarget[]) => void }) {
+function Fallbacks({ value, bot, settingsOf, onChange }: { value: ModelTarget[]; bot: string | null; settingsOf: SettingsOf; onChange: (next: ModelTarget[]) => void }) {
   const swap = (index: number, other: number): void =>
     onChange(value.map((target, i) => (i === index ? value[other] : i === other ? value[index] : target)))
   const add = (): void => {
@@ -103,6 +93,7 @@ function Fallbacks({ value, bot, onChange }: { value: ModelTarget[]; bot: string
             <Target
               name={`Fallback ${index + 1}`}
               bot={bot}
+              settingsOf={settingsOf}
               value={target}
               onChange={(next) => onChange(value.map((old, i) => (i === index ? next : old)))}
             />
@@ -129,6 +120,7 @@ function Fallbacks({ value, bot, onChange }: { value: ModelTarget[]; bot: string
 /** `set` is for fields that only some forms have. `bot` is the bot that exists already, whose account the suggestions follow. */
 export function useBotForm(initial: BotMeta, bot: string | null = null): { meta: BotMeta; set: (patch: Partial<BotMeta>) => void; fields: React.ReactNode } {
   const [meta, setMeta] = useState(initial)
+  const agents = useAgentSettings()
   const set = (patch: Partial<BotMeta>): void => setMeta((old) => ({ ...old, ...patch }))
   return {
     meta,
@@ -144,10 +136,11 @@ export function useBotForm(initial: BotMeta, bot: string | null = null): { meta:
         <section aria-label="Agent" className="grid gap-1.5 text-sm">
           <h3 className="font-medium">Agent</h3>
           <div className="flex items-center gap-1.5 *:data-[slot=select-trigger]:max-w-48">
-            <Target name="Primary" bot={bot} value={meta} onChange={({ agentId, model, effort }) => set({ agentId, model, effort })} />
+            <Target name="Primary" bot={bot} settingsOf={agents.of} value={meta} onChange={({ agentId, model, effort }) => set({ agentId, model, effort })} />
           </div>
+          {agents.error && <ErrorNote retry={agents.reload}>{agents.error}</ErrorNote>}
         </section>
-        <Fallbacks bot={bot} value={meta.fallbackModels ?? []} onChange={(fallbackModels) => set({ fallbackModels })} />
+        <Fallbacks bot={bot} settingsOf={agents.of} value={meta.fallbackModels ?? []} onChange={(fallbackModels) => set({ fallbackModels })} />
         <Field label="Access" action={meta.mode === 'full' ? <FullAccessBadge /> : null}
           hint={meta.mode === 'full' ? 'Also when a schedule or another bot starts it, without anybody watching.' : undefined}>
           <ModePicker size="sm" value={meta.mode} onChange={(mode) => set({ mode })} />

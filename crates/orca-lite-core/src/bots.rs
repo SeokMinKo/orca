@@ -4,7 +4,7 @@ use crate::config::{create_private_dir, write_atomic, Config};
 use crate::fallback::{self, ModelTarget};
 use crate::storage::{BotItem, Message};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
@@ -341,7 +341,11 @@ pub fn save_doc(config: &Config, slug: &str, doc: &str, text: &str) -> Res<Bot> 
 }
 
 pub fn delete(config: &Config, slug: &str) -> Res<()> {
-    fs::remove_dir_all(dir(config, slug)?).map_err(|e| format!("{slug}: {e}"))
+    let dir = dir(config, slug)?;
+    if let Err(error) = crate::skill_registry::forget_bot(config, slug) {
+        crate::log::log("warn", "bot_skills_not_forgotten", json!({"bot":slug,"error":error}));
+    }
+    fs::remove_dir_all(dir).map_err(|e| format!("{slug}: {e}"))
 }
 
 fn identity(bot: &Bot) -> String {

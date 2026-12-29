@@ -1,0 +1,259 @@
+import { emit } from '@tauri-apps/api/event'
+import { act } from 'react'
+import { expect, it } from 'vitest'
+import type { UnifiedSkill } from '@/lib/ipc'
+import { useApp } from '@/store/app-store'
+import { button, fill, mount, pickOption, press, workspace } from '@/test-fixture'
+import { until } from '@/test-setup'
+import { PageChat } from '../sidecar/SidecarBrowserChat'
+import { ChatPane } from './ChatPane'
+
+const skill = (id: string, name: string, extra: Partial<UnifiedSkill>): UnifiedSkill => ({
+  id, name, displayName: name, description: '', source: 'skill_md', scope: 'global', scopeId: null, readonly: true, enabled: true,
+  path: null, execution: { kind: 'prompt_markdown', path: '/s' }, createdAt: null, updatedAt: null, ...extra
+})
+const recorded = skill('user:login', 'login-flow', { displayName: '로그인', description: 'Signs in', source: 'browser_action', readonly: false,
+  execution: { kind: 'browser_action', recordingId: 'r', stepsRef: 'r/s', allowedOrigins: [], vaultRefs: ['vault://work'] } })
+const all = [recorded, skill('md:review', 'review', { description: 'Checks a diff' }), skill('bot:triage', 'triage', { source: 'bot' }),
+  skill('ws:deploy', 'deploy', { source: 'workspace' }), skill('md:off', 'off', { enabled: false })]
+const efforts = ['low', 'high'].map((value) => ({ value, description: value }))
+const settings = [
+  { agentId: 'claude', name: 'Claude Code', custom: false, supportsEffort: true, supportedEfforts: efforts, modelArgument: '--model', effortArgument: '--effort', model: 'opus', effort: 'high' },
+  { agentId: 'gemini', name: 'Gemini CLI', custom: false, supportsEffort: false, supportedEfforts: [], modelArgument: '--model', effortArgument: null, model: null, effort: null }
+]
+const bot = { slug: 'rev', name: 'Rev', agentId: 'claude', mode: 'read', model: null, effort: null, fallbackModels: [] }
+const agents = [{ id: 'claude', name: 'Claude Code' }, { id: 'gemini', name: 'Gemini CLI' }].map((a) => ({ ...a, path: '/bin/x', command: 'x', args: [], version: '1', custom: false,
+  mcp: { stdio: true, http: true, sse: true, allowTools: true } }))
+
+type Case = { name: string; bot: boolean; page: boolean }
+const cases: Case[] = [
+  { name: 'worktree chat', bot: false, page: false }, { name: 'bot chat', bot: true, page: false },
+  { name: 'page chat with a CLI', bot: false, page: true }, { name: 'page chat with a bot', bot: true, page: true }
+]
+
+async function open(at: Case, { thread = false, running = false, skills = all }: { thread?: boolean; running?: boolean; skills?: UnifiedSkill[] } = {}) {
+  const calls: [string, Record<string, unknown>][] = []
+  let list = skills
+  let threads = thread ? [{ id: 4, kind: at.bot ? 'bot' : 'worktree', scope: at.bot ? 'rev' : workspace, title: 'T', agentId: 'claude', mode: 'read', model: null, effort: null, sessionRef: 's', updatedAt: 0 }] : []
+  let busy = running
+  const answer = (command: string, raw: unknown): unknown => {
+    const args = raw as Record<string, unknown>
+    calls.push([command, args])
+    switch (command) {
+      case 'agents_list': return agents
+      case 'bots_list': return [bot]
+      case 'agent_settings_list': return settings
+      case 'models_list': return { models: [{ model: 'sonnet', source: 'builtin' }], warnings: [] }
+      case 'skill_registry_list': return list
+      case 'threads_list': return threads
+      case 'thread_messages': return busy ? [{ id: 9, threadId: 4, role: 'assistant', content: '', tools: [], status: 'running', error: null, durationMs: null, createdAt: 0 }] : []
+      case 'thread_create': threads = [{ id: 4, title: 'T', model: null, effort: null, sessionRef: null, updatedAt: 0, ...args } as never]; return threads[0]
+      case 'thread_update': case 'thread_model_set': threads = threads.map((t) => ({ ...t, ...args })); return threads[0]
+      case 'user_skill_rename': {
+        const next = { ...recorded, displayName: args.displayName as string, name: args.name as string }
+        list = list.map((s) => (s.id === next.id ? next : s))
+        return next
+      }
+    }
+  }
+  const initial = at.bot ? { kind: 'bot' as const, id: 'rev' } : { kind: 'cli' as const, id: 'claude' }
+  await mount(at.page ? <PageChat initial={initial} save={() => undefined} />
+    : at.bot ? <ChatPane kind="bot" scope="rev" defaults={{ agentId: 'claude', mode: 'read' }} placeholder="Ask" />
+      : <ChatPane kind="worktree" scope={workspace} placeholder="Ask" />, answer)
+  await act(async () => useApp.setState({ agents }))
+  return { calls, of: (name: string) => calls.filter(([n]) => n === name).map(([, args]) => args), finish: () => { busy = false } }
+}
+const box = (at: Case) => document.querySelector<HTMLTextAreaElement>(`textarea[aria-label=${at.page ? 'Question' : 'Message'}]`)!
+const control = (label: string) => document.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`)!
+const rows = () => [...document.querySelectorAll('[aria-label="Skill list"] [role=option]')]
+const list = () => document.querySelector('[aria-label="Skill list"]')
+
+/** Types at the end, as a person does: the caret goes along. */
+async function type(at: Case, text: string): Promise<void> {
+  const node = box(at)
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(node, text)
+    node.setSelectionRange(text.length, text.length)
+    node.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+}
+const key = (node: Element, name: string) => act(async () => {
+  node.dispatchEvent(new KeyboardEvent('keydown', { key: name, bubbles: true, cancelable: true }))
+})
+const send = (at: Case) => press(at.page ? 'Send question' : 'Send')
+const sentBy = (at: Case) => (at.page ? 'browser_chat_send' : 'chat_send')
+
+it.each(cases)('lets every choice be made in an idle $name and sends it with the next turn', async (at) => {
+  const { of } = await open(at)
+  for (const label of ['Access', 'Model and effort', 'Skills']) expect(control(label).disabled, label).toBe(false)
+  await pickOption('Access', 'Workspace Edit')
+  await press('Model and effort')
+  await fill('Chat model', 'sonnet')
+  await fill('Chat effort', 'low')
+  await key(control('Chat model'), 'Escape')
+  await type(at, 'Check @review this')
+  await send(at)
+  expect(of('thread_create')[0]).toMatchObject({ kind: at.bot ? 'bot' : 'worktree', scope: at.bot ? 'rev' : workspace, agentId: 'claude', mode: 'edit', model: 'sonnet', effort: 'low' })
+  const [sent] = of(sentBy(at))
+  expect(sent).toMatchObject({ threadId: 4, message: 'Check @review this', options: { skills: ['md:review'] } })
+  // A bot would otherwise answer with its own agent and access.
+  if (at.bot || at.page) expect(sent.options).toMatchObject({ agentId: 'claude', mode: 'edit' })
+})
+
+it.each(cases.filter(({ page }) => !page))('locks the choices of a running $name and says why', async (at) => {
+  const { finish } = await open(at, { thread: true, running: true })
+  for (const label of ['Agent', 'Access', 'Model and effort']) {
+    expect(control(label).disabled, label).toBe(true)
+    expect(control(label).closest('[title]')!.getAttribute('title'), label).toBe('Locked until this reply is done')
+  }
+  expect(document.body.textContent).toContain('Locked until this reply is done')
+  // What the next message picks can be prepared meanwhile.
+  expect(control('Skills').disabled).toBe(false)
+  finish()
+  await act(() => emit('agent://done', { threadId: 4, messageId: 9, status: 'done', error: null }))
+  await until('unlocked', () => !control('Access').disabled)
+  expect([control('Agent').disabled, control('Model and effort').disabled]).toEqual([false, false])
+})
+
+it('locks a page chat while its answer is on the way', async () => {
+  const at = cases[3]
+  let status = 'running'
+  await mount(<PageChat initial={{ kind: 'bot', id: 'rev' }} save={() => undefined} />, (command) => {
+    if (command === 'agents_list') return agents
+    if (command === 'bots_list') return [bot]
+    if (command === 'agent_settings_list') return settings
+    if (command === 'skill_registry_list') return []
+    if (command === 'thread_create') return { id: 4 }
+    if (command === 'thread_messages') return [{ id: 1, role: 'user', status: 'done', content: 'Hi', tools: [] }, { id: 2, role: 'assistant', status, content: 'x', tools: [] }]
+  })
+  await type(at, 'Hi')
+  await send(at)
+  await until('locked', () => control('Access').disabled)
+  expect([control('Model and effort').disabled, control('Access').closest('[title]')!.getAttribute('title')]).toEqual([true, 'Locked until this reply is done'])
+  await type(at, 'Next')
+  expect(button('Send question').disabled).toBe(true)
+  status = 'done'
+  await act(() => emit('agent://done', { threadId: 4, messageId: 2, status: 'done', error: null }))
+  await until('unlocked', () => !control('Access').disabled)
+})
+
+it('changes agent, access and model of a chat that exists, and the core hears each', async () => {
+  const { of } = await open(cases[1], { thread: true })
+  await pickOption('Agent', 'Gemini CLI')
+  expect(of('thread_update').at(-1)).toMatchObject({ id: 4, agentId: 'gemini', mode: 'read' })
+  await press('Model and effort')
+  const effort = control('Chat effort') as unknown as HTMLSelectElement
+  expect([effort.disabled, effort.selectedOptions[0].textContent]).toEqual([true, '미지원 (기본값)'])
+  await fill('Chat model', 'sonnet')
+  expect(of('thread_model_set').at(-1)).toEqual({ id: 4, model: 'sonnet', effort: null })
+  await type(cases[1], 'Go')
+  await send(cases[1])
+  expect(of('chat_send')[0]).toEqual({ threadId: 4, message: 'Go', options: { agentId: 'gemini', mode: 'read' } })
+})
+
+it('shows what a chat inherits and refuses a model name that would be a flag', async () => {
+  const { of } = await open(cases[0])
+  expect(control('Model and effort').textContent).toBe('opus · high')
+  await press('Model and effort')
+  expect([...document.querySelectorAll('[aria-label="Chat model"] option')][0].textContent).toBe('기본값 (opus)')
+  expect([...document.querySelectorAll('[aria-label="Chat effort"] option')][0].textContent).toBe('기본값 (high)')
+  await fill('Chat model', ' custom')
+  for (const bad of ['--evil', '-m', 'a b', 'a/../b']) {
+    await fill('Chat custom model', bad)
+    await press('Apply')
+    expect(document.querySelector('[role=dialog] [role=alert]')!.textContent, bad).toContain('is not a model name')
+  }
+  await fill('Chat custom model', 'provider/model-1')
+  await press('Apply')
+  expect(control('Model and effort').textContent).toBe('provider/model-1 · high')
+  expect(of('thread_model_set')).toEqual([])
+})
+
+it('asks before a CLI without permission controls runs, also in a page chat', async () => {
+  const at = cases[2]
+  const { of } = await open(at)
+  await fill('Page agent', 'cli:gemini')
+  await pickOption('Access', 'Ask')
+  await type(at, 'Do @review')
+  await press('Include page context')
+  await send(at)
+  expect(of('browser_chat_send')).toEqual([])
+  expect(document.querySelector('[aria-label=Approval]')!.textContent).toContain('no permission controls')
+  await press('Approve & Apply')
+  expect(of('chat_decide')[0]).toEqual({ threadId: 4, messageId: 0, accept: true, message: 'Do @review',
+    options: { agentId: 'gemini', mode: 'ask', skills: ['md:review'], context: { kind: 'browser' }, includeContext: true } })
+  expect(box(at).value).toBe('')
+})
+
+it.each(cases)('keeps the Skills button and its list outside anything that could clip or cover them in a $name', async (at) => {
+  await open(at, { skills: [] })
+  const trigger = button('Skills')
+  expect([trigger.disabled, trigger.hidden]).toEqual([false, false])
+  await press('Skills')
+  const panel = document.querySelector<HTMLElement>('[role=dialog][aria-label=Skills]')!
+  expect(panel.parentElement).toBe(document.body)
+  expect(panel.className).toMatch(/\bfixed\b.*\bz-\[60\]/)
+  expect(panel.textContent).toContain('No skills yet')
+  await key(control('Search skills'), 'Escape')
+  expect([list(), document.activeElement]).toEqual([null, trigger])
+})
+
+it.each(cases)('finds a skill after @ by keyboard in a $name', async (at) => {
+  const { of } = await open(at)
+  await type(at, 'mail user@example.com')
+  await type(at, 'mail user@rev')
+  expect(list(), 'an address opened the list').toBeNull()
+  await type(at, 'please @')
+  expect(rows()).toHaveLength(5)
+  expect(rows().map((row) => row.querySelector('[data-slot=badge]')!.textContent)).toEqual(['Browser', 'SKILL.md', 'Bot', 'Workspace', 'SKILL.md'])
+  const active = () => document.querySelector('[role=option][aria-selected=true]')!
+  expect([active().textContent, box(at).getAttribute('aria-activedescendant')]).toEqual([expect.stringContaining('로그인'), active().id])
+  await key(box(at), 'ArrowDown')
+  expect(active().textContent).toContain('review')
+  await key(box(at), 'ArrowUp')
+  await key(box(at), 'ArrowUp')
+  // Around the end, past what is switched off.
+  expect(active().textContent).toContain('deploy')
+  await key(box(at), 'Escape')
+  expect(list()).toBeNull()
+  await type(at, 'please @로')
+  expect(list(), 'opened again after Escape').toBeNull()
+  await type(at, 'please ')
+  await type(at, 'please @signs')
+  expect(rows().map((row) => row.id)).toHaveLength(1)
+  await key(box(at), 'Tab')
+  expect([box(at).value, list()]).toEqual(['please @login-flow ', null])
+  await type(at, 'please @login-flow and @dep')
+  await key(box(at), 'Enter')
+  expect(box(at).value).toBe('please @login-flow and @deploy ')
+  expect([...document.querySelectorAll('[aria-label="Picked skills"] li')].map((li) => li.textContent)).toEqual(['로그인Browser', 'deployWorkspace'])
+  expect(of(sentBy(at)), 'Enter sent the message').toEqual([])
+  await press('Remove skill deploy')
+  expect(box(at).value).toBe('please @login-flow and ')
+  await send(at)
+  expect(of(sentBy(at))[0]).toMatchObject({ message: 'please @login-flow and', options: { skills: ['user:login'] } })
+})
+
+it('picks several skills with the mouse and renames a recorded one without losing it', async () => {
+  const at = cases[1]
+  const { of } = await open(at)
+  expect(of('skill_registry_list')[0]).toEqual({ bot: 'rev' })
+  await press('Skills')
+  expect(document.querySelectorAll('[aria-label^="Rename "]')).toHaveLength(1)
+  await act(async () => (rows()[0] as HTMLElement).click())
+  await act(async () => (rows()[2] as HTMLElement).click())
+  await act(async () => (rows()[4] as HTMLElement).click())
+  expect(box(at).value.trim().split(/\s+/).sort()).toEqual(['@login-flow', '@triage'])
+  await press('Rename 로그인')
+  await fill('Skill title', '사내 로그인')
+  await fill('Skill name', 'sign-in')
+  await press('Rename')
+  expect(of('user_skill_rename')).toEqual([{ id: 'user:login', displayName: '사내 로그인', name: 'sign-in' }])
+  expect(box(at).value).toContain('@sign-in')
+  expect(document.querySelector('[aria-label="Picked skills"]')!.textContent).toContain('사내 로그인')
+  await act(async () => (rows()[2] as HTMLElement).click())
+  expect(box(at).value).not.toContain('@triage')
+  await key(control('Search skills'), 'Escape')
+  await send(at)
+  expect((of('chat_send')[0].options as { skills: string[] }).skills).toEqual(['user:login'])
+})

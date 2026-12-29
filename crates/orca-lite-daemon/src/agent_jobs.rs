@@ -194,10 +194,14 @@ impl Daemon {
             let cwd = runtime.block_on(git::Workspaces::default().authorize(&self.db, path))?;
             let agent = p["agent"].as_str().unwrap_or(orca_lite_core::agents::default_agent());
             orca_lite_core::agents::known(&self.db, agent)?;
+            let chosen = |key: &str| p[key].as_str().map(str::to_owned);
+            let chosen = ModelTarget { agent_id: agent.into(), model: chosen("model"), effort: chosen("effort") };
+            chosen.check()?;
             let mode = orca_lite_core::access::AccessMode::parse(p["mode"].as_str().unwrap_or("edit"))?;
             let thread = self
                 .db
                 .create_thread("worktree", &cwd.to_string_lossy(), agent, mode.as_str())?;
+            let thread = self.db.set_thread_model(thread.id, chosen.model.as_deref(), chosen.effort.as_deref())?;
             (thread, cwd, None, None, Vec::new())
         } else {
             let slug = p["bot"].as_str().ok_or("Missing bot")?;

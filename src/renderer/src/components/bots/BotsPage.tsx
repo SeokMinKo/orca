@@ -315,7 +315,7 @@ function BotView({
           key={thread}
           kind="bot"
           scope={bot.slug}
-          defaults={{ agentId: bot.agentId, mode: bot.mode }}
+          defaults={{ agentId: bot.agentId, mode: bot.mode, model: bot.model, effort: bot.effort }}
           openThread={thread}
           placeholder={`Message ${bot.name}`}
         />

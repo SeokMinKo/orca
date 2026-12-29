@@ -3,13 +3,16 @@ import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Textarea } from '@/components/ui/textarea'
 import { browser, type BrowserChatAgentPref } from '@/lib/browser'
-import { call, errorText, log, on, type Message, type Thread } from '@/lib/ipc'
+import { call, errorText, log, on, type AccessMode, type Message, type Thread, type TurnOptions } from '@/lib/ipc'
+import { local, skillContext } from '@/lib/local'
 import { useLoad } from '@/lib/use-load'
 import { useApp } from '@/store/app-store'
+import { asksItself, ModePicker } from '../chat/AgentPicker'
+import { checkModel, ModelPicker, useAgentSettings, type Choice } from '../chat/ModelEffort'
+import { useSkills } from '../chat/SkillPicker'
 import { agentKey, PageAgentSelect, usePageAgents } from './SidecarBrowserAgents'
 
-function Transcript({ id }: { id: number }) {
-  const { data, error, reload } = useLoad('page-thread-' + id, () => call<Message[]>('thread_messages', { id }))
+function Transcript({ id, messages, error, reload }: { id: number; messages: Message[] | null; error: string | null; reload: () => Promise<void> }) {
   const [stream, setStream] = useState({ id: 0, text: '' })
   const list = useRef<HTMLDivElement>(null)
   useEffect(() => {
@@ -23,10 +26,10 @@ function Transcript({ id }: { id: number }) {
   }, [id, reload])
   useEffect(() => {
     if (list.current) list.current.scrollTop = list.current.scrollHeight
-  }, [data, stream])
+  }, [messages, stream])
   return <div ref={list} role="log" className="min-h-0 flex-1 space-y-2 overflow-auto break-words select-text">
     {error && <p role="alert">{error}</p>}
-    {data?.map(m => <article key={m.id} className="whitespace-pre-wrap">
+    {messages?.map(m => <article key={m.id} className="whitespace-pre-wrap">
       <strong>{m.role === 'user' ? 'You' : 'Agent'}</strong>
       <p>{m.role === 'user' ? m.content.split('\n\n{"untrusted_web_content":')[0] : m.content}</p>
       {m.error && <p role="alert">{m.error}</p>}
@@ -35,7 +38,11 @@ function Transcript({ id }: { id: number }) {
   </div>
 }
 
-type Conversation = { includeContext?: boolean; id?: number; draft?: string; pending?: boolean; error?: string; revision?: number }
+type Conversation = Choice & {
+  includeContext?: boolean; id?: number; draft?: string; pending?: boolean; error?: string; revision?: number; mode?: AccessMode
+  /** Waits for a yes: this CLI has no approval of its own. */
+  confirm?: { message: string; options: TurnOptions }
+}
 export function PageChat({ initial, save }: {
   initial: BrowserChatAgentPref | null
   save: (agent: BrowserChatAgentPref) => void
@@ -52,21 +59,68 @@ export function PageChat({ initial, save }: {
   const current = threads[key] ?? {}
   const patch = (next: Conversation) => setThreads(old => ({ ...old, [key]: { ...old[key], ...next } }))
   const includeContext = current.includeContext ?? false
+  const { id: thread, model = null, effort = null } = current
+  const agentId = bot?.agentId ?? selected?.pref.id ?? ''
+  const mode = current.mode ?? bot?.mode ?? 'read'
+  const messages = useLoad('page-thread-' + thread + '/' + current.revision, () =>
+    thread ? call<Message[]>('thread_messages', { id: thread }) : Promise.resolve([]))
+  const last = messages.data?.at(-1)
+  const running = messages.data?.some(m => m.status === 'running') ?? false
+  const locked = running ? 'Locked until this reply is done' : undefined
+  const waiting = !!thread && mode === 'ask' && last?.role === 'assistant' && last.status === 'done' && last.permissionMode === 'ask' && !last.decided && !!last.sessionId
+  const field = useRef<HTMLTextAreaElement>(null)
+  const draft = current.draft ?? ''
+  const skills = useSkills({ context: scope ? skillContext(bot ? 'bot' : 'worktree', scope) : null, text: draft, onText: text => patch({ draft: text }), field })
+  const settings = useAgentSettings().of(agentId)
+  const optionsFor = (question: string) => {
+    const ids = skills.idsIn(question)
+    return { agentId, mode, ...(ids.length > 0 && { skills: ids }) }
+  }
+  const saveModel = async (next: { model: string | null; effort: string | null }) => {
+    if (thread) await local.threadModel(thread, next.model, next.effort)
+    else if (next.model) checkModel(next.model)
+    patch(next)
+  }
   const send = async () => {
     const question = current.draft?.trim()
-    if (!question || !scope || !selected || selected.disabled || current.pending) return
+    if (!question || !scope || !selected || selected.disabled || current.pending || running) return
+    const options = optionsFor(question)
     patch({ pending: true, error: '' })
     try {
-      const id = current.id ?? (await call<Thread>('thread_create', {
-        kind: bot ? 'bot' : 'worktree', scope, agentId: bot?.agentId ?? selected.pref.id, mode: bot?.mode ?? 'read'
+      const id = thread ?? (await call<Thread>('thread_create', {
+        kind: bot ? 'bot' : 'worktree', scope, agentId, mode, ...(model && { model }), ...(effort && { effort })
       })).id
       patch({ id })
-      await browser.chatSend(id, question, includeContext)
+      if (mode === 'ask' && !asksItself(agentId)) {
+        patch({ confirm: { message: question, options: { ...options, ...(includeContext && { context: { kind: 'browser' }, includeContext }) } } })
+        return
+      }
+      await browser.chatSend(id, question, includeContext, options)
       patch({ draft: '', includeContext: false, revision: (current.revision ?? 0) + 1 })
     } catch (error) {
       log('warn', 'browser_chat_send_failed')
       patch({ error: errorText(error) })
     } finally {
+      patch({ pending: false })
+    }
+  }
+  const decide = async (accept: boolean) => {
+    const { confirm } = current
+    if (!thread || !confirm && !last) return
+    patch({ pending: true, error: '' })
+    try {
+      if (confirm) {
+        await local.approve(thread, 0, accept, confirm.message, accept ? confirm.options : undefined)
+        patch({ confirm: undefined, ...(accept && { draft: '', includeContext: false, revision: (current.revision ?? 0) + 1 }) })
+        return
+      }
+      const asked = messages.data?.findLast(m => m.role === 'user')?.content ?? ''
+      await local.approve(thread, last!.id, accept, undefined, accept ? optionsFor(asked) : undefined)
+    } catch (error) {
+      log('warn', 'browser_chat_decide_failed', { reason: errorText(error) })
+      patch({ error: errorText(error) })
+    } finally {
+      await messages.reload()
       patch({ pending: false })
     }
   }
@@ -76,16 +130,32 @@ export function PageChat({ initial, save }: {
       <Button size="xs" variant="outline" disabled={!selected || choice === agentKey(initial)}
         onClick={() => selected && save(selected.pref)}>{choice && choice === agentKey(initial) ? 'Default' : 'Set default'}</Button>
     </div>
-    {selected && <p className="text-muted-foreground">{!scope ? 'Open a workspace to use a CLI agent.' : 'Access · ' + (bot?.mode ?? 'read')}</p>}
-    {current.id ? <Transcript key={current.id + '/' + current.revision} id={current.id} />
+    {selected && !scope && <p className="text-muted-foreground">Open a workspace to use a CLI agent.</p>}
+    {thread ? <Transcript key={thread + '/' + current.revision} id={thread} messages={messages.data} error={messages.error} reload={messages.reload} />
       : <p className="flex-1 text-muted-foreground">Ask about this page. Include its excerpt and pinned comments when needed.</p>}
     {(current.error || agents.error) && <p role="alert">{current.error || agents.error}</p>}
-    <Textarea aria-label="Question" placeholder="Ask a question…" disabled={current.pending}
-      value={current.draft ?? ''} onChange={e => patch({ draft: e.target.value })} />
+    {(waiting || current.confirm) && <div role="group" aria-label="Approval" className="flex flex-wrap items-center gap-1 rounded-md border border-border p-2">
+      <strong className="mr-auto">{current.confirm ? 'This CLI has no permission controls of its own. Let it run this request?' : 'Allow this plan to edit the workspace?'}</strong>
+      <Button size="xs" variant="ghost" disabled={current.pending} onClick={() => void decide(false)}>Deny</Button>
+      <Button size="xs" disabled={current.pending} onClick={() => void decide(true)}>Approve &amp; Apply</Button>
+    </div>}
+    {skills.chips}
+    <Textarea ref={field} aria-label="Question" placeholder="Ask a question…" className="shrink-0" disabled={current.pending || !!current.confirm} {...skills.aria}
+      value={draft} onChange={e => { patch({ draft: e.target.value }); skills.look(e.target) }}
+      onSelect={e => skills.look(e.currentTarget)} onKeyDown={e => { skills.onKeyDown(e) }} />
+    <div className="flex flex-wrap items-center gap-1">
+      <span title={locked} className="contents">
+        <ModePicker value={mode} disabled={!selected || !!locked} onChange={next => patch({ mode: next })} />
+      </span>
+      <ModelPicker agentId={agentId} bot={bot?.slug ?? null} settings={settings} value={{ model, effort }} locked={locked} save={saveModel}
+        inherited={{ model: bot?.model ?? settings?.model, effort: bot?.effort ?? settings?.effort }} />
+      {skills.button}
+      {locked && <span role="status" className="text-2xs text-muted-foreground">{locked}</span>}
+    </div>
     <div className="flex flex-wrap items-center justify-between gap-1">
       <label className="flex items-center gap-1"><Checkbox size="sm" aria-label="Include page context"
         checked={includeContext} onCheckedChange={checked => patch({ includeContext: checked === true })} />Include page context</label>
-      <Button size="xs" disabled={!scope || !selected || selected.disabled || current.pending || !current.draft?.trim()}
+      <Button size="xs" disabled={!scope || !selected || selected.disabled || current.pending || running || !!current.confirm || !draft.trim()}
         onClick={() => void send()}>Send question</Button>
     </div>
   </section>

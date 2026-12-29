@@ -11,6 +11,10 @@ import type { AccessMode } from '@/lib/ipc'
 import { installedAgents, useApp } from '@/store/app-store'
 import { FormDialog } from '../shell/common'
 
+const native = ['claude', 'codex', 'agy', 'antigravity', 'opencode']
+/** The others have no permission controls of their own, so the app asks before they run. */
+export const asksItself = (agent: string): boolean => native.includes(agent)
+
 type Size = 'xs' | 'sm' | 'default'
 
 export function AgentPicker({

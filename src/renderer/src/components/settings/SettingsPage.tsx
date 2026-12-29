@@ -14,6 +14,7 @@ import { local } from '@/lib/local'
 import { useLoad } from '@/lib/use-load'
 import { preferredAgent, refreshAgents, updateSettings, useApp, type SettingsSection } from '@/store/app-store'
 import { AgentPicker, ModePicker } from '../chat/AgentPicker'
+import { ModelEffort, saveAgentDefaults, useAgentSettings } from '../chat/ModelEffort'
 import { ContentHeader, ErrorNote, Field, FormDialog, IconButton, SideHeading, SideRow } from '../shell/common'
 import { Frame } from '../shell/Frame'
 import { Group, Row } from './rows'
@@ -255,6 +256,7 @@ function Agents() {
   const agents = useApp((state) => state.agents)
   const { agentId, mode } = useApp((state) => state.settings)
   const [adding, setAdding] = useState(false)
+  const defaults = useAgentSettings()
   const verify = useLoad('workspace-verify-bash', () => local.workspaceVerifyBash())
   const [savingVerify, setSavingVerify] = useState(false)
   return (
@@ -266,6 +268,15 @@ function Agents() {
         <Row label="Access" hint="Each chat can change this. Full access is chosen in the chat itself.">
           <ModePicker offerFull={false} value={mode} onChange={(next) => updateSettings({ mode: next })} />
         </Row>
+      </Group>
+      <Group title="Model and effort" hint="What each agent starts with. A bot or a chat can choose something else.">
+        {defaults.all.map((agent) => (
+          <Row key={agent.agentId} label={agent.name}>
+            <ModelEffort name={agent.name} agentId={agent.agentId} bot={null} settings={agent} value={agent}
+              save={(next) => saveAgentDefaults(agent.agentId, next)} />
+          </Row>
+        ))}
+        {defaults.error && <ErrorNote retry={defaults.reload}>{defaults.error}</ErrorNote>}
       </Group>
       <Group title="Workspace Edit permissions">
         <Row label="Allow workspace verification commands in Workspace Edit"

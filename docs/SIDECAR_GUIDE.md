@@ -174,6 +174,20 @@ orca-lite sidecar toggle-window --edge left  # 화면 왼쪽에 붙입니다.
 
 앱이 켜져 있어야 합니다.
 
+## 보고 있는 화면을 질문에 붙이기
+
+도킹 영역과 별도 창 아래쪽의 질문 칸은 지금 보이는 화면을 함께 보냅니다. `첨부 컨텍스트: <이름>` 칩을 누르면 전달될 글을 그대로 보여 주고, `해제`를 누르면 다음 질문 한 번만 화면 없이 보냅니다. 파일, Diff, Bot Items, 브라우저 탭과 사이드카에서 쓸 수 있고, 터미널 탭은 위쪽의 질문 단추로 엽니다. 화면을 읽지 못하면 질문도 보내지 않고 이유를 알립니다. 대화가 답변 중이면 질문과 화면이 입력창에 남아 있다가 다음에 함께 갑니다.
+
+`sidecar_ask_bot({bot,prompt,context?,includeContext?})`는 보고 있는 화면을 정리해 `sidecar://ask-bot` 이벤트에 `context`와 `includeContext`로 싣습니다. 메인 창은 받은 값을 그대로 `chat_send`의 `options`에 넘깁니다. `sidecar_context_preview({context})`는 실제로 전달될 글을 `{kind,label,text,chars,truncated,redacted}`로 돌려주므로 칩과 미리보기에 씁니다.
+
+`context.kind`는 `file`, `diff`, `terminal`, `browser`, `plugin`, `preview`, `card`, `other` 중 하나이고 나머지 필드는 선택입니다: `title`, `label`, `path`, `language`, `startLine`, `endLine`, `terminalId`, `cwd`, `url`, `sidecarId`, `metadata`, `content`, `pinComments`, `truncated`.
+
+- 플러그인과 카드는 `sidecarId`만 주면 앱이 지금 표시하는 데이터를 읽습니다.
+- 브라우저는 메인 창에서 보낼 때 열려 있는 페이지를 앱이 직접 읽습니다. `url`이 있는 화면은 언제나 `untrusted_web_content`로 감쌉니다.
+- 본문은 12,000자까지입니다. 터미널은 끝부분을, 나머지는 앞부분을 남깁니다. 터미널에서 줄바꿈된 한 줄은 이어 붙여서 보내야 비밀값을 알아볼 수 있습니다.
+- 알려진 형식의 키, `Bearer` 값, PEM 블록은 모든 화면에서 가립니다. `PASSWORD=…` 같은 이름의 값은 파일·Diff·브라우저를 뺀 화면, `.env` 파일, `.env`를 바꾸는 Diff에서 가립니다.
+- `includeContext: false`면 붙이지 않습니다. `true`인데 화면이 없거나 비어 있으면 질문만 보내지 않고 오류를 냅니다.
+
 ## 문제가 생기면
 
 | 증상 | 확인할 것 |

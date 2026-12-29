@@ -673,8 +673,12 @@ fn phase7_agent_turns_preserve_context_and_bounds() {
     let db = &f.daemon.db;
     let path = f.daemon.config.data_dir.to_string_lossy();
     db.add_repo(&path, "test").unwrap();
-    let (thread, result) = f.started(json!({"agent":"claude","worktree":path,"body":"안녕","mode":"read"}));
+    let (thread, result) = f.started(json!({"agent":"claude","worktree":path,"body":"안녕","mode":"read","model":"opus","effort":"high"}));
     assert_eq!(result.recv().unwrap().exit_code, Some(0));
+    let kept = db.thread(thread).unwrap();
+    assert_eq!((kept.model.as_deref(), kept.effort.as_deref()), (Some("opus"), Some("high")));
+    let bad = f.call("agent_start", json!({"agent":"claude","worktree":path,"body":"x","model":"--evil"}));
+    assert!(bad.is_err(), "{bad:?}");
     let (next, result) = f.started(json!({"thread":thread,"body":"follow"}));
     assert_eq!(result.recv().unwrap().exit_code, Some(0));
     assert_eq!(next, thread);

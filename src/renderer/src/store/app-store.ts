@@ -12,11 +12,13 @@ import {
   type Limit,
   type ModelTarget,
   type Repo,
+  type SidecarViewContext,
   type StatusLineRun,
   type StatusLineState,
   type Theme,
   type ThreadKind,
   type ThreadUsage,
+  type TurnOptions,
   type Worktree
 } from '@/lib/ipc'
 
@@ -109,8 +111,12 @@ type State = {
   /** The latest finished run; a superseded one never gets here. */
   statusLineRun: StatusLineRun | null
   settingsSection: SettingsSection
-  /** A question from a sidecar, until the chat it is for sends it. */
-  ask: { kind: ThreadKind; scope: string; prompt: string } | null
+  /** A question from a sidecar with what the user saw there, until the chat it is for sends it. */
+  ask: { kind: ThreadKind; scope: string; prompt: string; context?: SidecarViewContext } | null
+  /** By chat of a bot: the agent and access picked there instead of the bot's own, until the app closes. */
+  picks: Record<number, { agentId: string; mode: AccessMode }>
+  /** What was open in each worktree, so coming back shows it again. */
+  shownFiles: Record<string, string>
   reconnected: { id: number; cwd: string; pid: number }[]
   quitting: boolean
   /** Replies an earlier run left unfinished, newest first. */
@@ -142,6 +148,8 @@ export const useApp = create<State>(() => ({
   statusLineRun: null,
   settingsSection: 'appearance',
   ask: null,
+  picks: {},
+  shownFiles: {},
   reconnected: [],
   quitting: false,
   interrupted: [],
@@ -226,7 +234,7 @@ export const openBot = (slug: string, view: 'chat' | 'items'): void => {
  * Brings the chat of the wanted bot, else of the open worktree, else of the bot on screen to the
  * front; that chat then sends the question.
  */
-export function askInChat(wanted: string | null, prompt: string): void {
+export function askInChat(wanted: string | null, prompt: string, view: Pick<TurnOptions, 'context' | 'includeContext'> = {}): void {
   const { repos, settings, activeBot } = useApp.getState()
   const worktree = findWorktree(repos, settings.workspace)?.tree.path
   const bot = wanted ?? (worktree ? null : activeBot)
@@ -235,7 +243,12 @@ export function askInChat(wanted: string | null, prompt: string): void {
     report('Could not send this to a chat', 'Open a worktree or choose a bot first')
     return
   }
-  useApp.setState({ ask: { kind: bot ? 'bot' : 'worktree', scope, prompt } })
+  const context = view.includeContext === false ? undefined : view.context
+  if (view.includeContext && !context) {
+    report('Could not send this to a chat', 'What you saw in the sidecar did not come with the question')
+    return
+  }
+  useApp.setState({ ask: { kind: bot ? 'bot' : 'worktree', scope, prompt, context } })
   if (bot) {
     openBot(bot, 'chat')
   } else {

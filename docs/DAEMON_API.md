@@ -62,8 +62,10 @@ Custom commands require local user approval via `automations approve ID --sha256
         "bot?": "string",
         "chat?": "string",
         "dispatch?": "i64",
+        "effort?": "string?",
         "item?": "i64",
         "mode?": "read|ask|edit|full",
+        "model?": "string?",
         "thread?": "i64",
         "worktree?": "string"
       },

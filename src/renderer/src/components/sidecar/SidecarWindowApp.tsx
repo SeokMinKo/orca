@@ -1,61 +1,14 @@
 import '../../assets/sidecar.css'
 import { useEffect, useState } from 'react'
-import { PanelLeft, PanelRight, Pin, PinOff, SendHorizontal, X } from 'lucide-react'
-import { NativeButton } from '@/components/ui/native-button'
-import { call, on, onActionFailure, report, type ActionFailure, type Bot } from '@/lib/ipc'
+import { PanelLeft, PanelRight, Pin, PinOff, X } from 'lucide-react'
+import { call, on, onActionFailure, report, type ActionFailure } from '@/lib/ipc'
 import { formatShortcut } from '@/lib/keyboard/shortcut-platform'
-import { askBot, changeWindow, enabledSidecars, pickSidecar, useSidecars, useSidecarWindow } from '@/lib/sidecar'
-import { ImeTextarea } from '@/lib/text-input/ime/ime-text-field'
-import { useLoad } from '@/lib/use-load'
+import { changeWindow, enabledSidecars, pickSidecar, sidecarView, useSidecars, useSidecarWindow } from '@/lib/sidecar'
 import { readSettings, useApp } from '@/store/app-store'
 import { ErrorNote } from '../shell/simple-controls'
+import { SidecarAskBar } from './SidecarAskBar'
 import { SidecarIconButton } from './SidecarIconButton'
 import { SidecarContent, SidecarTabs } from './SidecarContent'
-
-const CHAT = ':chat'
-
-function AskBar({ preferred }: { preferred: string | null }) {
-  const bots = useLoad('sidecar-bots', () => call<Bot[]>('bots_list'))
-  const [chosen, setChosen] = useState<string | null>(null)
-  const [text, setText] = useState('')
-  const known = (slug: string | null) => bots.data?.some((bot) => bot.slug === slug)
-  const target = chosen ?? (known(preferred) ? preferred! : CHAT)
-  const send = async (): Promise<void> => {
-    const prompt = text.trim()
-    if (prompt && await askBot(target === CHAT ? null : target, prompt)) {
-      setText('')
-    }
-  }
-  return (
-    <form className="grid shrink-0 gap-1.5 border-t border-border p-2" onSubmit={(event) => {
-      event.preventDefault()
-      void send()
-    }}>
-      <ImeTextarea aria-label="Question" value={text} rows={2} placeholder="Ask about what you see here"
-        onChange={(event) => setText(event.target.value)}
-        onKeyDown={(event) => {
-          if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
-            event.preventDefault()
-            void send()
-          }
-        }}
-        className="scrollbar-sleek field-sizing-content max-h-32 min-h-12 resize-none rounded-md border border-input bg-background px-2 py-1.5 text-xs outline-none focus-visible:border-ring" />
-      <div className="flex items-center gap-1.5">
-        {/* The system's own menu; the styled one would add megabytes to this small window. */}
-        <select aria-label="Send to" value={target} onChange={(event) => setChosen(event.target.value)}
-          className="h-6 min-w-0 rounded-md border border-input bg-background px-1.5 text-xs outline-none focus-visible:border-ring">
-          <option value={CHAT}>Worktree chat</option>
-          {bots.data?.map((bot) => <option key={bot.slug} value={bot.slug}>{bot.name}</option>)}
-        </select>
-        <div className="flex-1" />
-        <NativeButton type="submit" size="xs" disabled={!text.trim()}>
-          <SendHorizontal />
-          {target === CHAT ? 'Send to Chat' : 'Ask Bot'}
-        </NativeButton>
-      </div>
-    </form>
-  )
-}
 
 /** The whole page of the window beside the screen's edge. */
 export function SidecarWindowApp({ onReady }: { onReady?: () => void }) {
@@ -119,7 +72,7 @@ export function SidecarWindowApp({ onReady }: { onReady?: () => void }) {
             <p className="max-w-sm text-xs leading-relaxed text-muted-foreground">Import a package in Settings.</p>
           </div>
         ) : <div className="flex-1" />}
-      <AskBar preferred={sidecar?.botSlug ?? null} />
+      <SidecarAskBar preferred={sidecar?.botSlug ?? null} view={sidecarView(sidecar)} />
     </div>
   )
 }

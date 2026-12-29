@@ -195,3 +195,52 @@ fn fallback_flags_are_saved_with_the_bot_and_checked() {
     }
     assert_eq!(run(&["bot", "update", "--bot", "ada", "--fallback-json", "[]"])["result"]["fallbackModels"], json!([]));
 }
+
+#[test]
+fn defaults_of_agents_are_kept_and_checked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| cli(tmp.path(), args, "");
+    let set = run(&["agent", "settings", "set", "--agent", "claude", "--model", "opus", "--effort", "max", "--json"]);
+    assert_eq!((&set["result"]["model"], &set["result"]["effort"]), (&json!("opus"), &json!("max")), "{set}");
+    assert_eq!(run(&["agent", "settings", "set", "--agent", "claude", "--effort", "low"])["result"]["model"], "opus", "one at a time");
+    let all = run(&["agent", "settings", "get"]);
+    let find = |id: &str| all["result"].as_array().unwrap().iter().find(|a| a["agentId"] == id).unwrap().clone();
+    assert_eq!((&find("claude")["effort"], &find("gemini")["supportsEffort"]), (&json!("low"), &json!(false)));
+    for bad in [
+        &["set", "--agent", "claude", "--model", "a b"][..], &["set", "--agent", "claude", "--model", "--x"], &["set", "--agent", "claude", "--effort", "minimal"],
+        &["set", "--agent", "gemini", "--effort", "high"], &["set", "--agent", "nobody", "--model", "x"], &["set", "--agent", "claude"], &["set"], &["get", "x"], &["drop"],
+    ] {
+        assert_eq!(run(&[&["agent", "settings"], bad].concat())["ok"], false, "{bad:?}");
+    }
+    let cleared = run(&["agent", "settings", "clear", "--agent", "claude"]);
+    assert_eq!((&cleared["result"]["model"], &cleared["result"]["effort"]), (&Value::Null, &Value::Null));
+    for bad in [["--model", "a;b"], ["--effort", "huge"]] {
+        let answer = run(&["agent", "launch", "claude", "--body", "x", bad[0], bad[1]]);
+        assert_eq!(answer["error"]["code"], "invalid_argument", "{answer}");
+    }
+    let agent = [("ORCA_LITE_AGENT", "1")];
+    assert_eq!(cli_with(tmp.path(), &["agent", "settings", "set", "--agent", "claude", "--model", "opus"], "", &agent)["ok"], false);
+    assert_eq!(cli_with(tmp.path(), &["agent", "settings", "get"], "", &agent)["ok"], true);
+}
+
+#[test]
+fn a_recorded_skill_is_registered_renamed_and_deleted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| cli(tmp.path(), args, "");
+    let file = tmp.path().join("skill.json");
+    let write = |scope: &str| std::fs::write(&file, json!({
+        "name": "login-flow", "description": "Signs in", "scope": scope,
+        "execution": { "kind": "browser_action", "recordingId": "rec_1", "stepsRef": "rec_1/steps.json", "allowedOrigins": ["https://example.org"], "vaultRefs": ["vault://work"] },
+    }).to_string()).unwrap();
+    write("global");
+    let made = run(&["skill", "register", "--file", file.to_str().unwrap()]);
+    let id = made["result"]["id"].as_str().unwrap_or_else(|| panic!("{made}"));
+    let renamed = run(&["skill", "rename", "--id", id, "--title", "로그인", "--name", "sign-in"]);
+    assert_eq!((&renamed["result"]["id"], &renamed["result"]["displayName"]), (&json!(id), &json!("로그인")));
+    assert_eq!(run(&["skill", "list", "--query", "@sign"])["result"][0]["id"], id);
+    assert_eq!(cli_with(tmp.path(), &["skill", "delete", "--id", id], "", &[("ORCA_LITE_AGENT", "1")])["ok"], false);
+    assert_eq!(run(&["skill", "delete", "--id", id])["ok"], true);
+    assert_eq!(run(&["skill", "delete", "--id", id])["ok"], false);
+    write("bot");
+    assert_eq!(run(&["skill", "register", "--file", file.to_str().unwrap()])["ok"], false, "a bot has to be named");
+}

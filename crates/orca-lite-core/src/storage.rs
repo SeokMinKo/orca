@@ -8,7 +8,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
-const MIGRATIONS: [&str; 11] = ["
+const MIGRATIONS: [&str; 12] = ["
 CREATE TABLE repos (
   id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL, added_at INTEGER NOT NULL
 );
@@ -224,7 +224,8 @@ INSERT INTO messages_v7 (id, thread_id, role, content, tools, status, error, dur
 DROP TABLE messages;
 ALTER TABLE messages_v7 RENAME TO messages;
 CREATE INDEX messages_thread ON messages(thread_id, id);
-", include_str!("phase7.sql"), include_str!("automation.sql"), include_str!("phase8.sql"), include_str!("phase8_events.sql")];
+", include_str!("phase7.sql"), include_str!("automation.sql"), include_str!("phase8.sql"), include_str!("phase8_events.sql"),
+    "ALTER TABLE threads ADD COLUMN model TEXT; ALTER TABLE threads ADD COLUMN effort TEXT;"];
 
 #[path = "automation.rs"]
 mod automation;
@@ -252,6 +253,9 @@ pub struct Thread {
     pub title: String,
     pub agent_id: String,
     pub mode: String,
+    /// Chosen in this chat; None follows the bot and then the agent's default.
+    pub model: Option<String>,
+    pub effort: Option<String>,
     pub session_ref: Option<String>,
     #[serde(skip)]
     pub session_profile: String,
@@ -646,7 +650,7 @@ impl Db {
 
     pub fn threads(&self, kind: &str, scope: &str) -> Res<Vec<Thread>> {
         self.list(
-            "SELECT id, kind, scope, title, agent_id, mode, session_ref, updated_at, skills_hash, skills_session_ref, usage_json, context_json, session_profile FROM threads
+            "SELECT id, kind, scope, title, agent_id, mode, session_ref, updated_at, skills_hash, skills_session_ref, usage_json, context_json, session_profile, model, effort FROM threads
              WHERE kind = ?1 AND scope = ?2 AND id NOT IN (SELECT thread_id FROM closed_chats) ORDER BY updated_at DESC, id DESC",
             [kind, scope],
             thread_from_row,
@@ -656,7 +660,7 @@ impl Db {
     pub fn thread(&self, id: i64) -> Res<Thread> {
         self.conn()
             .query_row(
-                "SELECT id, kind, scope, title, agent_id, mode, session_ref, updated_at, skills_hash, skills_session_ref, usage_json, context_json, session_profile
+                "SELECT id, kind, scope, title, agent_id, mode, session_ref, updated_at, skills_hash, skills_session_ref, usage_json, context_json, session_profile, model, effort
                  FROM threads WHERE id = ?1",
                 [id],
                 thread_from_row,
@@ -686,10 +690,21 @@ impl Db {
             "UPDATE threads SET session_ref = CASE WHEN agent_id = ?2 THEN session_ref END,
              skills_hash = CASE WHEN agent_id = ?2 THEN skills_hash END,
              skills_session_ref = CASE WHEN agent_id = ?2 THEN skills_session_ref END,
+             model = CASE WHEN agent_id = ?2 THEN model END,
+             effort = CASE WHEN agent_id = ?2 THEN effort END,
              agent_id = ?2, mode = ?3 WHERE id = ?1",
             params![id, agent_id, mode],
             "Chat not found",
         )?;
+        self.thread(id)
+    }
+
+    /// The model and effort chosen in this chat. A model belongs to its agent, so another agent drops both.
+    pub fn set_thread_model(&self, id: i64, model: Option<&str>, effort: Option<&str>) -> Res<Thread> {
+        let (model, effort) = (model.filter(|v| !v.is_empty()), effort.filter(|v| !v.is_empty()));
+        model.map_or(Ok(()), crate::agent_defaults::validate_model_id)?;
+        effort.map_or(Ok(()), crate::agent_defaults::validate_effort)?;
+        self.change_one("UPDATE threads SET model = ?2, effort = ?3 WHERE id = ?1", params![id, model, effort], "Chat not found")?;
         self.thread(id)
     }
 
@@ -1184,7 +1199,8 @@ impl Db {
     }
 
     pub fn delete_custom_agent(&self, id: &str) -> Res<()> {
-        self.change_one("DELETE FROM custom_agents WHERE id = ?1", [id], "Agent not found")
+        self.change_one("DELETE FROM custom_agents WHERE id = ?1", [id], "Agent not found")?;
+        crate::agent_defaults::forget(self, id)
     }
 
     pub fn setting(&self, key: &str) -> Res<Option<Value>> {
@@ -1236,6 +1252,8 @@ fn thread_from_row(r: &Row<'_>) -> rusqlite::Result<Thread> {
         usage: json_value(r.get(10)?),
         context: json_value(r.get(11)?),
         session_profile: r.get(12)?,
+        model: r.get(13)?,
+        effort: r.get(14)?,
     })
 }
 
@@ -1436,7 +1454,7 @@ mod tests {
             for (table, rows) in PHASE_1_TABLES[..10].iter().zip(&before) {
                 assert_eq!(&read(&conn, table), rows, "{}", table.0);
             }
-            assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(11)"]);
+            assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(12)"]);
             assert_eq!(dump(&conn, "PRAGMA foreign_keys"), ["Integer(1)"]);
             assert!(dump(&conn, "PRAGMA foreign_key_check").is_empty());
             let names = read(&conn, &PHASE_1_TABLES[10]).join(" ");
@@ -1478,7 +1496,7 @@ mod tests {
             ("process_instances", "id,role,pid,started_at"),
         ];
         let read = |conn: &Connection| TABLES.map(|(table, columns)| dump(conn, &format!("SELECT {columns} FROM {table} ORDER BY 1")));
-        let columns = |conn: &Connection| ["threads", "messages"].map(|t| dump(conn, &format!("SELECT name,type,\"notnull\",dflt_value,pk FROM pragma_table_info('{t}') WHERE name!='session_profile' ORDER BY cid")));
+        let columns = |conn: &Connection| ["threads", "messages"].map(|t| dump(conn, &format!("SELECT name,type,\"notnull\",dflt_value,pk FROM pragma_table_info('{t}') WHERE name NOT IN ('session_profile','model','effort') ORDER BY cid")));
         let (before, shape) = {
             let conn = Connection::open(&path).unwrap();
             conn.execute_batch(&MIGRATIONS[..6].concat()).unwrap();
@@ -1507,7 +1525,7 @@ mod tests {
             let conn = db.conn();
             assert_eq!(read(&conn), before);
             assert_eq!(columns(&conn), shape, "the same columns in the same order");
-            assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(11)"]);
+            assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(12)"]);
             assert!(dump(&conn, "PRAGMA foreign_key_check").is_empty());
             let names = dump(&conn, "SELECT name FROM sqlite_master").join(" ");
             for name in ["threads_scope", "messages_thread", "clear_message_owner", "interruptions_thread", "queued_turns_thread"] {

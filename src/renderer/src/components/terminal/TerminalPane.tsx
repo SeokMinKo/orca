@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { ChevronDown, Plus, SquareTerminal, X } from 'lucide-react'
+import { ChevronDown, MessageCircleQuestion, Plus, SquareTerminal, X } from 'lucide-react'
 import { FitAddon } from '@xterm/addon-fit'
 import { Terminal } from '@xterm/xterm'
 import '@xterm/xterm/css/xterm.css'
@@ -12,14 +12,27 @@ import {
 } from '@/components/ui/dropdown-menu'
 import { cn } from '@/lib/class-names'
 import { call, on, report, type TerminalInfo } from '@/lib/ipc'
+import type { View } from '@/lib/sidecar'
 import { encodeBase64, openTerminal } from '@/lib/terminal-feed'
+import { screenText, type Screen } from '@/lib/terminal-text'
 import { TERMINAL_THEMES, useIsDark } from '@/lib/theme'
 import { useLoad } from '@/lib/use-load'
 import { local } from '@/lib/local'
 import { goTo, installedAgents, useApp } from '@/store/app-store'
 import { ContentHeader, Empty, ErrorNote, FormDialog, IconButton, PillTab } from '../shell/common'
+import { SidecarAskBar } from '../sidecar/SidecarAskBar'
 
 const encoder = new TextEncoder()
+const screens = new Map<number, Screen>()
+
+const terminalView = ({ id, title, cwd }: TerminalInfo): View => ({
+  label: `${title} ${id}`,
+  read: () => {
+    const screen = screens.get(id)
+    if (!screen) throw new Error('This terminal is not on screen')
+    return { kind: 'terminal', label: `${title} ${id}`, title, terminalId: id, cwd, content: screenText(screen) || '(no output yet)' }
+  }
+})
 
 function TerminalView({ id, visible }: { id: number; visible: boolean }) {
   const host = useRef<HTMLDivElement>(null)
@@ -64,7 +77,9 @@ function TerminalView({ id, visible }: { id: number; visible: boolean }) {
     const observer = new ResizeObserver(fit)
     observer.observe(host.current!)
     view.current = { term, fit }
+    screens.set(id, term)
     return () => {
+      screens.delete(id)
       observer.disconnect()
       close()
       term.dispose()
@@ -106,6 +121,7 @@ export function TerminalPane({ workspace, visible }: { workspace: string; visibl
   )
   const [active, setActive] = useState<number | null>(null)
   const [closing, setClosing] = useState<TerminalInfo | null>(null)
+  const [asking, setAsking] = useState(false)
   const requested = useApp((state) => state.openTerminal)
   const { reload } = list
   const terminals = list.data ?? []
@@ -175,6 +191,10 @@ export function TerminalPane({ workspace, visible }: { workspace: string; visibl
             goTo({ workspace: chat.scope, tab: 'chat' })
           }).catch((e) => report('Cannot return to chat', e))
         }}>Return to Chat</Button>}
+        {current && <IconButton label="Ask about what you see here" side="bottom" aria-pressed={asking}
+          className="aria-pressed:bg-accent aria-pressed:text-accent-foreground" onClick={() => setAsking(!asking)}>
+          <MessageCircleQuestion />
+        </IconButton>}
         <IconButton label="New terminal" side="bottom" onClick={() => void create(null)}>
           <Plus />
         </IconButton>
@@ -209,6 +229,7 @@ export function TerminalPane({ workspace, visible }: { workspace: string; visibl
           </Button>
         </Empty>
       ) : null}
+      {asking && current ? <SidecarAskBar preferred={null} view={terminalView(current)} /> : null}
       {closing ? (
         <FormDialog
           title={`Close ${closing.title} ${closing.id}?`}

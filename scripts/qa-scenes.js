@@ -51,6 +51,136 @@ async (scene) => {
     return
   }
   try {
+    if (scene === 23) {
+      // scripts/qa-item520-e2e.py reads what reached the agents; this only does what a user would.
+      const record = (event, data) => invoke('log_event', { level: 'info', event, data })
+      const name = el => (el.getAttribute('aria-label') || el.textContent).trim()
+      const get = (label, within = () => document) => wait(label, () =>
+        [...within()?.querySelectorAll('button, [role=tab], textarea, select, input') ?? []].find(el => name(el) === label && !el.disabled))
+      const click = async (label, within) => (await get(label, within)).click()
+      const set = async (label, value, within) => {
+        const node = await get(label, within)
+        await wait(label + ' offers ' + value, () => node.tagName !== 'SELECT' || [...node.options].some(o => o.value === value))
+        Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), 'value').set.call(node, value)
+        if (node.tagName !== 'SELECT') node.setSelectionRange(value.length, value.length)
+        node.dispatchEvent(new Event(node.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }))
+        return node
+      }
+      const key = (node, value) => node.dispatchEvent(new KeyboardEvent('keydown', { key: value, bubbles: true, cancelable: true }))
+      const main = () => document.querySelector('main') ?? document
+      const dock = () => document.querySelector('aside[aria-label="Sidecar"]')
+      const page = () => document.querySelector('section[aria-label="Page chat"]')
+      const inWindow = location.search.includes('window=sidecar')
+      const answered = (scenario, within = () => document) => wait('answer to ' + scenario, () =>
+        within()?.querySelector('[role=log]')?.textContent.includes('answered ' + scenario) &&
+        ![...document.querySelectorAll('button')].some(el => name(el) === 'Stop'))
+      // Nothing may cut off or cover a list, wherever the pane around it ends.
+      const onTop = label => wait(label + ' in full view', () => {
+        const panel = document.querySelector('[role=dialog][aria-label="' + label + '"]')
+        const { left, top, right, bottom } = panel?.getBoundingClientRect() ?? {}
+        return right > left && bottom > top && left >= 0 && top >= 0 && right <= innerWidth && bottom <= innerHeight &&
+          [[left + 9, top + 9], [right - 9, bottom - 9], [(left + right) / 2, (top + bottom) / 2]]
+            .every(([x, y]) => panel.contains(document.elementFromPoint(x, y))) && { left, top, right, bottom }
+      })
+      const compose = async (where, field, within, model, effort, scenario, send) => {
+        const enabled = await wait(where + ' choices', () => {
+          const all = ['Access', 'Model and effort', 'Skills'].map(label => within()?.querySelector('[aria-label="' + label + '"]'))
+          return all.every(el => el && !el.disabled) && all.length
+        })
+        await click('Model and effort', within)
+        const modelPanel = await onTop('Model and effort')
+        await record('qa_list', { where, open: true })
+        await set('Chat model', ' custom')
+        await set('Chat custom model', '--evil')
+        await click('Apply')
+        const refused = await wait('refusal', () => document.querySelector('[role=dialog] [role=alert]')?.textContent)
+        await set('Chat custom model', model)
+        await click('Apply')
+        await wait('model', () => within().querySelector('[aria-label="Model and effort"]').textContent.includes(model))
+        await set('Chat effort', effort)
+        await wait('effort', () => within().querySelector('[aria-label="Model and effort"]').textContent.includes(effort))
+        const effortField = await get('Chat effort')
+        // No page can see the native browser over it, so the log has to show that it went away.
+        await delay(500)
+        await record('qa_list', { where, open: false })
+        key(effortField, 'Escape')
+        await click('Skills', within)
+        const skillPanel = await onTop('Skills')
+        await record('qa_list', { where, open: true })
+        await delay(500)
+        await record('qa_list', { where, open: false })
+        key(await get('Search skills'), 'Escape')
+        await set(field, 'me@qa', within)
+        await delay(200)
+        if (document.querySelector('[aria-label="Skill list"]')) throw Error('An address opened the skill list')
+        const box = await set(field, 'scenario=' + scenario + ' @qa-lo', within)
+        await wait('skill', () => document.querySelector('[aria-label="Skill list"] [role=option]')?.textContent.includes('QA 로그인'))
+        key(box, 'Enter')
+        await wait('chip', () => within().querySelector('[aria-label="Picked skills"]')?.textContent.includes('QA 로그인'))
+        if (!box.value.includes('@qa-login ')) throw Error('Not inserted: ' + box.value)
+        await click(send, within)
+        await answered(scenario, field === 'Question' ? within : undefined)
+        await record('qa_composed', { where, enabled, refused, modelPanel, skillPanel })
+      }
+      const ask = async (scenario, label, within, to = ':chat') => {
+        const chip = await wait('chip ' + label, () => [...within()?.querySelectorAll('button') ?? []].find(el => name(el).startsWith('첨부 컨텍스트: ' + label)))
+        chip.click()
+        const preview = await wait('preview', () => within()?.querySelector('[aria-label="첨부 컨텍스트 미리보기"] pre')?.textContent)
+        await set('Send to', to, within)
+        await set('Question', 'scenario=' + scenario, within)
+        await click(to === ':chat' ? 'Send to Chat' : 'Ask Bot', within)
+        // The answer shows in the main window only.
+        if (!inWindow) await answered(scenario)
+        await record('qa_asked', { scenario, chip: name(chip), preview })
+      }
+      if (inWindow) return await ask('ask_window', 'Cards', () => document)
+      const bot = await wait('the bot', async () => (await invoke('bots_list')).find(b => b.slug === 'asker'))
+      await record('qa_restored', { settings: await invoke('agent_settings_list'), skills: await invoke('skill_registry_list', { workspace: null, bot: bot.slug }) })
+
+      await compose('worktree', 'Message', main, 'chat-model', 'low', 'composed', 'Send')
+      await click('Cards', dock)
+      await ask('ask_cards', 'Cards', dock)
+      await click('컨텍스트 첨부', dock)
+      await set('Question', 'scenario=ask_without', dock)
+      await click('Send to Chat', dock)
+      await answered('ask_without')
+      await click('Diff', dock)
+      await ask('ask_diff', 'Diff', dock)
+      await click('Files', dock)
+      await click('notes.ts', dock)
+      await ask('ask_file', 'notes.ts', dock)
+
+      await click('Terminal', main)
+      await click('New terminal')
+      const [terminal] = await wait('terminal', async () => (list => list.length && list)(await invoke('pty_list')))
+      await wait('shell', () => document.querySelector('.xterm-rows')?.textContent.trim())
+      await invoke('pty_write', { id: terminal.id, data: btoa('cat secret.txt\r') })
+      await wait('terminal output', () => document.querySelector('.xterm-rows')?.textContent.includes('END-OF-FILE'))
+      await click('Ask about what you see here')
+      await ask('ask_terminal', terminal.title, () => [...document.querySelectorAll('form')]
+        .find(form => form.querySelector('[aria-label="Question"]') && !dock()?.contains(form)))
+
+      // The harness opens the page now.
+      await record('qa_page_wanted', {})
+      const deadline = Date.now() + 30000
+      while (!document.querySelector('section[aria-label="Browser"] [title="QA dock"]')) {
+        if (Date.now() > deadline) throw Error('Missing dock page')
+        await delay(100)
+      }
+      await click('Page chat', dock)
+      await set('Page agent', 'cli:claude', page)
+      await compose('page', 'Question', page, 'page-model', 'max', 'page_composed', 'Send question')
+      await ask('ask_browser', 'QA dock', () => [...dock()?.querySelectorAll('form') ?? []].find(form => form.querySelector('[aria-label="Send to"]')))
+
+      await click('Bot Items', dock)
+      await ask('ask_bot', 'Bot Items', dock, bot.slug)
+      await compose('bot', 'Message', main, 'bot-chat-model', 'medium', 'bot_composed', 'Send')
+      // This script runs a second time in that window.
+      await invoke('sidecar_window_set', { change: { visible: true, tab: 'cards' } })
+      await answered('ask_window')
+      await record('qa_composer_complete', { scene })
+      return
+    }
     if (scene === 22) {
       const record = (event, data) => invoke('log_event', { level: 'info', event, data })
       const agentId = await invoke('custom_agent_add', { name: 'QA Echo', command: '/bin/cat', args: [] })

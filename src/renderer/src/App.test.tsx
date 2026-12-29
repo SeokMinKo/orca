@@ -519,7 +519,15 @@ it('gives the sidecar window its own controls and never saves settings from it',
     box.dispatchEvent(new Event('input', { bubbles: true }))
   })
   await press('Ask Bot')
-  expect(calls).toContainEqual(['sidecar_ask_bot', { bot: 'rev', prompt: 'What is next?' }])
+  expect(calls).toContainEqual(['sidecar_ask_bot', { bot: 'rev', prompt: 'What is next?',
+    context: { kind: 'card', sidecarId: 'news', title: 'News', label: 'News' }, includeContext: true }])
+  await press('컨텍스트 첨부')
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(box, 'And without it?')
+    box.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await press('Ask Bot')
+  expect(calls.filter(([name]) => name === 'sidecar_ask_bot').at(-1)).toEqual(['sidecar_ask_bot', { bot: 'rev', prompt: 'And without it?', includeContext: false }])
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
   try {
     await act(() => emit('ui://changed', { theme: 'dark' }))
@@ -605,4 +613,118 @@ it('selects the browser dock on CLI wake without reopening the child', async () 
   expect(calls.some(([name]) => name === 'browser_open')).toBe(false)
   await act(async () => emit('browser:state', { ...state, open: false }))
   expect(useApp.getState().settings.sidecarOpen).toBe(false)
+})
+
+const page = { open: true, url: 'http://localhost:3000/', title: 'Sample', loading: false, annotationCount: 0 }
+const views = [
+  { tab: 'news', label: 'News', context: { kind: 'card', sidecarId: 'news', title: 'News', label: 'News' } },
+  { tab: 'panel', label: 'Board', context: { kind: 'plugin', sidecarId: 'panel', title: 'Board', label: 'Board' } },
+  { tab: 'notes', label: 'Notes', context: { kind: 'preview', sidecarId: 'notes', title: 'Notes', label: 'Notes' } },
+  { tab: ':files', label: 'a.ts', context: { kind: 'file', path: 'a.ts', language: 'ts', content: 'const kept = 1' } },
+  { tab: ':diff', label: 'Diff', context: { kind: 'diff', cwd: '/w/feature', content: 'diff --git a/a.ts b/a.ts\n+one' } },
+  { tab: ':items', label: 'Bot Items', context: { kind: 'other', title: 'Bot Items', content: expect.stringContaining('#3 Look') } },
+  { tab: ':browser', label: 'Sample', context: { kind: 'browser', url: page.url, title: 'Sample', content: 'Buy now', pinComments: ['Too small (Buy)'] } }
+]
+
+it.each(views)('takes along what shows in $tab from the question to the chat, unless it is left out', async ({ tab, label, context }) => {
+  const trusted = { ...sidecar, reason: undefined, trusted: true, needsTrust: false }
+  Object.assign(ANSWERS, {
+    sidecar_list: [trusted, { ...trusted, id: 'panel', title: 'Board', mode: 'panel' }, { ...trusted, id: 'notes', title: 'Notes', mode: 'markdown' }],
+    git_diff: { patch: 'diff --git a/a.ts b/a.ts\n+one', truncated: false },
+    fs_read: { path: 'a.ts', content: 'const kept = 1', reason: null, version: 'v1' },
+    browser_status: page,
+    browser_annotations_list: { untrusted_web_content: { content: { annotations: [] } } },
+    browser_page_context: { untrusted_web_content: { untrusted: true, source_url: page.url, source_title: 'Sample', truncated: false, notice: '',
+      content: { text: 'Buy now', annotations: [{ id: '1', comment: 'Too small', pin: { selector: '#a', textSnippet: 'Buy' } }] } } },
+    sidecar_context_preview: { kind: context.kind, label, text: 'EXACT TEXT', chars: 10, truncated: false, redacted: true },
+    // The core hands the question to the main window as it got it.
+    sidecar_ask_bot: (question: { bot: string | null; prompt: string }) => void emit('sidecar://ask-bot', question)
+  })
+  useApp.setState({ shownFiles: { '/w/feature': 'a.ts' } })
+  const ask = async (question: string) => {
+    const box = await element('aside[aria-label=Sidecar] textarea[aria-label=Question]')
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(box, question)
+      box.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    const target = document.querySelector<HTMLSelectElement>('aside[aria-label=Sidecar] select[aria-label="Send to"]')!
+    await act(async () => {
+      target.value = ':chat'
+      target.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    await press('Send to Chat')
+  }
+  await act(async () => updateSettings({ sidecarOpen: true, sidecarTab: tab }))
+  await shows(`첨부 컨텍스트: ${label}`)
+  await press(`첨부 컨텍스트: ${label}`)
+  await shows('EXACT TEXT')
+  await shows('비밀값 가림')
+  expect(calls.find(([name]) => name === 'sidecar_context_preview')![1]).toEqual({ context: expect.objectContaining(context) })
+  await press('첨부 컨텍스트: ' + label)
+  expect(document.body.textContent).not.toContain('EXACT TEXT')
+
+  await ask('What is this?')
+  const question = await until('the question', () => sent()[0])
+  expect(question).toMatchObject({ threadId: 7, message: 'What is this?', options: { includeContext: true, context } })
+  const [, passed] = calls.find(([name]) => name === 'sidecar_ask_bot')!
+  expect(passed).toEqual({ bot: null, prompt: 'What is this?', context: (question as { options: { context: unknown } }).options.context, includeContext: true })
+
+  await press('컨텍스트 첨부')
+  await ask('Alone')
+  await until('the second question', () => sent().length > 1)
+  expect(sent()[1]).toEqual({ threadId: 7, message: 'Alone' })
+  // Leaving it out was for that question.
+  await until('the chip again', () => document.querySelector('[aria-label="컨텍스트 첨부"][aria-pressed=true]'))
+})
+
+it('never shows the preview of one view under the name of another', async () => {
+  Object.assign(ANSWERS, { git_diff: { patch: 'diff --git a/a.ts b/a.ts\n+one', truncated: false },
+    sidecar_context_preview: ({ context }: { context: { label: string } }) => ({ kind: 'other', label: context.label, text: 'TEXT OF ' + context.label, chars: 1, truncated: false, redacted: false }) })
+  await act(async () => updateSettings({ sidecarOpen: true, sidecarTab: ':items' }))
+  await press('첨부 컨텍스트: Bot Items')
+  await shows('TEXT OF Bot Items')
+  const seen: string[] = []
+  const look = new MutationObserver(() => {
+    const text = document.querySelector('aside[aria-label=Sidecar]')?.textContent ?? ''
+    if (text.includes('첨부 컨텍스트: Diff') && text.includes('TEXT OF Bot Items')) seen.push(text)
+  })
+  look.observe(document.body, { childList: true, subtree: true, characterData: true })
+  // Without act, as in the app: effects run after the new chip is on screen.
+  ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = false
+  updateSettings({ sidecarTab: ':diff' })
+  await vi.waitFor(() => expect(document.body.textContent).toContain('첨부 컨텍스트: Diff'))
+  look.disconnect()
+  ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+  expect(seen).toEqual([])
+  await press('첨부 컨텍스트: Diff')
+  await shows('TEXT OF Diff')
+})
+
+it('sends nothing when what shows cannot be read, or when a question lost it on the way', async () => {
+  Object.assign(ANSWERS, { git_diff: () => { throw 'git is gone' }, sidecar_ask_bot: () => undefined })
+  await act(async () => updateSettings({ sidecarOpen: true, sidecarTab: ':diff' }))
+  const box = await element('aside[aria-label=Sidecar] textarea[aria-label=Question]')
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(box, 'Why?')
+    box.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await press('Send to Chat')
+  expect(calls.some(([name]) => name === 'sidecar_ask_bot')).toBe(false)
+  expect((box as HTMLTextAreaElement).value).toBe('Why?')
+  await act(() => emit('sidecar://ask-bot', { bot: null, prompt: 'Lost', includeContext: true }))
+  expect(sent()).toEqual([])
+})
+
+it('keeps the context with a question that waits in the composer', async () => {
+  ANSWERS.thread_messages = [{ ...message, id: 2, role: 'assistant', status: 'running' }]
+  await reopenChat()
+  const context = { kind: 'file', path: 'a.ts', label: 'a.ts', content: 'x' } as const
+  await act(() => emit('sidecar://ask-bot', { bot: null, prompt: 'Later', context, includeContext: true }))
+  expect(sent()).toEqual([])
+  await shows('첨부 컨텍스트: a.ts')
+  ANSWERS.thread_messages = [message]
+  await act(() => emit('agent://done', { threadId: 7, messageId: 2, status: 'done', error: null }))
+  await press('Send')
+  expect(sent()).toEqual([{ threadId: 7, message: 'Later', options: { context, includeContext: true } }])
+  expect(document.body.textContent).not.toContain('첨부 컨텍스트')
 })

@@ -84,7 +84,8 @@ export function App({ onReady }: { onReady?: () => void }) {
     void call<TerminalInfo[]>('pty_list').then((items) => {
       if (active) useApp.setState({ reconnected: items.filter((item) => !item.exit && !pending?.has(item.id)) })
     }).catch((e) => report('Could not reconnect to terminals', e)).finally(() => { pending = undefined })
-    const asked = on('sidecar://ask-bot', ({ bot, prompt }) => receiveHandoff(prompt, () => askInChat(bot, prompt)))
+    const asked = on('sidecar://ask-bot', ({ bot, prompt, context, includeContext }) =>
+      receiveHandoff(prompt, () => askInChat(bot, prompt, { context, includeContext })))
     let browserOpen = false
     const browserState = on('browser:state', ({ open }) => {
       if (!active || browserOpen === open) return

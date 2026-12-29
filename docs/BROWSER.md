@@ -36,7 +36,7 @@ Use the typed methods in `src/renderer/src/lib/browser.ts`. Command arguments us
 | `browser_bookmark_save` | `{id?,title,url,folder?,position?}` with zero-based position and existing ID for edits | saved bookmark |
 | `browser_bookmark_remove`, `browser_bookmark_open` | `{id}` | void, or BrowserState |
 | `browser_page_context` | `{maxChars?}` from 1 to 32000, default 8000 | wrapped `{text,annotations}` for this page, excluding sent pins and screenshot paths |
-| `browser_chat_send` | `{threadId,message,includeContext,maxChars?}` | message ID |
+| `browser_chat_send` | `{threadId,message,includeContext,maxChars?,options?}`, see [skills in a message](agent-profiles.md#skills-in-a-message) | message ID |
 | `browser_vault_list`, `browser_vault_match` | `{origin?}` for list, `{origin}` for match | metadata array |
 | `browser_vault_add`, `browser_vault_update` | `{entry,password}` or `{id,entry,password?}` | metadata only |
 | `browser_vault_remove` | `{id}` | void |
@@ -82,4 +82,6 @@ On a macOS host with a release bundle, run `ORCA_BACKGROUND_LAUNCH=1 python3 scr
 
 Run `ORCA_BACKGROUND_LAUNCH=1 python3 scripts/qa-browser-phase10a.py` against the rebuilt macOS release. Scene 22 uses a hidden disposable profile with its own temporary macOS keychain. The probe uses two loopback origins and a local echo CLI, switches between that provider and a saved bot, checks the stored chat envelope and compares the actual child bounds with the chat column. A random credential lives in the OS keychain for the test. The probe checks for exactly one authenticated POST, exercises blocked origins and manual takeover, scans the profile and command output for the marker, then removes the credential and checks for idle sockets. It never prints the marker. The toolbar shortcut check dispatches host keyboard events. Verify physical keyboard input with the child focused separately on each platform.
 
-In the Browser tab, use the star to toggle the current bookmark. The pencil beside a saved page edits its folder and one-based position. Page chat keeps drafts and threads per agent and workspace while the tab is open. Attaching the page is opt-in for each message. CLI threads start with read access and a saved bot uses its own policy. Use Settings → Browser & Vault to choose a default agent or manage credentials.
+Run `python3 scripts/qa-item520-e2e.py --report report.json` against the same release for the composer. Stand-ins named like the agent CLIs record their arguments and input. The probe checks the saved model and effort of every agent across restarts, refused values, the shared skill list, and scene 23, which chooses and asks in a worktree, page and bot chat about a card, diff, file, terminal, web page and item list.
+
+In the Browser tab, use the star to toggle the current bookmark. The pencil beside a saved page edits its folder and one-based position. Page chat keeps drafts and threads per agent and workspace while the tab is open. Attaching the page is opt-in for each message. CLI threads start with read access and a saved bot with its own; the access, the model, the effort and `@` skills can be chosen below the question. An agent without permission controls of its own asks before it runs in Ask. Use Settings → Browser & Vault to choose a default agent or manage credentials.

@@ -339,7 +339,7 @@ describe('phase 5', () => {
   it("shows a bot the skills of the bot's workspace", () => {
     const own = "a bot's skills come from its own workspace"
     expect(edited(`${components}skills/SkillsPage.tsx`, "skillContext('bot', scope.slice(4))", "skillContext('worktree', workspace)")).toContain(own)
-    expect(edited(`${components}chat/ChatPane.tsx`, 'local.skills(skillContext(kind, scope))', 'local.skills({ workspace: scope })')).toContain(own)
+    expect(edited(`${components}chat/ChatPane.tsx`, 'context: skillContext(kind, scope)', 'context: { workspace: scope }')).toContain(own)
     expect(edited('src/renderer/src/lib/local.ts', '{ bot: scope }', '{ workspace: scope }')).toContain(own)
     expect(edited('src-tauri/src/commands.rs', 'bots::workspace(config, db, slug).map(Some)', 'Ok(open)')).toContain(own)
     expect(edited('src-tauri/src/commands.rs', 'skill_root(&app.config, &app.db, open, bot.as_deref())?', 'open')).toContain(own)
@@ -453,7 +453,7 @@ describe('phase 5.6', () => {
     ['src-tauri/src/commands.rs', 'agents::known(&self.db, id)', 'matches!(id, "claude" | "codex").then_some(()).ok_or("Unknown agent".into())', 'exactly the agents of BUILT_IN'],
     [`${core}skills.rs`, '"opencode" => McpSupport', '"open" => McpSupport', 'does not say what "opencode" supports'],
     [`${core}skills.rs`, '"antigravity" | "agy" | "gemini" =>', '"antigravity" | "agy" =>', 'does not say what "gemini" supports'],
-    [`${page}components/chat/ChatPane.tsx`, "'antigravity', 'opencode']", "'antigravity']", 'disagrees with asks_natively about "opencode"'],
+    [`${page}components/chat/AgentPicker.tsx`, "'antigravity', 'opencode']", "'antigravity']", 'disagrees with asks_natively about "opencode"'],
     [agents, 'Kind::Gemini | Kind::Custom)\n}', 'Kind::Custom)\n}', 'disagrees with asks_natively about "gemini"'],
     ['docs/access-modes.md', '| `opencode` |', '| OpenCode |', 'what full access means for "opencode"']
   ])('knows each built-in agent in every layer: %s', (path, from, to, why) => expect(edited(path, from, to)).toContain(why))
@@ -1027,7 +1027,7 @@ describe('Phase 10A browser security', () => {
     [editor, 'const password = field.value', 'const password = field.value; localStorage.setItem("pw", password)', 'private credential input'],
     [editor, 'type="password"', 'type="text"', 'private credential input'],
     [editor, 'field.value = \'\'', '', 'private credential input'],
-    [chat, 'browser.chatSend(id, question, includeContext)', 'call("chat_send", { id, question })', 'page chat boundary'],
+    [chat, 'browser.chatSend(id, question, includeContext, options)', 'call("chat_send", { id, question })', 'page chat boundary'],
     [chat, 'const question =', 'await browser.pageContext(); const question =', 'page chat boundary'],
     [chat, 'const question =', 'const page = document.body.innerText; const question =', 'page chat boundary'],
     [ui + 'SidecarWindowApp.tsx', 'import ', "import './SidecarBrowserChat'\nimport ", 'sidecar window eagerly loads'],
@@ -1059,5 +1059,146 @@ describe('Phase 10A browser security', () => {
     ['crates/orca-lite-cli/src/browser.rs', '("password-stdin", "stdin", Switch)', '("password", "stdin", Text)', 'stdin only']
   ])('rejects a weakened browser boundary', (path, from, to, reason) => {
     expect(edited(path, from, to)).toContain(reason)
+  })
+})
+
+describe('Item 525 composer, skills and context', () => {
+  it('finds a scene that waits for a terminal its hidden window never draws', () => {
+    expect(edited('src-tauri/src/lib.rs', 'Some(1 | 14 | qa::COMPOSER)', 'Some(1 | 14)')).toContain('gets timers instead: scene 23')
+    expect(edited('src-tauri/src/lib.rs', 'Some(1 | 14 | qa::COMPOSER)', 'Some(1 | qa::COMPOSER)')).toContain('gets timers instead: scene 14')
+    expect(edited('src-tauri/src/lib.rs', 'window.requestAnimationFrame = cb =>', 'window.other = cb =>')).toContain('gets timers instead: scene 1')
+    expect(edited('scripts/qa-scenes.js', "      case 5:\n", "      case 5:\n        document.querySelector('.xterm-rows')\n")).toContain('gets timers instead: scene 5')
+  })
+
+  const core = 'crates/orca-lite-core/src/'
+  const src = 'src/renderer/src/'
+  const chat = src + 'components/chat/'
+  const pane = chat + 'ChatPane.tsx'
+  const skills = chat + 'SkillPicker.tsx'
+  const models = chat + 'ModelEffort.tsx'
+  const page = src + 'components/sidecar/SidecarBrowserChat.tsx'
+  const floating = src + 'components/shell/Floating.tsx'
+  const mention = src + 'lib/skill-mention.ts'
+  const registry = core + 'skill_registry.rs'
+  const defaults = core + 'agent_defaults.rs'
+  const view = core + 'view_context.rs'
+  const ask = src + 'components/sidecar/SidecarAskBar.tsx'
+  const commands = 'src-tauri/src/commands.rs'
+
+  it.each([
+    [pane, '<AgentPicker value={agentId} disabled={!!locked}', "<AgentPicker value={agentId} disabled={!!locked || kind === 'bot'}"],
+    [pane, '<ModePicker value={mode} disabled={!!locked}', "<ModePicker value={mode} disabled={kind === 'bot'}"],
+    [pane, 'inherited={inherited} locked={locked}', "inherited={inherited} locked={kind === 'bot' ? 'Set by the bot' : locked}"],
+    [pane, "running ? 'Locked until this reply is done' : undefined", "running || kind === 'bot' ? 'Locked until this reply is done' : undefined"],
+    [pane, '{skillPicker.button}', "{kind === 'worktree' && skillPicker.button}"],
+    [page, 'disabled={!selected || !!locked}', 'disabled={!selected || !!bot || !!locked}'],
+    [page, '{skills.button}', ''],
+    [floating, 'className="fixed z-[60]', 'className="absolute z-[60]'],
+    [floating, '</div>, document.body)', '</div>, anchor.current!)'],
+    [floating, 'role="dialog"', ''],
+    [skills, "<Floating anchor={mode === 'word' ? field : trigger}", "<div className=\"absolute\""],
+    [skills, 'disabled={!!locked} onClick={() => (mode', 'disabled={!!locked || all.length === 0} onClick={() => (mode']
+  ])('rejects choices that are locked for a bot or lists that can be clipped', (path, from, to) => {
+    expect(edited(path, from, to)).toContain('Item 525 agent, access, model and skills')
+  })
+  it.each([
+    [mention, '/(?:^|\\s)@(', '/@('],
+    [mention, '(at === 0 || /\\s/.test(text[at - 1])) &&', ''],
+    [registry, 'next_back().is_none_or(char::is_whitespace)', 'next_back().is_none_or(|_| true)'],
+    [skills, 'insertMention(text, skill.name, word.start,', 'insertMention(text, skill.displayName, word.start,'],
+    [skills, 'skillsIn(message, all, chosen).map((skill) => skill.id)', '[]'],
+    [pane, '...(skills.length > 0 && { skills }),', ''],
+    [pane, "call('chat_send', { threadId: target.id, message, ...(options && { options }) })", "call('chat_send', { threadId: target.id, message })"],
+    [page, '...(ids.length > 0 && { skills: ids })', '']
+  ])('rejects an @ that opens inside a word or a pick that gets lost', (path, from, to) => {
+    expect(edited(path, from, to)).toContain('Item 525 @ opens the skill list')
+  })
+  it.each([
+    [mention, 'mentions(own, skill.name)', 'mentions(text, skill.name)'],
+    [registry, 'let words = mentions(own);', 'let words = mentions(message);']
+  ])('rejects a web page that picks skills', (path, from, to) => {
+    expect(edited(path, from, to)).toContain('Item 525 web content')
+  })
+  it.each([
+    [core + 'agents.rs', 'Kind::Gemini | Kind::Custom => &[],', 'Kind::Gemini | Kind::Custom => &["low"],'],
+    [core + 'agents.rs', '=> (None, Some(effort)),', '=> (Some(effort), None),'],
+    [core + 'agents.rs', 'Kind::Gemini => args.extend(model.into_iter().flat_map(|m| ["-m".into(), m.into()])),', 'Kind::Gemini => args.extend(effort.into_iter().flat_map(|e| ["--effort".into(), e.into()])),'],
+    [defaults, '!supported.contains(&effort) &&', 'supported.len() > 99 &&'],
+    [models, 'settings?.supportsEffort === false', 'false'],
+    [models, 'disabled={disabled || none || !settings}', 'disabled={disabled}'],
+    [src + 'components/bots/BotForm.tsx', 'const MAX_FALLBACKS = 8', "const EFFORTS = ['none', 'low', 'medium', 'high', 'xhigh', 'max']\nconst MAX_FALLBACKS = 8"]
+  ])('rejects an effort for a CLI that has none', (path, from, to) => {
+    expect(edited(path, from, to)).toContain('Item 525 a CLI without an effort')
+  })
+  it.each([
+    [defaults, "|| model.starts_with('-') ||", '||'],
+    [defaults, '|| !model.bytes().all(allowed)', ''],
+    [defaults, 'EFFORTS.iter().any(|(name, _)| *name == effort)', '!effort.is_empty()'],
+    [defaults, 'field("model", validate_model_id)', 'field("model", |_| Ok(()))'],
+    [defaults, 'model.map_or(Ok(()), validate_model_id)?;', ''],
+    [core + 'storage.rs', 'model.map_or(Ok(()), crate::agent_defaults::validate_model_id)?;', ''],
+    [core + 'fallback.rs', 'self.model.as_deref().map_or(Ok(()), agent_defaults::validate_model_id)?;', ''],
+    [registry, "|| id.starts_with('-') ||", '||'],
+    [registry, 'ids.iter().try_for_each(|id| validate_skill_id(id))?;', '']
+  ])('rejects a value that could become an option', (path, from, to) => {
+    expect(edited(path, from, to)).toContain('Item 525 a model, an effort and a skill id')
+  })
+  it.each([
+    [src + 'lib/sidecar.ts', '{ bot, prompt, ...view }', '{ bot, prompt }'],
+    [ask, '{ context: await view.read(), includeContext: true }', '{ includeContext: true }'],
+    [ask, '{ context: await view.read(), includeContext: true }', 'undefined'],
+    [src + 'components/sidecar/SidecarDock.tsx', 'view={panel ? panelView : sidecarView(sidecar)}', 'view={null}'],
+    [src + 'components/sidecar/SidecarWindowApp.tsx', 'view={sidecarView(sidecar)}', 'view={null}'],
+    [src + 'components/terminal/TerminalPane.tsx', 'content: screenText(screen)', "content: ''"],
+    [src + 'App.tsx', 'askInChat(bot, prompt, { context, includeContext })', 'askInChat(bot, prompt)'],
+    [src + 'store/app-store.ts', 'if (view.includeContext && !context) {', 'if (false) {'],
+    [src + 'store/app-store.ts', 'scope, prompt, context }', 'scope, prompt }'],
+    [pane, '...(context && { context, includeContext: true })', ''],
+    [pane, 'void send(asked.prompt, asked.context)', 'void send(asked.prompt)'],
+    [commands, 'handoff["context"] = json!(context.normalize(config)?.0);', ''],
+    [commands, 'None if include == Some(true) => return Err("The view in the sidecar did not come with the question".into()),', ''],
+    [view, 'if include == Some(true) { Err(', 'if false { Err('],
+    ['src/renderer/src/components/sidecar/SidecarAskBar.tsx', '<ContextChip key={view.label} ', '<ContextChip ']
+  ])('rejects a question that loses what it is about', (path, from, to) => {
+    expect(edited(path, from, to)).toContain('Item 525 a question takes along')
+  })
+  it.each([
+    [view, 'self.kind == ViewKind::Browser || self.url.is_some()', 'false'],
+    [view, 'page["untrusted_web_content"]["untrusted"] != true', 'false'],
+    [view, 'let named = self.hides_names();', 'let named = false;'],
+    [view, '|| patched ||', '||'],
+    [registry, 'redact(text, true) != text', 'false'],
+    [registry, 'vault_refs.iter().try_for_each(|reference| reference.parse::<VaultRef>().map(drop))', 'Ok(())']
+  ])('rejects context or a skill that could carry a secret', (path, from, to) => {
+    expect(edited(path, from, to)).toContain('Item 525 what goes along')
+  })
+  it.each([
+    [core + 'config.rs', '    "user-skills.json",\n', ''],
+    [registry, 'store::save(config, FILE, &own)', 'std::fs::write(config.data_dir.join(FILE), json!(own).to_string())'],
+    [core + 'browser_store.rs', 'config::write_private(', 'config::write_atomic('],
+    [core + 'platform.rs', '[user, SYSTEM, ADMINISTRATORS].contains(&sid.as_str())', 'true'],
+    [core + 'platform_windows.rs', 'check_private(&user_sid(me)?', 'drop((&user_sid(me)?']
+  ])('rejects a skill list that others could read or that is not known as ours', (path, from, to) => {
+    expect(edited(path, from, to)).toContain('Item 525 the list of recorded skills')
+  })
+  it.each([
+    ['scripts/check-windows-types.sh', ' -- -D warnings', ''],
+    ['scripts/check-windows-types.sh', '--workspace --all-targets', '-p orca-lite-core']
+  ])('rejects a weaker check of the Windows code', (path, from, to) => {
+    expect(edited(path, from, to)).toContain('Item 525 the Windows code')
+  })
+  it.each([ask, src + 'components/sidecar/ContextChip.tsx', src + 'components/sidecar/SidecarWindowApp.tsx'])('keeps the lists of the composer out of the small window', (path) => {
+    for (const heavy of ['../chat/SkillPicker', '../chat/ModelEffort', '../shell/Floating', '../ui/dialog', 'tailwind-merge', 'sonner']) {
+      expect(after(path, `import x from '${heavy}'\n` + repo.get(path))).toContain('sidecar window eagerly loads')
+    }
+  })
+  it.each([
+    [src + 'App.test.tsx', "('takes along what shows in $tab", "('gone $tab"],
+    [chat + 'Composer.test.tsx', "('finds a skill after @", "('gone"],
+    [src + 'components/settings/AgentDefaults.test.tsx', "('gives every agent", "('gone"],
+    [src + 'lib/terminal-text.test.ts', "('gives a line the screen broke", "('gone"],
+    [registry, 'fn web_content_in_a_message_picks_no_skill', 'fn gone']
+  ])('rejects losing a regression test', (path, from, to) => {
+    expect(edited(path, from, to)).toContain('lost the regression test')
   })
 })

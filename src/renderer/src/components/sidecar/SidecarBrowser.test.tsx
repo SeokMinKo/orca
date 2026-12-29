@@ -139,7 +139,7 @@ it('keeps a matching SPA pin through URL sync and drops it on the next route', a
   await act(async () => emit('browser:state', { ...state, url: route, pickerEnabled: true }))
   expect(document.querySelector('textarea')?.value).toBe('Preserve me')
   await act(async () => emit('browser:state', { ...state, url: url + 'settings#next' }))
-  expect(document.querySelector('textarea')).toBeNull()
+  expect(document.querySelector('textarea[aria-label=Comment]')).toBeNull()
 })
 
 it('redraws saved pins on discard and closes again after reopening', async () => {
@@ -148,7 +148,7 @@ it('redraws saved pins on discard and closes again after reopening', async () =>
   await notify()
   await press('Discard draft')
   expect(ipc).toHaveBeenCalledWith('browser_picker_set', { enabled: true })
-  expect(document.querySelector('textarea')).toBeNull()
+  expect(document.querySelector('textarea[aria-label=Comment]')).toBeNull()
   await act(async () => emit('browser:state', { ...state, open: false }))
   await act(async () => emit('browser:state', state))
   await press('Files')

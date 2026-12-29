@@ -2,7 +2,7 @@
 
 mod signals;
 pub(crate) use signals::Signals;
-use crate::agents;
+use crate::{agent_defaults, agents};
 use crate::storage::Db;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -10,7 +10,6 @@ use serde_json::{json, Value};
 type Res<T> = Result<T, String>;
 
 pub const MAX_FALLBACKS: usize = 8;
-const EFFORTS: [&str; 6] = ["none", "low", "medium", "high", "xhigh", "max"];
 
 /// An agent, and the model and effort it should use instead of its own defaults.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -33,18 +32,8 @@ impl ModelTarget {
         if self.agent_id.trim().is_empty() {
             return Err("A fallback needs an agent".into());
         }
-        if let Some(model) = &self.model {
-            let allowed = |b: u8| b.is_ascii_alphanumeric() || b"._:/@-".contains(&b);
-            if model.is_empty() || model.len() > 128 || model.starts_with('-') || !model.bytes().all(allowed) {
-                return Err(format!("\"{model}\" is not a model name"));
-            }
-        }
-        match &self.effort {
-            Some(effort) if !EFFORTS.contains(&effort.as_str()) => {
-                Err(format!("\"{effort}\" is not an effort; choose one of {}", EFFORTS.join(", ")))
-            }
-            _ => Ok(()),
-        }
+        self.model.as_deref().map_or(Ok(()), agent_defaults::validate_model_id)?;
+        self.effort.as_deref().map_or(Ok(()), agent_defaults::validate_effort)
     }
 
     /// `<agent>[,<model>[,<effort>]]`, as typed on the command line.

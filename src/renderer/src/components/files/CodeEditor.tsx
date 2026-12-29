@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, type RefObject } from 'react'
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands'
 import { css } from '@codemirror/lang-css'
 import { html } from '@codemirror/lang-html'
@@ -82,6 +82,22 @@ const layout = EditorView.theme({
   '.cm-searchMatch': { backgroundColor: 'color-mix(in srgb, var(--markdown-search-match) 40%, transparent)' }
 })
 
+/** What the user looks at: the selected lines, else the file, from the first line on screen when it is long. */
+export type Look = { text: string; startLine?: number; endLine?: number; truncated?: boolean }
+const LONG = 12_000
+
+function lookAt(view: EditorView): Look {
+  const { doc, selection: { main } } = view.state
+  const lines = (from: number, to: number, truncated?: boolean): Look => {
+    const [first, last] = [doc.lineAt(from), doc.lineAt(to)]
+    return { text: doc.sliceString(first.from, last.to), startLine: first.number, endLine: last.number, truncated }
+  }
+  if (!main.empty) return lines(main.from, main.to)
+  if (doc.length <= LONG) return { text: doc.toString() }
+  const top = view.lineBlockAtHeight(view.scrollDOM.scrollTop).from
+  return lines(top, Math.min(top + LONG, doc.length), true)
+}
+
 /** Remount with a new `key` to open another file; `text` is only read then. */
 export default function CodeEditor({
   path,
@@ -90,7 +106,8 @@ export default function CodeEditor({
   column,
   jump,
   onChange,
-  onSave
+  onSave,
+  look
 }: {
   path: string
   text: string
@@ -101,6 +118,7 @@ export default function CodeEditor({
   jump?: number
   onChange: (text: string) => void
   onSave: () => void
+  look?: RefObject<(() => Look) | null>
 }) {
   const host = useRef<HTMLDivElement>(null)
   const editor = useRef<EditorView | null>(null)
@@ -147,7 +165,9 @@ export default function CodeEditor({
       })
     })
     editor.current = view
+    if (look) look.current = () => lookAt(view)
     return () => {
+      if (look) look.current = null
       view.destroy()
       editor.current = null
     }

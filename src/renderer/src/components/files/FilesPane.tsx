@@ -16,17 +16,35 @@ import {
   type Entry,
   type FileContent,
   type SearchMatch,
-  type SearchResult
+  type SearchResult,
+  type SidecarViewContext
 } from '@/lib/ipc'
 import { useLoad } from '@/lib/use-load'
 import { useApp } from '@/store/app-store'
 import { DeferredMarkdown as Markdown } from '../chat/DeferredMarkdown'
 import { ContentHeader, Empty, ErrorNote, FormDialog, IconButton, PillTab } from '../shell/common'
+import type { Look } from './CodeEditor'
 
 const CodeEditor = lazy(() => import('./CodeEditor'))
 const DRAFT_DELAY_MS = 300
-// What was open in each worktree, so coming back shows it again.
-const lastFile = new Map<string, string>()
+// The text on screen, saved or not, by worktree and path.
+const onScreen = new Map<string, () => Look>()
+
+/** The open file as the user sees it, or the top of the tree while none is open. */
+export async function fileView(workspace: string, path: string | undefined): Promise<SidecarViewContext> {
+  if (!path) {
+    const entries = await call<Entry[]>('fs_list', { workspace, path: '' })
+    return { kind: 'other', label: 'Files', title: 'Files', cwd: workspace, content: entries.map((e) => e.path + (e.isDir ? '/' : '')).join('\n') || 'Empty folder' }
+  }
+  const view = { kind: 'file', path, label: baseName(path), title: baseName(path), language: /\.([^./\\]+)$/.exec(path)?.[1] ?? null } as const
+  const shown = onScreen.get(`${workspace}\n${path}`)
+  if (shown) {
+    const { text, ...lines } = shown()
+    return { ...view, ...lines, content: text || '(empty file)' }
+  }
+  const [file, kept] = await Promise.all([call<FileContent>('fs_read', { workspace, path }), call<Draft[]>('drafts_list', { workspace })])
+  return { ...view, content: kept?.find((draft) => draft.path === path)?.content ?? file.content ?? file.reason ?? '(empty file)' }
+}
 
 type Target = { path: string; line?: number; column?: number; id: number }
 
@@ -256,6 +274,19 @@ function FileView({ workspace, target }: { workspace: string; target: Target }) 
   const now = useRef({ dirty, version: disk?.version })
   now.current = { dirty, version: disk?.version }
   const typed = useRef<string | null>(null)
+  const look = useRef<(() => Look) | null>(null)
+  const seen = useRef(text)
+  seen.current = text
+  const loaded = typeof file.data?.content === 'string'
+  useEffect(() => {
+    if (!loaded) return
+    const key = `${workspace}\n${path}`
+    const read = (): Look => look.current?.() ?? { text: seen.current }
+    onScreen.set(key, read)
+    return () => {
+      if (onScreen.get(key) === read) onScreen.delete(key)
+    }
+  }, [loaded, workspace, path])
   const { line, id: jump } = target
   useEffect(() => {
     if (line) setPreview(false)
@@ -426,6 +457,7 @@ function FileView({ workspace, target }: { workspace: string; target: Target }) 
                 line={target.line}
                 column={target.column}
                 jump={target.id}
+                look={look}
                 onChange={change}
                 onSave={() => void save()}
               />
@@ -468,7 +500,7 @@ function FileView({ workspace, target }: { workspace: string; target: Target }) 
 export function FilesPane({ workspace }: { workspace: string }) {
   const [panel, setPanel] = useState<'tree' | 'search'>('tree')
   const [target, setTarget] = useState<Target | null>(() => {
-    const path = lastFile.get(workspace)
+    const path = useApp.getState().shownFiles[workspace]
     return path ? { path, id: 0 } : null
   })
   const [revision, setRevision] = useState(0)
@@ -476,7 +508,7 @@ export function FilesPane({ workspace }: { workspace: string }) {
 
   const open = useCallback(
     (path: string, line?: number, column?: number) => {
-      lastFile.set(workspace, path)
+      useApp.setState(({ shownFiles }) => ({ shownFiles: { ...shownFiles, [workspace]: path } }))
       setTarget((old) => ({ path, line, column, id: (old?.id ?? 0) + 1 }))
     },
     [workspace]

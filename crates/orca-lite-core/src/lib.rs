@@ -2,6 +2,7 @@
 
 pub mod access;
 pub mod accounts;
+pub mod agent_defaults;
 pub mod cooldown;
 pub mod models;
 pub mod autostart;
@@ -24,8 +25,10 @@ pub mod operations;
 pub mod orca_yaml;
 pub mod orchestration;
 pub mod ports;
+pub mod redact;
 pub mod references;
 pub mod search;
+pub mod skill_registry;
 pub mod skills;
 mod tool_calls;
 pub mod worktrees;
@@ -46,6 +49,7 @@ pub(crate) use statusline::{Run, Runner};
 pub mod storage;
 pub mod update;
 pub mod usage;
+pub mod view_context;
 
 /// The program shipped next to the running one. Only the directory of this executable counts, so
 /// neither PATH nor the environment can put another program in its place.

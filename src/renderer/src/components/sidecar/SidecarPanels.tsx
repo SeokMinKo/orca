@@ -1,11 +1,14 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from 'react'
 import { Badge } from '@/components/ui/badge'
+import { browser, type BrowserState } from '@/lib/browser'
 import { parsePatch } from '@/lib/diff'
+import { baseName } from '@/lib/format'
 import { call, on, type BotItem } from '@/lib/ipc'
+import type { View } from '@/lib/sidecar'
 import { useLoad } from '@/lib/use-load'
 import { findWorktree, openBot, openInEditor, useApp } from '@/store/app-store'
 import { STATUSES } from '../bots/ItemBoard'
-import { Directory } from '../files/FilesPane'
+import { Directory, fileView } from '../files/FilesPane'
 import { DiffFileView } from '../git/DiffView'
 import { useReview } from '../git/Review'
 import { Empty, ErrorNote } from '../shell/common'
@@ -18,18 +21,20 @@ function useRevision(workspace: string): number {
 
 function Files({ workspace }: { workspace: string }) {
   const revision = useRevision(workspace)
+  const shown = useApp((state) => state.shownFiles[workspace])
   return (
     <div className="scrollbar-sleek min-h-0 flex-1 overflow-y-auto py-1">
-      <Directory workspace={workspace} path="" depth={0} selected={null} revision={revision} onOpen={(path) => openInEditor(path)} />
+      <Directory workspace={workspace} path="" depth={0} selected={shown ?? null} revision={revision} onOpen={(path) => openInEditor(path)} />
     </div>
   )
 }
 
+const readDiff = (workspace: string) => call<{ patch: string; truncated: boolean }>('git_diff', { workspace, scope: 'all', file: null })
+
 function Diff({ workspace }: { workspace: string }) {
   const revision = useRevision(workspace)
   const review = useReview(workspace)
-  const diff = useLoad(`dock-diff:${workspace}`, () =>
-    call<{ patch: string; truncated: boolean }>('git_diff', { workspace, scope: 'all', file: null }))
+  const diff = useLoad(`dock-diff:${workspace}`, () => readDiff(workspace))
   const { reload } = diff
   useEffect(() => {
     if (revision > 0) void reload()
@@ -49,6 +54,9 @@ function Diff({ workspace }: { workspace: string }) {
   )
 }
 
+const isOpen = ({ status }: BotItem): boolean => status !== 'done' && status !== 'cancelled'
+const statusOf = ({ status }: BotItem): string => STATUSES.find((s) => s.status === status)?.label ?? status
+
 function Items() {
   const items = useLoad('dock-items', () => call<BotItem[]>('items_list', { bot: null }))
   const { reload } = items
@@ -58,7 +66,7 @@ function Items() {
     const timer = setInterval(() => void reload(), 5000)
     return () => clearInterval(timer)
   }, [reload])
-  const open = items.data?.filter((item) => item.status !== 'done' && item.status !== 'cancelled')
+  const open = items.data?.filter(isOpen)
   return (
     <>
       {items.error ? <ErrorNote retry={reload}>{items.error}</ErrorNote> : null}
@@ -70,7 +78,7 @@ function Items() {
                 className="grid w-full gap-1 rounded-md border border-border bg-card p-2.5 text-left text-xs shadow-xs outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring">
                 <span className="flex items-start gap-2">
                   <span className="min-w-0 flex-1 font-medium break-words">{item.title}</span>
-                  <Badge variant="compactMuted">{STATUSES.find((s) => s.status === item.status)?.label ?? item.status}</Badge>
+                  <Badge variant="compactMuted">{statusOf(item)}</Badge>
                 </span>
                 <span className="text-2xs text-muted-foreground">{item.bot}</span>
               </button>
@@ -90,6 +98,50 @@ export const PANELS = [
   { tab: ':items', label: 'Bot Items' },
   { tab: ':browser', label: 'Browser' }
 ] as const
+
+/** What a question about the open panel takes along. */
+export function usePanelView(tab: string | undefined): View | null {
+  const workspace = useApp((state) => findWorktree(state.repos, state.settings.workspace)?.tree.path)
+  const path = useApp((state) => (workspace ? state.shownFiles[workspace] : undefined))
+  const [page, setPage] = useState<BrowserState | null>(null)
+  const browsing = tab === ':browser'
+  useEffect(() => {
+    if (!browsing) return
+    let active = true
+    const stop = browser.onState(setPage)
+    // Without an answer the next change tells it.
+    void browser.status().then((now) => active && setPage((known) => known ?? now), () => undefined)
+    return () => {
+      active = false
+      stop()
+      setPage(null)
+    }
+  }, [browsing])
+  if (browsing) {
+    if (!page?.open || !page.url || page.url === 'about:blank') return null
+    const { url, title } = page
+    return {
+      label: title || url,
+      read: async () => {
+        // Read now: the page closes with the dock, which the chat may replace.
+        const { source_url, source_title, truncated, content } = (await browser.pageContext()).untrusted_web_content
+        return { kind: 'browser', label: source_title || source_url, url: source_url || url, title: source_title || title, truncated,
+          content: content?.text ?? null, pinComments: content?.annotations.map(({ comment, pin }) => `${comment} (${pin.textSnippet || pin.selector})`) ?? [] }
+      }
+    }
+  }
+  if (tab === ':items') {
+    return { label: 'Bot Items', read: async () => ({ kind: 'other', label: 'Bot Items', title: 'Bot Items',
+      content: (await call<BotItem[]>('items_list', { bot: null })).filter(isOpen).map((item) => `#${item.id} ${item.title} · ${statusOf(item)} · ${item.bot}`).join('\n') || 'No open items' }) }
+  }
+  if (!workspace) return null
+  if (tab === ':files') return { label: path ? baseName(path) : 'Files', read: () => fileView(workspace, path) }
+  if (tab !== ':diff') return null
+  return { label: 'Diff', read: async () => {
+    const { patch, truncated } = await readDiff(workspace)
+    return { kind: 'diff', label: 'Diff', title: 'Uncommitted changes', cwd: workspace, language: 'diff', truncated, content: patch || 'No uncommitted changes' }
+  } }
+}
 
 export function QuickPanel({ tab }: { tab: string }) {
   const repos = useApp((state) => state.repos)

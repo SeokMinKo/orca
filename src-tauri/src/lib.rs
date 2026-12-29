@@ -94,9 +94,9 @@ fn open_window(app: &tauri::App, dark: Option<bool>, background: bool) -> tauri:
             .title_bar_style(tauri::TitleBarStyle::Overlay)
             .hidden_title(true)
             .traffic_light_position(tauri::LogicalPosition::new(13.0, 18.0));
-        if matches!(app.state::<App>().qa_scene, Some(1 | 14)) {
+        if matches!(app.state::<App>().qa_scene, Some(1 | 14 | qa::COMPOSER)) {
             // Hidden WebKit suspends animation frames. Let xterm draw its real
-            // scrollback using timers only in the terminal screenshot fixture.
+            // scrollback using timers only in the scenes that read a terminal.
             window = window.initialization_script(
                 "delete window.IntersectionObserver;
                  window.requestAnimationFrame = cb => setTimeout(() => cb(performance.now()), 16);
@@ -123,7 +123,7 @@ fn allowed_command(label: &str, name: &str) -> bool {
     // The sidecar window shows data of other programs, so it gets what its page needs and nothing else.
     label == "main" || label == "sidecar" && [
         "bootstrap", "bots_list", "log_event", "open_external", "ui_ready",
-        "sidecar_ask_bot", "sidecar_context", "sidecar_list", "sidecar_panel", "sidecar_panel_effect", "sidecar_read",
+        "sidecar_ask_bot", "sidecar_context", "sidecar_context_preview", "sidecar_list", "sidecar_panel", "sidecar_panel_effect", "sidecar_read",
         "sidecar_refresh", "sidecar_run_action", "sidecar_trust", "sidecar_window_set", "sidecar_window_state",
     ].contains(&name)
 }
@@ -203,7 +203,7 @@ pub fn run() {
                 diagnostics::log("error", "sidecar_watch_failed", json!({ "error": e }));
             }
             sidecar_window::start_shortcut(app.handle());
-            if matches!(scene, Some(0 | qa::LIVE | qa::BROWSER | qa::BROWSER_TOOLS)) {
+            if matches!(scene, Some(0 | qa::LIVE | qa::BROWSER | qa::BROWSER_TOOLS | qa::COMPOSER)) {
                 qa::watch_probe(app.handle().clone());
             }
             Ok(())
@@ -285,7 +285,8 @@ mod isolated_qa {
         assert_eq!(scene(true, path, "20"), Some(20));
         assert_eq!(scene(true, path, "21"), Some(21));
         assert_eq!(scene(true, path, "22"), Some(22));
-        assert_eq!(scene(true, path, "23"), None);
+        assert_eq!(scene(true, path, "23"), Some(23));
+        assert_eq!(scene(true, path, "24"), None);
         assert_eq!(scene(false, path, "7"), None);
         assert_eq!(scene(true, Path::new("/private/tmp/data"), "7"), None);
         assert_eq!(scene(true, path, "999"), None);
@@ -308,7 +309,7 @@ mod tests {
         for name in [
             "account_change", "cooldown_reset", "event_hook_trust", "event_hook_test", "notifications_set", "reference_refresh",
             "ports_list", "models_list", "settings_save", "statusline_approve", "fs_write", "pty_write", "mcp_put",
-            "chat_send", "custom_agent_add", "sidecar_install", "sidecar_remove", "a_command_nobody_thought_of",
+            "chat_send", "custom_agent_add", "agent_defaults_set", "thread_model_set", "user_skill_save", "user_skill_delete", "browser_page_context", "sidecar_install", "sidecar_remove", "a_command_nobody_thought_of",
         ] {
             assert!(super::allowed_command("main", name));
             assert!(!super::allowed_command("sidecar", name), "{name}");

@@ -112,7 +112,9 @@
         "thread?": "i64",
         "dispatch?": "i64",
         "mode?": "read|ask|edit|full",
-        "agent?": "string"
+        "agent?": "string",
+        "model?": "string?",
+        "effort?": "string?"
       },
       "result": "Started"
     },

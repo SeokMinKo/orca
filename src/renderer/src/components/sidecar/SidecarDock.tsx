@@ -1,12 +1,13 @@
 import { ExternalLink, PanelRightClose } from 'lucide-react'
 import { formatShortcut } from '@/lib/keyboard/shortcut-platform'
-import { changeWindow, SIDECAR_KEYS, enabledSidecars, pickSidecar, useSidecars, useSidecarWindow } from '@/lib/sidecar'
+import { changeWindow, SIDECAR_KEYS, enabledSidecars, pickSidecar, sidecarView, useSidecars, useSidecarWindow } from '@/lib/sidecar'
 import { updateSettings, useApp } from '@/store/app-store'
 import { ErrorNote, PillTab } from '../shell/primitives'
 import { IconButton } from '../shell/IconButton'
 import { ResizeHandle } from '../shell/ResizeHandle'
+import { SidecarAskBar } from './SidecarAskBar'
 import { SidecarContent, SidecarTabs } from './SidecarContent'
-import { PANELS, QuickPanel } from './SidecarPanels'
+import { PANELS, QuickPanel, usePanelView } from './SidecarPanels'
 
 /** The column right of the page. It sits beside the page, so opening it disturbs no chat or terminal. */
 export function SidecarDock() {
@@ -18,6 +19,7 @@ export function SidecarDock() {
   const all = enabledSidecars(sidecars.data ?? [])
   const panel = PANELS.find(({ tab }) => tab === wanted) ?? (sidecars.data && all.length === 0 ? PANELS[0] : undefined)
   const sidecar = panel ? undefined : pickSidecar(all, wanted)
+  const panelView = usePanelView(panel?.tab)
   const select = (sidecarTab: string): void => updateSettings({ sidecarTab })
   return (
     <aside aria-label="Sidecar" className="relative mb-(--shell-card-inset) ml-(--shell-card-inset) flex shrink-0 flex-col rounded-md border border-t-0 border-sidebar-border bg-background" style={{ width: panel?.tab === ':browser'
@@ -41,6 +43,7 @@ export function SidecarDock() {
       {sidecars.error ? <ErrorNote retry={sidecars.reload}>{sidecars.error}</ErrorNote> : null}
       {panel ? <QuickPanel tab={panel.tab} /> : null}
       {sidecar ? <SidecarContent key={`${sidecar.id}:${sidecar.sha256}`} sidecar={sidecar} onChanged={() => void sidecars.reload()} /> : null}
+      {panel || sidecar ? <SidecarAskBar preferred={sidecar?.botSlug ?? null} view={panel ? panelView : sidecarView(sidecar)} /> : null}
     </aside>
   )
 }

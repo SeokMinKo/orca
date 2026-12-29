@@ -4,12 +4,15 @@ use crate::sidecar_browser::*;
 use crate::storage::{BotItem, Draft, Handoff, Message, Thread};
 use crate::{agents, bots, child_env, diagnostics, fs_watch, git, sidecar_watch, sidecar_window, skills_mcp, App};
 use orca_lite_core::context;
-use orca_lite_core::fallback::ModelTarget;
+use orca_lite_core::agent_defaults::{self, AgentSettings};
+use orca_lite_core::fallback::{self, ModelTarget};
+use orca_lite_core::skill_registry::{self, Place, SkillInput, SkillScope, UnifiedSkill};
+use orca_lite_core::view_context::{self, SidecarViewContext, ViewKind};
 use orca_lite_core::interrupted::{Interruption, Origin};
 use orca_lite_core::computer_use::Failure;
 use orca_lite_core::{sidecar_package, sidecars, statusline};
 use orca_lite_core::daemon_proto::{Attached, Launch, TerminalInfo};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -103,6 +106,9 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         threads_list,
         thread_create,
         thread_update,
+        thread_model_set,
+        agent_settings_list,
+        agent_defaults_set,
         thread_delete,
         thread_messages,
         chat_send,
@@ -161,6 +167,10 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         terminal_to_chat,
         chat_decide,
         skill_catalog,
+        skill_registry_list,
+        user_skill_save,
+        user_skill_rename,
+        user_skill_delete,
         skill_asset,
         skill_set_enabled,
         shared_skills_toggle,
@@ -190,6 +200,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         sidecar_run_action,
         sidecar_panel,
         sidecar_context,
+        sidecar_context_preview,
         sidecar_panel_effect,
         sidecar_read,
         sidecar_refresh,
@@ -260,8 +271,8 @@ fn settings_save(app: Ctx<'_>, settings: Value) -> Res<()> {
 #[tauri::command(async)]
 #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
 fn ui_ready(app: Ctx<'_>, window: tauri::WebviewWindow, painted: bool) -> Res<()> {
-    // Only one scene is about the sidecar window; its start is not the start of the app.
-    if window.label() == sidecar_window::LABEL && !matches!(app.qa_scene, Some(crate::qa::SIDECAR_WINDOW | crate::qa::LIVE)) {
+    // Only these scenes are about the sidecar window; its start is not the start of the app.
+    if window.label() == sidecar_window::LABEL && !matches!(app.qa_scene, Some(crate::qa::SIDECAR_WINDOW | crate::qa::LIVE | crate::qa::COMPOSER)) {
         return Ok(());
     }
     #[cfg(target_os = "macos")]
@@ -776,6 +787,53 @@ fn custom_agent_delete(app: Ctx<'_>, id: &str) -> Res<()> {
     app.db.delete_custom_agent(id)
 }
 
+/// What the composer adds to one message. Everything is optional, so an older page keeps working.
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+struct TurnOptions {
+    /// Picked in this chat. Only a bot needs them here: any other chat keeps what `thread_update` was given.
+    agent_id: Option<String>,
+    mode: Option<String>,
+    /// Ids from `skill_registry_list`.
+    skills: Vec<String>,
+    context: Option<SidecarViewContext>,
+    include_context: Option<bool>,
+    #[serde(skip)]
+    page: Option<String>,
+}
+
+impl TurnOptions {
+    /// A question about the browser gets the page that is open now, as the browser itself reports it.
+    async fn look(&mut self, handle: tauri::AppHandle) -> Res<()> {
+        if self.include_context != Some(false) && self.context.as_ref().is_some_and(|c| c.kind == ViewKind::Browser) {
+            self.page = live_page(handle).await?;
+        }
+        Ok(())
+    }
+
+    /// The question first, then what belongs to it.
+    fn ask(self, app: &App, place: &Place, message: &str) -> Res<String> {
+        let context = match self.page {
+            Some(page) => Some(page),
+            None => view_context::attach(&app.config, self.context, self.include_context)?,
+        };
+        let skills = skill_registry::bind(&app.config, &app.db, place, &self.skills, message)?;
+        let parts = [Some(message.to_owned()), context, skills];
+        Ok(parts.into_iter().flatten().collect::<Vec<_>>().join("\n\n"))
+    }
+}
+
+/// None when there is no page to read; the caller then has what the view itself told.
+async fn live_page(handle: tauri::AppHandle) -> Res<Option<String>> {
+    match browser_page_context(handle, None).await {
+        Ok(page) => view_context::live_page(&page).map(Some),
+        Err(error) => {
+            diagnostics::log("warn", "browser_context_unavailable", json!({"error":error}));
+            Ok(None)
+        }
+    }
+}
+
 impl App {
     /// The directory a chat works in, which also proves its scope is one the user registered.
     async fn thread_cwd(&self, kind: &str, scope: &str) -> Res<PathBuf> {
@@ -793,6 +851,7 @@ impl App {
         approved: bool,
         // The interrupted reply this goes on with, and what an agent without its session has to know.
         resume: Option<(i64, &str)>,
+        options: TurnOptions,
         finished: impl FnOnce(&agents::Outcome) + Send + 'static,
     ) -> Res<i64> {
         let message = message.trim();
@@ -800,21 +859,34 @@ impl App {
             return Err("Enter a message".into());
         }
         let cwd = self.thread_cwd(&thread.kind, &thread.scope).await?;
-        // A bot answers with the agents and the access it has now, whatever the chat began with.
+        // A bot answers with the agents and the access it has now, whatever the chat began with, unless the
+        // user picked others for this message.
         let bot = (thread.kind == "bot").then(|| bots::context(&self.config, &thread.scope)).transpose()?;
-        let thread = &match &bot {
-            Some(_) if self.agents.is_running(thread.id) => return Err("Wait for the reply to finish".into()),
-            Some(bot) => self.db.update_thread(thread.id, &bot.meta.agent_id, &bot.meta.mode)?,
-            None => thread.clone(),
+        let (agent, mode) = bot.as_ref().map_or((&thread.agent_id, &thread.mode), |b| (&b.meta.agent_id, &b.meta.mode));
+        let (agent, mode) = (options.agent_id.as_ref().unwrap_or(agent), options.mode.as_ref().unwrap_or(mode));
+        let thread = &if bot.is_some() || (agent, mode) != (&thread.agent_id, &thread.mode) {
+            self.known_agent(agent)?;
+            orca_lite_core::access::AccessMode::parse(mode)?;
+            if self.agents.is_running(thread.id) {
+                return Err("Wait for the reply to finish".into());
+            }
+            self.db.update_thread(thread.id, agent, mode)?
+        } else {
+            thread.clone()
         };
-        let chain = bot.as_ref().map(|b| b.meta.chain()).unwrap_or_default();
+        let chain = match &bot {
+            Some(bot) if bot.meta.agent_id == thread.agent_id => bot.meta.chain(),
+            Some(bot) => fallback::chain(ModelTarget::agent(&thread.agent_id), &bot.meta.fallback_models),
+            None => Vec::new(),
+        };
         let slug = bot.as_ref().map(|b| b.slug.as_str());
+        let asked = options.ask(self, &Place { root: Some(&cwd), bot: slug, shared: None }, message)?;
         let skills = skills_mcp::discover(&self.config, &self.db, Some(&cwd), slug, None)?;
         let skills = skills_mcp::skills_prompt(&skills);
         let history = self.db.messages(thread.id)?;
         let mut context = match &bot {
-            Some(bot) => context::for_bot(thread, bot, &self.db.items(Some(&thread.scope))?, &history, message),
-            None => context::for_workspace(&history, message),
+            Some(bot) => context::for_bot(thread, bot, &self.db.items(Some(&thread.scope))?, &history, &asked),
+            None => context::for_workspace(&history, &asked),
         };
         context.full.push_str(resume.map_or("", |(_, recap)| recap));
         let access = orca_lite_core::access::AccessMode::parse(&thread.mode)?.approved(approved);
@@ -862,10 +934,35 @@ fn threads_list(app: Ctx<'_>, kind: &str, scope: &str) -> Res<Vec<Visible<Thread
 }
 
 #[tauri::command]
-async fn thread_create(app: Ctx<'_>, kind: String, scope: String, agent_id: String, mode: String) -> Res<Thread> {
+async fn thread_create(
+    app: Ctx<'_>, kind: String, scope: String, agent_id: String, mode: String, model: Option<String>, effort: Option<String>,
+) -> Res<Thread> {
     app.thread_cwd(&kind, &scope).await?;
     app.known_agent(&agent_id)?;
-    app.db.create_thread(&kind, &scope, &agent_id, &mode)
+    let chosen = ModelTarget { agent_id, model, effort };
+    chosen.check()?;
+    let thread = app.db.create_thread(&kind, &scope, &chosen.agent_id, &mode)?;
+    app.db.set_thread_model(thread.id, chosen.model.as_deref(), chosen.effort.as_deref())
+}
+
+/// The model and effort of this chat; null follows the bot and then the agent's default.
+#[tauri::command(async)]
+fn thread_model_set(app: Ctx<'_>, id: i64, model: Option<&str>, effort: Option<&str>) -> Res<Thread> {
+    if app.agents.is_running(id) {
+        return Err("Wait for the reply to finish".into());
+    }
+    app.db.set_thread_model(id, model, effort)
+}
+
+/// Every agent with the efforts it takes and its defaults, or only one.
+#[tauri::command(async)]
+fn agent_settings_list(app: Ctx<'_>, agent: Option<&str>) -> Res<Vec<AgentSettings>> {
+    agent_defaults::list(&app.db, agent)
+}
+
+#[tauri::command(async)]
+fn agent_defaults_set(app: Ctx<'_>, agent: &str, model: Option<&str>, effort: Option<&str>) -> Res<ModelTarget> {
+    agent_defaults::set(&app.db, agent, model, effort)
 }
 
 #[tauri::command(async)]
@@ -893,13 +990,18 @@ fn thread_messages(app: Ctx<'_>, id: i64) -> Res<Vec<Message>> {
 }
 
 #[tauri::command]
-async fn chat_send(app: Ctx<'_>, thread_id: i64, message: String) -> Res<i64> {
+async fn chat_send(app: Ctx<'_>, handle: tauri::AppHandle, thread_id: i64, message: String, options: Option<TurnOptions>) -> Res<i64> {
     let thread = app.db.thread(thread_id)?;
-    app.send(&thread, &message, false, None, |_| {}).await
+    let mut options = options.unwrap_or_default();
+    options.look(handle).await?;
+    app.send(&thread, &message, false, None, options, |_| {}).await
 }
 
 #[tauri::command]
-async fn browser_chat_send(app: Ctx<'_>, handle: tauri::AppHandle, thread_id: i64, mut message: String, include_context: bool, max_chars: Option<usize>) -> Res<i64> {
+async fn browser_chat_send(
+    app: Ctx<'_>, handle: tauri::AppHandle, thread_id: i64, mut message: String, include_context: bool, max_chars: Option<usize>,
+    options: Option<TurnOptions>,
+) -> Res<i64> {
     let thread = app.db.thread(thread_id)?;
     if message.trim().is_empty() { return Err("Enter a message".into()); }
     if include_context {
@@ -908,7 +1010,9 @@ async fn browser_chat_send(app: Ctx<'_>, handle: tauri::AppHandle, thread_id: i6
         message.push_str("\n\n");
         message.push_str(&data.to_string());
     }
-    app.send(&thread, &message, false, None, |_| {}).await
+    // The page went in above; a second view would only repeat it.
+    let options = TurnOptions { context: None, include_context: None, ..options.unwrap_or_default() };
+    app.send(&thread, &message, false, None, options, |_| {}).await
 }
 
 #[tauri::command(async)]
@@ -942,7 +1046,7 @@ async fn interrupted_resume(app: Ctx<'_>, id: i64) -> Res<Value> {
         // Only the daemon runs workers.
         Some(work) if app.db.worker_of(work.thread.id)?.is_some() => app.ptys.resume_worker(id),
         Some(work) => {
-            let started = app.send(&work.thread, &work.message, false, Some((id, &work.recap)), |_| {}).await;
+            let started = app.send(&work.thread, &work.message, false, Some((id, &work.recap)), TurnOptions::default(), |_| {}).await;
             app.db.resume_answer(id, started.map(|reply| json!({ "threadId": work.thread.id, "messageId": reply })))
         }
     };
@@ -1077,7 +1181,7 @@ async fn item_run(app: Ctx<'_>, id: i64) -> Res<ItemRun> {
     app.db.set_item_status(id, "in_progress")?;
     let (db, emit, name) = (Arc::clone(&app.db), Arc::clone(&app.emit), bot.meta.name.clone());
     let started = app
-        .send(&thread, &message, false, None, move |outcome| {
+        .send(&thread, &message, false, None, TurnOptions::default(), move |outcome| {
             let (status, note) = match outcome.status {
                 "done" if outcome.content.is_empty() => ("waiting", "Finished without a written reply.".to_string()),
                 "done" => ("waiting", outcome.content.clone()),
@@ -1205,7 +1309,10 @@ async fn terminal_to_chat(app: Ctx<'_>, id: u32) -> Res<Thread> {
     Ok(t)
 }
 #[tauri::command]
-async fn chat_decide(app: Ctx<'_>, thread_id: i64, message_id: i64, accept: bool, message: Option<String>) -> Res<i64> {
+async fn chat_decide(
+    app: Ctx<'_>, handle: tauri::AppHandle, thread_id: i64, message_id: i64, accept: bool, message: Option<String>,
+    options: Option<TurnOptions>,
+) -> Res<i64> {
     if app.db.fenced_threads()?.contains(&thread_id) {
         return Err("Worker fenced".into());
     }
@@ -1223,7 +1330,9 @@ async fn chat_decide(app: Ctx<'_>, thread_id: i64, message_id: i64, accept: bool
     if !accept {
         return Ok(0);
     }
-    app.send(&thread, &prompt, true, None, |_| {}).await
+    let mut options = options.unwrap_or_default();
+    options.look(handle).await?;
+    app.send(&thread, &prompt, true, None, options, |_| {}).await
 }
 /// A bot has a workspace of its own, whichever one is open.
 fn skill_root(config: &crate::config::Config, db: &crate::storage::Db, open: Option<PathBuf>, bot: Option<&str>) -> Res<Option<PathBuf>> {
@@ -1238,6 +1347,36 @@ async fn skill_catalog(app: Ctx<'_>, workspace: Option<String>, bot: Option<Stri
     let root = skill_root(&app.config, &app.db, open, bot.as_deref())?;
     skills_mcp::discover(&app.config, &app.db, root.as_deref(), bot.as_deref(), None)
 }
+/// Every skill that can be picked here, from files and from the app, for the `@` list and the Skills button.
+#[tauri::command]
+async fn skill_registry_list(app: Ctx<'_>, workspace: Option<String>, bot: Option<String>, query: Option<String>) -> Res<Vec<UnifiedSkill>> {
+    let open = match workspace {
+        Some(p) => Some(app.workspace(&p).await?),
+        None => None,
+    };
+    let root = skill_root(&app.config, &app.db, open, bot.as_deref())?;
+    skill_registry::list(&app.config, &app.db, &Place { root: root.as_deref(), bot: bot.as_deref(), shared: None }, query.as_deref())
+}
+
+/// Adds a recorded skill, or replaces the one with this id.
+#[tauri::command]
+async fn user_skill_save(app: Ctx<'_>, mut skill: SkillInput) -> Res<UnifiedSkill> {
+    if let (SkillScope::Workspace, Some(path)) = (skill.scope, &skill.scope_id) {
+        skill.scope_id = Some(app.workspace(path).await?.to_string_lossy().into_owned());
+    }
+    skill_registry::register(&app.config, skill)
+}
+
+#[tauri::command(async)]
+fn user_skill_rename(app: Ctx<'_>, id: &str, display_name: &str, name: Option<&str>) -> Res<UnifiedSkill> {
+    skill_registry::rename(&app.config, id, display_name, name)
+}
+
+#[tauri::command(async)]
+fn user_skill_delete(app: Ctx<'_>, id: &str) -> Res<()> {
+    skill_registry::delete(&app.config, id)
+}
+
 #[tauri::command]
 async fn skill_asset(
     app: Ctx<'_>,
@@ -1803,6 +1942,19 @@ fn sidecar_context(app: Ctx<'_>, id: &str, sha256: &str) -> Result<Value, Failur
     sidecars::content(&app.config, id).map_err(|e| Failure::new("invalid_data", e))
 }
 
+/// The text a question from the sidecar would take along, for its chip. Reading the browser is for the main window.
+#[tauri::command]
+async fn sidecar_context_preview(
+    app: Ctx<'_>, handle: tauri::AppHandle, window: tauri::WebviewWindow, context: SidecarViewContext,
+) -> Res<view_context::Preview> {
+    let page = if context.kind == ViewKind::Browser && window.label() == "main" { live_page(handle).await? } else { None };
+    let preview = context.preview(&app.config)?;
+    Ok(match page {
+        Some(text) => view_context::Preview { chars: text.chars().count(), text, ..preview },
+        None => preview,
+    })
+}
+
 #[derive(serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum PanelEffect {
@@ -1822,7 +1974,7 @@ fn sidecar_panel_effect(app: Ctx<'_>, handle: tauri::AppHandle, id: &str, sha256
             open_external(&url)
         }
         PanelEffect::AskBot { prompt } if permissions.ask_bot => {
-            sidecars::check_prompt(&prompt).and_then(|()| sidecar_ask_bot(app, handle, sidecar.bot_slug, &prompt))
+            sidecars::check_prompt(&prompt).and_then(|()| sidecar_ask_bot(app, handle, sidecar.bot_slug, &prompt, None, None))
         }
         _ => return Err(Failure::new("permission_denied", "The package has no permission for this action")),
     };
@@ -1852,9 +2004,29 @@ fn sidecar_shortcut_set(handle: tauri::AppHandle, shortcut: &str) -> Res<Value> 
     sidecar_window::set_shortcut(&handle, shortcut)
 }
 
+/// What the chat gets: the question, and the view it is about unless the user left that out. The main window
+/// gives `context` and `includeContext` on to `chat_send` as they are.
+fn ask_handoff(
+    config: &crate::config::Config, bot: Option<String>, prompt: &str, context: Option<SidecarViewContext>, include: Option<bool>,
+) -> Res<Value> {
+    let mut handoff = json!({ "bot": bot, "prompt": prompt });
+    match context.filter(|_| include != Some(false)) {
+        Some(context) => {
+            handoff["context"] = json!(context.normalize(config)?.0);
+            handoff["includeContext"] = json!(true);
+        }
+        None if include == Some(true) => return Err("The view in the sidecar did not come with the question".into()),
+        None => {}
+    }
+    Ok(handoff)
+}
+
 /// Brings the main window to the front and hands it the question; its chat sends it like any other.
 #[tauri::command(async)]
-fn sidecar_ask_bot(app: Ctx<'_>, handle: tauri::AppHandle, bot: Option<String>, prompt: &str) -> Res<()> {
+fn sidecar_ask_bot(
+    app: Ctx<'_>, handle: tauri::AppHandle, bot: Option<String>, prompt: &str, context: Option<SidecarViewContext>,
+    include_context: Option<bool>,
+) -> Res<()> {
     use tauri::Manager;
     let prompt = prompt.trim();
     if prompt.is_empty() || prompt.len() > 64 * 1024 {
@@ -1863,12 +2035,13 @@ fn sidecar_ask_bot(app: Ctx<'_>, handle: tauri::AppHandle, bot: Option<String>, 
     if let Some(slug) = &bot {
         bots::get(&app.config, slug)?;
     }
+    let handoff = ask_handoff(&app.config, bot, prompt, context, include_context)?;
     let main = handle.get_webview_window("main").ok_or("The main window is gone")?;
     if std::env::var("ORCA_BACKGROUND_LAUNCH").as_deref() != Ok("1") {
         main.unminimize().and_then(|()| main.show()).and_then(|()| main.set_focus()).map_err(|e| e.to_string())?;
     }
     use tauri::Emitter;
-    handle.emit_to("main", "sidecar://ask-bot", json!({ "bot": bot, "prompt": prompt })).map_err(|e| {
+    handle.emit_to("main", "sidecar://ask-bot", handoff).map_err(|e| {
         diagnostics::log("error", "sidecar_chat_handoff_failed", json!({"error":e.to_string()}));
         e.to_string()
     })
@@ -1939,6 +2112,108 @@ mod tests {
             cold_start_ms: std::sync::atomic::AtomicI64::new(-1),
             qa_scene: None,
         }
+    }
+
+    /// An app with a bot whose `claude` and `codex` write down what they are given.
+    fn asking(root: &Path) -> (App, Thread) {
+        use std::os::unix::fs::PermissionsExt;
+        let mut app = app(root);
+        for (name, reply) in [
+            ("claude", r#"{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}"#),
+            ("codex", r#"{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}"#),
+        ] {
+            let path = root.join(name);
+            let script = format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}.args'\ncat > '{0}.prompt'\necho '{reply}'\n", path.display());
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        app.env = child_env::ChildEnv::with_path(&format!("{}:/usr/bin:/bin", root.display()));
+        app.db.set_setting("sharedSkills", &json!(false)).unwrap();
+        let meta = serde_json::from_value(json!({ "name": "Ada", "agentId": "claude", "mode": "read" })).unwrap();
+        bots::create(&app.config, &meta, None).unwrap();
+        let thread = app.db.create_thread("bot", "ada", "claude", "read").unwrap();
+        (app, thread)
+    }
+
+    /// What the agent read, and its arguments.
+    fn ask(app: &App, root: &Path, thread: &Thread, message: &str, options: Value) -> Res<(String, String)> {
+        let options: TurnOptions = serde_json::from_value(options).map_err(|e| e.to_string())?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        tauri::async_runtime::block_on(app.send(thread, message, false, None, options, move |outcome| {
+            let _ = tx.send(outcome.clone());
+        }))?;
+        let outcome = rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert_eq!((outcome.status, outcome.content.as_str()), ("done", "ok"), "{:?}", outcome.error);
+        let agent = app.db.thread(thread.id)?.agent_id;
+        let read = |what: &str| std::fs::read_to_string(root.join(format!("{agent}.{what}"))).unwrap();
+        Ok((read("prompt"), read("args")))
+    }
+
+    #[test]
+    fn the_view_in_the_sidecar_reaches_the_agent_with_the_question() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, thread) = asking(tmp.path());
+        let secret = format!("{}{}", "ghp_", "Ab3".repeat(12));
+        let dir = app.config.data_dir.join("sidecars/build");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("sidecar.json"), r#"{"id":"build","title":"Build","mode":"cards","dataFile":"data.json"}"#).unwrap();
+        std::fs::write(dir.join("data.json"), r#"{"sections":[{"title":"CI","items":[{"title":"Nightly failed"}]}]}"#).unwrap();
+        for (context, shown) in [
+            (json!({"kind":"file","path":"src/a.rs","language":"rust","content":"fn visible() {}"}), "fn visible() {}"),
+            (json!({"kind":"diff","path":"src/a.rs","content":"-old line"}), "-old line"),
+            (json!({"kind":"terminal","terminalId":3,"cwd":"/w","content":format!("test_x FAILED\nPASSWORD=hunter2\n{secret}")}), "test_x FAILED"),
+            (json!({"kind":"browser","url":"https://example.org/","title":"Shop","content":"Buy now","pinComments":["this one"]}), "\"untrusted\":true"),
+            (json!({"kind":"plugin","sidecarId":"build"}), "Nightly failed"),
+        ] {
+            // The way of a real question: out of the sidecar, through the event, into the chat.
+            let handoff = ask_handoff(&app.config, None, "What is this?", serde_json::from_value(context.clone()).unwrap(), None).unwrap();
+            let options = json!({"context":handoff["context"],"includeContext":handoff["includeContext"]});
+            let (prompt, _) = ask(&app, tmp.path(), &thread, "What is this?", options).unwrap();
+            let question = prompt.rfind("What is this?\n\n{\"sidecar_context\"").unwrap_or_else(|| panic!("{prompt}"));
+            assert!(prompt[question..].contains(shown), "{context}: {prompt}");
+            assert!(!prompt.contains("hunter2") && !prompt.contains(&secret), "{prompt}");
+        }
+        assert!(app.db.messages(thread.id).unwrap().iter().filter(|m| m.role == "user").all(|m| m.content == "What is this?"));
+        let off = json!({"context":{"kind":"file","path":"a","content":"private body"},"includeContext":false});
+        let (prompt, _) = ask(&app, tmp.path(), &thread, "And now?", off).unwrap();
+        assert!(!prompt.contains("sidecar_context") && !prompt.contains("private body"), "{prompt}");
+        assert!(ask(&app, tmp.path(), &thread, "And now?", json!({"includeContext":true})).is_err(), "never silently alone");
+        assert!(ask_handoff(&app.config, None, "x", None, Some(true)).is_err());
+        assert_eq!(ask_handoff(&app.config, None, "x", None, None).unwrap(), json!({"bot":null,"prompt":"x"}));
+    }
+
+    #[test]
+    fn what_was_picked_in_the_composer_is_what_the_next_turn_uses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, thread) = asking(tmp.path());
+        let skill: SkillInput = serde_json::from_value(json!({
+            "name":"login-flow","description":"Signs in","scope":"bot","scopeId":"ada",
+            "execution":{"kind":"browser_action","recordingId":"rec_1","stepsRef":"rec_1/steps.json","allowedOrigins":["https://example.org"]},
+        })).unwrap();
+        let skill = skill_registry::register(&app.config, skill).unwrap();
+        agent_defaults::set(&app.db, "claude", Some("haiku"), Some("low")).unwrap();
+        let (prompt, args) = ask(&app, tmp.path(), &thread, "hi", json!({})).unwrap();
+        assert!(args.starts_with("--model\nhaiku\n--effort\nlow\n") && args.contains("--permission-mode\nplan\n"), "{args}");
+        assert!(!prompt.contains("rec_1"));
+
+        app.db.set_thread_model(thread.id, Some("opus"), Some("max")).unwrap();
+        let (prompt, args) = ask(&app, tmp.path(), &thread, "go", json!({"mode":"edit","skills":[skill.id]})).unwrap();
+        assert!(args.starts_with("--model\nopus\n--effort\nmax\n") && args.contains("--permission-mode\nacceptEdits\n"), "{args}");
+        assert!(prompt.contains("rec_1/steps.json"), "{prompt}");
+        assert_eq!(bots::get(&app.config, "ada").unwrap().meta.mode, "read", "the bot itself stays as it is");
+
+        let (prompt, args) = ask(&app, tmp.path(), &thread, "use @login-flow", json!({"agentId":"codex"})).unwrap();
+        assert!(args.starts_with("exec\n--json") && args.contains("read-only") && !args.contains("opus"), "{args}");
+        assert!(prompt.contains("rec_1/steps.json"));
+        // Without a pick the bot decides again.
+        ask(&app, tmp.path(), &thread, "hi", json!({})).unwrap();
+        let now = app.db.thread(thread.id).unwrap();
+        assert_eq!((now.agent_id.as_str(), now.mode.as_str(), now.model), ("claude", "read", None));
+        let before = app.db.messages(thread.id).unwrap().len();
+        for bad in [json!({"agentId":"nobody"}), json!({"mode":"root"}), json!({"skills":["md-unknown"]}), json!({"skills":["../x"]}), json!({"model":"x"})] {
+            assert!(ask(&app, tmp.path(), &thread, "hi", bad.clone()).is_err(), "{bad}");
+        }
+        assert_eq!(app.db.messages(thread.id).unwrap().len(), before, "nothing was sent");
     }
 
     #[test]
