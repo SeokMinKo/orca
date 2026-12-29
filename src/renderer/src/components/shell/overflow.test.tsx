@@ -54,3 +54,32 @@ it('stacks the columns of the item board and never scrolls it sideways', async (
   expect(board.className).not.toMatch(/overflow-x-auto/)
   await act(async () => undefined)
 })
+
+it('marks horizontally overflowing markdown code blocks with data-hscroll before first paint so WebKit reserves scrollbar height', async () => {
+  const { Markdown } = await import('../chat/Markdown')
+  let preScrollWidth = 820
+  const origScroll = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollWidth')
+  const origClient = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientWidth')
+  Object.defineProperty(HTMLElement.prototype, 'scrollWidth', {
+    configurable: true,
+    get() { return this.tagName === 'PRE' ? preScrollWidth : 400 }
+  })
+  Object.defineProperty(HTMLElement.prototype, 'clientWidth', {
+    configurable: true,
+    get() { return 400 }
+  })
+  try {
+    await mount(<Markdown text={'```ts\nconst x = 1\n```'} />, () => null)
+    const pre = await until('code block', () => document.querySelector<HTMLElement>('.markdown-body pre'))
+    expect(pre.getAttribute('data-hscroll')).toBe('1')
+    preScrollWidth = 300
+    await mount(<Markdown text={'```ts\nconst y = 2\n```'} />, () => null)
+    const shortPre = await until('short code block', () =>
+      [...document.querySelectorAll<HTMLElement>('.markdown-body pre')].find((el) => el.textContent?.includes('const y = 2'))
+    )
+    expect(shortPre.getAttribute('data-hscroll')).toBeNull()
+  } finally {
+    if (origScroll) Object.defineProperty(HTMLElement.prototype, 'scrollWidth', origScroll)
+    if (origClient) Object.defineProperty(HTMLElement.prototype, 'clientWidth', origClient)
+  }
+})

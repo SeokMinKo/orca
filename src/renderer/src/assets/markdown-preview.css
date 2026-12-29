@@ -114,6 +114,12 @@
   scrollbar-color: auto;
 }
 
+/* Force WebKit to include the horizontal scrollbar height in Pass 1 when a block overflows sideways. */
+.markdown-body pre[data-hscroll='1'],
+.markdown-body > div[data-hscroll='1'] {
+  overflow-x: scroll;
+}
+
 .markdown-body pre::-webkit-scrollbar,
 .markdown-body > div::-webkit-scrollbar {
   height: 8px;

@@ -1389,6 +1389,8 @@ describe('Impeccable polish', () => {
     [findCss, 'color: #ffffff;', 'color: inherit;', 'dark FindBar mark highlights'],
     ['src/renderer/src/assets/markdown-preview.css', 'display: flow-root;', 'display: block;', 'vertically contained above message footers'],
     ['src/renderer/src/assets/markdown-preview.css', '  overflow-y: hidden;\n  scrollbar-width: auto;', '  scrollbar-width: auto;', 'vertically contained above message footers'],
+    ['src/renderer/src/assets/markdown-preview.css', '  overflow-x: scroll;', '  overflow-x: auto;', 'vertically contained above message footers'],
+    [components + 'chat/Markdown.tsx', "box.setAttribute('data-hscroll', next)", '', 'reserve WebKit scrollbar height'],
     [components + 'chat/ChatPane.tsx', 'mx-auto flex min-w-0 max-w-(--chat-content-max-width) flex-col gap-5', 'mx-auto grid max-w-(--chat-content-max-width) grid-cols-1 gap-5', 'never overlap footers'],
     [components + 'chat/ChatPane.tsx', 'group/message flex min-w-0 scroll-mt-6 flex-col text-chat-foreground', 'group/message min-w-0 scroll-mt-6 text-chat-foreground', 'never overlap footers'],
     ['scripts/qa-scenes.js', 'cr.bottom > footerRect.top + 1', 'false', 'audits vertical non-overlap'],
