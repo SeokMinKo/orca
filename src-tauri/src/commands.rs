@@ -29,6 +29,15 @@ const LOG_LINES: usize = 200;
 pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
     tauri::generate_handler![
         browser_open,
+        browser_hide,
+        browser_show,
+        browser_stop,
+        browser_find,
+        browser_open_external,
+        browser_dialog_respond,
+        browser_download_respond,
+        browser_notice_clear,
+        browser_page_context_summary,
         browser_set_zoom,
         browser_preferences,
         browser_preferences_save,
@@ -385,7 +394,7 @@ fn diagnostics_read(app: Ctx<'_>) -> Value {
 
 /// Hands an address to Windows itself. No shell reads it, so nothing in it can become a command.
 #[cfg(windows)]
-fn open_address(address: &str) -> Res<()> {
+pub(crate) fn open_address(address: &str) -> Res<()> {
     use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
     let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
     let (verb, address) = (wide("open"), wide(address));
@@ -397,7 +406,7 @@ fn open_address(address: &str) -> Res<()> {
 }
 
 #[cfg(unix)]
-fn open_address(address: &str) -> Res<()> {
+pub(crate) fn open_address(address: &str) -> Res<()> {
     open_with(&["-u", address])
 }
 

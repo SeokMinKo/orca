@@ -221,4 +221,61 @@ test('challenge check detects CAPTCHA and 2FA/OTP pages without false positives'
   assert.equal(check('<p>Verify that you are human</p>'), 'captcha_detected')
   assert.equal(check('<input autocomplete="one-time-code" name="otp">'), 'two_factor_detected')
   assert.equal(check('<h2>Two-factor authentication</h2>'), 'two_factor_detected')
+  // Passive reCAPTCHA v3 badge must not false-positive; active bframe must detect.
+  assert.equal(
+    check('<main><div class="grecaptcha-badge"><iframe src="/recaptcha/api2/anchor?size=invisible"></iframe></div></main>'),
+    null
+  )
+  assert.equal(
+    check('<main><iframe src="/recaptcha/api2/bframe?hl=en"></iframe></main>'),
+    'captcha_detected'
+  )
+})
+
+test('act click runs el.click() before replying and reports click_failed if click throws', () => {
+  const p = page('<button id="ok">OK</button><button id="boom">Boom</button>')
+  let order = []
+  p.$('#ok').addEventListener('click', () => order.push('clicked'))
+  const origPost = p.window.ipc.postMessage
+  p.window.ipc.postMessage = (body) => {
+    order.push('replied')
+    origPost(body)
+  }
+  const okRes = p.act({ kind: 'click', anchor: { css: '#ok' } })
+  assert.equal(okRes.ok, true)
+  assert.equal(okRes.clicked, true)
+  assert.deepEqual(order, ['clicked', 'replied'])
+
+  p.$('#boom').click = () => { throw new Error('broken click handler') }
+  const failRes = p.act({ kind: 'click', anchor: { css: '#boom' } })
+  assert.equal(failRes.ok, false)
+  assert.equal(failRes.reason, 'click_failed')
+  p.window.close()
+})
+
+test('in-page find highlights matches, cycles next/prev, skips inputs/scripts, and clears cleanly', () => {
+  const p = page(`
+    <main>
+      <p>Alpha beta alpha</p>
+      <input id="inp" value="alpha">
+      <script>const secret = "alpha";</script>
+      <p>Third ALPHA match</p>
+    </main>
+  `)
+  const find = (query, direction = 'next', clear = false) => {
+    p.sent.length = 0
+    p.run({ action: 'find', query, direction, clear }, 'id')
+    return p.sent.find((m) => m.type === 'rpc_reply').result
+  }
+  assert.deepEqual(find('alpha', 'next'), { query: 'alpha', total: 3, current: 1 })
+  assert.equal(p.window.document.querySelectorAll('mark[data-orca-find]').length, 3)
+  assert.equal(p.$('#inp').value, 'alpha')
+  assert.deepEqual(find('alpha', 'next'), { query: 'alpha', total: 3, current: 2 })
+  assert.deepEqual(find('alpha', 'next'), { query: 'alpha', total: 3, current: 3 })
+  assert.deepEqual(find('alpha', 'next'), { query: 'alpha', total: 3, current: 1 })
+  assert.deepEqual(find('alpha', 'prev'), { query: 'alpha', total: 3, current: 3 })
+  assert.deepEqual(find('', 'next', true), { query: '', total: 0, current: 0 })
+  assert.equal(p.window.document.querySelectorAll('mark[data-orca-find]').length, 0)
+  assert.equal(p.window.document.querySelector('p').textContent, 'Alpha beta alpha')
+  p.window.close()
 })

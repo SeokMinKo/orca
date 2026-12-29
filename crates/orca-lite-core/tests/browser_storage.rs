@@ -136,3 +136,41 @@ fn browser_origin_prefs_and_bookmarks_survive_private_roundtrip() {
     assert!(bookmark_url(&c, &b.id).is_err());
     assert!(bookmarks(&c, None, None).is_err());
 }
+
+#[test]
+fn browser_last_url_persists_only_safe_urls_and_survives_pref_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = Config::at(dir.path()).unwrap();
+    assert_eq!(last_url(&c).unwrap(), None);
+    assert_eq!(set_last_url(&c, "about:blank").unwrap(), None);
+    assert_eq!(set_last_url(&c, "javascript:alert(1)").unwrap(), None);
+    assert_eq!(set_last_url(&c, "file:///etc/hosts").unwrap(), None);
+    let meta_url = format!("http://{}.{}.{}.{}/", 169, 254, 169, 254);
+    assert_eq!(set_last_url(&c, &meta_url).unwrap(), None);
+    assert_eq!(last_url(&c).unwrap(), None);
+
+    let saved = set_last_url(&c, "https://example.com/dashboard?tab=1").unwrap();
+    assert_eq!(saved.as_deref(), Some("https://example.com/dashboard?tab=1"));
+    assert_eq!(
+        last_url(&c).unwrap().as_deref(),
+        Some("https://example.com/dashboard?tab=1")
+    );
+
+    // Updating other prefs without last_url preserves the stored last_url.
+    let mut prefs = preferences(&c).unwrap();
+    prefs.last_url = None;
+    prefs.bookmarks_bar_visible = true;
+    save_preferences(&c, prefs).unwrap();
+    assert_eq!(
+        last_url(&c).unwrap().as_deref(),
+        Some("https://example.com/dashboard?tab=1")
+    );
+    assert!(preferences(&c).unwrap().bookmarks_bar_visible);
+
+    // Reopening config (simulated restart) still restores last_url.
+    let restarted = Config::at(dir.path()).unwrap();
+    assert_eq!(
+        last_url(&restarted).unwrap().as_deref(),
+        Some("https://example.com/dashboard?tab=1")
+    );
+}

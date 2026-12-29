@@ -251,6 +251,7 @@ function strayIcaclsArgument(array) {
 /** Lines that once were missing. A function is looked at alone; without one the whole file counts. */
 const BROWSER_VIEW = COMPONENTS + 'sidecar/SidecarBrowser.tsx'
 const BROWSER_CHILD = 'src-tauri/src/sidecar_browser.rs'
+const BROWSER_NATIVE = 'src-tauri/src/browser_native.rs'
 const BROWSER_REPLAY = 'src-tauri/src/browser_replay.rs'
 const BROWSER_DOM = 'src-tauri/src/browser_dom.js'
 const BROWSER_ACTIONS = CORE + 'browser_actions.rs'
@@ -446,7 +447,7 @@ const REQUIRED_CODE = [
   ['src-tauri/src/commands.rs', 'browser_chat_send', /browser_page_context\([\s\S]*data\["untrusted_web_content"\]\["untrusted"\] != true[\s\S]*app.send\(&thread, &message, false, None,/, 'Phase 10A chat context'],
   [CORE + 'browser_login.js', null, /^(?![\s\S]*console\.)[\s\S]*window === window\.top && window\.location.origin === entry.origin[\s\S]*if \(!secret\) return 'ready'[\s\S]*!topOrigin\(\)[\s\S]*set.call\(password, secret\(\)\)/, 'Phase 10A top document'],
   ['crates/orca-lite-cli/src/browser.rs', 'vault', /^(?![\s\S]*\("password",)[\s\S]*\("password-stdin", "stdin", Switch\)[\s\S]*require_user\(\)[\s\S]*VaultSecret::from_stdin\(/, 'Phase 10A stdin only'],
-  [BROWSER_CHILD, null, /window !== window\.top[\s\S]*if \(!e\.isTrusted \|\|[\s\S]*with_initialization_script_for_main_only\(keys\.script\(\), true\)[\s\S]*if let Some\(direction\) = keys\.direction\(message\.body\(\)\)[\s\S]*emit\(&ih, "browser:zoom-key"/, 'Phase 10A trusted child shortcuts'],
+  [BROWSER_CHILD, null, /window !== window\.top[\s\S]*addEventListener\('keydown'[\s\S]*if \(!e\.isTrusted \|\|[\s\S]*addEventListener\('wheel'[\s\S]*if \(!e\.isTrusted \|\|[\s\S]*with_initialization_script_for_main_only\(keys\.script\(\), true\)[\s\S]*if let Some\(direction\) = keys\.direction\(message\.body\(\)\)[\s\S]*emit\(&ih, "browser:zoom-key"/, 'Phase 10A trusted child shortcuts'],
   [BROWSER_CHILD, 'sync_url', /match view\.url\(\) \{\s*Ok\(live\) => self\.accept_engine_url\(live\)/, 'Phase 9 read the engine URL'],
   [BROWSER_CHILD, 'accept_engine_url', /if browser_policy::validate_navigation_url\(&live\)\.is_err\(\) \{[\s\S]*return false;[\s\S]*state\.url = live;\s*self\.draft\.take\(\);\s*self\.refs\.borrow_mut\(\)\.clear\(\)/, 'Phase 9 validate live URLs and expire stale selections'],
   [BROWSER_CHILD, 'accepts_pin', /state\.picker_enabled && pin\.url == state\.url\s*\}$/, 'Phase 9 verify pin origin'],
@@ -517,7 +518,12 @@ const REQUIRED_CODE = [
   [`${CORE}agents.rs`, 'shutdown', /\bstopping\.store\(true[\s\S]*\.interrupt_message\([\s\S]*\btree\.kill\(\)/, 'a shutdown marks a reply as interrupted before it kills the agent'],
   [`${CORE}config.rs`, null, /\bAGENT_ENV: &str = "ORCA_LITE_AGENT";/, ALONE],
   [`${CORE}agents.rs`, 'attempt', /\.envs\(self\.extra_env\.clone\(\)\)\s*\.env\("ORCA_LITE_ACCESS_MODE", self\.access\.as_str\(\)\)\s*\.env\(AGENT_ENV, "1"\)/, 'Phase 9 ' + ALONE],
-  [BROWSER_CHILD, 'build', /^(?![\s\S]*\.add_child\()[\s\S]*\.with_permission_handler\(\|_\| wry::PermissionResponse::Deny\)[\s\S]*\.with_download_started_handler\(\|_, _\| false\)[\s\S]*\.with_new_window_req_handler\(\|_, _\| wry::NewWindowResponse::Deny\)[\s\S]*\.with_navigation_handler\(move \|url\| match browser_policy::validate_navigation_url\(&url\)[\s\S]*\.build_as_child\(&parent_window\)/, 'Phase 9 isolated child and navigation policy'],
+  [BROWSER_CHILD, 'build', /^(?![\s\S]*\.add_child\()(?![\s\S]*\.with_download_started_handler\(\|_, _\| true\))[\s\S]*\.with_permission_handler\(\|_\| wry::PermissionResponse::Deny\)[\s\S]*\.with_new_window_req_handler\([\s\S]*wry::NewWindowResponse::Deny[\s\S]*\.with_navigation_handler\(move \|url\| match browser_policy::validate_navigation_url\(&url\)[\s\S]*\.build_as_child\(&parent_window\)[\s\S]*browser_native::install\(&view, callbacks\)/, 'Phase 9 isolated child and navigation policy'],
+  [CORE + 'browser_login.js', null, /if \(!submitted\) event\.preventDefault\(\)[\s\S]*window\.addEventListener\('submit', guard\)/, 'Phase 11A React 17+ bubble submit guard and GET secret leak block'],
+  [BROWSER_NATIVE, null, /frame\.isMainFrame\(\)[\s\S]*validate_subframe_navigation_url\(&url\)[\s\S]*add_FrameNavigationStarting\([\s\S]*validate_subframe_navigation_url\(&uri\)/, 'Phase 11A main-frame-only blocked_reason and subframe protocol filter'],
+  [BROWSER_NATIVE, null, /validate_download_url\(&url\)[\s\S]*sanitize_download_filename\(&raw_name\)[\s\S]*add_DownloadStarting\([\s\S]*validate_download_url\(&url\)[\s\S]*sanitize_download_filename\(&raw_name\)/, 'Phase 11A confirmed download URL and filename sanitization on macOS and Windows'],
+  [BROWSER_REPLAY, 'verify_page_health', /info\.load_error[\s\S]*info\.loading[\s\S]*info\.http_status\.filter\(\|&s\| s >= 400\)/, 'Phase 11A replay load error and HTTP 4xx/5xx failure detection'],
+  [BROWSER_REPLAY, 'apply_resume_choice', /if skip\.unwrap_or\(paused\.stopped_on_vault\)/, 'Phase 11A resume skip defaults cleanly for completed vault takeover'],
   [BROWSER_CHILD, 'wrap', /untrusted_web_content\(&self.url, &self.title, value, truncated\)/, 'Phase 9 untrusted web content'],
   ['src-tauri/src/lib.rs', 'shutdown', /sidecar_browser::shutdown\(\);/, 'Phase 9 drop the child at shutdown'],
   ['src-tauri/src/lib.rs', 'allowed_command', /^(?![\s\S]*"browser_)[\s\S]*label == "main" \|\| label == "sidecar" && \[[\s\S]*\]\.contains\(&name\)\s*\}$/, 'Phase 9 only main can control the browser'],
@@ -661,6 +667,13 @@ const REGRESSIONS = {
     'browser_replay_blocks_cross_origin_redirect_and_pauses_on_2fa_and_captcha',
     'browser_recorder_masks_passwords_and_never_stores_secrets',
     'browser_action_outputs_reach_the_turn_wrapped_as_untrusted',
+    'browser_url_normalization_completes_domains_and_blocks_dangerous_schemes',
+    'browser_subframe_policy_allows_benign_embedded_frames_and_blocks_dangerous_protocols',
+    'browser_download_filename_sanitizes_and_blocks_executables_and_traversal',
+    'browser_last_url_persists_only_safe_urls_and_survives_pref_updates',
+    'browser_replay_adaptive_polling_waits_for_delayed_dom_and_spa_login_modal',
+    'browser_replay_detects_load_error_and_http_500_failures',
+    'browser_replay_resume_skip_defaults_to_skipping_completed_vault_takeover',
     'every_agent_is_told_that_it_is_one_whatever_its_chat',
     'scenes_require_a_hidden_throwaway_profile',
     'phase8_a_broken_project_file_is_a_limit_and_still_stops_a_launch',

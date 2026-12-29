@@ -199,13 +199,17 @@ impl Recorder {
                 self.steps.push(ActionStep::VaultLogin {
                     vault_ref,
                     expected_origin: origin,
+                    timeout_ms: None,
                 });
             }
             Recorded::Skipped => {
                 self.warn("Sensitive OTP or payment field was skipped during recording");
             }
             Recorded::Click { anchor } => {
-                let step = ActionStep::Click { anchor: anchor.cleaned() };
+                let step = ActionStep::Click {
+                    anchor: anchor.cleaned(),
+                    timeout_ms: None,
+                };
                 if step.check().is_ok() {
                     self.steps.push(step);
                 }
@@ -216,6 +220,7 @@ impl Recorder {
                     anchor: cleaned.clone(),
                     text,
                     clear: true,
+                    timeout_ms: None,
                 };
                 if step.check().is_err() {
                     self.warn("Sensitive text was excluded from the recording");
@@ -240,6 +245,7 @@ impl Recorder {
                 let step = ActionStep::Select {
                     anchor: anchor.cleaned(),
                     value,
+                    timeout_ms: None,
                 };
                 if step.check().is_ok() {
                     self.steps.push(step);
@@ -251,6 +257,7 @@ impl Recorder {
                 let step = ActionStep::Check {
                     anchor: anchor.cleaned(),
                     checked,
+                    timeout_ms: None,
                 };
                 if step.check().is_ok() {
                     self.steps.push(step);
@@ -261,6 +268,7 @@ impl Recorder {
                     anchor: anchor.map(StepAnchor::cleaned),
                     key,
                     submit,
+                    timeout_ms: None,
                 };
                 if step.check().is_ok() {
                     self.steps.push(step);
@@ -274,6 +282,7 @@ impl Recorder {
         let step = ActionStep::VaultLogin {
             vault_ref: format!("vault://{}", entry.id),
             expected_origin: entry.origin.clone(),
+            timeout_ms: None,
         };
         if self.last_password_doc == Some(document) {
             if let Some(
@@ -372,6 +381,19 @@ fn emit_recorder(handle: &AppHandle) -> Value {
 
 pub(super) fn token() -> Option<String> {
     RECORDER.with_borrow(|rec| (rec.active && !rec.paused).then(|| rec.token.clone()))
+}
+
+pub(super) fn is_recording() -> bool {
+    RECORDER.with_borrow(|rec| rec.active)
+}
+
+pub(super) fn is_replaying() -> bool {
+    let ctl = playback_lock();
+    ctl.running || ctl.paused.is_some()
+}
+
+pub(super) fn load_failed() {
+    load_notify().notify_waiters();
 }
 
 pub(super) fn closed() {
@@ -494,6 +516,7 @@ pub struct PlaybackSnapshot {
     pub step_count: usize,
     pub step_description: Option<String>,
     pub healed_steps: usize,
+    pub stopped_on_vault: bool,
     pub reason: Option<String>,
     pub error: Option<String>,
 }
@@ -567,12 +590,17 @@ fn cancel_playback_internal() -> PlaybackSnapshot {
     ctl.snapshot.clone()
 }
 
-#[derive(Debug, Clone)]
+const DEFAULT_STEP_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(120);
+
+#[derive(Debug, Clone, Default)]
 struct PageInfo {
     url: String,
     title: String,
     loading: bool,
     blocked_reason: Option<String>,
+    load_error: Option<super::BrowserLoadError>,
+    http_status: Option<u16>,
 }
 
 #[derive(Debug, Clone)]
@@ -594,6 +622,14 @@ trait BrowserDriver: Send + Sync {
     fn snapshot(&self) -> BoxFut<'_, Res<(Value, HashMap<String, String>)>>;
     fn fill_login(&self, reference: VaultRef, expected_origin: String) -> BoxFut<'_, Res<Value>>;
     fn emit_playback(&self, snap: &PlaybackSnapshot);
+    fn step_timeout(&self, step: &ActionStep) -> Duration {
+        step.timeout_ms()
+            .map(|ms| Duration::from_millis(ms.clamp(100, 60_000)))
+            .unwrap_or(DEFAULT_STEP_TIMEOUT)
+    }
+    fn poll_interval(&self) -> Duration {
+        DEFAULT_POLL_INTERVAL
+    }
 }
 
 struct LiveDriver {
@@ -609,6 +645,8 @@ impl LiveDriver {
             title: state.title.clone(),
             loading: state.loading,
             blocked_reason: state.blocked_reason.clone(),
+            load_error: state.load_error.clone(),
+            http_status: state.http_status,
         }
     }
 
@@ -643,7 +681,11 @@ impl LiveDriver {
             tokio::pin!(notified);
             notified.as_mut().enable();
             let info = self.page_info().await?;
-            if !info.loading || info.blocked_reason.is_some() || Instant::now() >= deadline {
+            if !info.loading
+                || info.blocked_reason.is_some()
+                || info.load_error.is_some()
+                || Instant::now() >= deadline
+            {
                 return Ok(info);
             }
             let step_wait = Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now()));
@@ -679,12 +721,16 @@ impl BrowserDriver for LiveDriver {
             notified.as_mut().enable();
             main_thread(&self.app, move |handle| {
                 let browser = attach(handle)?;
+                browser.session.apply_zoom_for_url(&dest);
                 browser.view.load_url(&dest).map_err(error)?;
                 let mut state = browser.session.state.borrow_mut();
                 state.url = dest;
                 state.title.clear();
                 state.title_clipped = false;
                 state.loading = true;
+                state.can_stop = true;
+                state.load_error = None;
+                state.http_status = None;
                 state.blocked_reason = None;
                 state.picker_enabled = false;
                 browser.session.draft.take();
@@ -694,7 +740,7 @@ impl BrowserDriver for LiveDriver {
                 Ok(())
             })
             .await?;
-            // Wait briefly for notified or poll until PageLoadEvent::Finished or blocked.
+            // Wait briefly for notified or poll until PageLoadEvent::Finished, load_error, or blocked.
             tokio::select! {
                 _ = notified => {}
                 _ = tokio::time::sleep(Duration::from_millis(150)) => {}
@@ -772,7 +818,26 @@ impl BrowserDriver for LiveDriver {
     }
 }
 
-// --- Pure helpers for origin verification, extraction, agent prompting, and post-action
+// --- Pure helpers for origin verification, page health, extraction, agent prompting, and post-action
+
+fn verify_page_health(info: &PageInfo) -> Result<(), (&'static str, String)> {
+    if let Some(err) = &info.load_error {
+        return Err((
+            "load_failed",
+            format!("Page failed to load: {} ({})", err.message, err.code),
+        ));
+    }
+    if info.loading {
+        return Err((
+            "navigation_timeout",
+            "Page navigation timed out before finishing".into(),
+        ));
+    }
+    if let Some(status) = info.http_status.filter(|&s| s >= 400) {
+        return Err(("http_error", format!("Page returned HTTP {status}")));
+    }
+    Ok(())
+}
 
 fn verify_origin(allowed: &[String], info: &PageInfo) -> Result<(), &'static str> {
     if info.blocked_reason.is_some() {
@@ -1096,6 +1161,7 @@ fn build_result(
         "stepCount": state.action.steps.len(),
         "completedSteps": completed_steps,
         "healedSteps": state.healed_steps,
+        "stoppedOnVault": state.stopped_on_vault,
         "outputs": state.outputs,
         "untrusted_web_content": wrapped["untrusted_web_content"],
         "meta": {
@@ -1155,6 +1221,7 @@ async fn execute_engine(ctx: &RunContext<'_>, mut state: PausedRun) -> Res<Engin
             step_count: s.action.steps.len(),
             step_description: s.action.steps.get(step_idx).map(ActionStep::describe),
             healed_steps: s.healed_steps,
+            stopped_on_vault: s.stopped_on_vault,
             reason: reason.map(str::to_owned),
             error: err.map(|e| redact(e, true)),
         }
@@ -1196,12 +1263,7 @@ async fn execute_engine(ctx: &RunContext<'_>, mut state: PausedRun) -> Res<Engin
     let mut i = state.next_step;
     while i < state.action.steps.len() {
         if ctx.cancelled.load(Ordering::Acquire) {
-            let info = ctx.driver.page_info().await.unwrap_or(PageInfo {
-                url: String::new(),
-                title: String::new(),
-                loading: false,
-                blocked_reason: None,
-            });
+            let info = ctx.driver.page_info().await.unwrap_or_default();
             let (_, payload) = finish_with("cancelled", i, &info, Some("cancelled"), None, None, &state);
             return Ok(EngineOutcome::Finished(payload));
         }
@@ -1218,9 +1280,8 @@ async fn execute_engine(ctx: &RunContext<'_>, mut state: PausedRun) -> Res<Engin
                 let Some((dest, _)) = allowed_dest else {
                     let info = ctx.driver.page_info().await.unwrap_or(PageInfo {
                         url: url.clone(),
-                        title: String::new(),
-                        loading: false,
                         blocked_reason: Some("origin_mismatch".into()),
+                        ..PageInfo::default()
                     });
                     let (_, payload) = finish_with(
                         "blocked",
@@ -1236,6 +1297,22 @@ async fn execute_engine(ctx: &RunContext<'_>, mut state: PausedRun) -> Res<Engin
                 let info = ctx.driver.navigate(&dest, ctx.cancelled).await?;
                 if ctx.cancelled.load(Ordering::Acquire) {
                     let (_, payload) = finish_with("cancelled", i, &info, Some("cancelled"), None, None, &state);
+                    return Ok(EngineOutcome::Finished(payload));
+                }
+                if info.blocked_reason.is_some() {
+                    let (_, payload) = finish_with(
+                        "blocked",
+                        i,
+                        &info,
+                        Some("navigation_blocked"),
+                        Some("Navigation blocked by browser policy".into()),
+                        None,
+                        &state,
+                    );
+                    return Ok(EngineOutcome::Finished(payload));
+                }
+                if let Err((code, msg)) = verify_page_health(&info) {
+                    let (_, payload) = finish_with("failed", i, &info, Some(code), Some(msg), None, &state);
                     return Ok(EngineOutcome::Finished(payload));
                 }
                 if let Err(reason) = verify_origin(&state.action.allowed_origins, &info) {
@@ -1255,12 +1332,18 @@ async fn execute_engine(ctx: &RunContext<'_>, mut state: PausedRun) -> Res<Engin
             ActionStep::VaultLogin {
                 vault_ref,
                 expected_origin,
+                ..
             }
             | ActionStep::VaultFill {
                 vault_ref,
                 expected_origin,
+                ..
             } => {
                 let info = ctx.driver.wait_idle(ctx.cancelled).await?;
+                if let Err((code, msg)) = verify_page_health(&info) {
+                    let (_, payload) = finish_with("failed", i, &info, Some(code), Some(msg), None, &state);
+                    return Ok(EngineOutcome::Finished(payload));
+                }
                 if !state.action.allowed_origins.contains(expected_origin)
                     || verify_origin(&state.action.allowed_origins, &info).is_err()
                 {
@@ -1277,10 +1360,51 @@ async fn execute_engine(ctx: &RunContext<'_>, mut state: PausedRun) -> Res<Engin
                 }
                 let reference = VaultRef::resolve(Some(vault_ref), None)?;
                 // Always run Vault credentials exclusively via Rust Blind Auto-Fill (0B to LLM).
-                let login = ctx.driver.fill_login(reference, expected_origin.clone()).await?;
+                // Poll up to step deadline (default 10s) so dynamic SPA login modals have time to mount.
+                let deadline = Instant::now() + ctx.driver.step_timeout(&step);
+                let interval = ctx.driver.poll_interval();
+                let mut login = ctx.driver.fill_login(reference.clone(), expected_origin.clone()).await?;
+                while login["status"].as_str() == Some("takeover_required")
+                    && login["reason"].as_str() == Some("login_form_ambiguous_or_missing")
+                    && !ctx.cancelled.load(Ordering::Acquire)
+                    && Instant::now() < deadline
+                {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    tokio::time::sleep(interval.min(remaining)).await;
+                    if ctx.cancelled.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let live = ctx.driver.page_info().await?;
+                    if let Err((code, msg)) = verify_page_health(&live) {
+                        let (_, payload) = finish_with("failed", i, &live, Some(code), Some(msg), None, &state);
+                        return Ok(EngineOutcome::Finished(payload));
+                    }
+                    if verify_origin(&state.action.allowed_origins, &live).is_err() {
+                        let (_, payload) = finish_with(
+                            "blocked",
+                            i,
+                            &live,
+                            Some("origin_mismatch"),
+                            Some("Vault login blocked: page origin changed while waiting for login form".into()),
+                            None,
+                            &state,
+                        );
+                        return Ok(EngineOutcome::Finished(payload));
+                    }
+                    login = ctx.driver.fill_login(reference.clone(), expected_origin.clone()).await?;
+                }
+                if ctx.cancelled.load(Ordering::Acquire) {
+                    let live = ctx.driver.page_info().await.unwrap_or(info);
+                    let (_, payload) = finish_with("cancelled", i, &live, Some("cancelled"), None, None, &state);
+                    return Ok(EngineOutcome::Finished(payload));
+                }
                 match login["status"].as_str().unwrap_or("blocked") {
                     "submitted" => {
                         let after = ctx.driver.settle(ctx.cancelled).await?;
+                        if let Err((code, msg)) = verify_page_health(&after) {
+                            let (_, payload) = finish_with("failed", i, &after, Some(code), Some(msg), None, &state);
+                            return Ok(EngineOutcome::Finished(payload));
+                        }
                         if let Err(reason) = verify_origin(&state.action.allowed_origins, &after) {
                             let code = if reason == "origin_mismatch" { "cross_origin_redirect" } else { reason };
                             let (_, payload) = finish_with(
@@ -1371,6 +1495,10 @@ async fn execute_engine(ctx: &RunContext<'_>, mut state: PausedRun) -> Res<Engin
             | ActionStep::Key { .. }
             | ActionStep::Extract { .. } => {
                 let info = ctx.driver.wait_idle(ctx.cancelled).await?;
+                if let Err((code, msg)) = verify_page_health(&info) {
+                    let (_, payload) = finish_with("failed", i, &info, Some(code), Some(msg), None, &state);
+                    return Ok(EngineOutcome::Finished(payload));
+                }
                 if let Err(reason) = verify_origin(&state.action.allowed_origins, &info) {
                     let (_, payload) = finish_with(
                         "blocked",
@@ -1494,19 +1622,35 @@ async fn execute_engine(ctx: &RunContext<'_>, mut state: PausedRun) -> Res<Engin
                     }
                     guided_done.unwrap()
                 } else {
-                    // Deterministic $0 attempt (brief settle poll for dynamic elements).
+                    // Deterministic $0 attempt with deadline-based adaptive polling (default 10s).
+                    let deadline = Instant::now() + ctx.driver.step_timeout(&step);
+                    let interval = ctx.driver.poll_interval();
                     let mut dom = ctx.driver.act(&step, None).await?;
-                    if !dom.ok && matches!(dom.reason.as_deref(), Some("not_found" | "not_ready")) {
-                        for _ in 0..3 {
-                            if ctx.cancelled.load(Ordering::Acquire) {
-                                break;
-                            }
-                            tokio::time::sleep(Duration::from_millis(200)).await;
-                            dom = ctx.driver.act(&step, None).await?;
-                            if dom.ok || !matches!(dom.reason.as_deref(), Some("not_found" | "not_ready")) {
-                                break;
-                            }
+                    while !dom.ok
+                        && matches!(dom.reason.as_deref(), Some("not_found" | "not_ready"))
+                        && !ctx.cancelled.load(Ordering::Acquire)
+                        && Instant::now() < deadline
+                    {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        tokio::time::sleep(interval.min(remaining)).await;
+                        if ctx.cancelled.load(Ordering::Acquire) {
+                            break;
                         }
+                        let live = ctx.driver.page_info().await?;
+                        if let Err((code, msg)) = verify_page_health(&live) {
+                            let (_, payload) = finish_with("failed", i, &live, Some(code), Some(msg), None, &state);
+                            return Ok(EngineOutcome::Finished(payload));
+                        }
+                        if let Err(reason) = verify_origin(&state.action.allowed_origins, &live) {
+                            let (_, payload) = finish_with("blocked", i, &live, Some(reason), None, None, &state);
+                            return Ok(EngineOutcome::Finished(payload));
+                        }
+                        dom = ctx.driver.act(&step, None).await?;
+                    }
+                    if ctx.cancelled.load(Ordering::Acquire) {
+                        let live = ctx.driver.page_info().await.unwrap_or(info);
+                        let (_, payload) = finish_with("cancelled", i, &live, Some("cancelled"), None, None, &state);
+                        return Ok(EngineOutcome::Finished(payload));
                     }
                     if dom.reason.as_deref() == Some("password_field") {
                         let (_, payload) = finish_with(
@@ -1650,6 +1794,10 @@ async fn execute_engine(ctx: &RunContext<'_>, mut state: PausedRun) -> Res<Engin
                     }
                 } else if matches!(step, ActionStep::Click { .. } | ActionStep::Key { submit: true, .. }) {
                     let after = ctx.driver.settle(ctx.cancelled).await?;
+                    if let Err((code, msg)) = verify_page_health(&after) {
+                        let (_, payload) = finish_with("failed", i, &after, Some(code), Some(msg), None, &state);
+                        return Ok(EngineOutcome::Finished(payload));
+                    }
                     if let Err(reason) = verify_origin(&state.action.allowed_origins, &after) {
                         let code = if reason == "origin_mismatch" { "cross_origin_redirect" } else { reason };
                         let (_, payload) = finish_with(
@@ -1700,6 +1848,7 @@ async fn run_state(app: &AppHandle, state: PausedRun) -> Res<Value> {
             step_count: state.action.steps.len(),
             step_description: state.action.steps.get(state.next_step).map(ActionStep::describe),
             healed_steps: state.healed_steps,
+            stopped_on_vault: false,
             reason: None,
             error: None,
         };
@@ -1747,6 +1896,7 @@ async fn run_state(app: &AppHandle, state: PausedRun) -> Res<Value> {
             let mut ctl = playback_lock();
             ctl.snapshot.status = "takeover_required";
             ctl.snapshot.current_step = paused.next_step;
+            ctl.snapshot.stopped_on_vault = paused.stopped_on_vault;
             ctl.snapshot.reason = payload["reason"].as_str().map(str::to_owned);
             ctl.snapshot.error = payload["error"].as_str().map(str::to_owned);
             ctl.paused = Some(*paused);
@@ -1801,6 +1951,15 @@ pub(crate) async fn run_action_for_turn(app: &AppHandle, action: BrowserAction) 
     run_action_inner(app, action, RunOverrides::default(), false).await
 }
 
+fn apply_resume_choice(paused: &mut PausedRun, skip: Option<bool>) {
+    if skip.unwrap_or(paused.stopped_on_vault) {
+        paused.next_step = (paused.next_step + 1).min(paused.action.steps.len());
+    }
+    paused.stopped_on_vault = false;
+    // Reset loop guard after manual user intervention so resumed work starts fresh.
+    paused.guard = LoopGuard::default();
+}
+
 async fn resume_action_inner(app: &AppHandle, run_id: String, skip: Option<bool>) -> Res<Value> {
     let mut paused = {
         let mut ctl = playback_lock();
@@ -1816,12 +1975,7 @@ async fn resume_action_inner(app: &AppHandle, run_id: String, skip: Option<bool>
         }
         p
     };
-    if skip.unwrap_or(paused.stopped_on_vault) {
-        paused.next_step = (paused.next_step + 1).min(paused.action.steps.len());
-    }
-    paused.stopped_on_vault = false;
-    // Reset loop guard after manual user intervention so resumed work starts fresh.
-    paused.guard = LoopGuard::default();
+    apply_resume_choice(&mut paused, skip);
     run_state(app, paused).await
 }
 
@@ -2203,10 +2357,14 @@ mod tests {
         nav_result: Mutex<Option<PageInfo>>,
         challenge: Mutex<Option<String>>,
         acts: Mutex<VecDeque<DomOutcome>>,
+        healed_outcome: Mutex<Option<DomOutcome>>,
         seen_selectors: Mutex<Vec<Option<String>>>,
+        login_replies: Mutex<VecDeque<Value>>,
         login_reply: Mutex<Value>,
         snapshot_refs: HashMap<String, String>,
         events: Mutex<Vec<String>>,
+        default_timeout: Duration,
+        poll_every: Duration,
     }
 
     impl Default for MockDriver {
@@ -2217,11 +2375,15 @@ mod tests {
                     title: "Demo App".into(),
                     loading: false,
                     blocked_reason: None,
+                    load_error: None,
+                    http_status: Some(200),
                 }),
                 nav_result: Mutex::new(None),
                 challenge: Mutex::new(None),
                 acts: Mutex::new(VecDeque::new()),
+                healed_outcome: Mutex::new(None),
                 seen_selectors: Mutex::new(Vec::new()),
+                login_replies: Mutex::new(VecDeque::new()),
                 login_reply: Mutex::new(json!({"status":"submitted","credentialId":"work","origin":"https://example.com","username":"alice"})),
                 snapshot_refs: HashMap::from([
                     ("@e1".into(), "#healed-btn".into()),
@@ -2229,6 +2391,8 @@ mod tests {
                     ("@e9".into(), "input[type=\"password\"]".into()),
                 ]),
                 events: Mutex::new(Vec::new()),
+                default_timeout: Duration::from_millis(40),
+                poll_every: Duration::from_millis(12),
             }
         }
     }
@@ -2248,6 +2412,8 @@ mod tests {
                     title: "Loaded".into(),
                     loading: false,
                     blocked_reason: None,
+                    load_error: None,
+                    http_status: Some(200),
                 });
                 *self.page.lock().unwrap() = next.clone();
                 Ok(next)
@@ -2264,6 +2430,11 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(selector.map(str::to_owned));
+            if selector.is_some() {
+                if let Some(outcome) = self.healed_outcome.lock().unwrap().clone() {
+                    return Box::pin(async move { Ok(outcome) });
+                }
+            }
             let next = self.acts.lock().unwrap().pop_front().unwrap_or(DomOutcome {
                 ok: true,
                 reason: None,
@@ -2287,11 +2458,24 @@ mod tests {
             Box::pin(async move { Ok((wrapped, refs)) })
         }
         fn fill_login(&self, _reference: VaultRef, _expected_origin: String) -> BoxFut<'_, Res<Value>> {
-            let reply = self.login_reply.lock().unwrap().clone();
+            let reply = self
+                .login_replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| self.login_reply.lock().unwrap().clone());
             Box::pin(async move { Ok(reply) })
         }
         fn emit_playback(&self, snap: &PlaybackSnapshot) {
             self.events.lock().unwrap().push(snap.status.into());
+        }
+        fn step_timeout(&self, step: &ActionStep) -> Duration {
+            step.timeout_ms()
+                .map(|ms| Duration::from_millis(ms.clamp(100, 60_000)))
+                .unwrap_or(self.default_timeout)
+        }
+        fn poll_interval(&self) -> Duration {
+            self.poll_every
         }
     }
 
@@ -2379,6 +2563,8 @@ mod tests {
             title: "Phish".into(),
             loading: false,
             blocked_reason: None,
+            load_error: None,
+            http_status: Some(200),
         });
         let ctx = RunContext { config: &config, db: &db, env: &env, driver: &driver, cancelled: &cancelled };
         let EngineOutcome::Finished(blocked) = execute_engine(&ctx, start_state(action.clone(), ExecutionMode::Hybrid)).await.unwrap() else {
@@ -2440,15 +2626,22 @@ mod tests {
         let env = ChildEnv::with_path(&format!("{}:/usr/bin:/bin", tmp.path().display()));
         let cancelled = AtomicBool::new(false);
 
-        // A. Hybrid heals after deterministic fails (4 not_found polls -> 1 healed success)
+        // A. Hybrid heals after deterministic deadline expires -> 1 healed success
         let driver = MockDriver::default();
-        driver.acts.lock().unwrap().extend([
-            DomOutcome { ok: false, reason: Some("not_found".into()), value: None, truncated: false },
-            DomOutcome { ok: false, reason: Some("not_found".into()), value: None, truncated: false },
-            DomOutcome { ok: false, reason: Some("not_found".into()), value: None, truncated: false },
-            DomOutcome { ok: false, reason: Some("not_found".into()), value: None, truncated: false },
-            DomOutcome { ok: true, reason: None, value: None, truncated: false },
-        ]);
+        for _ in 0..20 {
+            driver.acts.lock().unwrap().push_back(DomOutcome {
+                ok: false,
+                reason: Some("not_found".into()),
+                value: None,
+                truncated: false,
+            });
+        }
+        *driver.healed_outcome.lock().unwrap() = Some(DomOutcome {
+            ok: true,
+            reason: None,
+            value: None,
+            truncated: false,
+        });
         let ctx = RunContext { config: &config, db: &db, env: &env, driver: &driver, cancelled: &cancelled };
         let EngineOutcome::Finished(healed) = execute_engine(&ctx, start_state(action.clone(), ExecutionMode::Hybrid)).await.unwrap() else {
             panic!("expected healed completion");
@@ -2460,9 +2653,15 @@ mod tests {
 
         // B. Repeated failing proposal hits LoopGuard cycle detection immediately -> takeover_required
         let driver2 = MockDriver::default();
-        for _ in 0..10 {
+        for _ in 0..25 {
             driver2.acts.lock().unwrap().push_back(DomOutcome { ok: false, reason: Some("not_found".into()), value: None, truncated: false });
         }
+        *driver2.healed_outcome.lock().unwrap() = Some(DomOutcome {
+            ok: false,
+            reason: Some("not_found".into()),
+            value: None,
+            truncated: false,
+        });
         let ctx2 = RunContext { config: &config, db: &db, env: &env, driver: &driver2, cancelled: &cancelled };
         let EngineOutcome::Paused { payload, .. } = execute_engine(&ctx2, start_state(action.clone(), ExecutionMode::Hybrid)).await.unwrap() else {
             panic!("expected loop guard pause");
@@ -2493,7 +2692,8 @@ mod tests {
             rec.steps[0],
             ActionStep::VaultLogin {
                 vault_ref: UNASSIGNED_VAULT_REF.into(),
-                expected_origin: "https://example.com".into()
+                expected_origin: "https://example.com".into(),
+                timeout_ms: None,
             }
         );
         // Vault sign-in on same document upgrades placeholder to real vault:// ref.
@@ -2515,7 +2715,8 @@ mod tests {
             rec.steps[0],
             ActionStep::VaultLogin {
                 vault_ref: "vault://corp".into(),
-                expected_origin: "https://example.com".into()
+                expected_origin: "https://example.com".into(),
+                timeout_ms: None,
             }
         );
         // Typing a secret token is rejected.
@@ -2612,5 +2813,145 @@ mod tests {
         assert_eq!(done["postAction"]["agent"]["status"], "completed");
         let seen = std::fs::read_to_string(&calls).unwrap();
         assert!(seen.contains("\"untrusted\":true") && seen.contains("Summarize {\"untrusted_web_content\""), "{seen}");
+    }
+
+    #[tokio::test]
+    async fn browser_replay_adaptive_polling_waits_for_delayed_dom_and_spa_login_modal() {
+        let (_tmp, config, db, action) = fixture_action(
+            ExecutionMode::Deterministic,
+            json!([
+                {"kind":"vault_login","vaultRef":"vault://work","expectedOrigin":"https://example.com","timeoutMs":500},
+                {"kind":"click","anchor":{"css":"#late-btn"},"timeoutMs":500}
+            ]),
+        );
+        let driver = MockDriver {
+            poll_every: Duration::from_millis(15),
+            ..MockDriver::default()
+        };
+        // Login modal mounts on the 4th poll; button mounts on the 6th poll.
+        driver.login_replies.lock().unwrap().extend([
+            json!({"status":"takeover_required","reason":"login_form_ambiguous_or_missing"}),
+            json!({"status":"takeover_required","reason":"login_form_ambiguous_or_missing"}),
+            json!({"status":"takeover_required","reason":"login_form_ambiguous_or_missing"}),
+            json!({"status":"submitted","credentialId":"work","origin":"https://example.com","username":"alice"}),
+        ]);
+        for _ in 0..5 {
+            driver.acts.lock().unwrap().push_back(DomOutcome {
+                ok: false,
+                reason: Some("not_found".into()),
+                value: None,
+                truncated: false,
+            });
+        }
+        driver.acts.lock().unwrap().push_back(DomOutcome {
+            ok: true,
+            reason: None,
+            value: None,
+            truncated: false,
+        });
+        let env = ChildEnv::with_path("/usr/bin:/bin");
+        let cancelled = AtomicBool::new(false);
+        let ctx = RunContext { config: &config, db: &db, env: &env, driver: &driver, cancelled: &cancelled };
+        let EngineOutcome::Finished(done) =
+            execute_engine(&ctx, start_state(action, ExecutionMode::Deterministic)).await.unwrap()
+        else {
+            panic!("expected completion after adaptive polling");
+        };
+        assert_eq!(done["status"], "completed", "{done}");
+        assert_eq!(driver.seen_selectors.lock().unwrap().len(), 6);
+    }
+
+    #[tokio::test]
+    async fn browser_replay_detects_load_error_and_http_500_failures() {
+        let (_tmp, config, db, action) = fixture_action(
+            ExecutionMode::Deterministic,
+            json!([
+                {"kind":"navigate","url":"https://example.com/broken"},
+                {"kind":"click","anchor":{"css":"#ok"}}
+            ]),
+        );
+        let env = ChildEnv::with_path("/usr/bin:/bin");
+        let cancelled = AtomicBool::new(false);
+
+        // 1. HTTP 500 response must fail replay cleanly with http_error (never falsely complete).
+        let driver_500 = MockDriver::default();
+        *driver_500.nav_result.lock().unwrap() = Some(PageInfo {
+            url: "https://example.com/broken".into(),
+            title: "Server Error".into(),
+            loading: false,
+            blocked_reason: None,
+            load_error: None,
+            http_status: Some(500),
+        });
+        let ctx_500 = RunContext { config: &config, db: &db, env: &env, driver: &driver_500, cancelled: &cancelled };
+        let EngineOutcome::Finished(res_500) =
+            execute_engine(&ctx_500, start_state(action.clone(), ExecutionMode::Deterministic)).await.unwrap()
+        else {
+            panic!("expected failed on HTTP 500");
+        };
+        assert_eq!((&res_500["status"], &res_500["reason"]), (&json!("failed"), &json!("http_error")));
+        assert!(res_500["error"].as_str().unwrap().contains("500"));
+
+        // 2. Network load error must fail replay cleanly with load_failed.
+        let driver_err = MockDriver::default();
+        *driver_err.nav_result.lock().unwrap() = Some(PageInfo {
+            url: "https://example.com/broken".into(),
+            title: String::new(),
+            loading: false,
+            blocked_reason: None,
+            load_error: Some(super::super::BrowserLoadError {
+                code: -1003,
+                domain: "NSURLErrorDomain".into(),
+                message: "Cannot find host".into(),
+                url: "https://example.com/broken".into(),
+            }),
+            http_status: None,
+        });
+        let ctx_err = RunContext { config: &config, db: &db, env: &env, driver: &driver_err, cancelled: &cancelled };
+        let EngineOutcome::Finished(res_err) =
+            execute_engine(&ctx_err, start_state(action, ExecutionMode::Deterministic)).await.unwrap()
+        else {
+            panic!("expected failed on load error");
+        };
+        assert_eq!((&res_err["status"], &res_err["reason"]), (&json!("failed"), &json!("load_failed")));
+    }
+
+    #[test]
+    fn browser_replay_resume_skip_defaults_to_skipping_completed_vault_takeover() {
+        let (_tmp, _config, _db, action) = fixture_action(
+            ExecutionMode::Hybrid,
+            json!([
+                {"kind":"vault_login","vaultRef":"vault://work","expectedOrigin":"https://example.com"},
+                {"kind":"click","anchor":{"css":"#next"}}
+            ]),
+        );
+
+        // None on vault pause -> skips completed login step (0 -> 1)
+        let mut vault_pause = start_state(action.clone(), ExecutionMode::Hybrid);
+        vault_pause.next_step = 0;
+        vault_pause.stopped_on_vault = true;
+        apply_resume_choice(&mut vault_pause, None);
+        assert_eq!((vault_pause.next_step, vault_pause.stopped_on_vault), (1, false));
+
+        // Some(false) on vault pause -> explicitly retries login step (0 -> 0)
+        let mut retry_vault = start_state(action.clone(), ExecutionMode::Hybrid);
+        retry_vault.next_step = 0;
+        retry_vault.stopped_on_vault = true;
+        apply_resume_choice(&mut retry_vault, Some(false));
+        assert_eq!((retry_vault.next_step, retry_vault.stopped_on_vault), (0, false));
+
+        // None on non-vault pause -> retries current step (1 -> 1)
+        let mut step_pause = start_state(action.clone(), ExecutionMode::Hybrid);
+        step_pause.next_step = 1;
+        step_pause.stopped_on_vault = false;
+        apply_resume_choice(&mut step_pause, None);
+        assert_eq!(step_pause.next_step, 1);
+
+        // Some(true) on non-vault pause -> explicitly skips current step (1 -> 2)
+        let mut skip_step = start_state(action, ExecutionMode::Hybrid);
+        skip_step.next_step = 1;
+        skip_step.stopped_on_vault = false;
+        apply_resume_choice(&mut skip_step, Some(true));
+        assert_eq!(skip_step.next_step, 2);
     }
 }

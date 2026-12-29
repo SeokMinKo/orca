@@ -352,6 +352,12 @@ type Events = {
   'browser:extract-picked': import('./browser').ExtractPickEvent
   'browser:playback-state': import('./browser').PlaybackState
   'browser:actions-changed': { actionId?: string; skillId?: string }
+  'browser:shortcut': import('./browser').BrowserShortcutEvent
+  'browser:dialog-requested': import('./browser').PendingDialog
+  'browser:dialog-auto-handled': { kind: 'alert' | 'confirm' | 'prompt'; message: string; origin: string; defaultOutcome: 'ok' | 'cancel' }
+  'browser:download-requested': import('./browser').PendingDownload
+  'browser:download-finished': import('./browser').DownloadFinishedEvent
+  'browser:permission-denied': import('./browser').PermissionNotice
   'file://request': FileRequest
   'interrupted://changed': null
   'app://quit': null

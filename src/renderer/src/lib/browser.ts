@@ -1,10 +1,80 @@
 import { call, on, type TurnOptions } from './ipc'
 
+export type BrowserLoadError = {
+  code: number
+  domain: string
+  message: string
+  url: string
+}
+export type PendingDialog = {
+  id: string
+  kind: 'alert' | 'confirm' | 'prompt'
+  message: string
+  defaultText: string | null
+  origin: string
+}
+export type PendingDownload = {
+  id: string
+  filename: string
+  url: string
+  origin: string
+  totalBytes: number | null
+}
+export type DownloadFinishedEvent = {
+  id: string
+  filename: string
+  status: 'completed' | 'cancelled' | 'blocked' | 'failed'
+  path: string | null
+  error: string | null
+}
+export type PermissionNotice = {
+  kind: string
+  origin: string
+  message: string
+}
+export type BrowserFindResult = {
+  query: string
+  total: number
+  current: number
+}
+export type BrowserShortcutAction =
+  | 'zoom_in'
+  | 'zoom_out'
+  | 'zoom_reset'
+  | 'focus_address'
+  | 'reload'
+  | 'back'
+  | 'forward'
+  | 'find'
+  | 'toggle_maximize'
+export type BrowserShortcutEvent = {
+  action: BrowserShortcutAction
+  handled: boolean
+}
+export type PageContextSummary = {
+  url: string
+  title: string
+  charCount: number
+  truncated: boolean
+  hasSelection: boolean
+  hasActivePin: boolean
+  annotationCount: number
+  viewportChars?: number
+  totalBodyChars?: number
+  headingsCount?: number
+  tableCount?: number
+  linkCount?: number
+  emptyBody: boolean
+  emptyReason: string | null
+}
+
 export type BrowserState = {
   open: boolean
+  visible?: boolean
   url: string
   title: string
   loading: boolean
+  canStop?: boolean
   canGoBack: boolean
   canGoForward: boolean
   pickerEnabled: boolean
@@ -12,6 +82,15 @@ export type BrowserState = {
   annotationCount: number
   rpcReady: boolean
   zoomFactor: number
+  incognito?: boolean
+  lastUrl?: string | null
+  loadError?: BrowserLoadError | null
+  httpStatus?: number | null
+  pendingDialog?: PendingDialog | null
+  pendingDownload?: PendingDownload | null
+  permissionNotice?: PermissionNotice | null
+  activeRecording?: boolean
+  activeReplay?: boolean
 }
 export type BrowserBounds = { x: number; y: number; width: number; height: number }
 type ElementLocation = { selector: string; ref: string; rect: BrowserBounds }
@@ -42,6 +121,8 @@ export type BrowserPrefs = {
   default_chat_agent: BrowserChatAgentPref | null
   bookmarks_bar_visible: boolean
   chat_panel_width: number | null
+  last_url?: string | null
+  browser_dock_width?: number | null
 }
 export type BookmarkInput = { id?: string; title: string; url: string; folder?: string | null; position?: number }
 export type Bookmark = Required<BookmarkInput> & { created_at: number; updated_at: number }
@@ -57,7 +138,13 @@ export type VaultEntryMeta = VaultInput & { id: string; created_at: number; upda
 export type LoginResult =
   | { status: 'submitted'; credentialId: string; origin: string; username: string }
   | { status: 'takeover_required' | 'blocked'; reason: string }
-export type PageContext = ExternalContent<{ text: string; annotations: Pick<BrowserAnnotation, 'id' | 'pin' | 'comment'>[] }>
+export type PageContext = ExternalContent<{
+  text: string
+  annotations: Pick<BrowserAnnotation, 'id' | 'pin' | 'comment'>[]
+  activePin?: BrowserPin
+  selection?: string
+  summary?: PageContextSummary
+}>
 
 export type ExecutionMode = 'hybrid' | 'deterministic' | 'agent'
 export type StepAnchor = {
@@ -74,14 +161,14 @@ export type ExtractMode = 'single_text' | 'single_attr' | 'list' | 'table' | 're
 export type ExtractColumn = { key: string; selector?: string; attribute?: string }
 export type ActionStep =
   | { kind: 'navigate'; url: string }
-  | { kind: 'click'; anchor: StepAnchor }
-  | { kind: 'type'; anchor: StepAnchor; text: string; clear?: boolean }
-  | { kind: 'select'; anchor: StepAnchor; value: string }
-  | { kind: 'check'; anchor: StepAnchor; checked: boolean }
-  | { kind: 'key'; anchor?: StepAnchor; key: string; submit?: boolean }
+  | { kind: 'click'; anchor: StepAnchor; timeoutMs?: number }
+  | { kind: 'type'; anchor: StepAnchor; text: string; clear?: boolean; timeoutMs?: number }
+  | { kind: 'select'; anchor: StepAnchor; value: string; timeoutMs?: number }
+  | { kind: 'check'; anchor: StepAnchor; checked: boolean; timeoutMs?: number }
+  | { kind: 'key'; anchor?: StepAnchor; key: string; submit?: boolean; timeoutMs?: number }
   | { kind: 'wait'; ms?: number; anchor?: StepAnchor; text?: string; urlContains?: string }
-  | { kind: 'vault_login'; vaultRef: string; expectedOrigin: string }
-  | { kind: 'vault_fill'; vaultRef: string; expectedOrigin: string }
+  | { kind: 'vault_login'; vaultRef: string; expectedOrigin: string; timeoutMs?: number }
+  | { kind: 'vault_fill'; vaultRef: string; expectedOrigin: string; timeoutMs?: number }
   | {
       kind: 'extract'
       key: string
@@ -92,6 +179,7 @@ export type ActionStep =
       itemSelector?: string
       columns?: ExtractColumn[]
       agentPrompt?: string
+      timeoutMs?: number
     }
 export type PostActionConfig = {
   prompt?: string | null
@@ -183,6 +271,7 @@ export type PlaybackState = {
   stepCount: number
   stepDescription: string | null
   healedSteps: number
+  stoppedOnVault?: boolean
   reason: string | null
   error: string | null
 }
@@ -196,6 +285,7 @@ export type ActionRunResult = {
   stepCount: number
   completedSteps: number
   healedSteps: number
+  stoppedOnVault?: boolean
   outputs: Record<string, unknown>
   untrusted_web_content: {
     untrusted: true
@@ -233,6 +323,7 @@ export const browser = {
   removeBookmark: (id: string) => call('browser_bookmark_remove', { id }),
   openBookmark: (id: string) => call<BrowserState>('browser_bookmark_open', { id }),
   pageContext: (maxChars?: number) => call<PageContext>('browser_page_context', { maxChars }),
+  pageContextSummary: (maxChars?: number) => call<PageContextSummary>('browser_page_context_summary', { maxChars }),
   chatSend: (threadId: number, message: string, includeContext: boolean, options?: Omit<TurnOptions, 'context' | 'includeContext'>, maxChars?: number) =>
     call<number>('browser_chat_send', { threadId, message, includeContext, maxChars, options }),
   vaultList: (origin?: string) => call<VaultEntryMeta[]>('browser_vault_list', { origin }),
@@ -267,10 +358,21 @@ export const browser = {
   actionStatus: () => call<PlaybackState>('browser_action_status'),
   status: () => call<BrowserState>('browser_status'),
   open: (url?: string) => call<BrowserState>('browser_open', { url }),
+  hide: () => call<BrowserState>('browser_hide'),
+  show: (bounds?: BrowserBounds, scaleFactor?: number) =>
+    call<BrowserState>('browser_show', bounds ? { ...bounds, scaleFactor } : {}),
   navigate: (url: string) => call<BrowserState>('browser_navigate', { url }),
   back: () => call<BrowserState>('browser_back'),
   forward: () => call<BrowserState>('browser_forward'),
   reload: () => call<BrowserState>('browser_reload'),
+  stop: () => call<BrowserState>('browser_stop'),
+  find: (query: string, direction: 'next' | 'prev' = 'next', clear = false) =>
+    call<BrowserFindResult>('browser_find', { query, direction, clear }),
+  openExternal: (url?: string) => call('browser_open_external', { url }),
+  respondDialog: (id: string, accepted: boolean, promptText?: string) =>
+    call('browser_dialog_respond', { id, accepted, promptText }),
+  respondDownload: (id: string, allow: boolean) => call('browser_download_respond', { id, allow }),
+  clearNotice: () => call('browser_notice_clear'),
   close: () => call<BrowserState>('browser_close'),
   setBounds: (bounds: BrowserBounds, scaleFactor: number) => call('browser_set_bounds', { ...bounds, scaleFactor }),
   setVisible: (visible: boolean) => call('browser_set_visible', { visible }),
@@ -290,5 +392,10 @@ export const browser = {
   onRecorderState: (handler: (state: RecorderState) => void) => on('browser:recorder-state', handler),
   onExtractPicked: (handler: (pick: ExtractPickEvent) => void) => on('browser:extract-picked', handler),
   onPlaybackState: (handler: (state: PlaybackState) => void) => on('browser:playback-state', handler),
-  onActionsChanged: (handler: () => void) => on('browser:actions-changed', handler)
+  onActionsChanged: (handler: () => void) => on('browser:actions-changed', handler),
+  onShortcut: (handler: (event: BrowserShortcutEvent) => void) => on('browser:shortcut', handler),
+  onDialogRequested: (handler: (dialog: PendingDialog) => void) => on('browser:dialog-requested', handler),
+  onDownloadRequested: (handler: (download: PendingDownload) => void) => on('browser:download-requested', handler),
+  onDownloadFinished: (handler: (event: DownloadFinishedEvent) => void) => on('browser:download-finished', handler),
+  onPermissionDenied: (handler: (notice: PermissionNotice) => void) => on('browser:permission-denied', handler)
 }

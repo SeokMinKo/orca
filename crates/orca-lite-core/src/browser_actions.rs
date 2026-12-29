@@ -153,20 +153,28 @@ pub enum ActionStep {
     },
     Click {
         anchor: StepAnchor,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
     },
     Type {
         anchor: StepAnchor,
         text: String,
         #[serde(default)]
         clear: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
     },
     Select {
         anchor: StepAnchor,
         value: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
     },
     Check {
         anchor: StepAnchor,
         checked: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
     },
     Key {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -174,6 +182,8 @@ pub enum ActionStep {
         key: String,
         #[serde(default)]
         submit: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
     },
     /// Until all of what is named is there, for at most `ms`. Only `ms` is a plain pause.
     Wait {
@@ -189,11 +199,15 @@ pub enum ActionStep {
     VaultLogin {
         vault_ref: String,
         expected_origin: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
     },
     /// Older name of the same: a login is filled in and sent in one go, so no page keeps the value.
     VaultFill {
         vault_ref: String,
         expected_origin: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
     },
     Extract {
         key: String,
@@ -209,6 +223,8 @@ pub enum ActionStep {
         columns: Vec<ExtractColumn>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_prompt: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
     },
 }
 
@@ -241,16 +257,31 @@ fn short(text: &str, max: usize, what: &str) -> Res<()> {
 impl ActionStep {
     pub fn anchor(&self) -> Option<&StepAnchor> {
         match self {
-            Self::Click { anchor } | Self::Type { anchor, .. } | Self::Select { anchor, .. } | Self::Check { anchor, .. }
+            Self::Click { anchor, .. } | Self::Type { anchor, .. } | Self::Select { anchor, .. } | Self::Check { anchor, .. }
             | Self::Extract { anchor, .. } => Some(anchor),
             Self::Key { anchor, .. } | Self::Wait { anchor, .. } => anchor.as_ref(),
             Self::Navigate { .. } | Self::VaultLogin { .. } | Self::VaultFill { .. } => None,
         }
     }
 
+    pub fn timeout_ms(&self) -> Option<u64> {
+        match self {
+            Self::Click { timeout_ms, .. }
+            | Self::Type { timeout_ms, .. }
+            | Self::Select { timeout_ms, .. }
+            | Self::Check { timeout_ms, .. }
+            | Self::Key { timeout_ms, .. }
+            | Self::VaultLogin { timeout_ms, .. }
+            | Self::VaultFill { timeout_ms, .. }
+            | Self::Extract { timeout_ms, .. } => *timeout_ms,
+            Self::Wait { ms, .. } => *ms,
+            Self::Navigate { .. } => None,
+        }
+    }
+
     pub fn vault(&self) -> Option<(&str, &str)> {
         match self {
-            Self::VaultLogin { vault_ref, expected_origin } | Self::VaultFill { vault_ref, expected_origin } => Some((vault_ref, expected_origin)),
+            Self::VaultLogin { vault_ref, expected_origin, .. } | Self::VaultFill { vault_ref, expected_origin, .. } => Some((vault_ref, expected_origin)),
             _ => None,
         }
     }
@@ -260,10 +291,10 @@ impl ActionStep {
         let at = |anchor: &Option<StepAnchor>| anchor.as_ref().map_or(String::new(), |a| format!(" in {}", a.title()));
         match self {
             Self::Navigate { url } => format!("Open {}", clip(url, 200)),
-            Self::Click { anchor } => format!("Click {}", anchor.title()),
+            Self::Click { anchor, .. } => format!("Click {}", anchor.title()),
             Self::Type { anchor, text, .. } => format!("Type {:?} into {}", clip(text, 80), anchor.title()),
-            Self::Select { anchor, value } => format!("Choose {:?} in {}", clip(value, 80), anchor.title()),
-            Self::Check { anchor, checked } => format!("{} {}", if *checked { "Check" } else { "Uncheck" }, anchor.title()),
+            Self::Select { anchor, value, .. } => format!("Choose {:?} in {}", clip(value, 80), anchor.title()),
+            Self::Check { anchor, checked, .. } => format!("{} {}", if *checked { "Check" } else { "Uncheck" }, anchor.title()),
             Self::Key { anchor, key, .. } => format!("Press {key}{}", at(anchor)),
             Self::Wait { ms, anchor, text, url_contains } => {
                 let text = text.as_ref().map_or(String::new(), |t| format!(" for {:?}", clip(t, 80)));
@@ -271,7 +302,7 @@ impl ActionStep {
                 let ms = ms.map_or(String::new(), |ms| format!(" up to {ms} ms"));
                 format!("Wait{}{text}{url}{ms}", at(anchor))
             }
-            Self::VaultLogin { vault_ref, expected_origin } | Self::VaultFill { vault_ref, expected_origin } => {
+            Self::VaultLogin { vault_ref, expected_origin, .. } | Self::VaultFill { vault_ref, expected_origin, .. } => {
                 format!("Sign in to {expected_origin} with {vault_ref} (done by the app itself)")
             }
             Self::Extract { key, anchor, .. } => format!("Read {key} from {}", anchor.title()),
@@ -281,6 +312,13 @@ impl ActionStep {
     pub fn check(&self) -> Res<()> {
         if let Some(anchor) = self.anchor() {
             anchor.check()?;
+        }
+        if !matches!(self, Self::Wait { .. }) {
+            if let Some(ms) = self.timeout_ms() {
+                if !(100..=MAX_WAIT_MS).contains(&ms) {
+                    return Err(format!("Step timeout must be between 100 and {MAX_WAIT_MS} ms"));
+                }
+            }
         }
         let secret = self.anchor().is_some_and(StepAnchor::is_password);
         match self {
@@ -306,7 +344,7 @@ impl ActionStep {
                 }
                 [text, url_contains].into_iter().flatten().try_for_each(|t| short(t, 1024, "What to wait for"))?;
             }
-            Self::VaultLogin { vault_ref, expected_origin } | Self::VaultFill { vault_ref, expected_origin } => {
+            Self::VaultLogin { vault_ref, expected_origin, .. } | Self::VaultFill { vault_ref, expected_origin, .. } => {
                 VaultRef::resolve(Some(vault_ref), None)?;
                 if validate_vault_origin(expected_origin)? != *expected_origin {
                     return Err(format!("{expected_origin:?} is not an origin like https://example.org"));

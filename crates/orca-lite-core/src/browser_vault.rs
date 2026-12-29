@@ -315,6 +315,19 @@ pub fn preflight(entry: &VaultEntryMeta) -> String {
 
 pub struct Submission(Zeroizing<String>);
 impl Submission {
+    pub fn with_done_token(mut self, token: &str) -> Res<Self> {
+        if token.len() != 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("Invalid login token".into());
+        }
+        if !self.0.ends_with(')') {
+            return Err("Invalid submission script".into());
+        }
+        self.0.pop();
+        self.0.push_str(",'");
+        self.0.push_str(token);
+        self.0.push_str("')");
+        Ok(self)
+    }
     pub fn evaluate(self, run: impl FnOnce(&str) -> Res<()>) -> Res<()> {
         run(&self.0)
     }

@@ -80,3 +80,138 @@ test('context and snapshots omit sensitive controls and hidden text', () => {
   assert.equal(response.text.length, 3)
   w.close()
 })
+
+test('React 17+ root-delegated form without method succeeds while un-prevented GET form is 100% blocked', () => {
+  // 1. React 17+ attaches its submit delegator at #root (bubble phase), NOT on <form>.
+  const reactHtml = '<div id="root"><form><input type="email"><input type="password"><button type="submit">Log in</button></form></div>'
+  const w1 = page(reactHtml)
+  const run1 = w1.eval(login)
+  const pw1 = w1.document.querySelector('[type=password]')
+  let reactPayload = null
+  w1.document.getElementById('root').addEventListener('submit', e => {
+    e.preventDefault()
+    reactPayload = [e.target.elements[0].value, pw1.value]
+  })
+  assert.equal(run1({ origin, username: 'react@example.com' }), 'ready')
+  assert.equal(run1({ origin, username: 'react@example.com' }, () => 'secret-pass'), 'submitted')
+  assert.deepEqual(reactPayload, ['react@example.com', 'secret-pass'])
+  assert.equal(pw1.value, '')
+  w1.close()
+
+  // 2. Plain un-prevented <form> without method (native GET) MUST still be 100% prevented.
+  const getHtml = '<div id="root"><form><input type="email"><input type="password"><button type="submit">Log in</button></form></div>'
+  const w2 = page(getHtml)
+  const run2 = w2.eval(login)
+  const pw2 = w2.document.querySelector('[type=password]')
+  let submitEvent = null
+  w2.addEventListener('submit', e => {
+    submitEvent = e
+  })
+  assert.equal(run2({ origin, username: 'plain@example.com' }, () => 'secret-pass'), 'login_form_ambiguous_or_missing')
+  assert.ok(submitEvent, 'submit event should have fired')
+  assert.equal(submitEvent.defaultPrevented, true, 'native GET submission must have preventDefault called')
+  assert.equal(pw2.value, '')
+  w2.close()
+})
+
+test('disabled submit button is filled first and submitted once enabled (sync and async polling)', async () => {
+  // 1. Button enabled synchronously when inputs are filled
+  const html = '<div id="root"><form><input type="email"><input type="password"><button type="submit" disabled>Sign in</button></form></div>'
+  const w1 = page(html)
+  const run1 = w1.eval(login)
+  const user1 = w1.document.querySelector('[type=email]')
+  const pw1 = w1.document.querySelector('[type=password]')
+  const btn1 = w1.document.querySelector('button')
+  const update1 = () => { btn1.disabled = !(user1.value && pw1.value) }
+  user1.addEventListener('input', update1)
+  pw1.addEventListener('input', update1)
+  let captured1 = null
+  w1.document.getElementById('root').addEventListener('submit', e => {
+    e.preventDefault()
+    captured1 = [user1.value, pw1.value]
+  })
+  assert.equal(run1({ origin, username: 'sync@example.com' }), 'ready')
+  assert.equal(run1({ origin, username: 'sync@example.com' }, () => 'sync-pw'), 'submitted')
+  assert.deepEqual(captured1, ['sync@example.com', 'sync-pw'])
+  assert.equal(pw1.value, '')
+  w1.close()
+
+  // 2. Button enabled asynchronously (e.g. React batched state tick after 80ms)
+  const w2 = page(html)
+  const run2 = w2.eval(login)
+  const user2 = w2.document.querySelector('[type=email]')
+  const pw2 = w2.document.querySelector('[type=password]')
+  const btn2 = w2.document.querySelector('button')
+  pw2.addEventListener('input', () => {
+    if (user2.value && pw2.value) setTimeout(() => { btn2.disabled = false }, 80)
+  })
+  let captured2 = null
+  w2.document.getElementById('root').addEventListener('submit', e => {
+    e.preventDefault()
+    captured2 = [user2.value, pw2.value]
+  })
+  const replies = []
+  w2.ipc = { postMessage: raw => replies.push(JSON.parse(raw)) }
+  const token = 'b'.repeat(32)
+  assert.equal(run2({ origin, username: 'async@example.com' }, () => 'async-pw', token), 'waiting_submit')
+  await new Promise(resolve => setTimeout(resolve, 220))
+  assert.equal(replies.length, 1)
+  assert.equal(replies[0].reqId, token)
+  assert.equal(replies[0].result.status, 'submitted')
+  assert.ok(!JSON.stringify(replies).includes('async-pw'))
+  assert.deepEqual(captured2, ['async@example.com', 'async-pw'])
+  assert.equal(pw2.value, '')
+  w2.close()
+})
+
+test('passive reCAPTCHA v3 badge does not false-positive while active challenges still trigger captcha_detected', () => {
+  // Passive reCAPTCHA v3 badges must NOT block login.
+  for (const html of [
+    form + '<div class="grecaptcha-badge"><div class="grecaptcha-logo"><iframe src="/recaptcha/api2/anchor?ar=1&size=invisible"></iframe></div><div class="grecaptcha-error">protected by reCAPTCHA</div></div>',
+    form + '<div class="g-recaptcha" data-sitekey="6LeIxAcTAAAA" data-size="invisible"></div>',
+    '<form method="post"><input type="email"><input type="password"><button class="g-recaptcha" data-sitekey="6LeIxAcTAAAA" data-action="login">Sign in</button></form>',
+  ]) {
+    const w = page(html)
+    assert.equal(w.eval(login)({ origin }), 'ready', html)
+    w.close()
+  }
+  // Real interactive challenges MUST still return captcha_detected.
+  for (const html of [
+    form + '<iframe src="/recaptcha/api2/bframe?hl=en"></iframe>',
+    form + '<div class="g-recaptcha" data-sitekey="6LeIxAcTAAAA"></div>',
+    form + '<div class="cf-turnstile"></div>',
+    form + '<p>I\'m not a robot</p>',
+  ]) {
+    const w = page(html)
+    assert.equal(w.eval(login)({ origin }), 'captcha_detected', html)
+    w.close()
+  }
+})
+
+test('page_context prioritizes dragged selection, viewport text, and structure while keeping passwords 0B', () => {
+  const w = page(`
+    <header><h1>Main Heading</h1><a href="https://example.com/docs">Docs</a></header>
+    <main>
+      <p id="off">Offscreen preamble text</p>
+      <p id="vp">Viewport visible paragraph</p>
+      <table><thead><tr><th>Metric</th><th>Value</th></tr></thead><tbody><tr><td>Users</td><td>42</td></tr></tbody></table>
+      <input type="password" value="hunter2">
+    </main>
+  `)
+  w.innerWidth = 1000
+  w.innerHeight = 800
+  w.document.getElementById('off').getBoundingClientRect = () => ({ left: 0, top: 2000, right: 200, bottom: 2040, width: 200, height: 40 })
+  w.document.getElementById('vp').getBoundingClientRect = () => ({ left: 0, top: 100, right: 200, bottom: 140, width: 200, height: 40 })
+  w.getSelection = () => ({ toString: () => 'Dragged snippet' })
+  let response
+  w.ipc = { postMessage: text => { response = JSON.parse(text).result } }
+  w.eval(dom)({ action: 'page_context', max_chars: 1000 }, 'id')
+  assert.equal(response.hasSelection, true)
+  assert.equal(response.selection, 'Dragged snippet')
+  assert.ok(response.text.startsWith('[Selected text]\nDragged snippet'))
+  assert.ok(response.text.indexOf('Viewport visible paragraph') < response.text.indexOf('Offscreen preamble text'))
+  assert.ok(response.text.includes('h1: Main Heading'))
+  assert.ok(response.text.includes('https://example.com/docs'))
+  assert.ok(!JSON.stringify(response).includes('hunter2'))
+  w.close()
+})

@@ -114,6 +114,10 @@ pub struct BrowserPrefs {
     pub default_chat_agent: Option<BrowserChatAgentPref>,
     pub bookmarks_bar_visible: bool,
     pub chat_panel_width: Option<u32>,
+    #[serde(default)]
+    pub last_url: Option<String>,
+    #[serde(default)]
+    pub browser_dock_width: Option<u32>,
 }
 
 pub fn preferences(config: &Config) -> Res<BrowserPrefs> {
@@ -122,8 +126,39 @@ pub fn preferences(config: &Config) -> Res<BrowserPrefs> {
 
 pub fn save_preferences(config: &Config, mut prefs: BrowserPrefs) -> Res<()> {
     let _guard = lock(config, PREFS)?;
-    prefs.zoom_by_origin = preferences(config)?.zoom_by_origin;
+    let existing = preferences(config)?;
+    prefs.zoom_by_origin = existing.zoom_by_origin;
+    prefs.last_url = match prefs.last_url {
+        Some(raw) => browser_policy::destination(&raw).ok().or(existing.last_url),
+        None => existing.last_url,
+    };
+    if prefs.browser_dock_width.is_none() {
+        prefs.browser_dock_width = existing.browser_dock_width;
+    }
     save(config, PREFS, &prefs)
+}
+
+pub fn last_url(config: &Config) -> Res<Option<String>> {
+    Ok(preferences(config)?
+        .last_url
+        .and_then(|u| browser_policy::destination(&u).ok()))
+}
+
+pub fn set_last_url(config: &Config, url: &str) -> Res<Option<String>> {
+    if url == "about:blank" {
+        return Ok(None);
+    }
+    let Ok(clean) = browser_policy::destination(url) else {
+        return Ok(None);
+    };
+    let _guard = lock(config, PREFS)?;
+    let mut prefs = preferences(config)?;
+    if prefs.last_url.as_deref() == Some(clean.as_str()) {
+        return Ok(Some(clean));
+    }
+    prefs.last_url = Some(clean.clone());
+    save(config, PREFS, &prefs)?;
+    Ok(Some(clean))
 }
 
 pub fn zoom(config: &Config, url: &str) -> Res<f64> {
