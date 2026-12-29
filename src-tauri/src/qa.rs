@@ -12,6 +12,8 @@ pub const BROWSER_TOOLS: u8 = 22;
 pub const COMPOSER: u8 = 23;
 /// Wave A end-to-end verification: Phase 10B browser actions + Track A2 visual schedule builder.
 pub const WAVE_A: u8 = 24;
+/// Wave B end-to-end verification: Track B1 search/navigator/0px overflow + Track B2 sidecar side chat.
+pub const WAVE_B: u8 = 25;
 
 pub fn scene(hidden: bool, data: &Path, value: &str) -> Option<u8> {
     let folder = data.parent()?;
@@ -21,7 +23,7 @@ pub fn scene(hidden: bool, data: &Path, value: &str) -> Option<u8> {
     {
         return None;
     }
-    value.parse().ok().filter(|n| *n <= WAVE_A)
+    value.parse().ok().filter(|n| *n <= WAVE_B)
 }
 
 #[cfg(target_os = "macos")]
@@ -43,15 +45,33 @@ pub fn png(image: &objc2_app_kit::NSImage) -> Result<Vec<u8>, String> {
 }
 
 pub fn watch_probe(handle: tauri::AppHandle) {
+    use std::io::BufRead;
     use tauri::Manager;
     std::thread::spawn(move || {
-        let mut command = String::new();
-        if std::io::stdin().read_line(&mut command).is_ok() && command.trim() == "detach" {
-            match handle.state::<crate::App>().ptys.keep_all() {
-                Ok(()) => handle.exit(0),
-                Err(e) => {
-                    crate::diagnostics::log("error", "qa_detach_failed", serde_json::json!({"error":e}));
-                    handle.exit(1);
+        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed == "detach" {
+                match handle.state::<crate::App>().ptys.keep_all() {
+                    Ok(()) => handle.exit(0),
+                    Err(e) => {
+                        crate::diagnostics::log("error", "qa_detach_failed", serde_json::json!({"error":e}));
+                        handle.exit(1);
+                    }
+                }
+                return;
+            }
+            if let Some(rest) = trimmed.strip_prefix("resize ") {
+                let mut parts = rest.split_whitespace();
+                if let (Some(w), Some(h)) = (
+                    parts.next().and_then(|s| s.parse::<f64>().ok()),
+                    parts.next().and_then(|s| s.parse::<f64>().ok()),
+                ) {
+                    let w = w.clamp(900.0, 2560.0);
+                    let h = h.clamp(560.0, 1600.0);
+                    if let Some(win) = handle.get_webview_window("main") {
+                        let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(w, h)));
+                        crate::diagnostics::log("info", "qa_resized", serde_json::json!({"width":w,"height":h}));
+                    }
                 }
             }
         }

@@ -324,7 +324,7 @@ export default function SidecarBrowser() {
     closing.current = true
     try {
       await browser.close()
-      updateSettings(isRailTab(rail) ? { sidecarTab: rail } : { sidecarOpen: false, sidecarTab: null })
+      updateSettings(isRailTab(rail) ? { sidecarOpen: true, sidecarTab: rail } : { sidecarOpen: false, sidecarTab: null })
     } catch (reason) {
       closing.current = false
       fail(reason)

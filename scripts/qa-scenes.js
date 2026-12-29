@@ -51,6 +51,487 @@ async (scene) => {
     return
   }
   try {
+    if (scene === 25) {
+      // scripts/qa-wave-b-e2e.py coordinates Wave B:
+      // Track B1 (In-Chat Search, Cross-Chat Search, Conversation Navigator + Pin persistence, 0px Horizontal Overflow)
+      // + Track B2 (Sidecar Side Chat isolated Q&A, @browser_action skill, unified rail & Airspace).
+      const record = (event, data) => invoke('log_event', { level: 'info', event, data })
+      const isMac = navigator.userAgent.includes('Mac')
+      const mod = isMac ? { metaKey: true } : { ctrlKey: true }
+      const name = el => (
+        el.getAttribute('aria-label') ||
+        [...(el.labels ?? [])].map(l => l.querySelector('span')?.textContent?.trim()).find(Boolean) ||
+        el.textContent || ''
+      ).trim()
+      const get = (label, within = () => document) => wait(label, () =>
+        [...within()?.querySelectorAll('button, [role=tab], textarea, select, input, [role=combobox]') ?? []].find(el => name(el) === label && !el.disabled))
+      const click = async (label, within) => (await get(label, within)).click()
+      const set = async (label, value, within) => {
+        const node = await get(label, within)
+        await wait(label + ' offers ' + value, () => node.tagName !== 'SELECT' || [...node.options].some(o => o.value === value))
+        Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), 'value').set.call(node, value)
+        if (node.tagName !== 'SELECT' && node.type !== 'number' && typeof node.setSelectionRange === 'function') {
+          try { node.setSelectionRange(value.length, value.length) } catch {}
+        }
+        node.dispatchEvent(new Event(node.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }))
+        return node
+      }
+      const key = (node, value, extra = {}) =>
+        node.dispatchEvent(new KeyboardEvent('keydown', { key: value, bubbles: true, cancelable: true, ...extra }))
+      const pickSelect = async (label, optionPrefix, within = () => document) => {
+        const trigger = await wait('select ' + label, () => {
+          const el = within()?.querySelector('[role="combobox"][aria-label="' + label + '"]')
+          return el && !el.disabled ? el : null
+        })
+        trigger.focus()
+        key(trigger, 'Enter')
+        const opt = await wait('option ' + optionPrefix, () =>
+          [...document.querySelectorAll('[role="option"]')].find(el => el.textContent.trim().startsWith(optionPrefix))
+        )
+        key(opt, 'Enter')
+        await wait('select closed ' + label, () => !document.querySelector('[role="listbox"]'))
+      }
+      const main = () => document.querySelector('main') ?? document
+      const dock = () => document.querySelector('aside[aria-label="Sidecar"]')
+      const side = () => document.querySelector('section[aria-label="사이드 챗"]')
+      const nav = () => document.querySelector('section[aria-label="대화 네비게이터"]')
+      const logBox = () => document.querySelector('[role="log"][aria-label="Conversation"]')
+      const repos = await wait('repos loaded', async () => {
+        const list = await invoke('repos_list')
+        return list.length ? list : null
+      })
+      const workspace = repos[0].worktrees[0].path
+      const wtThreads = await wait('seeded worktree threads', async () => {
+        const list = await invoke('threads_list', { kind: 'worktree', scope: workspace })
+        return list.find(t => t.title === 'WaveB Main Long Chat') ? list : null
+      })
+      const mainThread = wtThreads.find(t => t.title === 'WaveB Main Long Chat')
+      const otherWtThread = wtThreads.find(t => t.title === 'WaveB Other Worktree Chat')
+      if (!mainThread || !otherWtThread) throw Error('Missing seeded Wave B worktree threads')
+
+      const existingPins = await invoke('list_turn_pins', { threadId: mainThread.id })
+      if (existingPins.length > 0) {
+        // --- Pass 2: Post-Restart Persistence + Reset Verification ---
+        await record('qa_wave_b_pass2_ready', { mainThreadId: mainThread.id, pinCount: existingPins.length })
+        await wait('chat ready pass2', () => !!main().querySelector('[role="combobox"][aria-label="Chat"]'))
+        if (!main().querySelector('[role="combobox"][aria-label="Chat"]').textContent.includes('WaveB Main Long Chat')) {
+          await pickSelect('Chat', 'WaveB Main Long Chat', main)
+        }
+        await wait('main thread messages pass2', () => logBox()?.textContent.includes('FINAL_TURN_MARKER_160'))
+
+        // Open Navigator and verify Turn 1 & Turn 80 pins persisted after real app restart
+        if (!nav()) {
+          window.dispatchEvent(new KeyboardEvent('keydown', { key: 'o', code: 'KeyO', shiftKey: true, ...mod, bubbles: true, cancelable: true }))
+        }
+        await wait('navigator open pass2', () => nav() && nav().querySelectorAll('[data-turn]').length === 160)
+        await click('별표한 질문만', nav)
+        const persistedPins = await wait('persisted pins after restart', () => {
+          const turns = [...nav().querySelectorAll('[data-turn]')].map(el => el.dataset.turn)
+          return turns.length === 2 ? turns : null
+        })
+        await click('별표한 질문만', nav)
+
+        // Open Side Chat via Cmd/Ctrl+. shortcut and verify persisted history
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: '.', code: 'Period', ...mod, bubbles: true, cancelable: true }))
+        await wait('side chat persisted after restart', () =>
+          side()?.textContent.includes('side_isolated_ok') && side()?.textContent.includes('side_browser_ok')
+        )
+        const mainBeforeReset = await invoke('thread_messages', { id: mainThread.id })
+        const sideBeforeReset = await invoke('side_chat_get', { mainThreadId: mainThread.id })
+
+        // Reset Side Chat and confirm main chat untouched
+        await click('사이드 챗 초기화', side)
+        await wait('side chat reset empty', () => side()?.textContent.includes('메인 대화와 섞이지 않는'))
+        const sideAfterReset = await invoke('side_chat_get', { mainThreadId: mainThread.id })
+        const mainAfterReset = await invoke('thread_messages', { id: mainThread.id })
+
+        await record('qa_wave_b_pass2_complete', {
+          persistedPins,
+          sideMessagesBeforeReset: sideBeforeReset.messages.length,
+          sideMessagesAfterReset: sideAfterReset.messages.length,
+          mainMessagesBeforeReset: mainBeforeReset.length,
+          mainMessagesAfterReset: mainAfterReset.length
+        })
+        return
+      }
+
+      // --- Pass 1: Full Wave B Scenarios 1-6 ---
+      await record('qa_wave_b_pass1_ready', { mainThreadId: mainThread.id, otherWtThreadId: otherWtThread.id })
+      await wait('main 160-turn chat rendered', () => logBox()?.textContent.includes('FINAL_TURN_MARKER_160'), 30000)
+      if (window.__xss !== undefined || logBox().querySelectorAll('img').length > 0) {
+        throw Error('XSS or raw HTML injection detected in chat transcript')
+      }
+
+      // === Scenario 1: In-Chat Search (160 turns, hostile HTML/regex, collapsed tool auto-expand, filters, Esc) ===
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', code: 'KeyF', ...mod, bubbles: true, cancelable: true }))
+      const findInput = await wait('in-chat find input', () => document.querySelector('input[aria-label="대화에서 찾기"]'))
+      await set('대화에서 찾기', 'WAVEB_NEEDLE_ALPHA')
+      const countText = () => document.querySelector('[data-find-bar] [aria-label="검색 결과"]')?.textContent?.trim() ?? ''
+      await wait('in-chat needle count', () => countText() === '1 / 3')
+      key(findInput, 'Enter')
+      await wait('cycle next', () => countText() === '2 / 3')
+      key(findInput, 'Enter', { shiftKey: true })
+      await wait('cycle prev', () => countText() === '1 / 3')
+
+      // Case-sensitive toggle & speaker filter
+      await click('대소문자 구분', () => document.querySelector('[data-find-bar]'))
+      await wait('case-sensitive count', () => countText() === '1 / 2')
+      await click('대소문자 구분', () => document.querySelector('[data-find-bar]'))
+      await wait('case-insensitive restored', () => countText() === '1 / 3')
+      await set('발화자', 'user', () => document.querySelector('[data-find-bar]'))
+      await wait('speaker user count', () => countText() === '1 / 1')
+      await set('발화자', 'assistant', () => document.querySelector('[data-find-bar]'))
+      await wait('speaker assistant count', () => countText() === '1 / 2')
+      await set('발화자', 'all', () => document.querySelector('[data-find-bar]'))
+      await wait('speaker all restored', () => countText() === '1 / 3')
+
+      // Hostile HTML & regex metacharacters
+      await set('대화에서 찾기', '<script>window.__xss=1</script>')
+      await wait('hostile html literal match', () => countText() === '1 / 1')
+      const htmlMarkText = document.querySelector('mark[data-match="start"]')?.textContent ?? ''
+      await set('대화에서 찾기', '.*+?[]()')
+      await wait('regex literal match', () => countText() === '1 / 1')
+
+      // Collapsed tool output auto-expands on match jump
+      await set('대화에서 찾기', 'HIDDEN_TOOL_NEEDLE_WAVEB')
+      await wait('tool match found', () => countText() === '1 / 1')
+      const toolAutoExpanded = await wait('collapsed tool auto-expanded', () => {
+        const activeMark = document.querySelector('mark[data-active]')
+        const details = activeMark?.closest('details')
+        return details?.open === true
+      })
+
+      // Escape clears all marks and closes FindBar
+      key(findInput, 'Escape')
+      await wait('find bar closed', () => !document.querySelector('[data-find-bar]') && document.querySelectorAll('mark').length === 0)
+      if (window.__xss !== undefined) throw Error('XSS executed during search')
+
+      // === Scenario 2: Cross-Chat Local Search (Cmd/Ctrl+Shift+F) across bot + worktree ===
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', code: 'KeyF', shiftKey: true, ...mod, bubbles: true, cancelable: true }))
+      await wait('cross-chat search focused', () => document.activeElement?.getAttribute('aria-label') === '전체 대화에서 찾기')
+      await set('전체 대화에서 찾기', 'CROSS_CHAT_BOT_TOKEN_888')
+      const botHitBtn = await wait('bot cross-chat hit', () =>
+        [...document.querySelectorAll('[aria-label="전체 대화 검색 결과"] li button')].find(
+          el => el.textContent.includes('WaveB Bot Chat') && el.querySelector('mark')?.textContent === 'CROSS_CHAT_BOT_TOKEN_888'
+        )
+      )
+      botHitBtn.click()
+      await wait('jumped to bot chat exact match', () =>
+        logBox()?.textContent.includes('CROSS_CHAT_BOT_TOKEN_888') &&
+        document.querySelector('mark[data-active]')?.textContent === 'CROSS_CHAT_BOT_TOKEN_888'
+      )
+
+      await set('전체 대화에서 찾기', 'CROSS_CHAT_WT_TOKEN_777')
+      const wt2HitBtn = await wait('wt2 cross-chat hit', () =>
+        [...document.querySelectorAll('[aria-label="전체 대화 검색 결과"] li button')].find(
+          el => el.textContent.includes('WaveB Other Worktree Chat') && el.querySelector('mark')?.textContent === 'CROSS_CHAT_WT_TOKEN_777'
+        )
+      )
+      wt2HitBtn.click()
+      await wait('jumped to wt2 exact match', () =>
+        logBox()?.textContent.includes('CROSS_CHAT_WT_TOKEN_777') &&
+        document.querySelector('mark[data-active]')?.textContent === 'CROSS_CHAT_WT_TOKEN_777'
+      )
+
+      // Jump back to Main Long Chat & clear cross-chat search
+      await set('전체 대화에서 찾기', 'FINAL_TURN_MARKER_160')
+      const wt1HitBtn = await wait('wt1 cross-chat hit', () =>
+        [...document.querySelectorAll('[aria-label="전체 대화 검색 결과"] li button')].find(
+          el => el.textContent.includes('WaveB Main Long Chat')
+        )
+      )
+      wt1HitBtn.click()
+      await wait('returned to main long chat', () => logBox()?.textContent.includes('FINAL_TURN_MARKER_160'))
+      await click('전체 검색 지우기')
+      const openFind = document.querySelector('input[aria-label="대화에서 찾기"]')
+      if (openFind) key(openFind, 'Escape')
+      await wait('cross search & find bar cleared', () => !document.querySelector('[data-find-bar]') && document.querySelectorAll('mark').length === 0)
+
+      // === Scenario 3: Conversation Navigator (160 turns, badges, click jump, scroll sync, filter, pin) ===
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'o', code: 'KeyO', shiftKey: true, ...mod, bubbles: true, cancelable: true }))
+      await wait('navigator opened with 160 turns', () => nav() && nav().querySelectorAll('[data-turn]').length === 160)
+      const turn1Badges = [...nav().querySelectorAll('[data-turn="1"] [role="img"]')].map(el => el.getAttribute('aria-label'))
+      const turn2Badges = [...nav().querySelectorAll('[data-turn="2"] [role="img"]')].map(el => el.getAttribute('aria-label'))
+
+      // Click jump to Turn 80
+      nav().querySelector('[data-turn="80"] button').click()
+      await wait('navigator jumped to turn 80', () => nav().querySelector('[data-turn="80"] button[aria-current="true"]'))
+
+      // Scroll sync back to Turn 1 (wait past JUMP_MS hold window while scrolling)
+      await wait('navigator scroll sync to turn 1', () => {
+        const box = logBox()
+        if (box) {
+          box.scrollTop = 0
+          box.dispatchEvent(new Event('scroll'))
+        }
+        return !!nav().querySelector('[data-turn="1"] button[aria-current="true"]')
+      }, 5000)
+
+      // Instant filter
+      await set('질문 필터', 'FINAL_TURN_MARKER_160', nav)
+      await wait('navigator filtered to turn 160', () => {
+        const rows = [...nav().querySelectorAll('[data-turn]')]
+        return rows.length === 1 && rows[0].dataset.turn === '160'
+      })
+      await set('질문 필터', '', nav)
+      await wait('navigator filter cleared', () => nav().querySelectorAll('[data-turn]').length === 160)
+
+      // Pin Turn 1 and Turn 80 + pinned-only filter
+      await click('질문 1 별표', nav)
+      await wait('turn 1 pinned', () => nav().querySelector('[aria-label="질문 1 별표 해제"]'))
+      await click('질문 80 별표', nav)
+      await wait('turn 80 pinned', () => nav().querySelector('[aria-label="질문 80 별표 해제"]'))
+      await click('별표한 질문만', nav)
+      const pinnedTurns = await wait('pinned only filter', () => {
+        const list = [...nav().querySelectorAll('[data-turn]')].map(el => el.dataset.turn)
+        return list.length === 2 ? list : null
+      })
+      await click('별표한 질문만', nav)
+      await wait('all 160 turns restored', () => nav().querySelectorAll('[data-turn]').length === 160)
+
+      // === Scenario 4: Zero Horizontal Overflow at 900px, 1024px, 1280px (chat main + bot) ===
+      const requestResize = async (width, height) => {
+        await record('qa_wave_b_resize_req', { width, height })
+        await wait('window width ' + width, () => Math.abs(window.innerWidth - width) <= 4, 15000)
+        await delay(180)
+      }
+      const measureSurface = (surface) => {
+        const rootEl = document.documentElement
+        const mainEl = document.querySelector('main[data-workspace-shell-content]')
+        const primaryEl = logBox() ?? mainEl
+        const tableBox = [...document.querySelectorAll('.markdown-body table')].map(t => t.parentElement).find(Boolean)
+        const preBox = [...document.querySelectorAll('.markdown-body pre')].find(p => p.scrollWidth > p.clientWidth)
+        return {
+          surface,
+          innerWidth: window.innerWidth,
+          root: { client: rootEl.clientWidth, scroll: rootEl.scrollWidth },
+          main: { client: mainEl.clientWidth, scroll: mainEl.scrollWidth },
+          primary: { client: primaryEl.clientWidth, scroll: primaryEl.scrollWidth },
+          tableIsolated: tableBox ? { client: tableBox.clientWidth, scroll: tableBox.scrollWidth, overflowX: getComputedStyle(tableBox).overflowX } : null,
+          codeIsolated: preBox ? { client: preBox.clientWidth, scroll: preBox.scrollWidth, overflowX: getComputedStyle(preBox).overflowX } : null
+        }
+      }
+
+      // Scroll to Turn 80 (220-char URL/path + wide table + long code block) with sidebar + right rail open
+      nav().querySelector('[data-turn="80"] button').click()
+      await wait('turn 80 table rendered', () => document.querySelector('.markdown-body table'))
+      const overflowMetrics = []
+      for (const width of [900, 1024, 1280]) {
+        await requestResize(width, 760)
+        overflowMetrics.push(measureSurface('chat_main'))
+      }
+
+      // Switch to Local Bots (qa-bot chat + Items board) and measure 900px, 1024px, 1280px
+      await click('Local Bots')
+      await wait('bot chat with long table rendered', () =>
+        logBox()?.textContent.includes('CROSS_CHAT_BOT_TOKEN_888') && !!document.querySelector('.markdown-body table')
+      )
+      for (const width of [900, 1024, 1280]) {
+        await requestResize(width, 760)
+        overflowMetrics.push(measureSurface('bot_chat'))
+      }
+      await click('Items')
+      await wait('bot items board rendered', () => document.body.innerText.includes('BOT_LONG_ITEM_MARKER'))
+      await requestResize(900, 760)
+      overflowMetrics.push(measureSurface('bot_items'))
+
+      // Restore comfortable width and switch back to Workspaces -> Main Long Chat
+      await requestResize(1280, 860)
+      await click('Workspaces')
+      await wait('back in main long chat', () => logBox()?.textContent.includes('FINAL_TURN_MARKER_160'))
+
+      // === Scenario 5 & 6: Sidecar Side Chat + Parallel Streaming + @브라우저스킬 + Unified Rail & Airspace ===
+      const mainMessagesBefore = await invoke('thread_messages', { id: mainThread.id })
+      const mainThreadBefore = (await invoke('threads_list', { kind: 'worktree', scope: workspace })).find(t => t.id === mainThread.id)
+      const turn160User = mainMessagesBefore.findLast(m => m.role === 'user')
+      const turn160Reply = mainMessagesBefore.findLast(m => m.role === 'assistant')
+
+      // Trigger 1: Per-message "사이드 챗으로 물어보기"
+      const userMsgEl = await wait('turn 160 user row', () => document.querySelector('[data-message-id="' + turn160User.id + '"]'))
+      userMsgEl.querySelector('[aria-label="사이드 챗으로 물어보기"]').click()
+      await wait('side chat opened with quote', () =>
+        side()?.querySelector('[aria-label="첨부 인용"]')?.textContent.includes('QUOTE_TARGET_PHRASE_BETA')
+      )
+      const snapBtn = () => side().querySelector('button[aria-label="최근 메인 맥락 스냅샷"]')
+      const snapInitiallyOffWithQuote = snapBtn().getAttribute('aria-pressed') === 'false'
+      snapBtn().click()
+      await wait('snapshot toggled ON', () => snapBtn().getAttribute('aria-pressed') === 'true')
+
+      // Trigger 2: Text drag-selection floating popover ("사이드 챗에 인용")
+      const replyMsgEl = document.querySelector('[data-message-id="' + turn160Reply.id + '"]')
+      const walker = document.createTreeWalker(replyMsgEl, NodeFilter.SHOW_TEXT)
+      let targetTextNode = null
+      while (walker.nextNode()) {
+        if (walker.currentNode.textContent.includes('DRAG_SELECT_SNIPPET_GAMMA')) {
+          targetTextNode = walker.currentNode
+          break
+        }
+      }
+      if (!targetTextNode) throw Error('Missing drag-select target text node')
+      const range = document.createRange()
+      const idx = targetTextNode.textContent.indexOf('DRAG_SELECT_SNIPPET_GAMMA')
+      range.setStart(targetTextNode, idx)
+      range.setEnd(targetTextNode, idx + 'DRAG_SELECT_SNIPPET_GAMMA'.length)
+      const sel = window.getSelection()
+      sel.removeAllRanges()
+      sel.addRange(range)
+      logBox().dispatchEvent(new MouseEvent('mouseup', { bubbles: true }))
+      const floatMenu = await wait('floating quote menu', () =>
+        document.querySelector('[data-slot="popover-content"][role="menu"][aria-label="선택 텍스트 인용"]')
+      )
+      floatMenu.querySelector('[role="menuitem"]').click()
+      await wait('second quote chip attached', () =>
+        side().querySelectorAll('[aria-label="첨부 인용"] li').length === 2 &&
+        side().querySelector('[aria-label="첨부 인용"]').textContent.includes('DRAG_SELECT_SNIPPET_GAMMA')
+      )
+
+      // Independent Agent (codex != main claude), Model (side-gpt-5), Effort (high), default read mode
+      const sideDefaultRead = side().querySelector('[aria-label="Access"]').textContent.includes('Read only')
+      await pickSelect('사이드 챗 에이전트', 'Codex', side)
+      await click('Model and effort', side)
+      await set('Chat model', ' custom')
+      await set('Chat custom model', 'side-gpt-5')
+      await click('Apply')
+      await set('Chat effort', 'high')
+      key(await get('Chat effort'), 'Escape')
+      await wait('side model applied', () => side().querySelector('[aria-label="Model and effort"]').textContent.includes('side-gpt-5'))
+      const mainStillClaude = main().querySelector('[aria-label="Agent"]').textContent.includes('Claude Code')
+
+      // Send Side Chat question on Main Long Chat
+      await set('사이드 챗 메시지', 'scenario=side_isolated explain both quotes', side)
+      await click('사이드 챗 보내기', side)
+      await wait('side isolated answer', () =>
+        side()?.textContent.includes('side_isolated_ok') && !side()?.querySelector('[aria-label="사이드 챗 중지"]'), 30000
+      )
+
+      const mainMessagesAfterSide = await invoke('thread_messages', { id: mainThread.id })
+      const mainThreadAfterSide = (await invoke('threads_list', { kind: 'worktree', scope: workspace })).find(t => t.id === mainThread.id)
+
+      // Parallel streaming test on Other Worktree Chat while Main Chat is actively streaming
+      await pickSelect('Chat', 'WaveB Other Worktree Chat', main)
+      await wait('other wt chat loaded', () => logBox()?.textContent.includes('CROSS_CHAT_WT_TOKEN_777'))
+      await set('Message', 'scenario=slow_main', main)
+      await click('Send', main)
+      await wait('main chat actively streaming', () => !!main().querySelector('[aria-label="Stop"]'))
+      // Immediately send Side Chat while main chat is streaming!
+      await set('사이드 챗 메시지', 'scenario=side_parallel quick check', side)
+      await click('사이드 챗 보내기', side)
+      await wait('side parallel answer finished', () =>
+        side()?.textContent.includes('side_parallel_ok') && !side()?.querySelector('[aria-label="사이드 챗 중지"]'), 30000
+      )
+      await wait('slow main finished', () =>
+        logBox()?.textContent.includes('slow_main_ok') && !main().querySelector('[aria-label="Stop"]'), 30000
+      )
+      const otherWtMsgs = await invoke('thread_messages', { id: otherWtThread.id })
+      const parallelNoContam = otherWtMsgs.every(m => !m.content.includes('side_parallel'))
+
+      // Switch back to Main Long Chat -> verify Side Chat persisted across thread switch!
+      await pickSelect('Chat', 'WaveB Main Long Chat', main)
+      await wait('main long chat & side chat restored', () =>
+        logBox()?.textContent.includes('FINAL_TURN_MARKER_160') && side()?.textContent.includes('side_isolated_ok')
+      )
+
+      // Unified Right Rail + Browser Airspace + @브라우저스킬 inside Side Chat
+      await record('qa_wave_b_browser_req', {})
+      await wait('browser fixture page loaded', () =>
+        document.querySelector('section[aria-label="Browser"] [title="WaveB Browser Fixture"]'), 30000
+      )
+      const browserStatus = await invoke('browser_status')
+      const origin = new URL(browserStatus.url).origin
+      await invoke('browser_action_save', {
+        input: {
+          name: 'wave-b-extract',
+          displayName: 'WaveB 추출',
+          description: 'Extracts WaveB metric for Side Chat',
+          allowedOrigins: [origin],
+          mode: 'deterministic',
+          steps: [
+            { kind: 'navigate', url: origin + '/data' },
+            { kind: 'extract', key: 'metric', anchor: { css: '#wave-b-metric', testId: 'wave-b-metric' }, mode: 'text' }
+          ]
+        }
+      })
+
+      // Open Page Chat beside browser & test unified rail switching (페이지 Chat <-> 네비게이터 <-> 사이드 챗)
+      await click('Page chat', dock)
+      const besideRail = await wait('beside rail open', () => dock().querySelector('[aria-label="Beside the page"]'))
+      const browserChatSpace = dock().style.getPropertyValue('--browser-chat-space')
+      const viewportRect = dock().querySelector('[aria-label="Browser viewport"]').getBoundingClientRect()
+      const railRect = besideRail.parentElement.getBoundingClientRect()
+      const airspaceNoOverlap = viewportRect.width > 0 && railRect.width > 0 && (viewportRect.x + viewportRect.width <= railRect.x + 1)
+      const browserOverflowZero = document.documentElement.scrollWidth <= document.documentElement.clientWidth
+
+      await click('네비게이터', () => besideRail)
+      await wait('navigator beside browser', () => nav() && nav().querySelectorAll('[data-turn]').length === 160)
+      await click('페이지 Chat', () => besideRail)
+      await wait('page chat beside browser', () => !!dock().querySelector('section[aria-label="Page chat"]'))
+      await click('사이드 챗', () => besideRail)
+      await wait('side chat beside browser', () => side()?.textContent.includes('side_isolated_ok'))
+
+      // Invoke @wave-b-extract browser skill inside Side Chat!
+      const sideInput = await set('사이드 챗 메시지', 'scenario=side_browser_skill @wave-b-ex', side)
+      await wait('browser skill option in side chat', () => {
+        const opt = document.querySelector('[aria-label="Skill list"] [role="option"]')
+        return opt && opt.textContent.includes('WaveB 추출') && opt.textContent.includes('Browser')
+      })
+      key(sideInput, 'Enter')
+      await wait('side skill chip picked', () => side().querySelector('[aria-label="Picked skills"]')?.textContent.includes('WaveB 추출'))
+      await click('사이드 챗 보내기', side)
+      await wait('side browser skill answer', () =>
+        side()?.textContent.includes('side_browser_ok') && !side()?.querySelector('[aria-label="사이드 챗 중지"]'), 30000
+      )
+
+      // Close browser -> Side Chat stays open cleanly in right dock
+      await click('Close browser', dock)
+      await wait('browser closed and side chat docked', () =>
+        !document.querySelector('section[aria-label="Browser"]') && side()?.textContent.includes('side_browser_ok')
+      )
+
+      // One-Click Reuse: Send to Main
+      const sendToMainButtons = [...side().querySelectorAll('button[aria-label="메인으로 보내기"]')]
+      sendToMainButtons.at(-1).click()
+      const mainComposerAfterSendToMain = await wait('main composer populated from side chat', () => {
+        const val = main().querySelector('textarea[aria-label="Message"]')?.value ?? ''
+        return val.includes('side_browser_ok') ? val : null
+      })
+      // Clear main composer (never auto-sent)
+      await set('Message', '', main)
+
+      // One-Click Reuse: Promote to new independent thread
+      const promoteButtons = [...side().querySelectorAll('button[aria-label="새 대화로 승격"]')]
+      promoteButtons.at(-1).click()
+      await wait('switched to promoted main thread', () =>
+        logBox()?.textContent.includes('side_browser_ok') &&
+        !logBox()?.textContent.includes('FINAL_TURN_MARKER_160')
+      )
+      const threadsAfterPromote = await invoke('threads_list', { kind: 'worktree', scope: workspace })
+      const promotedThread = threadsAfterPromote.find(t => t.id !== mainThread.id && t.id !== otherWtThread.id)
+      const mainMessagesFinalPass1 = await invoke('thread_messages', { id: mainThread.id })
+
+      await record('qa_wave_b_pass1_complete', {
+        htmlMarkText,
+        toolAutoExpanded,
+        turn1Badges,
+        turn2Badges,
+        pinnedTurns,
+        overflowMetrics,
+        snapInitiallyOffWithQuote,
+        sideDefaultRead,
+        mainStillClaude,
+        mainBeforeCount: mainMessagesBefore.length,
+        mainAfterSideCount: mainMessagesAfterSide.length,
+        mainFinalCount: mainMessagesFinalPass1.length,
+        mainSessionUnchanged: mainThreadBefore.sessionRef === mainThreadAfterSide.sessionRef && mainThreadAfterSide.agentId === 'claude',
+        mainContentUnchanged: JSON.stringify(mainMessagesBefore.map(m => m.content)) === JSON.stringify(mainMessagesFinalPass1.map(m => m.content)),
+        parallelNoContam,
+        browserChatSpace,
+        airspaceNoOverlap,
+        browserOverflowZero,
+        mainComposerAfterSendToMain,
+        promotedThreadId: promotedThread?.id ?? null
+      })
+      return
+    }
     if (scene === 24) {
       // scripts/qa-wave-a-e2e.py coordinates Wave A (Track A1 Phase 10B + Track A2 Automation Visual Schedule Builder).
       const record = (event, data) => invoke('log_event', { level: 'info', event, data })

@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { TriangleAlert, ArrowUp, ChevronRight, Copy, Lock, MessageSquarePlus, Search, Square, SquareTerminal, Trash2, Wrench } from 'lucide-react'
+import { createPortal } from 'react-dom'
+import { TriangleAlert, ArrowUp, ChevronRight, Copy, Lock, MessageSquarePlus, MessagesSquare, Search, Square, SquareTerminal, Trash2, Wrench } from 'lucide-react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { LoadingSpinner } from '@/components/ui/LoadingSpinner'
@@ -36,7 +37,7 @@ import { fromMcp } from '@/lib/mcp-support'
 import { limitText, reasonText, shortestWait, waitText } from '@/lib/reasons'
 import type { Highlight } from '@/lib/textHighlight'
 import { useLoad } from '@/lib/use-load'
-import { goTo, installedAgents, preferredAgent, updateSettings, useApp, type ActiveChat } from '@/store/app-store'
+import { askInSideChat, goTo, installedAgents, preferredAgent, updateSettings, useApp, type ActiveChat } from '@/store/app-store'
 import { ContentHeader, Empty, ErrorNote, FormDialog, IconButton } from '../shell/common'
 import { InterruptedBar } from '../shell/Interrupted'
 import { ContextChip } from '../sidecar/ContextChip'
@@ -183,10 +184,20 @@ function toolFailure(output = ''): string {
 function MessageRow({ message, agent, root, actions, find }: { message: Message; agent: string; root: string; actions: ToolActions; find?: Highlight }) {
   if (message.role === 'user') {
     return (
-      <div data-message-id={message.id} data-role="user" className="flex min-w-0 scroll-mt-6 justify-end">
+      <div data-message-id={message.id} data-role="user" className="group/message flex min-w-0 scroll-mt-6 flex-col items-end gap-1">
         <div className="max-w-[80%] min-w-0 rounded-xl border border-chat-user-border bg-chat-user-surface px-3 py-2 text-sm wrap-anywhere whitespace-pre-wrap text-chat-foreground-strong select-text">
           <Marked text={message.content} find={find} />
         </div>
+        {message.content ? (
+          <div className="flex items-center gap-1 opacity-0 transition-opacity group-focus-within/message:opacity-100 group-hover/message:opacity-100">
+            <IconButton
+              label="사이드 챗으로 물어보기"
+              onClick={() => askInSideChat(message.threadId, { messageId: message.id, role: 'user', text: message.content })}
+            >
+              <MessagesSquare />
+            </IconButton>
+          </div>
+        ) : null}
       </div>
     )
   }
@@ -239,6 +250,15 @@ function MessageRow({ message, agent, root, actions, find }: { message: Message;
             <LoadingSpinner className="size-3.5" />
             {agent} is working
             {message.permissionMode === 'full' ? <FullAccessBadge /> : null}
+            {message.content ? (
+              <IconButton
+                label="사이드 챗으로 물어보기"
+                className="opacity-0 group-focus-within/message:opacity-100 group-hover/message:opacity-100"
+                onClick={() => askInSideChat(message.threadId, { messageId: message.id, role: 'assistant', text: message.content })}
+              >
+                <MessagesSquare />
+              </IconButton>
+            ) : null}
           </>
         ) : (
           <>
@@ -248,18 +268,27 @@ function MessageRow({ message, agent, root, actions, find }: { message: Message;
             {message.durationMs !== null ? <span>{duration(message.durationMs)}</span> : null}
             {message.usage ? <UsageText usage={message.usage} /> : null}
             {message.content ? (
-              <IconButton
-                label="Copy reply"
-                className="opacity-0 group-focus-within/message:opacity-100 group-hover/message:opacity-100"
-                onClick={() =>
-                  navigator.clipboard.writeText(message.content).then(
-                    () => toast.success('Reply copied'),
-                    (e) => report('Could not copy', e)
-                  )
-                }
-              >
-                <Copy />
-              </IconButton>
+              <>
+                <IconButton
+                  label="Copy reply"
+                  className="opacity-0 group-focus-within/message:opacity-100 group-hover/message:opacity-100"
+                  onClick={() =>
+                    navigator.clipboard.writeText(message.content).then(
+                      () => toast.success('Reply copied'),
+                      (e) => report('Could not copy', e)
+                    )
+                  }
+                >
+                  <Copy />
+                </IconButton>
+                <IconButton
+                  label="사이드 챗으로 물어보기"
+                  className="opacity-0 group-focus-within/message:opacity-100 group-hover/message:opacity-100"
+                  onClick={() => askInSideChat(message.threadId, { messageId: message.id, role: 'assistant', text: message.content })}
+                >
+                  <MessagesSquare />
+                </IconButton>
+              </>
             ) : null}
           </>
         )}
@@ -277,8 +306,16 @@ function Transcript({ threadId, messages, agent, root, actions, marks }: {
   marks: (id: number) => Highlight | undefined
 }) {
   const box = useRef<HTMLDivElement>(null)
+  const menuRef = useRef<HTMLDivElement>(null)
   const follow = useRef(true)
   const jumping = useRef<number | undefined>(undefined)
+  const [selectionMenu, setSelectionMenu] = useState<{
+    messageId: number
+    role: 'user' | 'assistant'
+    text: string
+    top: number
+    left: number
+  } | null>(null)
   useEffect(() => useOutline.setState({ threadId, messages, box: box.current }), [threadId, messages])
   useEffect(() => {
     const list = box.current
@@ -299,6 +336,61 @@ function Transcript({ threadId, messages, agent, root, actions, marks }: {
       useOutline.setState({ threadId: null, messages: [], box: null })
     }
   }, [])
+  useEffect(() => {
+    const syncSelection = (): void => {
+      const list = box.current
+      const sel = window.getSelection()
+      if (!list || !sel || sel.isCollapsed || sel.rangeCount === 0) {
+        setSelectionMenu(null)
+        return
+      }
+      const text = sel.toString().trim()
+      if (!text) {
+        setSelectionMenu(null)
+        return
+      }
+      const range = sel.getRangeAt(0)
+      const ancestor = range.commonAncestorContainer
+      const el = ancestor.nodeType === Node.ELEMENT_NODE ? (ancestor as Element) : ancestor.parentElement
+      if (!el || !list.contains(el)) {
+        setSelectionMenu(null)
+        return
+      }
+      const anchorEl = sel.anchorNode?.nodeType === Node.ELEMENT_NODE ? (sel.anchorNode as Element) : sel.anchorNode?.parentElement
+      const msgEl = (el.closest('[data-message-id]') ?? anchorEl?.closest('[data-message-id]')) as HTMLElement | null
+      if (!msgEl || !list.contains(msgEl)) {
+        setSelectionMenu(null)
+        return
+      }
+      const messageId = Number(msgEl.dataset.messageId)
+      const role = msgEl.dataset.role === 'user' ? 'user' : 'assistant'
+      const rawRect = typeof range.getBoundingClientRect === 'function' ? range.getBoundingClientRect() : null
+      const rect = rawRect && (rawRect.width > 0 || rawRect.height > 0) ? rawRect : msgEl.getBoundingClientRect()
+      const left = Math.max(8, Math.min(rect.left + rect.width / 2 - 72, Math.max(8, window.innerWidth - 168)))
+      const top = Math.max(8, rect.top >= 44 ? rect.top - 38 : rect.bottom + 6)
+      setSelectionMenu({ messageId, role, text, top, left })
+    }
+    const onPointerDown = (event: PointerEvent): void => {
+      if (menuRef.current?.contains(event.target as Node)) return
+      setSelectionMenu(null)
+    }
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') setSelectionMenu(null)
+    }
+    const list = box.current
+    list?.addEventListener('mouseup', syncSelection)
+    list?.addEventListener('keyup', syncSelection)
+    document.addEventListener('selectionchange', syncSelection)
+    document.addEventListener('pointerdown', onPointerDown, true)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      list?.removeEventListener('mouseup', syncSelection)
+      list?.removeEventListener('keyup', syncSelection)
+      document.removeEventListener('selectionchange', syncSelection)
+      document.removeEventListener('pointerdown', onPointerDown, true)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [])
   useLayoutEffect(() => {
     if (follow.current && box.current) {
       box.current.scrollTop = box.current.scrollHeight
@@ -311,6 +403,7 @@ function Transcript({ threadId, messages, agent, root, actions, marks }: {
       aria-label="Conversation"
       className="scrollbar-sleek min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto"
       onScroll={(event) => {
+        setSelectionMenu(null)
         if (jumping.current !== undefined) return
         const { scrollHeight, scrollTop, clientHeight } = event.currentTarget
         follow.current = scrollHeight - scrollTop - clientHeight < 40
@@ -321,6 +414,32 @@ function Transcript({ threadId, messages, agent, root, actions, marks }: {
           <MessageRow key={message.id} message={message} agent={agent(message)} root={root} actions={actions} find={marks(message.id)} />
         ))}
       </div>
+      {selectionMenu ? createPortal(
+        <div
+          ref={menuRef}
+          data-slot="popover-content"
+          role="menu"
+          aria-label="선택 텍스트 인용"
+          style={{ top: selectionMenu.top, left: selectionMenu.left }}
+          className="fixed z-[60] flex items-center gap-1 rounded-md border border-border bg-popover p-1 text-xs text-popover-foreground shadow-floating"
+        >
+          <button
+            type="button"
+            role="menuitem"
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => {
+              askInSideChat(threadId, { messageId: selectionMenu.messageId, role: selectionMenu.role, text: selectionMenu.text })
+              window.getSelection()?.removeAllRanges()
+              setSelectionMenu(null)
+            }}
+            className="inline-flex items-center gap-1.5 rounded-sm px-2 py-1 font-medium whitespace-nowrap outline-none hover:bg-accent hover:text-accent-foreground focus-visible:ring-1 focus-visible:ring-ring"
+          >
+            <MessagesSquare className="size-3.5 shrink-0" aria-hidden="true" />
+            사이드 챗에 인용
+          </button>
+        </div>,
+        document.body
+      ) : null}
     </div>
   )
 }
@@ -567,6 +686,20 @@ export function ChatPane({
   })
   const locked = thread?.fenced ? 'Worker fenced: this chat is read-only' : running ? 'Locked until this reply is done' : undefined
   const field = useRef<HTMLTextAreaElement>(null)
+  const composerInsert = useApp((state) => state.mainComposerInsert)
+  useEffect(() => {
+    if (!composerInsert || composerInsert.threadId !== threadId) return
+    useApp.setState({ mainComposerInsert: null })
+    const current = typed()
+    const next = current.trim() ? `${current}\n\n${composerInsert.text}` : composerInsert.text
+    type(next)
+    queueMicrotask(() => {
+      const node = field.current
+      if (!node) return
+      node.focus()
+      node.setSelectionRange(next.length, next.length)
+    })
+  }, [composerInsert, threadId])
   const skillPicker = useSkills({ context: skillContext(kind, scope), text: draft, onText: type, field, locked: thread?.fenced ? locked : undefined })
   const settingsOf = useAgentSettings()
   const agentSettings = settingsOf.of(agentId)

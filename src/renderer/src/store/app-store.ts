@@ -1,4 +1,5 @@
 import { create } from 'zustand'
+import type { SideChatQuote } from '@/lib/sideChat'
 import {
   call,
   errorText,
@@ -93,6 +94,10 @@ type State = {
   chatJump: { threadId: number; messageId: number; query: string; caseSensitive: boolean; tool: boolean } | null
   /** The search over all chats wants the caret. */
   chatSearchFocus: boolean
+  /** A quote from the main chat asking to open the side chat with it attached. */
+  sideChatQuote: { threadId: number; quote: SideChatQuote; nonce: number } | null
+  /** Text sent from the side chat to append into the main chat's composer (never auto-sent). */
+  mainComposerInsert: { threadId: number; text: string; nonce: number } | null
   dataDir: string
   version: string
   repos: Repo[] | null
@@ -140,6 +145,8 @@ export const useApp = create<State>(() => ({
   browserRail: null,
   chatJump: null,
   chatSearchFocus: false,
+  sideChatQuote: null,
+  mainComposerInsert: null,
   dataDir: '',
   version: '',
   repos: null,
@@ -222,11 +229,26 @@ const browserShown = ({ sidecarOpen, sidecarTab }: Settings): boolean => sidecar
 export const railShown = ({ settings, browserRail }: Pick<State, 'settings' | 'browserRail'>, tab: RailTab): boolean =>
   browserShown(settings) ? browserRail === tab : settings.sidecarOpen && settings.sidecarTab === tab
 
+export function openRail(tab: RailTab): void {
+  const state = useApp.getState()
+  if (browserShown(state.settings)) useApp.setState({ browserRail: tab })
+  else updateSettings({ sidecarOpen: true, sidecarTab: tab })
+}
+
 export function toggleRail(tab: RailTab): void {
   const state = useApp.getState()
   const shown = railShown(state, tab)
   if (browserShown(state.settings)) useApp.setState({ browserRail: shown ? null : tab })
   else updateSettings(shown ? { sidecarOpen: false } : { sidecarOpen: true, sidecarTab: tab })
+}
+
+export function askInSideChat(threadId: number, quote: SideChatQuote): void {
+  useApp.setState({ sideChatQuote: { threadId, quote, nonce: Date.now() + Math.random() } })
+  openRail(':side-chat')
+}
+
+export function insertIntoMainComposer(threadId: number, text: string): void {
+  useApp.setState({ mainComposerInsert: { threadId, text, nonce: Date.now() + Math.random() } })
 }
 
 export const openInEditor = (path: string, line?: number): void => {

@@ -1299,3 +1299,62 @@ describe('Wave A cron parity, UI hygiene, and lazy budget guardrails', () => {
     expect(edited(path, from, to)).toContain('Wave A UI keeps recorder/action settings code-split')
   })
 })
+
+describe('Wave B search, overflow, and isolated side chat guardrails', () => {
+  const core = 'crates/orca-lite-core/src/'
+  const chatSearch = core + 'chat_search.rs'
+  const sideChat = core + 'side_chat.rs'
+  const waveBSql = core + 'wave_b.sql'
+  const tauriLib = 'src-tauri/src/lib.rs'
+  const commands = 'src-tauri/src/commands.rs'
+  const chat = 'src/renderer/src/components/chat/'
+  const sidecar = 'src/renderer/src/components/sidecar/'
+
+  it.each([
+    [chatSearch, 'fn find_match_range', 'fn re_check() { let _ = Regex::new("a"); }\nfn find_match_range', 'never regex (ReDoS guard)'],
+    [chatSearch, 'fn query_fts_candidates', 'fn bad_sql(q: &str) -> String { format!("SELECT * FROM messages WHERE content LIKE {q}") }\nfn query_fts_candidates', 'must bind parameters, never interpolate SQL'],
+    [chatSearch, 'format!("\\"{}\\"*", tok.replace(\'"\', "\\"\\""))', 'tok', 'parameterized SQLite FTS5/LIKE queries'],
+    [chatSearch, "out.push('\\\\');", '', 'parameterized SQLite FTS5/LIKE queries'],
+    [chatSearch, 'WHERE chat_search_fts MATCH ?1', 'WHERE chat_search_fts MATCH \'raw\'', 'parameterized SQLite FTS5/LIKE queries'],
+    [chatSearch, "m.content LIKE ?1 ESCAPE '\\\\'", 'm.content LIKE ?1', 'parameterized SQLite FTS5/LIKE queries'],
+    [chatSearch, 'format!("{prefix}{before}{matched}{after}{suffix}")', 'format!("{prefix}<mark>{matched}</mark>{suffix}")', 'plain-text snippets']
+  ])('enforces safe parameterized literal search in %s', (path, from, to, why) => {
+    expect(edited(path, from, to)).toContain(why)
+  })
+
+  it.each([
+    [chat + 'ChatPane.tsx', 'min-w-0 flex-1 overflow-x-hidden overflow-y-auto', 'flex-1 overflow-y-auto', 'scrolls sideways'],
+    [chat + 'SideChatPanel.tsx', 'aria-label="사이드 챗" className="flex min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden text-xs"', 'aria-label="사이드 챗" className="flex flex-1 flex-col text-xs"', 'scrolls sideways'],
+    ['src/renderer/src/components/shell/Frame.tsx', 'className="flex min-w-0 flex-1 flex-col overflow-hidden"', 'className="flex flex-1 flex-col"', 'scrolls sideways']
+  ])('blocks horizontal overflow regressions in %s', (path, from, to, why) => {
+    expect(edited(path, from, to)).toContain(why)
+  })
+
+  it.each([
+    [sideChat, 'pub const MAX_SIDE_CHAT_SNAPSHOT_TURNS: usize = 6;', 'pub const MAX_SIDE_CHAT_SNAPSHOT_TURNS: usize = 999;', 'snapshot caps'],
+    [sideChat, 'let redacted = redact(&cleaned, true);', 'let redacted = cleaned.clone();', 'untrusted/redacted context'],
+    [sideChat, 'INSERT INTO side_chat_messages', 'INSERT INTO messages', 'isolated tables'],
+    [sideChat, 'DELETE FROM side_chat_threads WHERE main_thread_id = ?1', 'DELETE FROM threads WHERE id = ?1', 'isolated tables'],
+    [sideChat, 'let promoted_mode = if mode == "full" { "read" } else { mode.as_str() };', 'let promoted_mode = mode.as_str();', 'isolated tables'],
+    [sideChat, 'tree.kill();', 'drop(tree);', 'clean shutdown'],
+    [sideChat, 'run.db.interrupt_side_message(run.message_id);', '', 'clean shutdown'],
+    [sideChat, 'fn strip_control', 'fn leak() { let _ = crate::browser_vault::list; }\nfn strip_control', 'never reads Vault credentials'],
+    [waveBSql, 'CREATE TABLE side_chat_messages', 'CREATE TABLE other_table', 'isolated tables'],
+    [tauriLib, 'self.side_chats.shutdown();', '', 'clean shutdown'],
+    [tauriLib, 'db.cleanup_stale_side_chats()?', '0', 'clean shutdown'],
+    [tauriLib, '"sidecar_window_state",\n    ]', '"sidecar_window_state", "side_chat_send",\n    ]', 'isolated tables'],
+    [commands, 'app.send_side_chat(&main_thread, &input, false, &skill_opts.action_results, |_| {})', 'app.send(&main_thread, message, false, None, TurnOptions::default(), |_| {})', 'isolated tables'],
+    [commands, 'app.side_chats.cancel_and_wait(main_thread_id).await;', '', 'clean shutdown'],
+    [chat + 'SideChatPanel.tsx', "await sideChat.send(input)", "await call('chat_send', { input })", 'never mutates main chat'],
+    [chat + 'SideChatPanel.tsx', 'locked: skillLocked', 'locked: undefined', 'isolated tables'],
+    [chat + 'ChatPane.tsx', 'data-slot="popover-content"', 'data-slot="plain-box"', 'Airspace safety']
+  ])('enforces side chat isolation, shutdown, and safety in %s', (path, from, to, why) => {
+    expect(edited(path, from, to)).toContain(why)
+  })
+
+  it('keeps SideChatPanel and ChatNavigator out of the lightweight sidecar window bundle and CSS', () => {
+    expect(after(sidecar + 'SidecarWindowApp.tsx', "import SideChatPanel from '../chat/SideChatPanel'\n" + repo.get(sidecar + 'SidecarWindowApp.tsx'))).toContain('sidecar window eagerly loads')
+    expect(after(sidecar + 'SidecarWindowApp.tsx', "import ChatNavigator from '../chat/ChatNavigator'\n" + repo.get(sidecar + 'SidecarWindowApp.tsx'))).toContain('sidecar window eagerly loads')
+    expect(edited('src/renderer/src/assets/sidecar.css', "@source '../components/chat/{Markdown,DeferredMarkdown}.tsx';", "@source '../components/chat';")).toContain('lazy browser styles')
+  })
+})

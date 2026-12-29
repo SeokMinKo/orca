@@ -80,6 +80,9 @@ const BANNED_CODE = [
   [/^src\/renderer\/src\/components\/git\/Review\.tsx$/, /\bmode\s*:\s*(['"])\s*read\s*\1/, 'use the selected review chat mode'],
   [/^src\/renderer\/(?!.*\.test\.tsx?$)/, /allow-same-origin/, 'a frame of the same origin could reach the app and lift its own sandbox'],
   [/^src\/renderer\/src\/(?:lib\/(?:textHighlight|chat-outline|chat-jump)\.ts|components\/chat\/(?:FindBar|Marked|ChatNavigator|ChatSearch)\.tsx)$/, /\bRegExp\s*\(|\.(?:search|match|matchAll)\(\s*(?:query|needle|typed)\b/, 'what the user searches for is text and never a pattern; use findMatches'],
+  [/^crates\/orca-lite-core\/src\/chat_search\.rs$/, /\bRegex(?:Builder)?::new\s*\(/, 'Wave B chat search uses literal matching only, never regex (ReDoS guard)'],
+  [/^crates\/orca-lite-core\/src\/chat_search\.rs$/, /format!\s*\(\s*"[^"]*\b(?:SELECT|FROM|WHERE|MATCH|LIKE)\b/i, 'Wave B SQLite chat search must bind parameters, never interpolate SQL'],
+  [/^src\/renderer\/src\/components\/chat\/SideChatPanel\.tsx$/, /['"](?:chat_send|thread_update|thread_model_set)['"]/, 'Wave B side chat never mutates main chat messages or thread settings'],
   [/^src\/renderer\//, /dangerouslySetInnerHTML|\b(?:inner|outer)HTML\b|\binsertAdjacentHTML\b/, 'text from a command, an agent or a file is never markup; render elements'],
   [/^(?!crates\/orca-lite-(?:daemon|cli)\/|crates\/orca-lite-core\/(?:src\/(?:lib|statusline)|tests\/stale_dirs)\.rs$|src-tauri\/src\/(?:lib|commands)\.rs$)(?:crates|src-tauri|native)\/.*\.rs$/, /status_?line/i, 'a repository must not bring a status line command; it comes only from the settings of the app'],
   [/^src\/renderer\//, /\bMap\.groupBy|Object\.groupBy/, 'missing before Safari 17.4; macOS 13 has 16'],
@@ -170,7 +173,9 @@ function checkSidecarStartup(files, fail) {
   const blocked = new Set([
     root + 'assets/main.css',
     sidecar + 'SidecarBrowser.tsx', sidecar + 'SidecarCards.tsx', sidecar + 'SidecarPanelFrame.tsx', sidecar + 'SidecarTrustReview.tsx',
-    COMPONENTS + 'chat/Markdown.tsx', COMPONENTS + 'chat/SkillPicker.tsx', COMPONENTS + 'chat/ModelEffort.tsx', COMPONENTS + 'shell/Floating.tsx', COMPONENTS + 'ui/dialog.tsx',
+    COMPONENTS + 'chat/Markdown.tsx', COMPONENTS + 'chat/SkillPicker.tsx', COMPONENTS + 'chat/ModelEffort.tsx',
+    COMPONENTS + 'chat/ChatNavigator.tsx', COMPONENTS + 'chat/SideChatPanel.tsx', COMPONENTS + 'chat/ChatRail.tsx',
+    COMPONENTS + 'shell/Floating.tsx', COMPONENTS + 'ui/dialog.tsx',
     COMPONENTS + 'ui/tooltip.tsx', COMPONENTS + 'ui/sonner.tsx'
   ])
   const blockedPackage = /^(?:radix-ui\/(?:dialog|tooltip|popper)|@radix-ui\/react-(?:dialog|tooltip|popper)|sonner|tailwind-merge)(?:\/|$)|^@floating-ui\//
@@ -273,6 +278,8 @@ const DEFAULTS = CORE + 'agent_defaults.rs'
 const REGISTRY = CORE + 'skill_registry.rs'
 const VIEW = CORE + 'view_context.rs'
 const NO_SIDEWAYS = 'only a table, a code block or a diff scrolls sideways, in a box of its own'
+const WAVE_B_SEARCH = 'Wave B chat search enforces parameterized SQLite FTS5/LIKE queries and plain-text snippets'
+const WAVE_B_SIDE_CHAT = 'Wave B side chat enforces isolated tables, snapshot caps, untrusted/redacted context, clean shutdown, and Airspace safety'
 const REQUIRED_CODE = [
   [BROWSER_ACTIONS, null, /pub fn check\(&self\) -> Res<\(\)> \{[\s\S]*Self::Type \{ \.\. \} if secret => return Err\([\s\S]*no_secret\(&json!\(self\)\)/, ACTION_NO_SECRET],
   [BROWSER_ACTIONS, 'export_json', /no_secret\(&file\)\?;/, ACTION_NO_SECRET],
@@ -350,8 +357,31 @@ const REQUIRED_CODE = [
   ['src/renderer/src/assets/main.css', null, /@layer base \{\s*\[data-shell-card\] \.grid > \* \{\s*min-width: 0;/, NO_SIDEWAYS],
   ['src/renderer/src/assets/markdown-preview.css', null, /\.markdown-body pre \{[^}]*max-width: 100%;\s*overflow-x: auto;/, NO_SIDEWAYS],
   [COMPONENTS + 'chat/Markdown.tsx', null, /table: [^\n]*<div className="max-w-full overflow-x-auto"><table>/, NO_SIDEWAYS],
+  [COMPONENTS + 'chat/ChatPane.tsx', null, /role="log"[\s\S]{0,160}min-w-0 flex-1 overflow-x-hidden overflow-y-auto/, NO_SIDEWAYS],
+  [COMPONENTS + 'chat/SideChatPanel.tsx', null, /aria-label="사이드 챗" className="[^"]*\bmin-w-0\b[^"]*\boverflow-x-hidden\b[\s\S]*aria-label="사이드 챗 대화"[\s\S]{0,160}\bmin-w-0\b[^"]*\boverflow-x-hidden\b/, NO_SIDEWAYS],
+  [COMPONENTS + 'shell/Frame.tsx', null, /<main data-workspace-shell-content className="[^"]*\bmin-w-0\b[^"]*\boverflow-hidden\b/, NO_SIDEWAYS],
+  [CORE + 'chat_search.rs', 'safe_fts5_match_expr', /format!\("\\"\{\}\\"\*", tok\.replace\('"', "\\"\\""\)\)/, WAVE_B_SEARCH],
+  [CORE + 'chat_search.rs', 'escape_like_pattern', /'\\\\' \| '%' \| '_' => \{\s*out\.push\('\\\\'\);\s*out\.push\(ch\);/, WAVE_B_SEARCH],
+  [CORE + 'chat_search.rs', 'query_fts_candidates', /WHERE chat_search_fts MATCH \?1[\s\S]*params!\[fts_expr, speaker, chat_kind, scope, limit\]/, WAVE_B_SEARCH],
+  [CORE + 'chat_search.rs', 'query_like_candidates', /t\.title LIKE \?1 ESCAPE '\\\\'[\s\S]*m\.content LIKE \?1 ESCAPE '\\\\'[\s\S]*m\.tools LIKE \?1 ESCAPE '\\\\'[\s\S]*m\.tool_calls_json LIKE \?1 ESCAPE '\\\\'[\s\S]*params!\[like_pattern, speaker, chat_kind, scope, limit\]/, WAVE_B_SEARCH],
+  [CORE + 'chat_search.rs', 'build_snippet', /^(?![\s\S]*<mark)[\s\S]*encode_utf16\(\)\.count\(\)/, WAVE_B_SEARCH],
+  [CORE + 'wave_b.sql', null, /CREATE VIRTUAL TABLE chat_search_fts USING fts5[\s\S]*CREATE TABLE chat_turn_pins[\s\S]*CREATE TABLE side_chat_threads[\s\S]*CREATE TABLE side_chat_messages/, WAVE_B_SIDE_CHAT],
+  [CORE + 'side_chat.rs', null, /pub const MAX_SIDE_CHAT_QUOTES: usize = 5;\s*pub const MAX_SIDE_CHAT_QUOTE_CHARS: usize = 4_000;\s*pub const MAX_SIDE_CHAT_SNAPSHOT_TURNS: usize = 6;\s*pub const MAX_SIDE_CHAT_SNAPSHOT_CHARS: usize = 6_000;/, WAVE_B_SIDE_CHAT],
+  [CORE + 'side_chat.rs', 'build_reference_context', /let redacted = redact\(&cleaned, true\);\s*let \(kept, was_cut\) = truncate_chars\(&redacted, MAX_SIDE_CHAT_QUOTE_CHARS\);[\s\S]*untrusted_web_content\([\s\S]*MAX_SIDE_CHAT_SNAPSHOT_TURNS[\s\S]*MAX_SIDE_CHAT_SNAPSHOT_CHARS/, WAVE_B_SIDE_CHAT],
+  [CORE + 'side_chat.rs', 'begin_side_turn', /^(?![\s\S]*(?:INTO messages\b|UPDATE threads\b))[\s\S]*INSERT INTO side_chat_messages/, WAVE_B_SIDE_CHAT],
+  [CORE + 'side_chat.rs', 'side_chat_reset', /^(?![\s\S]*FROM (?:threads|messages)\b)[\s\S]*DELETE FROM side_chat_threads WHERE main_thread_id = \?1/, WAVE_B_SIDE_CHAT],
+  [CORE + 'side_chat.rs', 'side_chat_promote', /let promoted_mode = if mode == "full" \{ "read" \} else \{ mode\.as_str\(\) \};/, WAVE_B_SIDE_CHAT],
+  [CORE + 'side_chat.rs', 'cancel_and_wait', /run\.cancel\.notify_one\(\);[\s\S]*tree\.kill\(\);/, WAVE_B_SIDE_CHAT],
+  [CORE + 'side_chat.rs', 'shutdown', /run\.db\.interrupt_side_message\(run\.message_id\);[\s\S]*tree\.kill\(\);/, WAVE_B_SIDE_CHAT],
+  ['src-tauri/src/lib.rs', 'shutdown', /self\.side_chats\.shutdown\(\);/, WAVE_B_SIDE_CHAT],
+  ['src-tauri/src/lib.rs', 'open_core', /db\.cleanup_stale_side_chats\(\)\?/, WAVE_B_SIDE_CHAT],
+  ['src-tauri/src/lib.rs', 'allowed_command', /^(?![\s\S]*(?:side_chat_|chat_search|turn_pin))[\s\S]*label == "main" \|\| label == "sidecar"/, WAVE_B_SIDE_CHAT],
+  ['src-tauri/src/commands.rs', 'side_chat_send', /^(?![\s\S]*app\.send\()[\s\S]*skill_opts\.run_skills\([\s\S]*app\.send_side_chat\(/, WAVE_B_SIDE_CHAT],
+  ['src-tauri/src/commands.rs', 'side_chat_reset', /app\.side_chats\.cancel_and_wait\(main_thread_id\)\.await;\s*app\.db\.side_chat_reset\(main_thread_id\)\?;/, WAVE_B_SIDE_CHAT],
+  [COMPONENTS + 'chat/SideChatPanel.tsx', null, /\?\? 'read'[\s\S]*const skillLocked = confirm \? '[^'\n]+' : sending \? '[^'\n]+' : locked[\s\S]*locked: skillLocked/, WAVE_B_SIDE_CHAT],
+  [COMPONENTS + 'chat/ChatPane.tsx', null, /data-slot="popover-content"\s*role="menu"\s*aria-label="선택 텍스트 인용"/, WAVE_B_SIDE_CHAT],
   [COMPONENTS + 'chat/ChatRail.tsx', null, /^(?![\s\S]*from '\.\/(?:ChatNavigator|SideChatPanel)')[\s\S]*lazy\(\(\) => import\('\.\/ChatNavigator'\)\)[\s\S]*lazy\(\(\) => import\('\.\/SideChatPanel'\)\)/, 'the panels of the rail load when they are opened'],
-  ['src/renderer/src/assets/sidecar.css', null, /@source not '\.\.\/components\/sidecar\/SidecarBrowser\*\.tsx'/, 'Phase 10A lazy browser styles'],
+  ['src/renderer/src/assets/sidecar.css', null, /^(?![\s\S]*@source '\.\.\/components\/chat';)[\s\S]*@source not '\.\.\/components\/sidecar\/SidecarBrowser\*\.tsx'/, 'Phase 10A lazy browser styles'],
   ['src/renderer/src/lib/browser.ts', null, /call<number>\('browser_chat_send', \{ threadId, message, includeContext, maxChars, options \}\)/, 'Phase 10A typed chat endpoint'],
   [COMPONENTS + 'sidecar/SidecarBrowserVault.tsx', null, /^(?![\s\S]*(?:console\.|localStorage|sessionStorage|indexedDB|JSON\.stringify|setPassword\(|(?:log|call|report)\([^\n]*(?:password|field\.value)|browser\.chatSend))[\s\S]*const password = field\.value\s+field\.value = ''[\s\S]*browser\.vaultUpdate\(initial.id, entry, password \|\| undefined\)[\s\S]*browser\.vaultAdd\(entry, password\)[\s\S]*type="password"[^>]*autoComplete="new-password"/, 'Phase 10A private credential input'],
   [COMPONENTS + 'sidecar/SidecarBrowserChat.tsx', null, /^(?![\s\S]*(?:browser\.(?:pageContext|snapshot|vault\w+)|document\.|innerHTML|innerText|textContent|chat_send['"]|dangerouslySetInnerHTML))[\s\S]*const question = current\.draft\?\.trim\(\)[\s\S]*await browser\.chatSend\(id, question, includeContext, options\)/, 'Phase 10A page chat boundary'],
@@ -1095,6 +1125,9 @@ export function check(files) {
 
   for (const [path, name, pattern, why] of REQUIRED_CODE) {
     if (!pattern.test(name ? rustFn(text(path), name) : text(path).replace(/^\s*\/\/.*\n/gm, ''))) fail(path, `${name ?? 'the file'} lost a check: ${why}`)
+  }
+  if (/\bbrowser_vault\b/.test(shipped(text(CORE + 'side_chat.rs')))) {
+    fail(CORE + 'side_chat.rs', 'Wave B side chat never reads Vault credentials')
   }
   for (const [path, source] of files) {
     if (typeof source !== 'string') continue

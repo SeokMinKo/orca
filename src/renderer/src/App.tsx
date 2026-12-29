@@ -9,7 +9,7 @@ import { useInterrupted } from '@/lib/interrupted'
 import { isPrimaryMod, isShortcutKey } from '@/lib/keyboard/shortcut-platform'
 import { useAgentReports, useStatusLine } from '@/lib/status-line'
 import { receiveHandoff } from '@/lib/chat-handoff'
-import { askInChat, goTo, refreshRepos, showFile, toggleRail, updateSettings, useApp } from '@/store/app-store'
+import { askInChat, goTo, isRailTab, refreshRepos, showFile, toggleRail, updateSettings, useApp } from '@/store/app-store'
 import { TAB_LABELS } from './components/workspace/tab-labels'
 import { WorkspacePage } from './components/workspace/WorkspacePage'
 
@@ -40,6 +40,8 @@ function onShortcut(event: KeyboardEvent): void {
     useApp.setState(({ paletteOpen }) => ({ paletteOpen: !paletteOpen }))
   } else if (key === '\\' || event.code === 'Backslash') {
     updateSettings({ sidecarOpen: !useApp.getState().settings.sidecarOpen })
+  } else if (key === '.' || event.code === 'Period') {
+    toggleRail(':side-chat')
   } else if (key === ',') {
     goTo({ page: 'settings' })
   } else if (tab) {
@@ -103,7 +105,8 @@ export function App({ onReady }: { onReady?: () => void }) {
       if (open && (!sidecarOpen || sidecarTab !== ':browser')) {
         updateSettings({ sidecarOpen: true, sidecarTab: ':browser' })
       } else if (!open && sidecarOpen && sidecarTab === ':browser') {
-        updateSettings({ sidecarOpen: false, sidecarTab: null })
+        const { browserRail } = useApp.getState()
+        updateSettings(isRailTab(browserRail) ? { sidecarOpen: true, sidecarTab: browserRail } : { sidecarOpen: false, sidecarTab: null })
       }
     })
     const shown = on('file://request', (request) => void showFile(request))
