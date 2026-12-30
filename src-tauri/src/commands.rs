@@ -31,7 +31,7 @@ type Ctx<'a> = State<'a, App>;
 
 const LOG_LINES: usize = 200;
 
-pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
+pub fn handler() -> impl Fn(crate::ipc::Invoke) -> bool + Send + Sync + 'static {
     tauri::generate_handler![
         browser_open,
         browser_hide,
@@ -310,7 +310,7 @@ impl App {
 
 // --- app
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn bootstrap(app: Ctx<'_>) -> Res<Value> {
     Ok(json!({
         "settings": app.db.setting("ui")?.unwrap_or_else(|| json!({})),
@@ -320,7 +320,7 @@ fn bootstrap(app: Ctx<'_>) -> Res<Value> {
     }))
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn settings_save(app: Ctx<'_>, settings: Value) -> Res<()> {
     if !settings.is_object() || settings.to_string().len() > 64 * 1024 {
         return Err("Invalid settings".into());
@@ -333,7 +333,7 @@ fn settings_save(app: Ctx<'_>, settings: Value) -> Res<()> {
 
 /// Background windows do not receive animation frames. Require WebKit to render
 /// the committed document into a native image, without showing or storing it.
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
 fn ui_ready(app: Ctx<'_>, window: tauri::WebviewWindow, painted: bool) -> Res<()> {
     // Only these scenes are about the sidecar window; its start is not the start of the app.
@@ -402,13 +402,13 @@ fn record_ready(app: &App, painted: bool, source: &str) {
     }
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn log_event(level: &str, event: &str, data: Value) {
     let level = if matches!(level, "info" | "warn" | "error") { level } else { "info" };
     diagnostics::log(level, &event.chars().take(80).collect::<String>(), data);
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn diagnostics_read(app: Ctx<'_>) -> Value {
     json!({
         "coldStartMs": app.cold_start_ms.load(Ordering::SeqCst),
@@ -486,27 +486,27 @@ pub(crate) fn check_web_address(url: &str) -> Res<()> {
 }
 
 /// Opens a link the user clicked in their own browser.
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn open_external(url: &str) -> Res<()> {
     check_web_address(url)?;
     open_address(url)
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn reveal(app: Ctx<'_>, workspace: String, path: String) -> Res<()> {
     let root = app.workspace(&workspace).await?;
     let target = fs_watch::resolve(&root, &path)?;
     show_in_folder(&target)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn reveal_path_in_file_manager(candidate_text: Option<String>, fallback_dir: String) -> RevealResult {
     reveal::reveal_path_in_file_manager(candidate_text.as_deref(), &fallback_dir)
 }
 
 // --- Sidecar CMD (`:cmd`) PTY & AI direct execution bridge
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn sidecar_cmd_open(
     app: Ctx<'_>,
     cwd: Option<String>,
@@ -516,37 +516,37 @@ fn sidecar_cmd_open(
     app.sidecar_cmd.open(cwd.as_deref(), cols, rows)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn sidecar_cmd_status(app: Ctx<'_>) -> SidecarCmdStatus {
     app.sidecar_cmd.status()
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 fn sidecar_cmd_write(app: Ctx<'_>, data: String) -> Res<()> {
     app.sidecar_cmd.write(&data)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn sidecar_cmd_resize(app: Ctx<'_>, cols: u16, rows: u16) -> Res<()> {
     app.sidecar_cmd.resize(cols, rows)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn sidecar_cmd_close(app: Ctx<'_>) -> SidecarCmdStatus {
     app.sidecar_cmd.close()
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn sidecar_cmd_scrollback(app: Ctx<'_>) -> SidecarCmdScrollback {
     app.sidecar_cmd.scrollback()
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn sidecar_cmd_paste(app: Ctx<'_>, text: String, cwd: Option<String>) -> Res<PasteResult> {
     app.sidecar_cmd.paste(&text, cwd.as_deref())
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 #[allow(clippy::too_many_arguments)]
 async fn sidecar_cmd_exec(
     app: Ctx<'_>,
@@ -577,29 +577,29 @@ async fn sidecar_cmd_exec(
         .await
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn sidecar_cmd_approve(app: Ctx<'_>, request_id: String) -> Res<()> {
     app.sidecar_cmd.approve(&request_id)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn sidecar_cmd_reject(app: Ctx<'_>, request_id: String) -> Res<()> {
     app.sidecar_cmd.reject(&request_id)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn sidecar_cmd_pending_approvals(app: Ctx<'_>) -> Vec<SidecarCmdPendingApproval> {
     app.sidecar_cmd.pending_approvals()
 }
 
 // --- repositories and Git
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn repos_list(app: Ctx<'_>) -> Res<Vec<git::RepoWorktrees>> {
     git::all_repos(&app.db).await
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn repo_pick(handle: tauri::AppHandle) -> Res<Option<String>> {
     use tauri_plugin_dialog::DialogExt;
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -616,7 +616,7 @@ async fn repo_pick(handle: tauri::AppHandle) -> Res<Option<String>> {
         .transpose()
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn repo_add(app: Ctx<'_>, path: String) -> Res<i64> {
     let expanded = match path.trim().strip_prefix("~/") {
         Some(rest) => orca_lite_core::platform::home_dir().ok_or("HOME is not set")?.join(rest).to_string_lossy().into_owned(),
@@ -630,7 +630,7 @@ async fn repo_add(app: Ctx<'_>, path: String) -> Res<i64> {
     Ok(id)
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn repo_remove(app: Ctx<'_>, id: i64) -> Res<()> {
     let repo = app.db.repo(id)?;
     for tree in git::worktrees(&app.db, Path::new(&repo.path)).await.unwrap_or_default() {
@@ -641,7 +641,7 @@ async fn repo_remove(app: Ctx<'_>, id: i64) -> Res<()> {
     app.workspaces.refresh(&app.db).await
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn worktree_add(app: Ctx<'_>, repo_id: i64, branch: String, base: String, path: Option<String>) -> Res<String> {
     let repo = app.db.repo(repo_id)?;
     let branch = branch.trim();
@@ -664,7 +664,7 @@ async fn worktree_add(app: Ctx<'_>, repo_id: i64, branch: String, base: String, 
     Ok(created)
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn worktree_remove(app: Ctx<'_>, repo_id: i64, path: String, force: bool, delete_branch: bool) -> Res<()> {
     let repo = app.db.repo(repo_id)?;
     let running = app
@@ -689,7 +689,7 @@ async fn worktree_remove(app: Ctx<'_>, repo_id: i64, path: String, force: bool, 
     result
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn worktree_prune(app: Ctx<'_>, repo_id: i64) -> Res<String> {
     let repo = app.db.repo(repo_id)?;
     let result = git::prune(Path::new(&repo.path)).await?;
@@ -697,54 +697,54 @@ async fn worktree_prune(app: Ctx<'_>, repo_id: i64) -> Res<String> {
     Ok(result)
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn git_status(app: Ctx<'_>, workspace: String) -> Res<git::Status> {
     git::status(&app.workspace(&workspace).await?).await
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn git_diff(app: Ctx<'_>, workspace: String, scope: String, file: Option<String>) -> Res<git::Diff> {
     git::diff(&app.workspace(&workspace).await?, &scope, file.as_deref()).await
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn git_stage(app: Ctx<'_>, workspace: String, files: Vec<String>) -> Res<()> {
     git::stage(&app.workspace(&workspace).await?, &files).await
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn git_unstage(app: Ctx<'_>, workspace: String, files: Vec<String>) -> Res<()> {
     git::unstage(&app.workspace(&workspace).await?, &files).await
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn git_commit(app: Ctx<'_>, workspace: String, message: String) -> Res<String> {
     git::commit(&app.workspace(&workspace).await?, &message).await
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn git_branches(app: Ctx<'_>, workspace: String) -> Res<Vec<String>> {
     git::branches(&app.workspace(&workspace).await?).await
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn git_log(app: Ctx<'_>, workspace: String, limit: u32) -> Res<Vec<git::Commit>> {
     git::log(&app.workspace(&workspace).await?, limit).await
 }
 
 // --- files
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn fs_list(app: Ctx<'_>, workspace: String, path: String) -> Res<Vec<fs_watch::Entry>> {
     fs_watch::list_dir(&app.workspace(&workspace).await?, &path)
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn fs_read(app: Ctx<'_>, workspace: String, path: String) -> Res<fs_watch::FileContent> {
     fs_watch::read_file(&app.workspace(&workspace).await?, &path)
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn fs_write(
     app: Ctx<'_>,
     workspace: String,
@@ -757,12 +757,12 @@ async fn fs_write(
     fs_watch::write_file(&root, &path, &content, version.as_deref(), overwrite.unwrap_or(false))
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn fs_files(app: Ctx<'_>, workspace: String) -> Res<Vec<String>> {
     Ok(fs_watch::files(&app.workspace(&workspace).await?).await)
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn fs_search(app: Ctx<'_>, workspace: String, query: String, is_regex: bool, match_case: bool) -> Res<fs_watch::SearchResult> {
     let root = app.workspace(&workspace).await?;
     let regex = fs_watch::compile(&query, is_regex, match_case)?;
@@ -770,33 +770,33 @@ async fn fs_search(app: Ctx<'_>, workspace: String, query: String, is_regex: boo
     tokio::task::spawn_blocking(move || fs_watch::search(&root, &files, &regex)).await.map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn watch_start(app: Ctx<'_>, workspace: String) -> Res<()> {
     let root = app.workspace(&workspace).await?;
     let git_dir = git::git_dir(&root).await;
     app.watch.start(&root, git_dir, Arc::clone(&app.emit))
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn drafts_list(app: Ctx<'_>, workspace: String) -> Res<Vec<Draft>> {
     app.db.drafts(&app.workspace(&workspace).await?.to_string_lossy())
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn draft_put(app: Ctx<'_>, workspace: String, draft: Draft) -> Res<()> {
     let root = app.workspace(&workspace).await?;
     fs_watch::resolve(&root, &draft.path)?;
     app.db.put_draft(&root.to_string_lossy(), &draft)
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn draft_delete(app: Ctx<'_>, workspace: String, path: String) -> Res<()> {
     app.db.delete_draft(&app.workspace(&workspace).await?.to_string_lossy(), &path)
 }
 
 // --- terminals
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn pty_create(
     app: Ctx<'_>, workspace: String, cols: u16, rows: u16, agent_id: Option<String>, thread_id: Option<i64>,
     decision_id: Option<i64>,
@@ -875,7 +875,7 @@ async fn pty_create(
     Ok(info)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn pty_attach(app: Ctx<'_>, id: u32) -> Res<Attached> {
     let attached = app.ptys.attach(id)?;
     if app.qa_scene == Some(0) {
@@ -884,7 +884,7 @@ fn pty_attach(app: Ctx<'_>, id: u32) -> Res<Attached> {
     Ok(attached)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn pty_ack(app: Ctx<'_>, id: u32, bytes: usize) -> Res<()> {
     app.ptys.ack(id, bytes)?;
     if app.qa_scene == Some(0) && bytes > 0 {
@@ -894,28 +894,28 @@ fn pty_ack(app: Ctx<'_>, id: u32, bytes: usize) -> Res<()> {
 }
 
 /// Runs on the main thread on purpose: worker threads could reorder fast keystrokes.
-#[tauri::command]
+#[tauri::command(root = "crate")]
 fn pty_write(app: Ctx<'_>, id: u32, data: &str) -> Res<()> {
     app.ptys.write(id, data)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn pty_resize(app: Ctx<'_>, id: u32, cols: u16, rows: u16) -> Res<()> {
     app.ptys.resize(id, cols, rows)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn pty_kill(app: Ctx<'_>, id: u32) -> Res<()> {
     app.ptys.kill(id)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn pty_list(app: Ctx<'_>) -> Res<Vec<TerminalInfo>> {
     app.ptys.list()
 }
 
 /// Quits and leaves every terminal running for the next start.
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn detach_daemon(app: Ctx<'_>, handle: tauri::AppHandle) -> Res<()> {
     app.ptys.keep_all()?;
     handle.exit(0);
@@ -923,7 +923,7 @@ fn detach_daemon(app: Ctx<'_>, handle: tauri::AppHandle) -> Res<()> {
 }
 
 /// Quits and ends every terminal and the daemon with it.
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn shutdown_daemon(app: Ctx<'_>, handle: tauri::AppHandle) -> Res<()> {
     app.ptys.stop_all()?;
     handle.exit(0);
@@ -932,19 +932,19 @@ fn shutdown_daemon(app: Ctx<'_>, handle: tauri::AppHandle) -> Res<()> {
 
 // --- agents and chats
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn agents_list(app: Ctx<'_>) -> Res<Vec<agents::AgentInfo>> {
     agents::detect(&app.db, Arc::clone(&app.env)).await
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn custom_agent_add(app: Ctx<'_>, name: &str, command: &str, args: Vec<String>) -> Res<String> {
     let agent = agents::validate_custom(name, command, args)?;
     app.db.save_custom_agent(&agent)?;
     Ok(agent.id)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn custom_agent_delete(app: Ctx<'_>, id: &str) -> Res<()> {
     app.db.delete_custom_agent(id)
 }
@@ -1228,14 +1228,14 @@ impl App {
     }
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn threads_list(app: Ctx<'_>, kind: &str, scope: &str) -> Res<Vec<Visible<Thread>>> {
     let threads = app.db.threads(kind, scope)?;
     let fenced = app.db.fenced_threads()?;
     Ok(threads.into_iter().map(|entry| Visible { fenced: fenced.contains(&entry.id), entry }).collect())
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn thread_create(
     app: Ctx<'_>, kind: String, scope: String, agent_id: String, mode: String, model: Option<String>, effort: Option<String>,
 ) -> Res<Thread> {
@@ -1248,7 +1248,7 @@ async fn thread_create(
 }
 
 /// The model and effort of this chat; null follows the bot and then the agent's default.
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn thread_model_set(app: Ctx<'_>, id: i64, model: Option<&str>, effort: Option<&str>) -> Res<Thread> {
     if app.agents.is_running(id) {
         return Err("Wait for the reply to finish".into());
@@ -1257,17 +1257,17 @@ fn thread_model_set(app: Ctx<'_>, id: i64, model: Option<&str>, effort: Option<&
 }
 
 /// Every agent with the efforts it takes and its defaults, or only one.
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn agent_settings_list(app: Ctx<'_>, agent: Option<&str>) -> Res<Vec<AgentSettings>> {
     agent_defaults::list(&app.db, agent)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn agent_defaults_set(app: Ctx<'_>, agent: &str, model: Option<&str>, effort: Option<&str>) -> Res<ModelTarget> {
     agent_defaults::set(&app.db, agent, model, effort)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn thread_update(app: Ctx<'_>, id: i64, agent_id: &str, mode: &str) -> Res<Thread> {
     app.known_agent(agent_id)?;
     if app.agents.is_running(id) {
@@ -1291,19 +1291,19 @@ fn delete_thread_checked(app: &App, id: i64) -> Res<()> {
     Ok(())
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn thread_delete(app: Ctx<'_>, id: i64) -> Res<()> {
     delete_thread_checked(&app, id)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn thread_messages(app: Ctx<'_>, id: i64) -> Res<Vec<Message>> {
     let mut messages = app.db.messages(id)?;
     app.agents.overlay(&mut messages);
     Ok(messages)
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn chat_send(app: Ctx<'_>, handle: tauri::AppHandle, thread_id: i64, message: String, options: Option<TurnOptions>) -> Res<i64> {
     let thread = app.db.thread(thread_id)?;
     let mut options = options.unwrap_or_default();
@@ -1312,7 +1312,7 @@ async fn chat_send(app: Ctx<'_>, handle: tauri::AppHandle, thread_id: i64, messa
     app.send(&thread, &message, false, None, options, |_| {}).await
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn browser_chat_send(
     app: Ctx<'_>, handle: tauri::AppHandle, thread_id: i64, mut message: String, include_context: bool, max_chars: Option<usize>,
     options: Option<TurnOptions>,
@@ -1331,7 +1331,7 @@ async fn browser_chat_send(
     app.send(&thread, &message, false, None, options, |_| {}).await
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn chat_cancel(app: Ctx<'_>, thread_id: i64) -> Res<()> {
     app.agents.cancel(thread_id)
 }
@@ -1343,7 +1343,7 @@ struct Visible<T> {
     fenced: bool,
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn interrupted_list(app: Ctx<'_>) -> Res<Vec<Visible<Interruption>>> {
     // Also finds what a daemon that ended since the start of the app left behind.
     app.db.interrupt_stale_messages()?;
@@ -1353,7 +1353,7 @@ fn interrupted_list(app: Ctx<'_>) -> Res<Vec<Visible<Interruption>>> {
 }
 
 /// Goes on with interrupted work, at most once however often and from wherever it is asked.
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn interrupted_resume(app: Ctx<'_>, id: i64) -> Res<Value> {
     orca_lite_core::require_user()?;
     let answer = match app.db.resumption(id)? {
@@ -1370,7 +1370,7 @@ async fn interrupted_resume(app: Ctx<'_>, id: i64) -> Res<Value> {
     answer
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn interrupted_dismiss(app: Ctx<'_>, id: i64) -> Res<Value> {
     let answer = app.db.dismiss_interruption(id)?;
     (app.emit)("interrupted://changed", Value::Null);
@@ -1379,7 +1379,7 @@ fn interrupted_dismiss(app: Ctx<'_>, id: i64) -> Res<Value> {
 
 // --- bots
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn bots_list(app: Ctx<'_>) -> Res<Vec<Value>> {
     let with_workspace = |bot: bots::Bot| {
         let mut row = json!(bot);
@@ -1390,14 +1390,14 @@ fn bots_list(app: Ctx<'_>) -> Res<Vec<Value>> {
     bots::list(&app.config)?.into_iter().map(with_workspace).collect()
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn bot_create(app: Ctx<'_>, meta: bots::BotMeta, soul: Option<String>) -> Res<bots::Bot> {
     app.known_agent(&meta.agent_id)?;
     app.known_targets(&meta.fallback_models)?;
     bots::create(&app.config, &meta, soul.as_deref())
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn bot_update(app: Ctx<'_>, slug: &str, meta: Value) -> Res<bots::Bot> {
     if let Some(agent) = meta["agentId"].as_str() {
         app.known_agent(agent)?;
@@ -1408,7 +1408,7 @@ fn bot_update(app: Ctx<'_>, slug: &str, meta: Value) -> Res<bots::Bot> {
     bots::patch_meta(&app.config, slug, &meta)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn bot_save_doc(app: Ctx<'_>, slug: &str, doc: &str, before: &str, text: &str) -> Res<bots::Bot> {
     save_doc(&app, slug, doc, before, text)
 }
@@ -1423,7 +1423,7 @@ fn save_doc(app: &App, slug: &str, doc: &str, before: &str, text: &str) -> Res<b
     bots::save_doc(&app.config, slug, doc, text)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn bot_delete(app: Ctx<'_>, slug: &str) -> Res<()> {
     orca_lite_core::operations::delete_bot(&app.config, &app.db, slug)
 }
@@ -1436,18 +1436,18 @@ fn check_title(title: &str) -> Res<&str> {
     Ok(title)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn items_list(app: Ctx<'_>, bot: Option<&str>) -> Res<Vec<BotItem>> {
     app.db.items(bot)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn item_create(app: Ctx<'_>, bot: &str, title: &str, detail: &str) -> Res<i64> {
     bots::dir(&app.config, bot)?;
     app.db.create_item(bot, check_title(title)?, detail.trim())
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn item_update(app: Ctx<'_>, id: i64, title: &str, detail: &str, status: &str) -> Res<()> {
     change_item(&app, id, title, detail, status)
 }
@@ -1461,12 +1461,12 @@ fn change_item(app: &App, id: i64, title: &str, detail: &str, status: &str) -> R
     Ok(())
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn item_delete(app: Ctx<'_>, id: i64) -> Res<()> {
     app.db.delete_item(id)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn item_comment(app: Ctx<'_>, id: i64, body: &str) -> Res<()> {
     if body.trim().is_empty() {
         return Err("Enter a comment".into());
@@ -1481,7 +1481,7 @@ struct ItemRun {
 }
 
 /// Gives an item to its bot in a new chat. The result lands as a comment and waits for review.
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn item_run(app: Ctx<'_>, id: i64) -> Res<ItemRun> {
     let item = app.db.item(id)?;
     let bot = bots::get(&app.config, &item.bot)?;
@@ -1523,12 +1523,12 @@ async fn item_run(app: Ctx<'_>, id: i64) -> Res<ItemRun> {
     Ok(ItemRun { thread_id: thread.id })
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn handoffs_list(app: Ctx<'_>) -> Res<Vec<Handoff>> {
     app.db.handoffs()
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn handoff_create(app: Ctx<'_>, from: &str, to: &str, title: &str, body: &str) -> Res<i64> {
     if from == to {
         return Err("Choose another bot to hand off to".into());
@@ -1546,37 +1546,37 @@ fn handoff_create(app: Ctx<'_>, from: &str, to: &str, title: &str, body: &str) -
 
 // --- skills and MCP
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn skill_create(app: Ctx<'_>, name: &str, description: &str) -> Res<()> {
     skills_mcp::create_skill(&app.config, None, name.trim(), description)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn skill_save(app: Ctx<'_>, name: &str, content: &str) -> Res<()> {
     skills_mcp::save_skill(&app.config, None, name, content)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn skill_delete(app: Ctx<'_>, name: &str) -> Res<()> {
     skills_mcp::delete_skill(&app.config, None, name)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn mcp_list(app: Ctx<'_>) -> Res<Vec<skills_mcp::McpStatus>> {
     skills_mcp::mcp_status(&app.config, &app.env)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn mcp_put(app: Ctx<'_>, server: Value) -> Res<()> {
     skills_mcp::edit_mcp(&app.config, server)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn mcp_delete(app: Ctx<'_>, name: &str) -> Res<()> {
     skills_mcp::delete_mcp(&app.config, name)
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn repo_hooks(app: Ctx<'_>, repo_id: i64, approve: Option<String>) -> Res<Value> {
     let repo = app.db.repo(repo_id)?;
     let plan = orca_lite_core::orca_yaml::Plan::read(Path::new(&repo.path))?;
@@ -1586,22 +1586,22 @@ async fn repo_hooks(app: Ctx<'_>, repo_id: i64, approve: Option<String>) -> Res<
     }
     Ok(plan.describe(&app.db))
 }
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn hook_log(app: Ctx<'_>, workspace: String) -> Res<Option<Value>> {
     let root = app.workspace(&workspace).await?;
     app.db.setting(&format!("hook:{}", root.display()))
 }
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn diff_comments(app: Ctx<'_>, workspace: String, action: String, input: Value) -> Res<Value> {
     let root = app.workspace(&workspace).await?;
     app.db.diff(&root.to_string_lossy(), &action, &input)
 }
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn chat_to_terminal(app: Ctx<'_>, thread_id: i64, cols: u16, rows: u16, decision_id: Option<i64>) -> Res<TerminalInfo> {
     let t = app.db.thread(thread_id)?;
     pty_create(app, t.scope, cols, rows, Some(t.agent_id), Some(t.id), decision_id).await
 }
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn terminal_to_chat(app: Ctx<'_>, id: u32) -> Res<Thread> {
     let link = app
         .db
@@ -1624,7 +1624,7 @@ async fn terminal_to_chat(app: Ctx<'_>, id: u32) -> Res<Thread> {
     }
     Ok(t)
 }
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn chat_decide(
     app: Ctx<'_>, handle: tauri::AppHandle, thread_id: i64, message_id: i64, accept: bool, message: Option<String>,
     options: Option<TurnOptions>,
@@ -1655,7 +1655,7 @@ async fn chat_decide(
 fn skill_root(config: &crate::config::Config, db: &crate::storage::Db, open: Option<PathBuf>, bot: Option<&str>) -> Res<Option<PathBuf>> {
     bot.map_or(Ok(open), |slug| bots::workspace(config, db, slug).map(Some))
 }
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn skill_catalog(app: Ctx<'_>, workspace: Option<String>, bot: Option<String>) -> Res<Vec<skills_mcp::Skill>> {
     let open = match workspace {
         Some(p) => Some(app.workspace(&p).await?),
@@ -1665,7 +1665,7 @@ async fn skill_catalog(app: Ctx<'_>, workspace: Option<String>, bot: Option<Stri
     skills_mcp::discover(&app.config, &app.db, root.as_deref(), bot.as_deref(), None)
 }
 /// Every skill that can be picked here, from files and from the app, for the `@` list and the Skills button.
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn skill_registry_list(app: Ctx<'_>, workspace: Option<String>, bot: Option<String>, query: Option<String>) -> Res<Vec<UnifiedSkill>> {
     let open = match workspace {
         Some(p) => Some(app.workspace(&p).await?),
@@ -1676,7 +1676,7 @@ async fn skill_registry_list(app: Ctx<'_>, workspace: Option<String>, bot: Optio
 }
 
 /// Adds a recorded skill, or replaces the one with this id.
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn user_skill_save(app: Ctx<'_>, mut skill: SkillInput) -> Res<UnifiedSkill> {
     if let (SkillScope::Workspace, Some(path)) = (skill.scope, &skill.scope_id) {
         skill.scope_id = Some(app.workspace(path).await?.to_string_lossy().into_owned());
@@ -1686,21 +1686,21 @@ async fn user_skill_save(app: Ctx<'_>, mut skill: SkillInput) -> Res<UnifiedSkil
     Ok(saved)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn user_skill_rename(app: Ctx<'_>, id: &str, display_name: &str, name: Option<&str>) -> Res<UnifiedSkill> {
     let renamed = skill_registry::rename(&app.config, id, display_name, name)?;
     (app.emit)("browser:actions-changed", json!({"skillId":renamed.id}));
     Ok(renamed)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn user_skill_delete(app: Ctx<'_>, id: &str) -> Res<()> {
     skill_registry::delete(&app.config, id)?;
     (app.emit)("browser:actions-changed", json!({"skillId":id}));
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn skill_asset(
     app: Ctx<'_>,
     workspace: Option<String>,
@@ -1715,7 +1715,7 @@ async fn skill_asset(
         .ok_or("Unknown skill")?;
     skills_mcp::asset(&skill, &name)
 }
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn skill_set_enabled(
     app: Ctx<'_>,
     workspace: Option<String>,
@@ -1744,22 +1744,22 @@ async fn skill_set_enabled(
     flags[path] = json!(enabled);
     app.db.set_setting(&key, &flags)
 }
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn shared_skills_toggle(app: Ctx<'_>, enabled: bool) -> Res<()> {
     app.db.set_setting("sharedSkills", &json!(enabled))
 }
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn project_mcp(app: Ctx<'_>, workspace: String, approve: Option<String>) -> Res<Value> {
     let root = app.workspace(&workspace).await?;
     skills_mcp::project_mcp(&app.db, &root, approve.as_deref())
 }
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn mcp_project_allow(app: Ctx<'_>, workspace: String, name: String, allow: bool) -> Res<Value> {
     let root = app.workspace(&workspace).await?;
     skills_mcp::set_project_mcp_allow(&app.db, &root, &name, allow)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn workspace_verify_bash(app: Ctx<'_>, enabled: Option<bool>) -> Res<bool> {
     if let Some(enabled) = enabled {
         app.db.set_setting("workspaceVerifyBash", &json!(enabled))?;
@@ -1769,7 +1769,7 @@ fn workspace_verify_bash(app: Ctx<'_>, enabled: Option<bool>) -> Res<bool> {
     Ok(app.db.setting("workspaceVerifyBash")? != Some(json!(false)))
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn inspect_mcp_server(app: Ctx<'_>, name: String, workspace: Option<String>) -> Res<Value> {
     let root = match workspace {
         Some(p) => app.workspace(&p).await?,
@@ -1781,7 +1781,7 @@ async fn inspect_mcp_server(app: Ctx<'_>, name: String, workspace: Option<String
         .await
         .map_err(|e| e.to_string())?
 }
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn orchestration_action(app: Ctx<'_>, action: String, input: Value) -> Res<Value> {
     if matches!(action.as_str(), "worker-start" | "dispatch") {
         app.workspace(input["repo"].as_str().ok_or("Registered repository required")?)
@@ -1799,11 +1799,11 @@ async fn orchestration_action(app: Ctx<'_>, action: String, input: Value) -> Res
     }
     Ok(result)
 }
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn item_answer(app: Ctx<'_>, id: i64, answer: &str) -> Res<Value> {
     orca_lite_core::operations::bot(&app.config, &app.db, "item-answer", &json!({"id":id,"answer":answer}))
 }
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn bot_import(app: Ctx<'_>, from: &str, agent: Option<String>, mode: Option<String>) -> Res<Value> {
     let agent = agent.as_deref().map(str::trim).filter(|agent| !agent.is_empty());
     if let Some(agent) = agent {
@@ -1813,19 +1813,19 @@ fn bot_import(app: Ctx<'_>, from: &str, agent: Option<String>, mode: Option<Stri
 }
 
 /// The commands of `orca-lite bot skill`; `input` names the bot.
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn bot_skill(app: Ctx<'_>, cmd: &str, input: Value) -> Res<Value> {
     orca_lite_core::operations::bot(&app.config, &app.db, &format!("skill-{cmd}"), &input)
 }
 
 /// The commands of `orca-lite bot mcp`. They name servers and never take or return a secret.
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn bot_mcp(app: Ctx<'_>, cmd: &str, input: Value) -> Res<Value> {
     orca_lite_core::operations::bot(&app.config, &app.db, &format!("mcp-{cmd}"), &input)
 }
 
 /// What the agent of this bot does without in its chats, before one starts.
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn capabilities_show(app: Ctx<'_>, agent: &str, bot: &str) -> Res<Value> {
     app.known_agent(agent)?;
     let cwd = app.thread_cwd("bot", bot).await?;
@@ -1834,13 +1834,13 @@ async fn capabilities_show(app: Ctx<'_>, agent: &str, bot: &str) -> Res<Value> {
 
 // --- accounts, cooldowns and model names
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn account_list(app: Ctx<'_>, bot: Option<&str>) -> Res<Value> {
     orca_lite_core::accounts::command(&app.db, "list", &json!({ "bot": bot }))
 }
 
 /// `add`, `select`, `unselect` and `remove` of `orca-lite account`.
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn account_change(app: Ctx<'_>, action: &str, input: Value) -> Res<Value> {
     orca_lite_core::require_user()?;
     if let Some(bot) = input["bot"].as_str() {
@@ -1849,19 +1849,19 @@ fn account_change(app: Ctx<'_>, action: &str, input: Value) -> Res<Value> {
     orca_lite_core::accounts::command(&app.db, action, &input)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn cooldown_list(app: Ctx<'_>) -> Res<Vec<Value>> {
     orca_lite_core::cooldown::list(&app.db)
 }
 
 /// One circuit, or all of them without an agent.
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn cooldown_reset(app: Ctx<'_>, agent: Option<&str>, model: &str, account: &str) -> Res<usize> {
     orca_lite_core::require_user()?;
     orca_lite_core::cooldown::reset(&app.db, agent.map(|agent| (agent, model, account)))
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn models_list(app: Ctx<'_>, agent: &str, bot: Option<&str>) -> Res<Value> {
     app.known_agent(agent)?;
     orca_lite_core::models::list(&app.db, Some(agent), bot)
@@ -1869,42 +1869,42 @@ fn models_list(app: Ctx<'_>, agent: &str, bot: Option<&str>) -> Res<Value> {
 
 // --- ports and references of a worktree
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn ports_list(app: Ctx<'_>, workspace: &str) -> Res<Value> {
     orca_lite_core::ports::list(&app.config, &app.db, Some(workspace)).await
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn reference_list(app: Ctx<'_>, workspace: &str) -> Res<Value> {
     let worktree = app.workspace(workspace).await?;
     Ok(json!(orca_lite_core::references::list(&app.db, worktree.to_str())?))
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn reference_add(app: Ctx<'_>, workspace: &str, url: &str) -> Res<Value> {
     orca_lite_core::references::add(&app.db, workspace, url).await
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn reference_remove(app: Ctx<'_>, id: i64) -> Res<Value> {
     orca_lite_core::references::remove(&app.db, id)
 }
 
 /// Asks GitHub, so only a button gets here.
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn reference_refresh(app: Ctx<'_>, id: i64) -> Res<Vec<Value>> {
     orca_lite_core::references::refresh(&app.config, &app.db, &app.env, None, Some(id))
 }
 
 // --- notifications and the programs that run on events
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn notifications_get(app: Ctx<'_>) -> Res<Value> {
     use orca_lite_core::events;
     Ok(json!({ "enabled": events::enabled(&app.db)?, "recent": events::recent(&app.db, 30)? }))
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn notifications_set(app: Ctx<'_>, enabled: bool) -> Res<()> {
     orca_lite_core::events::set_enabled(&app.db, enabled)
 }
@@ -1913,7 +1913,7 @@ fn event_hook(app: &App, name: &str, input: Value) -> Res<Value> {
     orca_lite_core::hooks::command(&app.config, &app.db, || Arc::clone(&app.env), name, &input)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn event_hook_list(app: Ctx<'_>) -> Res<Value> {
     Ok(json!({
         "events": orca_lite_core::events::KINDS,
@@ -1922,33 +1922,33 @@ fn event_hook_list(app: Ctx<'_>) -> Res<Value> {
     }))
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn event_hook_add(app: Ctx<'_>, event: &str, command: Vec<String>) -> Res<Value> {
     event_hook(&app, "add", json!({ "event": event, "command": command }))
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn event_hook_remove(app: Ctx<'_>, id: i64) -> Res<Value> {
     event_hook(&app, "remove", json!({ "id": id }))
 }
 
 /// `sha256` is the one the user was shown.
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn event_hook_trust(app: Ctx<'_>, id: i64, sha256: &str) -> Res<Value> {
     event_hook(&app, "trust", json!({ "id": id, "sha256": sha256 }))
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn event_hook_test(app: Ctx<'_>, id: i64) -> Res<Value> {
     event_hook(&app, "test", json!({ "id": id }))
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn chat_usage(app: Ctx<'_>, thread_id: i64) -> Res<Value> {
     orca_lite_core::usage::of_chat(&app.db, Some(thread_id), None)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn get_session_perf_metrics(
     app: Ctx<'_>,
     thread_id: Option<i64>,
@@ -2005,27 +2005,27 @@ fn get_session_perf_metrics(
 
 // --- status line
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn statusline_get(app: Ctx<'_>) -> Res<statusline::State> {
     statusline::state(&app.db)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn statusline_save(app: Ctx<'_>, config: statusline::StatusLine) -> Res<statusline::State> {
     statusline::save(&app.db, Some(&config))
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn statusline_clear(app: Ctx<'_>) -> Res<statusline::State> {
     statusline::save(&app.db, None)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn statusline_approve(app: Ctx<'_>, sha256: &str) -> Res<statusline::State> {
     statusline::approve(&app.db, sha256)
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn statusline_run(app: Ctx<'_>, thread: Option<i64>, bot: Option<String>, workspace: Option<String>) -> Res<Value> {
     let workspace = match workspace {
         Some(path) => Some(app.workspace(&path).await?),
@@ -2043,63 +2043,63 @@ async fn run_status_line(
     run.await.map_err(|e| e.to_string())?
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn shared_skills_enabled(app: Ctx<'_>) -> Res<bool> {
     Ok(app.db.setting("sharedSkills")? != Some(json!(false)))
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn orchestration_worker_abandon(app: Ctx<'_>, run: i64, dispatch: i64, reason: String) -> Res<Value> {
     orchestration_action(app, "worker-abandon".into(), json!({"run":run,"dispatch":dispatch,"reason":reason})).await
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn orchestration_worker_keep_open(app: Ctx<'_>, run: i64, dispatch: i64, enabled: bool) -> Res<Value> {
     orchestration_action(app, "worker-keep-open".into(), json!({"run":run,"dispatch":dispatch,"enabled":enabled})).await
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn orchestration_deny(app: Ctx<'_>, run: i64, dispatch: i64, reason: String) -> Res<Value> {
     orchestration_action(app, "deny".into(), json!({"run":run,"dispatch":dispatch,"reason":reason})).await
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn orchestration_request_show(app: Ctx<'_>, request_id: String) -> Res<Value> {
     orchestration_action(app, "request-show".into(), json!({"id":request_id})).await
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn orchestration_reset(app: Ctx<'_>, scope: Value) -> Res<Value> {
     orchestration_action(app, "reset".into(), scope).await
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn bot_chats_list(app: Ctx<'_>, bot: &str) -> Res<Value> {
     orca_lite_core::operations::bot(&app.config, &app.db, "chats-list", &json!({"bot":bot}))
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn bot_chats_open(app: Ctx<'_>, bot: &str, chat: Option<i64>) -> Res<Value> {
     orca_lite_core::operations::bot(&app.config, &app.db, "chats-open", &json!({"bot":bot,"chat":chat}))
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn bot_chats_close(app: Ctx<'_>, bot: &str, chat: i64) -> Res<Value> {
     orca_lite_core::operations::bot(&app.config, &app.db, "chats-close", &json!({"bot":bot,"chat":chat}))
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn bot_asks_list(app: Ctx<'_>, bot: &str, status: Option<&str>) -> Res<Value> {
     orca_lite_core::operations::bot(&app.config, &app.db, "asks-list", &json!({"bot":bot,"status":status}))
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn search_query(app: Ctx<'_>, query: String, scope: Option<String>, bot: Option<String>,
     workspace: Option<String>, since: Option<i64>, limit: Option<u32>) -> Res<Vec<Value>> {
     app.db.search(&app.config, &orca_lite_core::search::Search { query, scope, bot, workspace, since, limit })
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn search_memory_note(app: Ctx<'_>, bot: &str, document: &str) -> Res<String> {
     bots::context(&app.config, bot)?.notes.into_iter()
         .find(|(name, _)| document.strip_prefix("memory/") == Some(name.as_str()))
@@ -2107,34 +2107,34 @@ fn search_memory_note(app: Ctx<'_>, bot: &str, document: &str) -> Res<String> {
         .ok_or_else(|| "Note no longer available".into())
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn search_index_status(app: Ctx<'_>) -> Res<Value> {
     app.db.index_status(&app.config)
 }
 
 // --- cross-chat local search, turn pins, and isolated side chat
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn chat_search(app: Ctx<'_>, query: ChatSearchQuery) -> Res<Vec<ChatSearchHit>> {
     app.db.chat_search(&query)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn list_turn_pins(app: Ctx<'_>, thread_id: i64) -> Res<Vec<TurnPin>> {
     app.db.list_turn_pins(thread_id)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn toggle_turn_pin(app: Ctx<'_>, thread_id: i64, message_id: i64) -> Res<ToggleTurnPinResult> {
     app.db.toggle_turn_pin(thread_id, message_id)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn side_chat_get(app: Ctx<'_>, main_thread_id: i64) -> Res<SideChatState> {
     app.db.side_chat_state(main_thread_id, &app.side_chats)
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn side_chat_send(app: Ctx<'_>, handle: tauri::AppHandle, input: SideChatSendInput) -> Res<i64> {
     let main_thread = app.db.thread(input.main_thread_id)?;
     let message = input.message.trim();
@@ -2150,12 +2150,12 @@ async fn side_chat_send(app: Ctx<'_>, handle: tauri::AppHandle, input: SideChatS
         .await
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn side_chat_cancel(app: Ctx<'_>, main_thread_id: i64) -> Res<()> {
     app.side_chats.cancel(main_thread_id)
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn side_chat_decide(
     app: Ctx<'_>,
     handle: tauri::AppHandle,
@@ -2227,7 +2227,7 @@ async fn side_chat_decide(
         .await
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn side_chat_reset(app: Ctx<'_>, main_thread_id: i64) -> Res<()> {
     app.side_chats.cancel_and_wait(main_thread_id).await;
     app.db.side_chat_reset(main_thread_id)?;
@@ -2238,12 +2238,12 @@ async fn side_chat_reset(app: Ctx<'_>, main_thread_id: i64) -> Res<()> {
     Ok(())
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn side_chat_promote(app: Ctx<'_>, main_thread_id: i64, message_id: Option<i64>) -> Res<Thread> {
     app.db.side_chat_promote(main_thread_id, message_id)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn automation_show(app: Ctx<'_>, id: i64) -> Res<Value> {
     let mut job = json!(app.db.automation(id)?);
     job["runs"] = json!(app.db.automation_runs(Some(id), 20)?);
@@ -2255,7 +2255,7 @@ fn automation_client(app: &App) -> Res<orca_lite_core::daemon_proto::Client> {
     Client::connect_or_start(&app.config, Role::Cli, |_| {})
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn automation_edit(app: Ctx<'_>, id: i64, patch: Value) -> Res<Value> {
     if let Some(bot) = patch["bot"].as_str() {
         bots::dir(&app.config, bot)?;
@@ -2264,17 +2264,17 @@ fn automation_edit(app: Ctx<'_>, id: i64, patch: Value) -> Res<Value> {
     Ok(json!(app.db.edit_automation(id, patch)?))
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn automation_run(app: Ctx<'_>, id: i64) -> Res<Value> {
     automation_client(&app)?.call("automation_run", json!({"id":id}))
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn automation_cancel_run(app: Ctx<'_>, run_id: i64) -> Res<Value> {
     automation_client(&app)?.call("automation_cancel", json!({"runId":run_id}))
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn automation_approve(app: Ctx<'_>, id: i64, sha256: &str) -> Res<Value> {
     orca_lite_core::require_user()?;
     let _client = automation_client(&app)?;
@@ -2283,22 +2283,22 @@ fn automation_approve(app: Ctx<'_>, id: i64, sha256: &str) -> Res<Value> {
 
 use orca_lite_core::autostart::login_dir;
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn daemon_autostart_status() -> Res<Value> {
     orca_lite_core::autostart::configure("status", login_dir().as_deref())
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn daemon_autostart_set(enabled: bool) -> Res<Value> {
     orca_lite_core::autostart::configure(if enabled { "enable" } else { "disable" }, login_dir().as_deref())
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn update_check() -> Res<Value> {
     orca_lite_core::update::check(None)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn automation_action(app: Ctx<'_>, action: &str, input: Value) -> Res<Value> {
     use orca_lite_core::daemon_proto::{Client, Role};
     match action {
@@ -2321,7 +2321,7 @@ fn automation_action(app: Ctx<'_>, action: &str, input: Value) -> Res<Value> {
     }
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn computer_preferences(app: Ctx<'_>, enabled: Option<bool>) -> Res<bool> {
     if let Some(value) = enabled {
         app.db.set_setting("computerEnabled", &json!(value))?;
@@ -2329,12 +2329,12 @@ fn computer_preferences(app: Ctx<'_>, enabled: Option<bool>) -> Res<bool> {
     Ok(app.db.setting("computerEnabled")?.is_none_or(|v| v == true))
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn computer_permissions(app: Ctx<'_>) -> Res<Value> {
     orca_lite_core::computer_use::run(&app.config, "permissions", json!({})).map_err(|e| e.message)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn open_privacy_settings(section: &str) -> Res<()> {
     if cfg!(windows) {
         return Err("Windows needs no permission for Computer Use".into());
@@ -2349,17 +2349,17 @@ fn open_privacy_settings(section: &str) -> Res<()> {
 
 // --- sidecars
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn sidecar_list(app: Ctx<'_>) -> Res<Vec<Value>> {
     sidecars::list_with_problems(&app.config, &app.db)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn sidecar_read(app: Ctx<'_>, id: &str) -> Res<Value> {
     sidecars::content(&app.config, id)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn sidecar_trust(app: Ctx<'_>, id: &str, approve: Option<&str>) -> Res<Value> {
     let result = sidecars::trust(&app.config, &app.db, id, approve)?;
     if approve.is_some() {
@@ -2368,28 +2368,28 @@ fn sidecar_trust(app: Ctx<'_>, id: &str, approve: Option<&str>) -> Res<Value> {
     Ok(result)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn sidecar_install(app: Ctx<'_>, source_path: &str) -> Res<Value> {
     let result = sidecars::install(&app.config, &app.db, Path::new(source_path))?;
     sidecar_watch::changed(&app, "install", result["id"].as_str(), true);
     Ok(result)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn sidecar_remove(app: Ctx<'_>, id: &str) -> Res<()> {
     sidecars::remove(&app.config, &app.db, id)?;
     sidecar_watch::changed(&app, "remove", Some(id), true);
     Ok(())
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn sidecar_set_enabled(app: Ctx<'_>, id: &str, enabled: bool) -> Res<Value> {
     let result = sidecars::set_enabled(&app.config, id, enabled)?;
     sidecar_watch::changed(&app, if enabled { "enable" } else { "disable" }, Some(id), false);
     Ok(result)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn sidecar_reorder(app: Ctx<'_>, ids: Vec<String>) -> Res<Value> {
     let result = sidecars::reorder(&app.config, &ids)?;
     sidecar_watch::changed(&app, "reorder", None, false);
@@ -2406,7 +2406,7 @@ fn validate_sidecar(source: &Path) -> Value {
     }
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn sidecar_validate(source_path: &str) -> Value {
     validate_sidecar(Path::new(source_path))
 }
@@ -2418,7 +2418,7 @@ enum PackageSource {
     Zip,
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn sidecar_pick(handle: tauri::AppHandle, kind: PackageSource) -> Res<Option<String>> {
     use tauri_plugin_dialog::DialogExt;
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -2433,26 +2433,26 @@ async fn sidecar_pick(handle: tauri::AppHandle, kind: PackageSource) -> Res<Opti
         .transpose()
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn sidecar_run_action(app: Ctx<'_>, id: String, action_id: String, sha256: Option<String>) -> Res<Value> {
     let (config, db, env) = (app.config.clone(), Arc::clone(&app.db), Arc::clone(&app.env));
     tauri::async_runtime::spawn_blocking(move || sidecars::run_action_for(&config, &db, &env, &id, &action_id, sha256.as_deref()))
         .await.map_err(|e| e.to_string())?
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn sidecar_panel(app: Ctx<'_>, id: &str) -> Result<Value, Failure> {
     sidecars::panel(&app.config, &app.db, id)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn sidecar_context(app: Ctx<'_>, id: &str, sha256: &str) -> Result<Value, Failure> {
     sidecars::panel_manifest(&app.config, &app.db, id, sha256)?;
     sidecars::content(&app.config, id).map_err(|e| Failure::new("invalid_data", e))
 }
 
 /// The text a question from the sidecar would take along, for its chip. Reading the browser is for the main window.
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn sidecar_context_preview(
     app: Ctx<'_>, handle: tauri::AppHandle, window: tauri::WebviewWindow, context: SidecarViewContext,
 ) -> Res<view_context::Preview> {
@@ -2471,7 +2471,7 @@ enum PanelEffect {
     AskBot { prompt: String },
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn sidecar_panel_effect(app: Ctx<'_>, handle: tauri::AppHandle, id: &str, sha256: &str, effect: PanelEffect) -> Result<(), Failure> {
     let sidecar = sidecars::panel_manifest(&app.config, &app.db, id, sha256)?;
     let permissions = sidecar.permissions();
@@ -2490,7 +2490,7 @@ fn sidecar_panel_effect(app: Ctx<'_>, handle: tauri::AppHandle, id: &str, sha256
     result.map_err(|e| Failure::new("action_failed", e))
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 async fn sidecar_refresh(app: Ctx<'_>, id: String, sha256: Option<String>) -> Res<Value> {
     let (config, db, env) = (app.config.clone(), Arc::clone(&app.db), Arc::clone(&app.env));
     // The command may take a minute.
@@ -2498,17 +2498,17 @@ async fn sidecar_refresh(app: Ctx<'_>, id: String, sha256: Option<String>) -> Re
     run.await.map_err(|e| e.to_string())?
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn sidecar_window_state(handle: tauri::AppHandle) -> Value {
     sidecar_window::state(&handle)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn sidecar_window_set(handle: tauri::AppHandle, change: sidecar_window::Change) -> Res<Value> {
     sidecar_window::change(&handle, change)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn sidecar_shortcut_set(handle: tauri::AppHandle, shortcut: &str) -> Res<Value> {
     sidecar_window::set_shortcut(&handle, shortcut)
 }
@@ -2531,7 +2531,7 @@ fn ask_handoff(
 }
 
 /// Brings the main window to the front and hands it the question; its chat sends it like any other.
-#[tauri::command(async)]
+#[tauri::command(async, root = "crate")]
 fn sidecar_ask_bot(
     app: Ctx<'_>, handle: tauri::AppHandle, bot: Option<String>, prompt: &str, context: Option<SidecarViewContext>,
     include_context: Option<bool>,

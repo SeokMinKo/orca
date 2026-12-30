@@ -29,7 +29,9 @@ foreach ($name in 'OrcaLite.exe', 'orca-lite.exe', 'orca-lite-daemon.exe', 'comp
     throw "NSIS payload mismatch for $name"
   }
   $bytes += $item.Length
+  Write-Host ('{0}: {1} bytes ({2:N2} MiB)' -f $name, $item.Length, ($item.Length / 1MB))
 }
+Write-Host ('Portable programs: {0} bytes ({1:N2} MiB), limit 30 MiB' -f $bytes, ($bytes / 1MB))
 if ($bytes -gt 30MB) { throw 'Portable programs exceed 30 MiB' }
 $cli = Join-Path $work 'orca-lite.exe'
 function Invoke-Lite([string[]]$Arguments) {
@@ -100,6 +102,10 @@ $child.WaitForExit()
   if (Get-Process -Id $children -ErrorAction SilentlyContinue) { throw 'Surviving Job Object member' }
   node scripts/update-smoke.mjs $cli
   if ($LASTEXITCODE) { throw 'Update fixture failed' }
+} catch {
+  # Stopping the daemon can fail as well, and PowerShell then reports only that.
+  Write-Host "Smoke test failed: $_`n$($_.ScriptStackTrace)"
+  throw
 } finally {
   Invoke-Lite @('daemon','stop')
   if (!$daemon.WaitForExit(10000)) { throw 'Daemon did not stop' }

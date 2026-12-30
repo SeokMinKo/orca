@@ -7,6 +7,7 @@ use orca_lite_core::bots;
 mod commands;
 pub mod diagnostics;
 mod fs_watch;
+mod ipc;
 use orca_lite_core::git;
 mod pty;
 mod qa;
@@ -169,7 +170,7 @@ pub fn run() {
                 invoke.resolver.reject("Main window required");
                 return true;
             }
-            handler(invoke)
+            handler(invoke.into())
         })
         .setup(move |app| {
             #[cfg(target_os = "macos")]

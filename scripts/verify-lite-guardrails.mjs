@@ -68,6 +68,7 @@ const BANNED_CODE = [
   [/^src\/renderer\/src\/(?!components\/skills\/)/, /\blocal\s*\.\s*inspect\s*\(/, 'never invoke the inspector outside the explicit tools view'],
   [/^(?:crates\/orca-lite-(?:daemon|core)\/src\/(?!update\.rs$)|src-tauri\/src\/(?!commands\.rs$))/, /\bupdate\s*::\s*check\b|\buse\s+[^;]*\bupdate::|\bupdate_check\s*\(/, 'Phase 7 release checks require an explicit user action'],
   [/^(crates\/orca-lite-daemon\/|crates\/orca-lite-core\/src\/(?!skills\.rs$)|src-tauri\/src\/(?!commands\.rs$)|src\/renderer\/(?!src\/lib\/local\.ts$))/, /\bmcp_http\s*::|\binspect_mcp_server\s*\(|\b(?:invoke|call)(?:<[^>]+>)?\(\s*['"]inspect_mcp_server['"]/, 'never start the MCP inspector in a background loop'],
+  [/^src-tauri\/src\/.*\.rs$/, /#\[tauri::command(?![^\]]*\broot = "crate")/, 'one task type for all commands: write root = "crate", or each command adds its own copy of the tokio task'],
   [/^(src-tauri|crates\/[^/]+|native\/[^/]+)\/src\//, /\bcmd(?:\.exe)?\b[\s\S]{0,60}?\/c\b[\s\S]{0,60}?\bstart\b/i, 'cmd reads an address as commands; open links with ShellExecuteW'],
   [/^scripts\/.*\.ps1$/, /['"](?:npm|npx)(?:\.ps1)?['"]/, "the PowerShell wrapper of npm parses the caller's source again to find the arguments; call npm.cmd or npx.cmd"],
   [/\.css$/, /--app-layout-modal-blur/, 'an inherited custom property left the window blurred after a dialog closed; use the plain rule'],
@@ -306,6 +307,7 @@ const WAVE_B_SIDE_CHAT = 'Wave B side chat enforces isolated tables, snapshot ca
 const PICKERS_LOCKED = 'Impeccable: nothing of a request changes while it waits for a yes'
 const NARROW = 'Impeccable: at 900px the page keeps 360px beside the sidebar and the sidecar'
 const REQUIRED_CODE = [
+  ['src-tauri/src/ipc.rs', null, /pub fn respond_async_serialized\([^\n]*\{\s*self\.respond_boxed\(Box::pin\(reply\)\);\s*\}/, 'one task type for all commands'],
   [COMPONENTS + 'chat/SideChatPanel.tsx', null, /aria-label="최근 메인 맥락 스냅샷"\s[^>]*?disabled=\{!!skillLocked\}[\s\S]*<QuoteChips\s[^>]*?disabled=\{!!skillLocked\}[\s\S]*<AgentPicker\s[^>]*?disabled=\{!!skillLocked\}[\s\S]*<ModePicker\s[^>]*?disabled=\{!!skillLocked\}[\s\S]*<ModelPicker\s[\s\S]*?locked=\{skillLocked\}/, PICKERS_LOCKED],
   [COMPONENTS + 'chat/AgentPicker.tsx', null, /export function AgentPicker[\s\S]*?if \(disabled\) setOpen\(false\)[\s\S]*?open=\{disabled \? false : open\}[\s\S]*?export function ModePicker[\s\S]*?if \(disabled\) setOpen\(false\)[\s\S]*?open=\{disabled \? false : open\}/, PICKERS_LOCKED],
   [COMPONENTS + 'chat/ModelEffort.tsx', null, /export function ModelPicker[\s\S]*?if \(locked\) setOpen\(false\)[\s\S]*?aria-expanded=\{open && !locked\}/, PICKERS_LOCKED],
@@ -1426,6 +1428,21 @@ export function check(files) {
   if (!isDeepStrictEqual([...programs, ...copied].sort(), installed.sort())) {
     fail('scripts/build-release-windows.ps1', 'the installer and the portable archive do not bundle the same files')
   }
+
+  // Every command and feature adds to the three programs, and Windows CI ends at 30 MiB for all of them.
+  const release = /^\[profile\.release\]\n([^[]*)/m.exec(text('Cargo.toml'))?.[1] ?? ''
+  if (!['opt-level = "z"', 'lto = true', 'codegen-units = 1', 'strip = true'].every((line) => release.split('\n').includes(line))) {
+    fail('Cargo.toml', 'keeps the release profile that builds small programs: opt-level "z", full LTO, one codegen unit, no symbols')
+  }
+  const smoke = text('scripts/windows-smoke.ps1').replace(/^\s*#.*\n/gm, '')
+  if (!/^foreach \(\$name in 'OrcaLite\.exe', 'orca-lite\.exe', 'orca-lite-daemon\.exe', 'computer-use-windows\/runtime\.ps1'\) \{\n(?: .*\n)*? {2}\$bytes \+= \$item\.Length\n {2}Write-Host \('\{0\}: \{1\} bytes \(\{2:N2\} MiB\)' -f \$name, \$item\.Length, .*\n\}\nWrite-Host \('Portable programs: \{0\} bytes \(\{1:N2\} MiB\).*-f \$bytes, .*\nif \(\$bytes -gt 30MB\) \{ throw 'Portable programs exceed 30 MiB' \}$/m.test(smoke)) {
+    fail('scripts/windows-smoke.ps1', 'prints the size of every program and the total, then holds them to 30 MiB')
+  }
+  if (!/\$file\.Length -gt 30MB\) \{ throw /.test(smoke)) fail('scripts/windows-smoke.ps1', 'holds the installer and the archive to 30 MiB')
+  if (!/^\} catch \{\n {2}Write-Host .*\$_.*\n {2}throw\n\} finally \{\n {2}Invoke-Lite @\('daemon','stop'\)/m.test(smoke)) {
+    fail('scripts/windows-smoke.ps1', 'names the first failure before the clean-up can hide it')
+  }
+  if (base.build?.removeUnusedCommands !== true) fail('src-tauri/tauri.conf.json', 'leaves out the commands of Tauri that no capability allows (removeUnusedCommands)')
 
   for (const [path, manifest] of files) {
     if (/.\/Cargo\.toml$/.test(path) && /^\[profile\./m.test(manifest)) fail(path, 'profiles only work in the root Cargo.toml')

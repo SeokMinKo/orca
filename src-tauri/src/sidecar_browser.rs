@@ -1385,7 +1385,7 @@ fn load_restored_last_url(handle: &AppHandle, browser: &Browser) {
     }
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_open(app: AppHandle, url: Option<String>) -> Res<Value> {
     if let Some(raw) = url.filter(|u| !u.trim().is_empty()) {
         let normalized = normalize_user_input(&app, &raw).await?;
@@ -1406,7 +1406,7 @@ pub async fn browser_open(app: AppHandle, url: Option<String>) -> Res<Value> {
     .await
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_hide(app: AppHandle) -> Res<Value> {
     main_thread(&app, |handle| {
         let Some(browser) = current() else {
@@ -1424,7 +1424,7 @@ pub async fn browser_hide(app: AppHandle) -> Res<Value> {
     .await
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_show(
     app: AppHandle,
     x: Option<f64>,
@@ -1452,36 +1452,36 @@ pub async fn browser_show(
     .await
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_navigate(app: AppHandle, url: String) -> Res<Value> {
     let normalized = normalize_user_input(&app, &url).await?;
     dispatch(app, Request::Navigate { url: normalized }, None).await
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_status(app: AppHandle) -> Res<Value> {
     dispatch(app, Request::Status, None).await
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_close(app: AppHandle) -> Res<Value> {
     dispatch(app, Request::Close, None).await
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_back(app: AppHandle) -> Res<Value> {
     dispatch(app, Request::Back, None).await
 }
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_forward(app: AppHandle) -> Res<Value> {
     dispatch(app, Request::Forward, None).await
 }
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_reload(app: AppHandle) -> Res<Value> {
     dispatch(app, Request::Reload, None).await
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_stop(app: AppHandle) -> Res<Value> {
     main_thread(&app, |handle| {
         let browser = active()?;
@@ -1499,7 +1499,7 @@ pub async fn browser_stop(app: AppHandle) -> Res<Value> {
     .await
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_find(
     app: AppHandle,
     query: String,
@@ -1542,7 +1542,7 @@ pub async fn browser_find(
     .await
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_open_external(app: AppHandle, url: Option<String>) -> Res<()> {
     let target = if let Some(raw) = url.filter(|u| !u.trim().is_empty()) {
         browser_policy::destination(&raw)?
@@ -1560,7 +1560,7 @@ pub async fn browser_open_external(app: AppHandle, url: Option<String>) -> Res<(
     crate::commands::open_address(&target)
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_dialog_respond(
     app: AppHandle,
     id: String,
@@ -1615,7 +1615,7 @@ fn unique_download_path(dir: &Path, filename: &str) -> Res<PathBuf> {
     Err("Too many existing downloads with the same filename".into())
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_download_respond(app: AppHandle, id: String, allow: bool) -> Res<()> {
     main_thread(&app, move |handle| {
         let browser = active()?;
@@ -1667,7 +1667,7 @@ pub async fn browser_download_respond(app: AppHandle, id: String, allow: bool) -
     .await
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_notice_clear(app: AppHandle) -> Res<()> {
     main_thread(&app, |handle| {
         if let Some(browser) = current() {
@@ -1699,7 +1699,7 @@ fn set_visible_if_open(visible: bool) -> Res<bool> {
     Ok(true)
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_set_bounds(app: AppHandle, x: f64, y: f64, width: f64, height: f64, scale_factor: f64) -> Res<()> {
     main_thread(&app, move |handle| {
         let Some(browser) = set_bounds_if_open(x, y, width, height, scale_factor)? else {
@@ -1715,7 +1715,7 @@ pub async fn browser_set_bounds(app: AppHandle, x: f64, y: f64, width: f64, heig
     })
     .await
 }
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_set_visible(app: AppHandle, visible: bool) -> Res<()> {
     main_thread(&app, move |handle| {
         if !set_visible_if_open(visible)? {
@@ -1773,11 +1773,11 @@ pub(crate) fn qa_probe_dom_key(handle: &AppHandle, key: &str) {
     let ok = browser_native::qa_probe_dom_key(&browser.view, key);
     log("info", "qa_browser_dom_key", json!({"key": key, "ok": ok}));
 }
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_screenshot(app: AppHandle) -> Res<Value> {
     dispatch(app, Request::Screenshot, None).await
 }
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_snapshot(app: AppHandle, max_elements: Option<usize>) -> Res<Value> {
     dispatch(
         app,
@@ -1788,11 +1788,11 @@ pub async fn browser_snapshot(app: AppHandle, max_elements: Option<usize>) -> Re
     )
     .await
 }
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_click(app: AppHandle, target: String) -> Res<Value> {
     dispatch(app, Request::Click { target }, None).await
 }
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_type(app: AppHandle, target: String, text: String, clear: Option<bool>) -> Res<Value> {
     dispatch(
         app,
@@ -1805,7 +1805,7 @@ pub async fn browser_type(app: AppHandle, target: String, text: String, clear: O
     )
     .await
 }
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_scroll(app: AppHandle, dx: f64, dy: f64, target: Option<String>) -> Res<Value> {
     dispatch(app, Request::Scroll { dx, dy, target }, None).await
 }
@@ -1838,7 +1838,7 @@ fn refresh_annotations(browser: &Browser, handle: &AppHandle) {
     browser.session.publish(handle);
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_picker_set(app: AppHandle, enabled: bool) -> Res<()> {
     main_thread(&app, move |handle| {
         let browser = active()?;
@@ -1860,7 +1860,7 @@ fn annotations_or_closed(open: impl FnOnce() -> Res<Value>) -> Res<Value> {
     open()
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_annotations_list(app: AppHandle, all: Option<bool>) -> Res<Value> {
     let all = all.unwrap_or(false);
     main_thread(&app, move |handle| {
@@ -1871,7 +1871,7 @@ pub async fn browser_annotations_list(app: AppHandle, all: Option<bool>) -> Res<
     })
     .await
 }
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_annotation_save(app: AppHandle, comment: String, capture_screenshot: Option<bool>) -> Res<Value> {
     if comment.trim().is_empty() || comment.len() > 4096 {
         return Err("Use a comment of 1 to 4096 bytes".into());
@@ -1968,15 +1968,15 @@ async fn edit_annotations(app: AppHandle, id: Option<String>, sent: bool) -> Res
     })
     .await
 }
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_annotation_mark_sent(app: AppHandle, id: String) -> Res<()> {
     edit_annotations(app, Some(id), true).await
 }
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_annotation_delete(app: AppHandle, id: String) -> Res<()> {
     edit_annotations(app, Some(id), false).await
 }
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_annotation_clear(app: AppHandle) -> Res<()> {
     edit_annotations(app, None, false).await
 }
@@ -2247,7 +2247,7 @@ async fn fill_login(app: &AppHandle, key: Option<String>, reference: VaultRef, e
     Ok(json!({"status":"submitted","credentialId":entry.id,"origin":entry.origin,"username":entry.username}))
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_set_zoom(app: AppHandle, factor: f64) -> Res<Value> {
     dispatch(
         app,
@@ -2259,19 +2259,19 @@ pub async fn browser_set_zoom(app: AppHandle, factor: f64) -> Res<Value> {
     )
     .await
 }
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_preferences(app: AppHandle) -> Res<BrowserPrefs> {
     store::preferences(&app.state::<App>().config)
 }
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_preferences_save(app: AppHandle, prefs: BrowserPrefs) -> Res<()> {
     store::save_preferences(&app.state::<App>().config, prefs)
 }
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_bookmarks_list(app: AppHandle, folder: Option<String>, url: Option<String>) -> Res<Vec<Bookmark>> {
     store::bookmarks(&app.state::<App>().config, folder.as_deref(), url.as_deref())
 }
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_bookmark_save(
     app: AppHandle,
     id: Option<String>,
@@ -2282,16 +2282,16 @@ pub async fn browser_bookmark_save(
 ) -> Res<Bookmark> {
     store::save_bookmark(&app.state::<App>().config, id.as_deref(), title, url, folder, position)
 }
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_bookmark_remove(app: AppHandle, id: String) -> Res<()> {
     store::remove_bookmark(&app.state::<App>().config, &id)
 }
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_bookmark_open(app: AppHandle, id: String) -> Res<Value> {
     let url = store::bookmark_url(&app.state::<App>().config, &id)?;
     browser_navigate(app, url).await
 }
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_page_context(app: AppHandle, max_chars: Option<usize>) -> Res<Value> {
     match dispatch(app.clone(), Request::PageContext { max_chars }, None).await {
         Ok(val) => Ok(val),
@@ -2304,7 +2304,7 @@ pub async fn browser_page_context(app: AppHandle, max_chars: Option<usize>) -> R
     }
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_page_context_summary(app: AppHandle, max_chars: Option<usize>) -> Res<Value> {
     let quick = main_thread(&app, |_| {
         let Some(browser) = current() else {
@@ -2388,11 +2388,11 @@ async fn save_login(
         .map_err(|_| "Vault unavailable")?
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_vault_add(app: AppHandle, entry: VaultInput, password: String) -> Res<VaultEntryMeta> {
     save_login(app, None, entry, Some(password)).await
 }
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_vault_update(
     app: AppHandle,
     id: String,
@@ -2401,22 +2401,22 @@ pub async fn browser_vault_update(
 ) -> Res<VaultEntryMeta> {
     save_login(app, Some(id), entry, password).await
 }
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_vault_remove(app: AppHandle, id: String) -> Res<()> {
     let config = app.state::<App>().config.clone();
     tauri::async_runtime::spawn_blocking(move || vault::remove(&config, &id))
         .await
         .map_err(|_| "Vault unavailable")?
 }
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_vault_list(app: AppHandle, origin: Option<String>) -> Res<Vec<VaultEntryMeta>> {
     vault::list(&app.state::<App>().config, origin.as_deref())
 }
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_vault_match(app: AppHandle, origin: String) -> Res<Vec<VaultEntryMeta>> {
     browser_vault_list(app, Some(origin)).await
 }
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_vault_fill_login(
     app: AppHandle,
     credential_ref: Option<String>,

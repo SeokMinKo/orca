@@ -1604,3 +1604,31 @@ describe('Phase 12 Post-Task Failure Guardrails (5 Pillars)', () => {
     expect(edited(path, from, to)).toContain(why)
   })
 })
+
+describe('Windows portable size (30 MiB)', () => {
+  const smoke = 'scripts/windows-smoke.ps1'
+  const profile = 'keeps the release profile that builds small programs'
+  const limit = 'prints the size of every program and the total, then holds them to 30 MiB'
+
+  it.each([
+    ['Cargo.toml', 'opt-level = "z"', 'opt-level = 3', profile],
+    ['Cargo.toml', 'opt-level = "z"', '# opt-level = "z"', profile],
+    ['Cargo.toml', 'lto = true', 'lto = "thin"', profile],
+    ['Cargo.toml', 'codegen-units = 1', 'codegen-units = 16', profile],
+    ['Cargo.toml', 'strip = true', 'strip = false', profile],
+    [smoke, 'if ($bytes -gt 30MB)', 'if ($bytes -gt 40MB)', limit],
+    [smoke, "if ($bytes -gt 30MB) { throw 'Portable programs exceed 30 MiB' }", '', limit],
+    [smoke, "if ($bytes -gt 30MB) { throw 'Portable programs exceed 30 MiB' }", "# if ($bytes -gt 30MB) { throw 'Portable programs exceed 30 MiB' }", limit],
+    [smoke, "'orca-lite.exe', 'orca-lite-daemon.exe', ", "'orca-lite.exe', ", limit],
+    [smoke, '  $bytes += $item.Length\n', '', limit],
+    [smoke, "  Write-Host ('{0}: {1} bytes", "  # Write-Host ('{0}: {1} bytes", limit],
+    [smoke, "Write-Host ('Portable programs: {0} bytes", "# Write-Host ('Portable programs: {0} bytes", limit],
+    [smoke, '-or $file.Length -gt 30MB', '', 'holds the installer and the archive to 30 MiB'],
+    [smoke, '} catch {', '} catch [System.OperationCanceledException] {', 'names the first failure before the clean-up can hide it'],
+    ['src-tauri/tauri.conf.json', '"removeUnusedCommands": true', '"removeUnusedCommands": false', 'leaves out the commands of Tauri that no capability allows'],
+    ['src-tauri/src/ipc.rs', 'self.respond_boxed(Box::pin(reply));', 'self.0.respond_async_serialized(reply);', 'one task type for all commands'],
+    ['src-tauri/src/commands.rs', '#[tauri::command(async, root = "crate")]', '#[tauri::command(async)]', 'one task type for all commands']
+  ])('enforces %s (%s)', (path, from, to, why) => {
+    expect(edited(path, from, to)).toContain(why)
+  })
+})

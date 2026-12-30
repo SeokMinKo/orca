@@ -5404,7 +5404,7 @@ fn read_browser_viewport(browser: &Browser) -> Option<ViewportSize> {
     }
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_record_start(app: AppHandle, url: Option<String>) -> Res<Value> {
     {
         let mut ctl = playback_lock();
@@ -5443,7 +5443,7 @@ pub async fn browser_record_start(app: AppHandle, url: Option<String>) -> Res<Va
     .await
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_record_pause(app: AppHandle) -> Res<Value> {
     main_thread(&app, |handle| {
         let token = RECORDER.with_borrow_mut(|rec| -> Res<String> {
@@ -5463,7 +5463,7 @@ pub async fn browser_record_pause(app: AppHandle) -> Res<Value> {
     .await
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_record_resume(app: AppHandle) -> Res<Value> {
     main_thread(&app, |handle| {
         let browser = active()?;
@@ -5480,12 +5480,12 @@ pub async fn browser_record_resume(app: AppHandle) -> Res<Value> {
     .await
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_record_state(app: AppHandle) -> Res<Value> {
     main_thread(&app, |_| Ok(RECORDER.with_borrow(|rec| json!(rec.snapshot())))).await
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_record_delete_step(app: AppHandle, index: usize) -> Res<Value> {
     main_thread(&app, move |handle| {
         RECORDER.with_borrow_mut(|rec| rec.delete_step(index))?;
@@ -5494,7 +5494,7 @@ pub async fn browser_record_delete_step(app: AppHandle, index: usize) -> Res<Val
     .await
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_record_undo_step(app: AppHandle) -> Res<Value> {
     main_thread(&app, |handle| {
         RECORDER.with_borrow_mut(|rec| rec.undo_step())?;
@@ -5503,7 +5503,7 @@ pub async fn browser_record_undo_step(app: AppHandle) -> Res<Value> {
     .await
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_record_add_extract(
     app: AppHandle,
     step: Option<ActionStep>,
@@ -5570,7 +5570,7 @@ pub async fn browser_record_add_extract(
     .await
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_record_stop(app: AppHandle, save: Option<RecordSave>) -> Res<Value> {
     let (steps, origins, warnings, token, viewport) = main_thread(&app, |_| {
         RECORDER.with_borrow_mut(|rec| {
@@ -5676,7 +5676,7 @@ pub async fn browser_record_stop(app: AppHandle, save: Option<RecordSave>) -> Re
     }))
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_record_discard(app: AppHandle) -> Res<Value> {
     main_thread(&app, |handle| {
         let token = RECORDER.with_borrow_mut(|rec| {
@@ -5698,17 +5698,17 @@ pub async fn browser_record_discard(app: AppHandle) -> Res<Value> {
 
 // --- Tauri commands: Action List CRUD, Rename, Duplicate, Export, Import, Recovery, Versions, Rollback, Guide
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_actions_list(app: AppHandle) -> Res<Vec<BrowserAction>> {
     browser_actions::list(&app.state::<App>().config)
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_action_get(app: AppHandle, id: String) -> Res<BrowserAction> {
     browser_actions::get(&app.state::<App>().config, &id)
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_action_save(app: AppHandle, input: ActionInput) -> Res<BrowserAction> {
     let core = app.state::<App>();
     let saved = browser_actions::save(&core.config, &core.db, input)?;
@@ -5716,7 +5716,7 @@ pub async fn browser_action_save(app: AppHandle, input: ActionInput) -> Res<Brow
     Ok(saved)
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_action_rename(
     app: AppHandle,
     id: String,
@@ -5728,14 +5728,14 @@ pub async fn browser_action_rename(
     Ok(renamed)
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_action_delete(app: AppHandle, id: String) -> Res<()> {
     browser_actions::delete(&app.state::<App>().config, &id)?;
     emit(&app, "browser:actions-changed", json!({"actionId":id}));
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_action_duplicate(app: AppHandle, id: String) -> Res<BrowserAction> {
     let core = app.state::<App>();
     let copy = browser_actions::duplicate(&core.config, &core.db, &id)?;
@@ -5743,12 +5743,12 @@ pub async fn browser_action_duplicate(app: AppHandle, id: String) -> Res<Browser
     Ok(copy)
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_action_export(app: AppHandle, id: String) -> Res<String> {
     browser_actions::export_json(&app.state::<App>().config, &id)
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_action_import(app: AppHandle, json: String) -> Res<BrowserAction> {
     let core = app.state::<App>();
     let imported = browser_actions::import_json(&core.config, &core.db, &json)?;
@@ -5756,12 +5756,12 @@ pub async fn browser_action_import(app: AppHandle, json: String) -> Res<BrowserA
     Ok(imported)
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_action_versions(app: AppHandle, id: String) -> Res<Vec<ActionVersionBackup>> {
     browser_actions::list_versions(&app.state::<App>().config, &id)
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_action_rollback(
     app: AppHandle,
     id: String,
@@ -5772,7 +5772,7 @@ pub async fn browser_action_rollback(
     Ok(restored)
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_action_apply_patch(
     app: AppHandle,
     id: String,
@@ -5789,14 +5789,14 @@ pub async fn browser_action_apply_patch(
     Ok(updated)
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_action_dismiss_patch(app: AppHandle, id: String) -> Res<BrowserAction> {
     let updated = browser_actions::dismiss_pending_patch(&app.state::<App>().config, &id)?;
     emit(&app, "browser:actions-changed", json!({"actionId":updated.id}));
     Ok(updated)
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_action_update_guide(
     app: AppHandle,
     id: String,
@@ -5807,7 +5807,7 @@ pub async fn browser_action_update_guide(
     Ok(updated)
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_action_set_recovery_mode(
     app: AppHandle,
     id: String,
@@ -5820,7 +5820,7 @@ pub async fn browser_action_set_recovery_mode(
 
 // --- Tauri commands: Playback & Takeover
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_action_run(
     app: AppHandle,
     id_or_name: String,
@@ -5830,7 +5830,7 @@ pub async fn browser_action_run(
     run_action_inner(&app, action, overrides.unwrap_or_default(), true).await
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_action_resume(
     app: AppHandle,
     run_id: String,
@@ -5842,7 +5842,7 @@ pub async fn browser_action_resume(
     resume_action_inner(&app, run_id, skip, mode, agent, model).await
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_action_cancel(app: AppHandle) -> Res<Value> {
     let snap = cancel_playback_internal();
     let payload = json!(snap);
@@ -5856,7 +5856,7 @@ pub async fn browser_action_cancel(app: AppHandle) -> Res<Value> {
     Ok(payload)
 }
 
-#[tauri::command]
+#[tauri::command(root = "crate")]
 pub async fn browser_action_status(_app: AppHandle) -> Res<Value> {
     Ok(json!(playback_lock().snapshot))
 }
