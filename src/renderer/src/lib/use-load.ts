@@ -13,19 +13,22 @@ export function useLoad<T>(
   })
   const latest = useRef(load)
   latest.current = load
+  const currentKey = useRef(key)
+  currentKey.current = key
   const run = useRef(0)
 
   const reload = useCallback(async () => {
+    const targetKey = currentKey.current
     const id = ++run.current
     try {
       const data = await latest.current()
-      if (id === run.current) {
-        setState({ key, data, error: null })
+      if (id === run.current && targetKey === currentKey.current) {
+        setState({ key: targetKey, data, error: null })
       }
     } catch (error) {
-      if (id === run.current) {
-        log('warn', 'load_failed', { key, reason: errorText(error) })
-        setState((old) => ({ key, data: old.key === key ? old.data : null, error: errorText(error) }))
+      if (id === run.current && targetKey === currentKey.current) {
+        log('warn', 'load_failed', { key: targetKey, reason: errorText(error) })
+        setState((old) => ({ key: targetKey, data: old.key === targetKey ? old.data : null, error: errorText(error) }))
       }
     }
   }, [key])

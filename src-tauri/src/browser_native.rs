@@ -183,7 +183,7 @@ mod macos_impl {
         define_class, msg_send,
         rc::Retained,
         runtime::{AnyObject, Bool, NSObject, ProtocolObject},
-        DeclaredClass, MainThreadOnly, Message,
+        ClassType, DeclaredClass, MainThreadOnly, Message,
     };
     use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags, NSEventPhase, NSEventType, NSView};
     use objc2_foundation::{
@@ -1080,6 +1080,53 @@ mod macos_impl {
         Some(action)
     }
 
+    pub(crate) fn qa_probe_dom_key(view: &WebView, key: &str) -> bool {
+        let (chars, code): (&str, u16) = match key {
+            "Tab" => ("\t", 0x30),
+            "Escape" => ("\u{1b}", 0x35),
+            "ArrowDown" => ("\u{f701}", 0x7d),
+            "ArrowUp" => ("\u{f700}", 0x7e),
+            "Enter" => ("\r", 0x24),
+            _ => return false,
+        };
+        let webview: Retained<WKWebView> = Retained::into_super(view.webview());
+        let win_num: isize = webview
+            .window()
+            .map(|w| {
+                w.makeFirstResponder(Some(&webview));
+                w.windowNumber()
+            })
+            .unwrap_or(0);
+        let ns_chars = NSString::from_str(chars);
+        let loc = objc2_foundation::NSPoint::new(0.0, 0.0);
+        let ctx: *const AnyObject = std::ptr::null();
+        // SAFETY: creating an AppKit KeyDown NSEvent on the main thread for disposable QA Scene 28.
+        let ev: Option<Retained<NSEvent>> = unsafe {
+            msg_send![
+                NSEvent::class(),
+                keyEventWithType: NSEventType::KeyDown,
+                location: loc,
+                modifierFlags: NSEventModifierFlags::empty(),
+                timestamp: 0.0f64,
+                windowNumber: win_num,
+                context: ctx,
+                characters: &*ns_chars,
+                charactersIgnoringModifiers: &*ns_chars,
+                isARepeat: false,
+                keyCode: code
+            ]
+        };
+        if let Some(ev) = ev {
+            // SAFETY: dispatching keyDown to the focused WKWebView on the main thread in QA Scene 28.
+            unsafe {
+                let _: () = msg_send![&*webview, keyDown: &*ev];
+            }
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn install(view: &WebView, callbacks: NativeCallbacks) -> Result<NativeHooks, String> {
         let mtm = MainThreadMarker::new().ok_or("Must install browser hooks on main thread")?;
         let webview: Retained<WKWebView> = Retained::into_super(view.webview());
@@ -1153,7 +1200,7 @@ mod macos_impl {
 #[cfg(target_os = "macos")]
 use macos_impl::{PlatformDialogReply, PlatformDownloadReply};
 #[cfg(target_os = "macos")]
-pub(crate) use macos_impl::{qa_probe_key, qa_probe_magnify};
+pub(crate) use macos_impl::{qa_probe_dom_key, qa_probe_key, qa_probe_magnify};
 #[cfg(target_os = "macos")]
 pub use macos_impl::{install, NativeHooks};
 
@@ -1728,6 +1775,11 @@ pub(crate) fn qa_probe_key(
     _on_shortcut: &dyn Fn(&'static str),
 ) -> Option<&'static str> {
     None
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn qa_probe_dom_key(_view: &WebView, _key: &str) -> bool {
+    false
 }
 
 #[cfg(windows)]

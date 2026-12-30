@@ -903,6 +903,7 @@
       const hasPasswordField = Array.from(document.querySelectorAll('input[type="password" i]')).some(strictVisible)
       const fpSource = [
         location.href,
+        String(Math.round((window.scrollY || 0) / 100)),
         String(modalInfos.length),
         alerts.join('|'),
         elements.slice(0, 25).map((e) => e.selector + ':' + e.text + ':' + (e.state.value || '') + ':' + (e.inViewport ? 1 : 0)).join('|'),
@@ -1121,7 +1122,14 @@
       else if (request.action === 'click') recorded(request.record, { kind: 'click', anchor: anchor(el) })
     }
     if (request.action === 'click') el.click()
-    if (request.action === 'scroll') el.scrollBy(request.dx, request.dy)
+    if (request.action === 'scroll') {
+      el.scrollBy(request.dx, request.dy)
+      if (request.record && (Math.abs(request.dx || 0) >= 40 || Math.abs(request.dy || 0) >= 40)) {
+        const ev = { kind: 'scroll', dx: Math.round(request.dx || 0), dy: Math.round(request.dy || 0) }
+        if (request.target && el !== window && !secret(el)) ev.anchor = anchor(el)
+        recorded(request.record, ev)
+      }
+    }
     if (request.action === 'type') {
       if (!fill(el, request.text, request.clear)) return reply({ ok: false })
       if (request.record && !secret(el)) recorded(request.record, { kind: 'type', anchor: anchor(el), text: text(el.value ?? shown(el), 16384) })

@@ -793,8 +793,8 @@ export function ChatPane({
         </p>}
       <LimitNote limits={limits ?? []} className="px-5 py-1" />
       {messages.error ? <ErrorNote retry={messages.reload}>{messages.error}</ErrorNote> : null}
-      {messages.data && (messages.data.length > 0 || results.length > 0) ? (
-        <Transcript key={threadId} threadId={threadId!} marks={find.marks} messages={messages.data} agent={answering} root={scope} actions={{
+      {(messages.data && messages.data.length > 0) || (threadId != null && results.length > 0) ? (
+        <Transcript key={threadId} threadId={threadId!} marks={find.marks} messages={messages.data ?? []} agent={answering} root={scope} actions={{
           isMcp: (message, tool) => fromMcp(tool, answererOf(message), servers.data ?? []),
           manageMcp: () => {
             useApp.setState({ skillsSection: 'mcp' })

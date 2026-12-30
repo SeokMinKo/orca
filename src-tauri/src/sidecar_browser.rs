@@ -241,6 +241,21 @@ fn emit(handle: &AppHandle, event: &str, payload: Value) {
 pub(super) fn reveal(handle: &AppHandle) {
     emit(handle, "browser:reveal", Value::Null);
 }
+/// Same-document SPA `go_back`/`go_forward` updates WKWebView's `URL`,
+/// `canGoBack`, and `canGoForward` asynchronously without firing a page-load
+/// callback; re-publish once shortly after so toolbar buttons stay in sync.
+fn publish_deferred(handle: &AppHandle) {
+    let app = handle.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let h = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(browser) = current() {
+                browser.session.publish(&h);
+            }
+        });
+    });
+}
 impl Session {
     // A same-document navigation changes the engine URL without a page-load callback.
     fn sync_url(&self, view: &WebView) -> bool {
@@ -457,6 +472,7 @@ impl Session {
                         replay::recorded_history_nav(handle, false);
                         let _ = view.go_back();
                         self.publish(handle);
+                        publish_deferred(handle);
                     }
                 }
                 emit(handle, "browser:shortcut", json!({"action":action,"handled":true}));
@@ -467,6 +483,7 @@ impl Session {
                         replay::recorded_history_nav(handle, true);
                         let _ = view.go_forward();
                         self.publish(handle);
+                        publish_deferred(handle);
                     }
                 }
                 emit(handle, "browser:shortcut", json!({"action":action,"handled":true}));
@@ -1121,10 +1138,12 @@ fn start(handle: &AppHandle, request: Request, key: Option<String>) -> Res<Respo
         Request::Back => {
             replay::recorded_history_nav(handle, false);
             view.go_back().map_err(error)?;
+            publish_deferred(handle);
         }
         Request::Forward => {
             replay::recorded_history_nav(handle, true);
             view.go_forward().map_err(error)?;
+            publish_deferred(handle);
         }
         Request::Reload => {
             replay::recorded_reload(handle);
@@ -1193,7 +1212,7 @@ fn start(handle: &AppHandle, request: Request, key: Option<String>) -> Res<Respo
                     .ok_or("Unknown element ref. Take a new snapshot")?;
                 payload["target"] = json!(target);
             }
-            if let (Some(token), "click" | "type") = (replay::token(), operation) {
+            if let (Some(token), "click" | "type" | "scroll") = (replay::token(), operation) {
                 payload["record"] = json!(token);
             }
             let (id, rx) = evaluate(&browser, &payload)?;
@@ -1684,7 +1703,7 @@ pub async fn browser_set_visible(app: AppHandle, visible: bool) -> Res<()> {
         let browser = active()?;
         browser.view.set_visible(visible).map_err(error)?;
         browser.session.state.borrow_mut().visible = visible;
-        if matches!(handle.state::<App>().qa_scene, Some(crate::qa::COMPOSER | crate::qa::PHASE11A)) {
+        if matches!(handle.state::<App>().qa_scene, Some(crate::qa::COMPOSER | crate::qa::PHASE11A | crate::qa::PHASE11B)) {
             log("info", "qa_browser_visible", json!({"visible":visible}));
         }
         Ok(())
@@ -1724,6 +1743,17 @@ pub(crate) fn qa_probe_key(handle: &AppHandle, chars: &str, shift: bool, code: u
         "qa_browser_key",
         json!({"chars":chars,"shift":shift,"code":code,"action":action}),
     );
+}
+
+pub(crate) fn qa_probe_dom_key(handle: &AppHandle, key: &str) {
+    if handle.state::<App>().qa_scene != Some(crate::qa::PHASE11B) {
+        return;
+    }
+    let Some(browser) = current() else {
+        return;
+    };
+    let ok = browser_native::qa_probe_dom_key(&browser.view, key);
+    log("info", "qa_browser_dom_key", json!({"key": key, "ok": ok}));
 }
 #[tauri::command]
 pub async fn browser_screenshot(app: AppHandle) -> Res<Value> {

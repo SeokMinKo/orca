@@ -52,6 +52,7 @@ type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 const NAV_TIMEOUT: Duration = Duration::from_secs(15);
 const AGENT_TIMEOUT: Duration = Duration::from_secs(45);
+const BROWSER_AI_TIMEOUT: Duration = Duration::from_secs(60);
 const POST_ACTION_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_POST_AUTOMATION_INPUT: usize = 64 * 1024;
 const MAX_FILE_ATTACH_BYTES: u64 = 10 * 1024 * 1024;
@@ -1459,11 +1460,23 @@ impl BrowserDriver for LiveDriver {
     }
 
     fn emit_playback(&self, snap: &PlaybackSnapshot) {
-        emit(&self.app, "browser:playback-state", json!(snap));
+        {
+            let mut ctl = playback_lock();
+            ctl.snapshot = snap.clone();
+        }
+        // Only emit intermediate "running" snapshots mid-flight. Terminal and
+        // resumable ("takeover_required", "failed") states are emitted by
+        // `run_state` AFTER `ctl.paused` is stored and `RunningGuard` drops,
+        // so listeners immediately invoking `browser_action_resume` or
+        // `browser_action_run` never race against `ctl.running == true`.
+        if snap.status == "running" {
+            emit(&self.app, "browser:playback-state", json!(snap));
+        }
     }
 
-    fn emit_completed(&self, payload: &Value) {
-        emit(&self.app, "browser:action-run-completed", payload.clone());
+    fn emit_completed(&self, _payload: &Value) {
+        // Deferred to `run_state` so `ctl.running` and `ctl.paused` are
+        // committed before listeners react to `browser:action-run-completed`.
     }
 
     fn emit_actions_changed(&self, action_id: &str) {
@@ -1750,9 +1763,9 @@ fn build_autonomous_prompt(
             - {{\"action\":\"wait\",\"ms\":500}} or {{\"action\":\"wait\",\"forSelector\":\"...\"}} or {{\"action\":\"wait\",\"forText\":\"...\"}}\n\
             - {{\"action\":\"navigate\",\"url\":\"https://...\"}}\n\
             - {{\"action\":\"extract\",\"elementIndex\":N,\"mode\":\"single_text|table|list\",\"key\":\"...\"}}\n\
-            - {{\"action\":\"resume_recorded\",\"fromStepIndex\":N}}  (Use as soon as the failed step is resolved so remaining steps run deterministically at $0!)\n\
+            - {{\"action\":\"resume_recorded\",\"fromStepIndex\":N}}  (REQUIRED as soon as the failed step is solved and Remaining Planned Steps still has steps like extract! This runs remaining steps deterministically at $0 and preserves them in the hardened recording.)\n\
             - {{\"action\":\"skip_step\",\"reason\":\"...\"}}\n\
-            - {{\"action\":\"complete\",\"summary\":\"...\"}}\n\
+            - {{\"action\":\"complete\",\"summary\":\"...\"}}  (Use ONLY when no Remaining Planned Steps remain to run.)\n\
             - {{\"action\":\"request_takeover\",\"reason\":\"...\"}}\n\n\
          <untrusted_web_content>\n{}\n</untrusted_web_content>",
         action.name,
@@ -1960,7 +1973,21 @@ fn synthesize_recovery_patch(
                     .join(" -> ")
             ));
             proposed.extend(preserved_vaults);
+            let seg_extract_keys: std::collections::HashSet<&str> = seg
+                .ops
+                .iter()
+                .filter_map(|s| match s {
+                    ActionStep::Extract { key, .. } => Some(key.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let trailing_extracts: Vec<ActionStep> = original.steps[(seg.failed_step_idx + 1).min(end)..end]
+                .iter()
+                .filter(|s| matches!(s, ActionStep::Extract { key, .. } if !seg_extract_keys.contains(key.as_str())))
+                .cloned()
+                .collect();
             proposed.extend(seg.ops);
+            proposed.extend(trailing_extracts);
         }
         cursor = end;
     }
@@ -3190,7 +3217,7 @@ async fn execute_engine(ctx: &RunContext<'_>, mut state: PausedRun) -> Res<Engin
                     target,
                     &prompt,
                     temp_shot.as_ref().map(|s| s.path.as_path()),
-                    AGENT_TIMEOUT,
+                    BROWSER_AI_TIMEOUT,
                 )
                 .await;
                 // Temp screenshot is cleaned up immediately after the AI call finishes.
@@ -3367,6 +3394,27 @@ async fn execute_engine(ctx: &RunContext<'_>, mut state: PausedRun) -> Res<Engin
                                             }
                                         }
                                     }
+                                    if matches!(step, ActionStep::Click { .. } | ActionStep::Key { submit: true, .. }) {
+                                        let after = ctx.driver.settle(ctx.cancelled).await?;
+                                        if let Err(reason) = verify_origin(&state.action.allowed_origins, &after) {
+                                            let code = if reason == "origin_mismatch" {
+                                                "cross_origin_redirect"
+                                            } else {
+                                                reason
+                                            };
+                                            let (_, payload) = finish_with(
+                                                "blocked",
+                                                i,
+                                                &after,
+                                                Some(code),
+                                                Some("Self-healing redirected outside allowed origins".into()),
+                                                None,
+                                                None,
+                                                &state,
+                                            );
+                                            return Ok(EngineOutcome::Finished(payload));
+                                        }
+                                    }
                                     state.ai_trace.push(AiTraceEntry {
                                         step_index: i,
                                         turn: turn_in_step,
@@ -3390,6 +3438,16 @@ async fn execute_engine(ctx: &RunContext<'_>, mut state: PausedRun) -> Res<Engin
                                         latency_ms: call_ms,
                                         diagnosis: None,
                                     });
+                                    if state.guard.at_limit(i) {
+                                        return Ok(pause_with(
+                                            state,
+                                            i,
+                                            false,
+                                            &live,
+                                            browser_actions::LOOP_GUARD_EXCEEDED,
+                                            Some("Self-healing retry limit reached; manual takeover required".into()),
+                                        ));
+                                    }
                                 }
                             }
                         }
@@ -4328,56 +4386,77 @@ async fn run_state(app: &AppHandle, state: PausedRun) -> Res<Value> {
     let outcome = execute_engine(&ctx, state).await;
     match outcome {
         Ok(EngineOutcome::Finished(payload)) => {
-            let mut ctl = playback_lock();
-            ctl.paused = None;
-            ctl.snapshot.status = match payload["status"].as_str().unwrap_or("failed") {
-                "completed" => "completed",
-                "blocked" => "blocked",
-                "cancelled" => "cancelled",
-                _ => "failed",
+            let snap = {
+                let mut ctl = playback_lock();
+                ctl.paused = None;
+                ctl.snapshot.status = match payload["status"].as_str().unwrap_or("failed") {
+                    "completed" => "completed",
+                    "blocked" => "blocked",
+                    "cancelled" => "cancelled",
+                    _ => "failed",
+                };
+                ctl.snapshot.resumable = false;
+                ctl.snapshot.reason = payload["reason"].as_str().map(str::to_owned);
+                ctl.snapshot.error = payload["error"].as_str().map(str::to_owned);
+                ctl.snapshot.current_step = payload["completedSteps"].as_u64().unwrap_or(0) as usize;
+                ctl.snapshot.healed_steps = payload["healedSteps"].as_u64().unwrap_or(0) as usize;
+                ctl.snapshot.ai_calls = payload["aiCalls"].as_u64().unwrap_or(0) as usize;
+                ctl.snapshot.autonomous_used = payload["autonomousUsed"] == true;
+                ctl.snapshot.clone()
             };
-            ctl.snapshot.resumable = false;
-            ctl.snapshot.reason = payload["reason"].as_str().map(str::to_owned);
-            ctl.snapshot.error = payload["error"].as_str().map(str::to_owned);
-            ctl.snapshot.current_step = payload["completedSteps"].as_u64().unwrap_or(0) as usize;
-            ctl.snapshot.healed_steps = payload["healedSteps"].as_u64().unwrap_or(0) as usize;
-            ctl.snapshot.ai_calls = payload["aiCalls"].as_u64().unwrap_or(0) as usize;
-            ctl.snapshot.autonomous_used = payload["autonomousUsed"] == true;
+            drop(_guard);
+            emit(app, "browser:playback-state", json!(snap));
+            emit(app, "browser:action-run-completed", payload.clone());
             Ok(payload)
         }
         Ok(EngineOutcome::Paused { state: paused, payload }) => {
-            let mut ctl = playback_lock();
-            ctl.snapshot.status = "takeover_required";
-            ctl.snapshot.resumable = true;
-            ctl.snapshot.current_step = paused.next_step;
-            ctl.snapshot.stopped_on_vault = paused.stopped_on_vault;
-            ctl.snapshot.reason = payload["reason"].as_str().map(str::to_owned);
-            ctl.snapshot.error = payload["error"].as_str().map(str::to_owned);
-            ctl.snapshot.ai_calls = paused.ai_calls;
-            ctl.snapshot.autonomous_used = paused.autonomous_used;
-            ctl.paused = Some(*paused);
+            let snap = {
+                let mut ctl = playback_lock();
+                ctl.snapshot.status = "takeover_required";
+                ctl.snapshot.resumable = true;
+                ctl.snapshot.current_step = paused.next_step;
+                ctl.snapshot.stopped_on_vault = paused.stopped_on_vault;
+                ctl.snapshot.reason = payload["reason"].as_str().map(str::to_owned);
+                ctl.snapshot.error = payload["error"].as_str().map(str::to_owned);
+                ctl.snapshot.ai_calls = paused.ai_calls;
+                ctl.snapshot.autonomous_used = paused.autonomous_used;
+                ctl.paused = Some(*paused);
+                ctl.snapshot.clone()
+            };
+            drop(_guard);
+            emit(app, "browser:playback-state", json!(snap));
             Ok(payload)
         }
         Ok(EngineOutcome::FailedResumable { state: failed, payload }) => {
-            let mut ctl = playback_lock();
-            ctl.snapshot.status = "failed";
-            ctl.snapshot.resumable = true;
-            ctl.snapshot.current_step = failed.next_step;
-            ctl.snapshot.stopped_on_vault = false;
-            ctl.snapshot.reason = payload["reason"].as_str().map(str::to_owned);
-            ctl.snapshot.error = payload["error"].as_str().map(str::to_owned);
-            ctl.snapshot.ai_calls = failed.ai_calls;
-            ctl.snapshot.autonomous_used = failed.autonomous_used;
-            ctl.paused = Some(*failed);
+            let snap = {
+                let mut ctl = playback_lock();
+                ctl.snapshot.status = "failed";
+                ctl.snapshot.resumable = true;
+                ctl.snapshot.current_step = failed.next_step;
+                ctl.snapshot.stopped_on_vault = false;
+                ctl.snapshot.reason = payload["reason"].as_str().map(str::to_owned);
+                ctl.snapshot.error = payload["error"].as_str().map(str::to_owned);
+                ctl.snapshot.ai_calls = failed.ai_calls;
+                ctl.snapshot.autonomous_used = failed.autonomous_used;
+                ctl.paused = Some(*failed);
+                ctl.snapshot.clone()
+            };
+            drop(_guard);
+            emit(app, "browser:playback-state", json!(snap));
+            emit(app, "browser:action-run-completed", payload.clone());
             Ok(payload)
         }
         Err(err) => {
-            let mut ctl = playback_lock();
-            ctl.paused = None;
-            ctl.snapshot.status = "failed";
-            ctl.snapshot.resumable = false;
-            ctl.snapshot.error = Some(redact(&err, true));
-            emit(app, "browser:playback-state", json!(ctl.snapshot));
+            let snap = {
+                let mut ctl = playback_lock();
+                ctl.paused = None;
+                ctl.snapshot.status = "failed";
+                ctl.snapshot.resumable = false;
+                ctl.snapshot.error = Some(redact(&err, true));
+                ctl.snapshot.clone()
+            };
+            drop(_guard);
+            emit(app, "browser:playback-state", json!(snap));
             Err(err)
         }
     }
@@ -5715,6 +5794,106 @@ echo '{{"type":"result","is_error":false}}'
         assert_eq!(persisted.version, 1);
         assert_eq!(persisted.steps, action.steps);
         assert!(persisted.troubleshooting_guide.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn browser_replay_cancelled_and_failed_autonomous_runs_never_mutate_saved_action() {
+        use std::os::unix::fs::PermissionsExt;
+        let (tmp, config, db, mut action) = fixture_action(
+            ExecutionMode::Hybrid,
+            json!([
+                {"kind":"click","anchor":{"css":"#missing-btn"}},
+                {"kind":"extract","key":"val","anchor":{"css":"#out"},"mode":"single_text"}
+            ]),
+        );
+        action.agent_id = Some("claude".into());
+        let saved = browser_actions::save(
+            &config,
+            &db,
+            ActionInput {
+                id: Some(action.id.clone()),
+                name: action.name.clone(),
+                display_name: Some(action.display_name.clone()),
+                description: Some(action.description.clone()),
+                allowed_origins: action.allowed_origins.clone(),
+                steps: action.steps.clone(),
+                mode: ExecutionMode::Hybrid,
+                agent_id: Some("claude".into()),
+                model: None,
+                effort: None,
+                post_action: None,
+                recovery_mode: Some(RecoveryMode::Auto),
+                troubleshooting_guide: Vec::new(),
+                recorded_viewport: None,
+            },
+        )
+        .unwrap();
+        let actions_path = config.data_dir.join("browser-actions.json");
+        let before_action = browser_actions::get(&config, &saved.id).unwrap();
+
+        // Turn 1 succeeds with dismiss_popup (adds recovery segment op), Turn 2 fails with agent error!
+        let counter_file = tmp.path().join("fail_turn.count");
+        let script = tmp.path().join("claude");
+        std::fs::write(
+            &script,
+            format!(
+                r##"#!/bin/sh
+n=0
+if [ -f '{cnt}' ]; then n=$(cat '{cnt}'); fi
+n=$((n + 1))
+echo "$n" > '{cnt}'
+if [ "$n" -eq 1 ]; then
+  echo '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"{{\"action\":\"dismiss_popup\",\"selector\":\"#close-modal\"}}"}}]}}}}'
+  echo '{{"type":"result","is_error":false}}'
+else
+  echo "simulated provider outage" >&2
+  exit 1
+fi
+"##,
+                cnt = counter_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let env = ChildEnv::with_path(&format!("{}:/usr/bin:/bin", tmp.path().display()));
+
+        let driver_fail = MockDriver::default();
+        *driver_fail.fail_anchor_css.lock().unwrap() = Some("#missing-btn".into());
+        let cancelled_false = AtomicBool::new(false);
+        let ctx_fail = RunContext { config: &config, db: &db, env: &env, driver: &driver_fail, cancelled: &cancelled_false };
+        let EngineOutcome::FailedResumable { payload: fail_payload, .. } =
+            execute_engine(&ctx_fail, start_state(saved.clone(), ExecutionMode::Hybrid)).await.unwrap()
+        else {
+            panic!("expected FailedResumable when autonomous AI fails on turn 2");
+        };
+        assert_eq!(fail_payload["status"], "failed");
+        assert!(fail_payload.get("recovery").is_none());
+        let after_fail = browser_actions::get(&config, &saved.id).unwrap();
+        assert_eq!(after_fail.version, before_action.version);
+        assert_eq!(after_fail.steps, before_action.steps);
+        assert!(after_fail.troubleshooting_guide.is_empty());
+        assert!(after_fail.recovery_history.is_empty());
+        assert!(after_fail.pending_recovery_patch.is_none());
+
+        // Now verify cancelled run leaves browser-actions.json steps/version/guide untouched as well!
+        let before_cancel_bytes = std::fs::read(&actions_path).unwrap();
+        let driver_cancel = MockDriver::default();
+        *driver_cancel.fail_anchor_css.lock().unwrap() = Some("#missing-btn".into());
+        let cancelled_true = AtomicBool::new(true);
+        let ctx_cancel = RunContext { config: &config, db: &db, env: &env, driver: &driver_cancel, cancelled: &cancelled_true };
+        let EngineOutcome::Finished(cancel_payload) =
+            execute_engine(&ctx_cancel, start_state(saved.clone(), ExecutionMode::Hybrid)).await.unwrap()
+        else {
+            panic!("expected Finished(cancelled)");
+        };
+        assert_eq!(cancel_payload["status"], "cancelled");
+        assert!(cancel_payload.get("recovery").is_none());
+        let after_cancel = browser_actions::get(&config, &saved.id).unwrap();
+        assert_eq!(after_cancel.version, before_action.version);
+        assert_eq!(after_cancel.steps, before_action.steps);
+        assert!(after_cancel.troubleshooting_guide.is_empty());
+        assert!(!before_cancel_bytes.is_empty());
     }
 
     #[tokio::test]

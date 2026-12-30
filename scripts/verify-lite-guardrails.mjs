@@ -282,6 +282,11 @@ const WIDE_DOCK = 'Phase 11A the browser dock grows past 560px, fills the window
 const FAILED_GOES_ON = 'Phase 11B a failed step that can go on offers every way on'
 const PATCH_BOUNDARY = 'Phase 11B a patch over a hard boundary cannot be applied and a sensitive one needs a yes'
 const RESULT_ONCE = 'Phase 11B a resumed browser action tells its chat how it ended, once'
+const P11B_SUCCESS_GATE = 'Phase 11B failed, cancelled, or aborted runs never auto-mutate saved recordings'
+const P11B_PATCH_GUARD = 'Phase 11B recovery patches block secret leaks, origin expansion, vault:// tampering, dangerous schemes, and unconfirmed sensitive actions'
+const P11B_AUTONOMOUS = 'Phase 11B autonomous AI loop enforces per-step/per-run caps, cycle guard, untrusted_web_content wrapping, password screenshot skip, and sensitive takeover'
+const P11B_OBSERVE_ROLLBACK = 'Phase 11B visible-first observation masks password values (0B) and version backups restore losslessly'
+const P11B_LIGHTWEIGHT = 'Phase 11B keeps bundle <= 30 MB, sidecar RAM <= 135 MB, launch RAM <= 130 MiB, and browser UI lazy'
 const RESUME_CHOICE = 'Phase 11A resume leaves the skip choice to the core, so a finished login is not asked for again'
 const PAGE_GOES_ALONG = 'Phase 11A a page question takes the page along until the user leaves it out'
 const PAGE_CHAT = COMPONENTS + 'sidecar/SidecarBrowserChat.tsx'
@@ -507,6 +512,42 @@ const REQUIRED_CODE = [
   [COMPONENTS + 'settings/BrowserActionSettings.tsx', null, /run\.result\?\.status === 'failed' && run\.result\.resumable && \([\s\S]{0,160}<ResumeChoices /, FAILED_GOES_ON],
   [COMPONENTS + 'sidecar/SidecarBrowserRun.tsx', null, /const hard = reasons\.some\(\(reason\) => reason !== SENSITIVE\)[\s\S]*disabled=\{busy \|\| hard \|\| \(sensitive && !sure\)\}[\s\S]{0,140}actionApplyPatch\(actionId, patch\.id, sensitive \? true : undefined\)/, PATCH_BOUNDARY],
   ['src/renderer/src/lib/action-results.ts', null, /\(status === 'failed' && resumable\)\) return[\s\S]*known\.some\(\(one\) => one\.result\.runId === runId\)\) return/, RESULT_ONCE],
+  [BROWSER_REPLAY, 'execute_engine', /if state\.autonomous_used && !state\.recovery_segments\.is_empty\(\) \{\s*if let Some\(patch\) = synthesize_recovery_patch\(/, P11B_SUCCESS_GATE],
+  [BROWSER_REPLAY, 'execute_engine', /browser_actions::apply_recovery_patch\(ctx\.config, &state\.action\.id, patch, &\[\]\)/, P11B_SUCCESS_GATE],
+  [BROWSER_REPLAY, 'resume_action_inner', /^(?![\s\S]*apply_recovery_patch)[\s\S]*if mode == Some\(ResumeMode::Abort\)/, P11B_SUCCESS_GATE],
+  [BROWSER_REPLAY, 'browser_action_cancel', /^(?![\s\S]*apply_recovery_patch)[\s\S]*cancel_playback_internal\(\)/, P11B_SUCCESS_GATE],
+  [BROWSER_ACTIONS, 'validate_recovery_patch', /if orig_vaults != next_vaults \{\s*push_reason\("vault_step_modification_blocked"\);/, P11B_PATCH_GUARD],
+  [BROWSER_ACTIONS, 'validate_recovery_patch', /no_secret\(&steps_json\)\.is_err\(\) \|\| contains_forbidden_secret\(&steps_str, forbidden_secrets\)[\s\S]{0,80}push_reason\("secret_leak_blocked"\);/, P11B_PATCH_GUARD],
+  [BROWSER_ACTIONS, 'validate_recovery_patch', /original\.allowed_origins\.contains\(&origin\)[\s\S]{0,120}push_reason\("origin_expansion_blocked"\)/, P11B_PATCH_GUARD],
+  [BROWSER_ACTIONS, 'validate_recovery_patch', /has_dangerous_scheme\(url\)[\s\S]{0,120}push_reason\("dangerous_scheme_blocked"\)/, P11B_PATCH_GUARD],
+  [BROWSER_ACTIONS, 'validate_recovery_patch', /anchor\.is_password\(\)[\s\S]{0,80}push_reason\("password_field_blocked"\)/, P11B_PATCH_GUARD],
+  [BROWSER_ACTIONS, 'validate_recovery_patch', /is_sensitive_action_text\(&candidate_text\)[\s\S]{0,80}push_reason\("sensitive_action_blocked"\);/, P11B_PATCH_GUARD],
+  [BROWSER_ACTIONS, 'apply_recovery_patch', /let validation = validate_recovery_patch\(&original, &patch\.proposed_steps, patch\.guide_entry\.as_ref\(\), forbidden_secrets\);/, P11B_PATCH_GUARD],
+  [BROWSER_ACTIONS, 'apply_recovery_patch', /if !validation\.allowed \{[\s\S]{0,360}has_secret_or_scheme_hazard/, P11B_PATCH_GUARD],
+  [BROWSER_ACTIONS, 'apply_recovery_patch', /if original\.recovery_mode == RecoveryMode::Manual \{[\s\S]{0,420}applied: false,[\s\S]{0,450}pending_review: true,/, P11B_PATCH_GUARD],
+  [BROWSER_ACTIONS, 'apply_pending_patch', /let validation = validate_recovery_patch\(&original, &patch\.proposed_steps, patch\.guide_entry\.as_ref\(\), &\[\]\);/, P11B_PATCH_GUARD],
+  [BROWSER_ACTIONS, 'apply_pending_patch', /HARD_BLOCKED_REASONS\.contains[\s\S]{0,120}if !hard_blocked\.is_empty\(\) \{\s*return Err\(/, P11B_PATCH_GUARD],
+  [BROWSER_ACTIONS, 'apply_pending_patch', /if !confirm_sensitive \{\s*return Err\(/, P11B_PATCH_GUARD],
+  [BROWSER_ACTIONS, null, /pub const DEFAULT_MAX_AI_ACTIONS_PER_STEP: usize = 8;\s*pub const HARD_MAX_AI_ACTIONS_PER_STEP: usize = 12;\s*pub const DEFAULT_MAX_AI_ACTIONS_PER_RUN: usize = 20;\s*pub const HARD_MAX_AI_ACTIONS_PER_RUN: usize = 30;/, P11B_AUTONOMOUS],
+  [BROWSER_ACTIONS, 'reserve_turn', /\*count >= self\.max_per_step \|\| self\.total >= self\.max_per_run[\s\S]{0,80}return Err\(LOOP_GUARD_EXCEEDED\);/, P11B_AUTONOMOUS],
+  [BROWSER_ACTIONS, 'record_action', /if \*seen >= 2 \{\s*return Err\(LOOP_GUARD_EXCEEDED\);/, P11B_AUTONOMOUS],
+  [BROWSER_ACTIONS, 'record_action', /self\.history\[len - 4\] == self\.history\[len - 2\] && self\.history\[len - 3\] == self\.history\[len - 1\][\s\S]{0,80}return Err\(LOOP_GUARD_EXCEEDED\);/, P11B_AUTONOMOUS],
+  [BROWSER_REPLAY, 'build_autonomous_prompt', /<untrusted_web_content>\\n\{\}\\n<\/untrusted_web_content>/, P11B_AUTONOMOUS],
+  [BROWSER_REPLAY, 'parse_observation', /redact_value\(&mut raw\);\s*let wrapped = untrusted_web_content\(&info\.url, &info\.title, raw, truncated\);/, P11B_AUTONOMOUS],
+  [BROWSER_REPLAY, 'execute_engine', /state\.autonomous_guard\.reserve_turn\(i\)/, P11B_AUTONOMOUS],
+  [BROWSER_REPLAY, 'execute_engine', /if !obs\.has_password_field \{[\s\S]{0,120}capture_temp_screenshot/, P11B_AUTONOMOUS],
+  [BROWSER_REPLAY, 'execute_engine', /is_sensitive_action_text\(&sens_text\)[\s\S]{0,360}"sensitive_action_confirmation"/, P11B_AUTONOMOUS],
+  [BROWSER_REPLAY, 'execute_engine', /state\.autonomous_guard\.record_action\(/, P11B_AUTONOMOUS],
+  [BROWSER_DOM, null, /const rankInteractive = \(maxElements\) => \{[\s\S]{0,360}if \(!strictVisible\(el\)\) continue/, P11B_OBSERVE_ROLLBACK],
+  [BROWSER_DOM, null, /const tier = inModal && inViewport \? 0 : inViewport \? 1 : nearViewport \? 2 : 3/, P11B_OBSERVE_ROLLBACK],
+  [BROWSER_DOM, null, /if \(sensitive\) \{\s*st\.sensitive = true\s*\} else/, P11B_OBSERVE_ROLLBACK],
+  [BROWSER_DOM, null, /const hasPasswordField = Array\.from\(document\.querySelectorAll\('input\[type="password" i\]'\)\)\.some\(strictVisible\)/, P11B_OBSERVE_ROLLBACK],
+  [BROWSER_ACTIONS, 'save_backup_snapshot', /no_secret\(&json!\(&backup\)\)\?;/, P11B_OBSERVE_ROLLBACK],
+  [BROWSER_ACTIONS, 'save_backup_snapshot', /per_action\.len\(\) > MAX_BACKUPS_PER_ACTION/, P11B_OBSERVE_ROLLBACK],
+  [BROWSER_ACTIONS, 'rollback', /action\.allowed_origins = backup\.allowed_origins;\s*action\.steps = backup\.steps;\s*action\.troubleshooting_guide = backup\.troubleshooting_guide;\s*action\.recorded_viewport = backup\.recorded_viewport;\s*action\.version = backup\.version;\s*action\.pending_recovery_patch = None;[\s\S]{0,120}action\.check\(\)\?;/, P11B_OBSERVE_ROLLBACK],
+  ['scripts/qa-launch.py', null, /if size > 30 \* MB:/, P11B_LIGHTWEIGHT],
+  ['scripts/qa-launch.py', null, /if middle\["memory"\]\["footprintMb"\] > 130:/, P11B_LIGHTWEIGHT],
+  ['scripts/qa-sidecar.py', null, /LIMIT_MB = 135/, P11B_LIGHTWEIGHT],
   [APP_STORE, null, /browserPageContext: true,/, PAGE_GOES_ALONG],
   [PAGE_CHAT, null, /^(?![\s\S]*browserPageContext: false)[\s\S]*const includeContext = useApp\(s => s\.browserPageContext\)[\s\S]*browser\.pageContextSummary\(\)/, PAGE_GOES_ALONG],
   [BROWSER_VIEW, null, /untrusted_web_content: \{\s*untrusted: true[\s\S]*if \(await askBot\(target \|\| null, prompt\)\) await browser.markSent\(id\)/, 'Phase 9 only mark a successful handoff'],
@@ -702,6 +743,14 @@ const REGRESSIONS = {
     'browser_replay_adaptive_polling_waits_for_delayed_dom_and_spa_login_modal',
     'browser_replay_detects_load_error_and_http_500_failures',
     'browser_replay_resume_skip_defaults_to_skipping_completed_vault_takeover',
+    'browser_action_autonomous_loop_guard_enforces_caps_and_cycle_detection',
+    'browser_action_korean_slug_generation_is_safe_and_collision_free',
+    'browser_action_recovery_patch_validator_blocks_all_unsafe_mutations',
+    'browser_action_recovery_auto_apply_backup_and_lossless_rollback',
+    'browser_replay_autonomous_multistep_recovers_hardens_replays_at_zero_cost_and_rolls_back',
+    'browser_replay_blocks_sensitive_autonomous_action_with_forced_takeover_and_never_patches_failed_run',
+    'browser_replay_cancelled_and_failed_autonomous_runs_never_mutate_saved_action',
+    'browser_replay_failed_run_is_resumable_and_supports_expectation_verification',
     'every_agent_is_told_that_it_is_one_whatever_its_chat',
     'scenes_require_a_hidden_throwaway_profile',
     'phase8_a_broken_project_file_is_a_limit_and_still_stops_a_launch',

@@ -53,7 +53,10 @@ prior = [json.loads(line) for line in log_path.read_text().splitlines()] if log_
 with log_path.open("a") as log:
     log.write(json.dumps(dict(agent=name, args=args, stdin=stdin)) + "\n")
 
-if "You are repairing one failed browser automation step." in stdin:
+if (
+    "You are repairing one failed browser automation step." in stdin
+    or "You are an autonomous browser recovery controller" in stdin
+):
     # Verify untrusted_web_content envelope is present and locate the mutated V2 button ref.
     has_envelope = '"untrusted_web_content"' in stdin and '"untrusted":true' in stdin.replace(" ", "")
     ref = None
@@ -77,7 +80,12 @@ if "You are repairing one failed browser automation step." in stdin:
     if has_envelope and ref:
         answer = json.dumps({"ref": ref})
     else:
-        heal_count = sum(1 for row in prior if "You are repairing one failed browser automation step." in row["stdin"])
+        heal_count = sum(
+            1
+            for row in prior
+            if "You are repairing one failed browser automation step." in row["stdin"]
+            or "You are an autonomous browser recovery controller" in row["stdin"]
+        )
         answer = json.dumps({"selector": f"#decoy-fail-{heal_count + 1}"})
 elif "scenario=chat_browser_skill" in stdin:
     wrapped_ok = (
@@ -427,7 +435,12 @@ def run_wave_a(stage):
             stage.wait_event("qa_wave_a_stage2_ready", seconds=30)
 
             healed = stage.bcli("run", "wave-a-heal", "--mode", "hybrid", "--agent", "claude")
-            heal_calls = [c for c in stage.calls() if "You are repairing one failed browser automation step." in c["stdin"]]
+            heal_calls = [
+                c
+                for c in stage.calls()
+                if "You are repairing one failed browser automation step." in c["stdin"]
+                or "You are an autonomous browser recovery controller" in c["stdin"]
+            ]
             stage.check(
                 "Track A1-2: hybrid self-healing recovers mutated selector via untrusted_web_content snapshot",
                 healed["status"] == "completed"

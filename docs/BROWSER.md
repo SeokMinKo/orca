@@ -155,18 +155,51 @@ Run `ORCA_BACKGROUND_LAUNCH=1 python3 scripts/qa-wave-a-e2e.py --report report.j
 - **Page Chat context**: `"Include page context"` defaults to **ON** (`browserPageContext: true`) and retains the user's toggle across consecutive sends. `browser_page_context_summary` displays a pre-send badge (title, host, character count, truncation, selection, active pin) and warns on empty/canvas/error pages. `browser_page_context` retries once on `"Browser page changed"` during SPA navigation and prioritizes: (1) dragged text selection, (2) active unsaved pin (`activePin`), (3) viewport-visible text ahead of offscreen boilerplate, and (4) compact structure (headings, tables, `http`/`https` links), always wrapped in `untrusted_web_content` with 0B Vault password exposure.
 - **Live E2E verification (Scene 27)**: Run `ORCA_BACKGROUND_LAUNCH=1 python3 scripts/qa-phase11a-e2e.py --report report.json` against the rebuilt signed macOS release to verify all 5 Phase 11A axes (maximize/restore + traffic-light clearance + >560px dock + non-destructive resize, tab/Settings hide lifecycle + close confirmation + App Restart cookie/`localStorage`/`last_url` persistence + CLI reveal, scheme normalization + `target="_blank"` + Stop/load-error + Find + dialogs + confirmed/blocked downloads + native zoom/magnify, takeover resume + 1.5s delayed modal/DOM + disabled button/React 17+/v3 badge/`data:` iframe/GET block/HTTP 500, and Page Chat default-ON/prioritized context + UTF-8/UTF-16 0B secret audit).
 
-## Phase 11B UI (AI continuation, hardening, quick run, chat delivery)
+## Phase 11B: Resume-from-Failure Autonomous Loop, Closed-Loop Self-Hardening, Recording & 2-Step Vault Extensions, and Scene 28
 
-- **Ways on**: a `failed` run with `resumable: true` offers `재시도` (`retry`), `AI로 여기서부터 이어가기` (`ai_resume`), `이 스텝 건너뛰기` (`skip`) and `중단` (`abort`) in the replay bar and in Settings. `takeover_required` keeps the Phase 11A buttons (`재개` still omits `skip`) and adds the AI one. While the AI goes on, the bar shows its action count, provider and last action, and `중단` stays enabled.
-- **Hardening**: `recovery.applied` shows the new version, the changes, the guide entry of that run and a one-click rollback. A pending patch shows its steps and reasons; only `sensitive_action_blocked` can be confirmed, and any other reason, also an unknown one, disables `변경 적용`. Settings → `보강·가이드` holds the recovery mode, the troubleshooting guide and the version backups.
-- **Recording**: single steps can be deleted or undone, the recorded viewport is shown, and a name that is not ASCII is saved as it is while the core makes the `@` slug.
-- **Chat delivery**: `lib/action-results.ts` puts the end of a run that had stopped into the chat of `chatContext.sessionId`, once per `runId`, as plain text marked as web content. The card lives until the app restarts and is not sent to the agent by itself.
+Phase 11B extends browser action playback from single-selector repair to a full **`Observe → Act (1 action) → Verify`** autonomous continuation loop paired with **Closed-Loop Self-Hardening**, recording/2-step Vault extensions, `:browser` Quick Run, Chat Takeover delivery, and real-provider verification.
 
-## Phase 11B (Item #545) Handoff Contract
+### Resume-from-Failure Autonomous Loop (`Observe → Act → Verify`)
 
-Phase 11B builds the AI autonomous continuation loop directly on these frozen Phase 11A contracts without breaking changes:
+- **Visible-first observation snapshot (`observe`)**: Replaces raw DOM-head slicing with viewport-prioritized interactive ranking (`inModal && inViewport` → `inViewport` → `nearViewport` → offscreen), filtering out hidden/zero-area/`aria-hidden` elements, reporting open modals (with close button selector/ref), visible alerts/errors, viewport body summary, scroll coordinates, and a scroll-aware FNV-1a `domFingerprint`. Sensitive and password fields emit `state.sensitive: true` with **0B password values**; temporary viewport screenshots (`ai-obs-*.png`, `0600`, RAII-deleted on drop) are automatically skipped whenever `hasPasswordField === true`. All page data is redacted and wrapped inside `<untrusted_web_content>...</untrusted_web_content>`.
+- **Expanded autonomous action protocol (`AutonomousAction`, `deny_unknown_fields`)**: Supports `click`, `type`, `select`, `press_key` (allowlisted safe keys), `scroll`, `wait`, `navigate` (strictly within `allowedOrigins`), `dismiss_popup`, `skip_step`, `resume_recorded(fromStepIndex)` (returns immediately to `$0` deterministic playback), `extract`, `complete`, and `request_takeover`.
+- **Resuming from any stopped point (`browser_action_resume`)**: Both `takeover_required` and `failed` (`resumable: true`) runs can be resumed with `mode`:
+  - `'retry'` (`재시도`): retries the failed step deterministically.
+  - `'ai_resume'` (`AI로 여기서부터 이어가기`): starts the autonomous `Observe → Act → Verify` loop right from the stopped step (even for `deterministic` actions).
+  - `'skip'` (`이 스텝 건너뛰기`): skips the failed step and continues deterministically.
+  - `'abort'` (`중단`): cancels cleanly, clears `activeReplay`, and never mutates the saved recording.
+  - `takeover_required` keeps the Phase 11A `재개` behavior (omitting `skip` skips completed Vault login) and adds `AI로 여기서부터 이어가기`. While the AI runs, the replay bar displays action count, provider, and last action with `중단` active.
+- **Strict safety guardrails**: `AutonomousLoopGuard` enforces per-step (`default 8`, hard max `12`) and per-run (`default 20`, hard max `30`) turn caps plus `(url, dom_fingerprint, action)` repeat and `A → B → A → B` cycle detection (`loop_guard_exceeded`). Vault logins remain strictly inside Rust Blind Auto-Fill (0B secrets to LLMs). Irreversible payment, checkout, purchase, transfer, account-deletion, and final-submit actions (EN + KO) force `takeover_required` (`sensitive_action_confirmation`) before execution.
+- **Real & offline AI provider integration (`agents::ask_browser_ai`)**: Invokes the configured CLI provider (`claude` with `--no-session-persistence` and `--tools ""` when text-only or `--tools Read --add-dir <captures>` when a screenshot is attached; falls back to installed built-in CLIs if absent). Supports `ORCA_LITE_BROWSER_AI_CMD` for deterministic offline/CI verification.
 
-- **Latest QA Scene number**: **Scene 27 (`qa::PHASE11A`)** in `src-tauri/src/qa.rs`, `src-tauri/src/lib.rs`, and `scripts/qa-scenes.js`. Phase 11B should allocate **Scene 28** next.
+### Closed-Loop Self-Hardening (`RecoveryPatch`, `troubleshootingGuide`, Backups & 1-Click Rollback)
+
+- **Strict Success Gate**: Recovery patches are synthesized and applied **only** after an autonomous run completes end-to-end. Failed, cancelled, blocked, or paused runs never mutate `browser-actions.json` or `browser-action-backups.json`.
+- **Structured patch synthesis & persistence (`0600`, `deny_unknown_fields`, 0B secrets)**:
+  - Verified autonomous recovery actions (e.g., optional popup-dismiss click, scroll, updated multi-anchor selector) are safely spliced at the failed step while preserving original `vault_login` / `vault_fill` steps and trailing `extract` steps verbatim, allowing Run 2+ to execute deterministically at **$0 (`aiCalls === 0`)**.
+  - Failure symptom, cause, resolution, and execution guidance accumulate in `troubleshootingGuide` (automatically injected into future AI recovery prompts and editable in Settings → Browser & Vault → `보강·가이드`), alongside `recoveryHistory` audit entries.
+  - Pre-patch snapshots are saved privately (`0600`) in `data_dir/browser-action-backups.json` (up to `MAX_BACKUPS_PER_ACTION = 10` per action). Applied runs display **`회귀 보강 완료 (vN · 변경 내역/가이드 보기 · 1클릭 되돌리기)`** with instant lossless rollback (`browser_action_rollback`).
+- **Hard safety validator (`validate_recovery_patch`)**: Enforced on **both** auto-apply and manual-apply paths:
+  - Hard-blocked (`origin_expansion_blocked`, `vault_step_modification_blocked`, `secret_leak_blocked`, `dangerous_scheme_blocked`, `password_field_blocked`, `invalid_step_blocked`): auto-apply is blocked, secret/scheme-tainted patches are never written to disk, and manual apply unconditionally rejects them (UI disables `변경 적용`).
+  - Sensitive actions (`sensitive_action_blocked`): blocked on auto-apply; manual apply requires explicit user confirmation (`confirmSensitive: true` / checkbox).
+  - Per-action `recoveryMode`: `'auto'` (default ON for safe patches with 1-click rollback) or `'manual'` (queues `pendingRecoveryPatch` for explicit user review via `browser_action_apply_patch` / `browser_action_dismiss_patch`).
+
+### Recording Extensions, 2-Step Vault Login, Quick Run & Chat Delivery
+
+- **Recording extensions**: Records coalesced `scroll` (≥ 40 px), special keys (`Tab`, `Escape`, `ArrowUp/Down/Left/Right`), multiline `<textarea>` / `contenteditable` `Enter` (`multiline: true`, no form submit), `reload`, SPA `back`/`forward`, `file_input` (blocking credential/traversal paths), live single-step delete (`browser_record_delete_step`) and undo (`browser_record_undo_step`), and `recordedViewport`. Non-ASCII / Korean display names (e.g. `"네이버 메일 확인"`) automatically generate collision-free safe ASCII `@` slugs (`neibeo-meil-hwakin`) while preserving the original display name.
+- **2-step Vault login & post-submit verification**: `browser_login.js` handles multi-step logins (Screen 1 email/username → `다음`/`Next` → up to 10 s async wait for Screen 2 password input → Blind Auto-Fill → `role="button"` or Enter submit), still stopping immediately on 2FA/CAPTCHA or origin mismatch with 0B password exposure. Post-submit `login_outcome` detects visible login error alerts when the page remains on the login URL (`login_failed`).
+- **Step expectations (`StepExpectation`)**: Any action step accepts optional `expect: { urlContains?, selector?, textContains?, timeoutMs? }` verified after execution (`expectation_failed` on timeout).
+- **`:browser` Quick Run & Chat `@브라우저스킬` Takeover delivery**: Toolbar `저장된 액션 실행` lists saved actions in an Airspace-safe dropdown menu. When a `@브라우저스킬` chat turn pauses on Takeover/failure and later finishes via manual resume, `browser:action-run-completed` carries `chatContext` and `lib/action-results.ts` renders the extracted values once per `runId` inside the originating chat as XSS-escaped plain text marked as untrusted web content.
+- **New Tauri & CLI commands**:
+  - Tauri (main-window only): `browser_record_delete_step`, `browser_record_undo_step`, `browser_action_versions`, `browser_action_rollback`, `browser_action_apply_patch`, `browser_action_dismiss_patch`, `browser_action_update_guide`, `browser_action_set_recovery_mode`.
+  - CLI: `orca-lite browser actions resume <run_id> [--skip] [--mode retry|ai_resume|skip|abort] [--agent <id>] [--model <m>]`, `actions versions|rollback|recovery-mode|patch-apply|patch-dismiss`, and `record undo|delete-step <index>`.
+- **Live E2E verification (Scene 28, `qa::PHASE11B`)**:
+  - Offline mock (all 5 axes): `ORCA_BACKGROUND_LAUNCH=1 python3 scripts/qa-phase11b-e2e.py --app <OrcaLite.app> --provider mock --report report.json`
+  - Real host CLI provider (Axis 1 complex mutated SPA self-hardening closed loop + Run 2 `$0` deterministic replay + 1-click rollback + 0B secret scan): `ORCA_BACKGROUND_LAUNCH=1 python3 scripts/qa-phase11b-e2e.py --app <OrcaLite.app> --provider real --provider-agent claude --report report-real.json`
+
+## Phase 11B Frozen Contract Summary
+
+- **Latest QA Scene number**: **Scene 28 (`qa::PHASE11B`)** in `src-tauri/src/qa.rs`, `src-tauri/src/lib.rs`, and `scripts/qa-scenes.js`.
 - **`BrowserState` (`browser:state` & `browser_status`)**:
   ```ts
   {
@@ -185,10 +218,10 @@ Phase 11B builds the AI autonomous continuation loop directly on these frozen Ph
 - **`PageContext` & `PageContextSummary` (`browser_page_context` / `browser_page_context_summary`)**:
   - `PageContext`: `{ untrusted_web_content: { untrusted: true, source_url, source_title, notice, truncated, content: { text, annotations, activePin?, selection?, summary?: PageContextSummary } } }`
   - `PageContextSummary`: `{ url, title, charCount, truncated, hasSelection, hasActivePin, annotationCount, viewportChars?, totalBodyChars?, headingsCount?, tableCount?, linkCount?, emptyBody, emptyReason }`
-- **`ActionStep.timeoutMs`**: Optional per-step adaptive polling deadline in milliseconds (`100..=60000`, default `10000`) on `click`, `type`, `select`, `check`, `key`, `vault_login`, `vault_fill`, and `extract`.
+- **`ActionStep.timeoutMs` & `ActionStep.expect`**: Optional adaptive polling deadline (`100..=60000` ms, default `10000`) and post-step `StepExpectation` (`urlContains`/`selector`/`textContains`/`timeoutMs`).
 - **`browser_action_resume` & `PlaybackState` / `ActionRunResult`**:
-  - `stoppedOnVault?: boolean` indicates whether a `takeover_required` pause stopped on a Vault login step.
-  - `browser_action_resume({ runId, skip?: boolean })`: omitting `skip` (`undefined`) skips when `stoppedOnVault === true` and retries otherwise; `skip: true` always skips; `skip: false` always retries.
+  - `browser_action_resume({ runId, skip?, mode?, agent?, model? })`: supports both `takeover_required` and `failed` (`resumable: true`) runs (`mode`: `'retry' | 'ai_resume' | 'skip' | 'abort'`).
+  - `ActionRunResult` carries `resumable`, `autonomousUsed`, `aiCalls`, `aiProvider`, `aiLatencyMs`, `aiTrace`, `recovery` (`RecoveryResult`), and `chatContext` (`ChatRunContext`).
 - **Maximize & non-destructive lifecycle API**:
   - Renderer store (`src/renderer/src/store/app-store.ts`): `browserMaximized`, `browserWidth`, `browserFills`, `setBrowserMaximized`, `toggleBrowserMaximized`, `setBrowserWidth`, `maxBrowserWidth`.
   - Native child bounds & visibility (`src/renderer/src/lib/browser.ts`): `browser.hide()`, `browser.show(bounds?, scaleFactor?)`, `browser.setBounds(bounds, scaleFactor)` (up to `16384×16384` / 40M px², never destroys the child), and `browser:reveal` event to focus `:browser` when CLI `browser open`/`browser run` targets a hidden session.

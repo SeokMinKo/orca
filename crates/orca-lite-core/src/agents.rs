@@ -2006,16 +2006,18 @@ pub(crate) async fn run_isolated(
 
 /// One question, one answer: no chat, no tools of the app, no session, nothing written. Dropping it ends the CLI.
 pub async fn ask_once(config: &Config, db: &Db, env: &ChildEnv, target: &ModelTarget, prompt: &str, limit: Duration) -> Res<String> {
-    ask_once_inner(config, db, env, target, prompt, false, limit).await
+    ask_once_inner(config, db, env, target, prompt, None, limit).await
 }
 
+/// Optional browser-AI restrictions for Claude one-shot calls (`Some(None)` disables all tools;
+/// `Some(Some(dir))` enables only `Read` within `dir` for optional screenshot inspection).
 async fn ask_once_inner(
     config: &Config,
     db: &Db,
     env: &ChildEnv,
     target: &ModelTarget,
     prompt: &str,
-    disable_tools: bool,
+    browser_ai_screenshot_dir: Option<Option<&Path>>,
     limit: Duration,
 ) -> Res<String> {
     struct Tree(ProcessTree);
@@ -2030,8 +2032,18 @@ async fn ask_once_inner(
     crate::platform::create_private_dir(&cwd).map_err(|e| e.to_string())?;
     let prompt = format!("Read only. Do not write files, run commands or open pages.\n{prompt}");
     let mut call = invocation(kind, &with_placeholders(base, target), &prompt, access, None, (&[], &cwd));
-    if disable_tools && kind == Kind::Claude {
-        call.args.extend(strings(&["--tools", ""]));
+    if let (Some(shot_dir), Kind::Claude) = (browser_ai_screenshot_dir, kind) {
+        call.args.push("--no-session-persistence".into());
+        match shot_dir {
+            Some(dir) => {
+                call.args.extend(strings(&["--tools", "Read"]));
+                call.args.push("--add-dir".into());
+                call.args.push(dir.to_string_lossy().into_owned());
+            }
+            None => {
+                call.args.extend(strings(&["--tools", ""]));
+            }
+        }
     }
     choose_model(kind, target, &mut call);
     let mut vars = env.vars();
@@ -2103,12 +2115,15 @@ pub async fn ask_browser_ai(
         let answer = ask_override_cmd(config, env, &override_cmd, prompt, screenshot_path, limit).await?;
         return Ok((answer, "override_cmd".into()));
     }
-    let disable_tools = screenshot_path.is_none();
+    let shot_dir = screenshot_path.and_then(Path::parent);
     let full_prompt = match screenshot_path {
-        Some(path) => format!("{prompt}\n\n[Viewport screenshot file path (read-only visual context)]: {}", path.display()),
+        Some(path) => format!(
+            "{prompt}\n\n[Optional viewport screenshot file path (use the structured JSON observation above directly and answer immediately with one JSON action; only Read this image if the JSON elements are ambiguous)]: {}",
+            path.display()
+        ),
         None => prompt.to_owned(),
     };
-    match ask_once_inner(config, db, env, target, &full_prompt, disable_tools, limit).await {
+    match ask_once_inner(config, db, env, target, &full_prompt, Some(shot_dir), limit).await {
         Ok(reply) => Ok((reply, target.agent_id.clone())),
         Err(err) if err.contains("is not installed") || err.contains("was not found") => {
             for builtin in BUILT_IN {
@@ -2117,7 +2132,7 @@ pub async fn ask_browser_ai(
                 }
                 if builtin.programs.iter().any(|p| env.find(p).is_some()) {
                     let fallback_target = ModelTarget::agent(builtin.id);
-                    if let Ok(reply) = ask_once_inner(config, db, env, &fallback_target, &full_prompt, disable_tools, limit).await {
+                    if let Ok(reply) = ask_once_inner(config, db, env, &fallback_target, &full_prompt, Some(shot_dir), limit).await {
                         return Ok((reply, builtin.id.to_owned()));
                     }
                 }

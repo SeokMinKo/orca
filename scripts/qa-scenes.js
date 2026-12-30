@@ -51,6 +51,218 @@ async (scene) => {
     return
   }
   try {
+    if (scene === 28) {
+      // scripts/qa-phase11b-e2e.py coordinates Phase 11B live E2E across all 5 axes (mock) & Axis 1 (real provider).
+      const record = (event, data) => invoke('log_event', { level: 'info', event, data })
+      const detailsSheet = new CSSStyleSheet()
+      detailsSheet.replaceSync('details::details-content { transition: none !important } [data-slot="dialog-overlay"][data-state="closed"], [data-slot="dialog-content"][data-state="closed"], [data-slot="popover-content"][data-state="closed"], [data-slot="dropdown-menu-content"][data-state="closed"] { animation: none !important; transition: none !important }')
+      document.adoptedStyleSheets = [...document.adoptedStyleSheets, detailsSheet]
+
+      const name = el => (
+        el.getAttribute('aria-label') ||
+        [...(el.labels ?? [])].map(l => l.querySelector('span')?.textContent?.trim()).find(Boolean) ||
+        el.textContent || ''
+      ).trim()
+      const findEl = (label, within = () => document, prefix = false) =>
+        [...within()?.querySelectorAll('button, [role=tab], [role=menuitem], [role=checkbox], textarea, select, input') ?? []]
+          .find(el => {
+            const n = name(el)
+            return (prefix ? n.startsWith(label) : n === label) && !el.disabled
+          })
+      const get = (label, within = () => document, prefix = false, ms = 20000) =>
+        wait(label, () => findEl(label, within, prefix), ms)
+      const click = async (label, within, prefix = false) => (await get(label, within, prefix)).click()
+      const set = async (label, value, within) => {
+        const node = await get(label, within)
+        await wait(label + ' offers ' + value, () => node.tagName !== 'SELECT' || [...node.options].some(o => o.value === value))
+        Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), 'value').set.call(node, value)
+        if (node.tagName !== 'SELECT' && typeof node.setSelectionRange === 'function') {
+          try { node.setSelectionRange(value.length, value.length) } catch {}
+        }
+        node.dispatchEvent(new Event(node.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }))
+        return node
+      }
+      const key = (node, value, extra = {}) =>
+        node.dispatchEvent(new KeyboardEvent('keydown', { key: value, bubbles: true, cancelable: true, ...extra }))
+      const main = () => document.querySelector('main[data-workspace-shell-content]') ?? document.querySelector('main') ?? document
+      const dock = () => document.querySelector('aside[aria-label="Sidecar"]')
+      const browserSection = () => document.querySelector('section[aria-label="Browser"]')
+      const playbackBar = () => browserSection()?.querySelector('section[aria-label="액션 재생 상태"]')
+      const recordBar = () => browserSection()?.querySelector('section[aria-label="녹화 상태"]')
+      const dialog = () => document.querySelector('[role="dialog"]')
+      const waitTitle = (expected, ms = 120000) => wait('page title ' + expected, async () => {
+        const st = await invoke('browser_status')
+        return st.open && st.title === expected && !st.loading ? st : null
+      }, ms)
+      const ensureToolsVisible = async () => {
+        const more = browserSection()?.querySelector('button[aria-label="More browser tools"]')
+        if (more && getComputedStyle(more).display !== 'none' && more.getAttribute('aria-expanded') !== 'true') {
+          more.click()
+          await delay(80)
+        }
+      }
+
+      await record('qa_p11b_ready', { scene })
+
+      // Stage 1 (Axis 1): Wait for Python to finish Run 1 (autonomous AI recovery) and verify recovery badge in UI.
+      await waitTitle('P11B Stage1 Badge', 180000)
+      const badgeBtn = await wait('recovery applied badge', () =>
+        [...playbackBar()?.querySelectorAll('button') ?? []].find(b => b.textContent.includes('회귀 보강 완료 (v2')), 20000)
+      const rollbackBtn = [...playbackBar()?.querySelectorAll('button') ?? []].find(b => b.textContent.trim() === '1클릭 되돌리기')
+      await record('qa_p11b_axis1_badge', {
+        badgeText: badgeBtn.textContent.trim(),
+        hasRollbackBtn: !!rollbackBtn
+      })
+
+      // Stage 2 (Axis 2): Verify hard-blocked PendingPatch in Settings -> Browser & Vault disables apply button.
+      await waitTitle('P11B Stage2 UI', 120000)
+      await click('Settings & Diagnostics')
+      await click('Browser & Vault')
+      await wait('action list loaded', () => document.body.innerText.includes('브라우저 자동화 (Action List)'), 20000)
+      const patchBox = await wait('hard blocked pending patch', () =>
+        [...document.querySelectorAll('section[aria-label="보강 제안"]')].find(el => el.textContent.includes('origin_expansion_blocked')), 20000)
+      const applyBtn = [...patchBox.querySelectorAll('button')].find(b => b.textContent.trim() === '변경 적용')
+      const hardTitle = patchBox.querySelector('strong')?.textContent?.trim() ?? ''
+      await click('Workspaces')
+      await click('Browser', dock)
+      await wait('browser returned after stage 2', () => !!browserSection(), 20000)
+      await record('qa_p11b_axis2_ui_done', {
+        hardTitle,
+        applyDisabled: !!applyBtn?.disabled,
+        hasOriginReason: patchBox.textContent.includes('origin_expansion_blocked')
+      })
+
+      // Stage 3a (Axis 3): Verify all 4 failed-resume controls, click Retry, then click Skip to complete!
+      await waitTitle('P11B Stage3 Fail', 60000)
+      const fourButtons = await wait('failed bar with all 4 resume buttons', () => {
+        const bar = playbackBar()
+        if (!bar || !bar.textContent.includes('실행 실패')) return null
+        const labels = ['재시도', 'AI로 여기서부터 이어가기', '이 스텝 건너뛰기', '중단']
+        const btns = labels.map(l => [...bar.querySelectorAll('button')].find(b => b.textContent.trim() === l && !b.disabled))
+        return btns.every(Boolean) ? { labels, count: btns.length } : null
+      }, 20000)
+      await click('재시도', playbackBar)
+      await wait('still failed after retry', () => {
+        const bar = playbackBar()
+        return bar && bar.textContent.includes('실행 실패') && [...bar.querySelectorAll('button')].some(b => b.textContent.trim() === '이 스텝 건너뛰기' && !b.disabled)
+      }, 20000)
+      await click('이 스텝 건너뛰기', playbackBar)
+      await wait('completed after skip', () => playbackBar()?.textContent.includes('실행 완료'), 20000)
+      await record('qa_p11b_axis3_skip_done', { fourButtons, completedAfterSkip: true })
+
+      // Stage 3b (Axis 3): HTTP 500 failed resumable run -> click Abort -> cancelled & not resumable!
+      await waitTitle('P11B Stage3 Abort', 60000)
+      await wait('http_error failed bar', () => {
+        const bar = playbackBar()
+        return bar && bar.textContent.includes('실행 실패') && bar.textContent.includes('http_error')
+      }, 20000)
+      await click('중단', playbackBar)
+      await wait('cancelled after abort', () => playbackBar()?.textContent.includes('실행 중단'), 20000)
+      const afterAbort = await invoke('browser_action_status')
+      await record('qa_p11b_axis3_abort_done', {
+        status: afterAbort.status,
+        resumable: afterAbort.resumable
+      })
+
+      // Stage 4 (Axis 4): Click Back/Forward/Reload toolbar buttons while recording, then inspect viewport, Undo, Delete, and Korean save!
+      await waitTitle('P11B Stage4 Nav', 60000)
+      await wait('recording bar active', () => !!recordBar(), 20000)
+      await click('Back', browserSection)
+      await delay(300)
+      await click('Forward', browserSection)
+      await delay(300)
+      await click('Reload', browserSection)
+      await wait('reload settled', async () => {
+        const st = await invoke('browser_status')
+        return st.open && !st.loading && st.title === 'P11B RecordLab'
+      }, 15000)
+      await delay(200)
+      const beforeRec = await invoke('browser_record_state')
+      const vpBadge = recordBar()?.querySelector('[title="녹화 화면 크기"]')?.textContent?.trim() ?? ''
+      await click('녹화 스텝 미리보기', recordBar)
+      await wait('recorded steps list shown', () => !!recordBar()?.querySelector('ol[aria-label="기록된 스텝 목록"]'), 10000)
+      await click('마지막 스텝 되돌리기', recordBar)
+      await wait('step count decreased after undo', async () => (await invoke('browser_record_state')).stepCount === beforeRec.stepCount - 1, 10000)
+      const afterUndo = await invoke('browser_record_state')
+      await click('스텝 2 삭제', recordBar)
+      await wait('step count decreased after delete', async () => (await invoke('browser_record_state')).stepCount === afterUndo.stepCount - 1, 10000)
+      const afterDelete = await invoke('browser_record_state')
+
+      await click('중지·저장', recordBar)
+      await wait('save recording dialog', () => !!dialog(), 10000)
+      await set('액션 표시 이름', '네이버 메일 확인', dialog)
+      const slugInput = await get('액션 슬러그', dialog)
+      const slugBeforeSave = slugInput.value
+      await click('저장 및 스킬 등록', dialog)
+      await wait('save dialog closed', () => !dialog(), 15000)
+      await record('qa_p11b_axis4_saved', {
+        vpBadge,
+        preSteps: beforeRec.steps,
+        stepsBeforeUndo: beforeRec.stepCount,
+        stepsAfterUndo: afterUndo.stepCount,
+        stepsAfterDelete: afterDelete.stepCount,
+        slugBeforeSave
+      })
+
+      // Stage 5a (Axis 5): Narrow & normal 0px overflow check + Quick Run dropdown menu (Airspace-safe)
+      await waitTitle('P11B Stage5 Narrow', 60000)
+      await delay(150)
+      const narrowMetrics = {
+        windowWidth: window.innerWidth,
+        docOverflow: Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth),
+        browserOverflow: browserSection() ? Math.max(0, browserSection().scrollWidth - browserSection().clientWidth) : -1
+      }
+      await record('qa_p11b_axis5_narrow', narrowMetrics)
+
+      await waitTitle('P11B Stage5 Quick', 60000)
+      await delay(150)
+      const normalMetrics = {
+        windowWidth: window.innerWidth,
+        docOverflow: Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth),
+        browserOverflow: browserSection() ? Math.max(0, browserSection().scrollWidth - browserSection().clientWidth) : -1
+      }
+      await ensureToolsVisible()
+      const quickTrigger = await get('저장된 액션 실행', browserSection)
+      quickTrigger.focus()
+      key(quickTrigger, 'Enter')
+      const quickItem = await wait('Quick Demo in menu', () =>
+        [...document.querySelectorAll('[role="menuitem"]')].find(el => el.textContent.includes('Quick Demo')), 15000)
+      await delay(250)
+      quickItem.click()
+      await wait('Quick Demo completed', () => playbackBar()?.textContent.includes('실행 완료') && playbackBar()?.textContent.includes('p11b-quick-demo'), 20000)
+      await record('qa_p11b_axis5_quick_done', { normalMetrics, quickCompleted: true })
+
+      // Stage 5b (Axis 5): Chat @브라우저스킬 Takeover pause -> manual resume -> delivered ONCE to Chat, XSS-escaped!
+      await waitTitle('P11B Stage5 Chat', 60000)
+      const box = await set('Message', 'Run takeover @p11b-chat-take', main)
+      await wait('chat takeover skill option', () => {
+        const opt = document.querySelector('[aria-label="Skill list"] [role=option]')
+        return opt && opt.textContent.includes('Chat Takeover')
+      }, 15000)
+      key(box, 'Enter')
+      await wait('chat takeover skill chip', () => main().querySelector('[aria-label="Picked skills"]')?.textContent.includes('Chat Takeover'), 10000)
+      await click('Send', main)
+      await wait('takeover banner shown in browser', () =>
+        playbackBar()?.textContent.includes('수동 개입 필요') && !!playbackBar()?.querySelector('button[aria-label="액션 재개"]'), 30000)
+      await record('qa_p11b_axis5_takeover_paused', { paused: true })
+
+      // Wait for Python to simulate manual takeover login -> /after-takeover-chat -> click Resume in UI!
+      await waitTitle('P11B AfterChatTakeover', 30000)
+      await click('액션 재개', playbackBar)
+      const card = await wait('action result card delivered to chat', () => {
+        const cards = [...main().querySelectorAll('aside[aria-label^="브라우저 액션 결과"]')]
+        return cards.find(c => c.textContent.includes('CHAT_DELIVERED_<b>XSS_SAFE</b>'))
+      }, 30000)
+      await delay(300)
+      const allCards = [...main().querySelectorAll('aside[aria-label^="브라우저 액션 결과"]')]
+      await record('qa_p11b_axis5_chat_done', {
+        cardCount: allCards.length,
+        hasDeliveredText: card.textContent.includes('CHAT_DELIVERED_<b>XSS_SAFE</b>'),
+        injectedBoldNodes: card.querySelectorAll('b').length,
+        hasUntrustedNotice: card.textContent.includes('신뢰할 수 없는 외부 콘텐츠로 다루세요')
+      })
+      return
+    }
     if (scene === 27) {
       // scripts/qa-phase11a-e2e.py coordinates Phase 11A live E2E across Sessions 1 & 2 (App Restart).
       const record = (event, data) => invoke('log_event', { level: 'info', event, data })

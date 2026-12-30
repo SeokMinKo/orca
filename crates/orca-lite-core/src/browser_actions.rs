@@ -2287,6 +2287,12 @@ impl LoopGuard {
     pub fn visit(&mut self, step: usize, url: &str, action: &str) -> Result<(), &'static str> {
         if self.visited.insert((step, url.into(), action.into())) { Ok(()) } else { Err(LOOP_GUARD_EXCEEDED) }
     }
+
+    /// Whether another legacy healing retry for `step` would exceed the cap.
+    pub fn at_limit(&self, step: usize) -> bool {
+        self.per_step.get(&step).copied().unwrap_or(0) >= MAX_HEAL_RETRIES_PER_STEP
+            || self.total >= MAX_TOTAL_HEAL_ATTEMPTS
+    }
 }
 
 /// Multi-step autonomous loop guard: enforces per-step and per-run caps plus `(url, dom_fingerprint, action)`

@@ -18,6 +18,8 @@ pub const WAVE_B: u8 = 25;
 pub const IMPECCABLE: u8 = 26;
 /// Phase 11A live E2E: maximize/restore, webview lifecycle & restart persistence, basic browser features, replay/Vault P0s, and Page Chat.
 pub const PHASE11A: u8 = 27;
+/// Phase 11B live E2E: autonomous AI resume-from-failure, closed-loop self-hardening & rollback, guardrails, recording/2-step Vault, quick run & chat delivery.
+pub const PHASE11B: u8 = 28;
 
 pub fn scene(hidden: bool, data: &Path, value: &str) -> Option<u8> {
     let folder = data.parent()?;
@@ -27,7 +29,7 @@ pub fn scene(hidden: bool, data: &Path, value: &str) -> Option<u8> {
     {
         return None;
     }
-    value.parse().ok().filter(|n| *n <= PHASE11A)
+    value.parse().ok().filter(|n| *n <= PHASE11B)
 }
 
 #[cfg(target_os = "macos")]
@@ -100,6 +102,12 @@ pub fn watch_probe(handle: tauri::AppHandle) {
                         let h = handle.clone();
                         let _ = handle.run_on_main_thread(move || crate::sidecar_browser::qa_probe_key(&h, &ch, shift, code));
                     }
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("browser_dom_key ") {
+                if handle.state::<crate::App>().qa_scene == Some(PHASE11B) {
+                    let key = rest.trim().to_owned();
+                    let h = handle.clone();
+                    let _ = handle.run_on_main_thread(move || crate::sidecar_browser::qa_probe_dom_key(&h, &key));
                 }
             }
         }

@@ -1437,3 +1437,55 @@ describe('Impeccable polish', () => {
     expect(edited(path, from, to)).toContain(why)
   })
 })
+
+describe('Phase 11B Post-Task Failure Guardrails (5 Pillars)', () => {
+  const actions = 'crates/orca-lite-core/src/browser_actions.rs'
+  const replay = 'src-tauri/src/browser_replay.rs'
+  const dom = 'src-tauri/src/browser_dom.js'
+  const sidecar = 'src/renderer/src/components/sidecar/'
+
+  it.each([
+    // Pillar 1: Failed/cancelled/aborted runs MUST NOT auto-mutate saved recordings
+    [replay, 'if state.autonomous_used && !state.recovery_segments.is_empty() {', 'if false {', 'never auto-mutate saved recordings'],
+    [replay, 'if mode == Some(ResumeMode::Abort) {', 'if mode == Some(ResumeMode::Abort) { let _ = browser_actions::apply_recovery_patch; ', 'never auto-mutate saved recordings'],
+    [replay, 'let snap = cancel_playback_internal();', 'let _ = browser_actions::apply_recovery_patch; let snap = cancel_playback_internal();', 'never auto-mutate saved recordings'],
+    [replay, 'fn browser_replay_cancelled_and_failed_autonomous_runs_never_mutate_saved_action(', 'fn gone(', 'lost the regression test'],
+    // Pillar 2: Dangerous recovery patches blocked (origin expansion, vault:// tamper, secrets, dangerous schemes, sensitive)
+    [actions, 'push_reason("vault_step_modification_blocked");', '', 'recovery patches block secret leaks'],
+    [actions, 'push_reason("secret_leak_blocked");', '', 'recovery patches block secret leaks'],
+    [actions, 'push_reason("origin_expansion_blocked")', '()', 'recovery patches block secret leaks'],
+    [actions, 'push_reason("dangerous_scheme_blocked")', '()', 'recovery patches block secret leaks'],
+    [actions, 'push_reason("password_field_blocked")', '()', 'recovery patches block secret leaks'],
+    [actions, 'push_reason("sensitive_action_blocked");', '', 'recovery patches block secret leaks'],
+    [actions, 'if original.recovery_mode == RecoveryMode::Manual {', 'if false {', 'recovery patches block secret leaks'],
+    [actions, 'if !hard_blocked.is_empty() {', 'if false {', 'recovery patches block secret leaks'],
+    [actions, 'if !confirm_sensitive {', 'if false {', 'recovery patches block secret leaks'],
+    [actions, 'fn browser_action_recovery_patch_validator_blocks_all_unsafe_mutations(', 'fn gone(', 'lost the regression test'],
+    // Pillar 3: Autonomous loop caps, AutonomousLoopGuard, <untrusted_web_content> wrapping, password screenshot skip, sensitive takeover
+    [actions, 'pub const HARD_MAX_AI_ACTIONS_PER_STEP: usize = 12;', 'pub const HARD_MAX_AI_ACTIONS_PER_STEP: usize = 999;', 'autonomous AI loop enforces'],
+    [actions, '*count >= self.max_per_step || self.total >= self.max_per_run', 'false', 'autonomous AI loop enforces'],
+    [actions, 'if *seen >= 2 {', 'if *seen >= 99 {', 'autonomous AI loop enforces'],
+    [replay, '<untrusted_web_content>\\n{}\\n</untrusted_web_content>', '{}', 'autonomous AI loop enforces'],
+    [replay, 'redact_value(&mut raw);', '', 'autonomous AI loop enforces'],
+    [replay, 'if !obs.has_password_field {', 'if true {', 'autonomous AI loop enforces'],
+    [replay, 'if browser_actions::is_sensitive_action_text(&sens_text) {', 'if false {', 'autonomous AI loop enforces'],
+    [actions, 'fn browser_action_autonomous_loop_guard_enforces_caps_and_cycle_detection(', 'fn gone(', 'lost the regression test'],
+    // Pillar 4: Visible-first observation (0B password values) & lossless version rollback
+    [dom, 'const el = raw[domIdx]\n      if (!strictVisible(el)) continue', 'const el = raw[domIdx]', 'visible-first observation masks password values'],
+    [dom, 'const tier = inModal && inViewport ? 0 : inViewport ? 1 : nearViewport ? 2 : 3', 'const tier = 0', 'visible-first observation masks password values'],
+    [dom, 'if (sensitive) {\n          st.sensitive = true\n        } else', 'if (false) { st.sensitive = true } else', 'visible-first observation masks password values'],
+    [actions, 'no_secret(&json!(&backup))?;', '', 'version backups restore losslessly'],
+    [actions, 'action.steps = backup.steps;', '', 'version backups restore losslessly'],
+    [actions, 'fn browser_action_recovery_auto_apply_backup_and_lossless_rollback(', 'fn gone(', 'lost the regression test'],
+    // Pillar 5: Bundle <= 30 MB, RAM budgets, lazy sidecar CSS/window boundary
+    ['scripts/qa-launch.py', 'if size > 30 * MB:', 'if size > 100 * MB:', 'bundle <= 30 MB'],
+    ['scripts/qa-launch.py', 'if middle["memory"]["footprintMb"] > 130:', 'if middle["memory"]["footprintMb"] > 500:', 'bundle <= 30 MB'],
+    ['scripts/qa-sidecar.py', 'LIMIT_MB = 135', 'LIMIT_MB = 500', 'bundle <= 30 MB']
+  ])('enforces %s (%s)', (path, from, to, why) => {
+    expect(edited(path, from, to)).toContain(why)
+  })
+
+  it('blocks eager SidecarBrowserRun import in lightweight SidecarWindowApp', () => {
+    expect(after(sidecar + 'SidecarWindowApp.tsx', "import './SidecarBrowserRun'\n" + repo.get(sidecar + 'SidecarWindowApp.tsx'))).toContain('sidecar window eagerly loads')
+  })
+})

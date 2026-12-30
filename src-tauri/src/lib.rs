@@ -207,7 +207,7 @@ pub fn run() {
                 diagnostics::log("error", "sidecar_watch_failed", json!({ "error": e }));
             }
             sidecar_window::start_shortcut(app.handle());
-            if matches!(scene, Some(0 | qa::LIVE | qa::BROWSER | qa::BROWSER_TOOLS | qa::COMPOSER | qa::WAVE_A | qa::WAVE_B | qa::IMPECCABLE | qa::PHASE11A)) {
+            if matches!(scene, Some(0 | qa::LIVE | qa::BROWSER | qa::BROWSER_TOOLS | qa::COMPOSER | qa::WAVE_A | qa::WAVE_B | qa::IMPECCABLE | qa::PHASE11A | qa::PHASE11B)) {
                 qa::watch_probe(app.handle().clone());
             }
             Ok(())
@@ -294,7 +294,8 @@ mod isolated_qa {
         assert_eq!(scene(true, path, "25"), Some(25));
         assert_eq!(scene(true, path, "26"), Some(26));
         assert_eq!(scene(true, path, "27"), Some(27));
-        assert_eq!(scene(true, path, "28"), None);
+        assert_eq!(scene(true, path, "28"), Some(28));
+        assert_eq!(scene(true, path, "29"), None);
         assert_eq!(scene(false, path, "7"), None);
         assert_eq!(scene(true, Path::new("/private/tmp/data"), "7"), None);
         assert_eq!(scene(true, path, "999"), None);
