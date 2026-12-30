@@ -421,3 +421,90 @@ test('observe reports non-interactive data landmarks and matchedTargets readines
   assert.equal(lateAfter?.rowCount, 1)
   p.window.close()
 })
+
+test('autonomous dismiss_popup, click, and key block sensitive actions, non-modal buttons, CSS aliases, and payment form submits', () => {
+  const p = page(`
+    <dialog open id="pay-dlg">
+      <h2>결제 확인</h2>
+      <button id="pay-now" type="button">결제 확정</button>
+      <button id="close-ok" type="button">닫기</button>
+    </dialog>
+    <button id="plain-btn" type="button">Plain Action</button>
+    <button id="plain-pay" type="button">Pay Now</button>
+    <form id="checkout-form" action="/checkout">
+      <input id="coupon" type="text" value="SAVE10">
+      <button id="submit-order" type="submit">Complete Purchase</button>
+    </form>
+  `)
+  let hits = 0
+  for (const id of ['#pay-now', '#plain-btn', '#plain-pay', '#submit-order']) {
+    p.$(id).addEventListener('click', () => { hits++ })
+  }
+  p.$('#checkout-form').addEventListener('submit', (e) => { e.preventDefault(); hits++ })
+
+  // 1. dismiss_popup targeting sensitive modal button -> sensitive_action_confirmation, 0 clicks!
+  assert.equal(p.act({ kind: 'dismiss_popup' }, { selector: '#pay-now', autonomous: true }).reason, 'sensitive_action_confirmation')
+  // 2. dismiss_popup targeting sensitive plain-page button -> sensitive_action_confirmation, 0 clicks!
+  assert.equal(p.act({ kind: 'dismiss_popup' }, { selector: '#plain-pay', autonomous: true }).reason, 'sensitive_action_confirmation')
+  // 3. dismiss_popup targeting arbitrary non-modal plain-page button -> not_in_modal, 0 clicks!
+  assert.equal(p.act({ kind: 'dismiss_popup' }, { selector: '#plain-btn', autonomous: true }).reason, 'not_in_modal')
+  // 4. Autonomous click via CSS alias (`button#plain-pay`) -> sensitive_action_confirmation, 0 clicks!
+  assert.equal(
+    p.act({ kind: 'click', anchor: { css: '#old' } }, { selector: 'button#plain-pay', autonomous: true }).reason,
+    'sensitive_action_confirmation'
+  )
+  // 5. Autonomous Space key on payment button -> sensitive_action_confirmation!
+  assert.equal(
+    p.act({ kind: 'key', anchor: { css: '#plain-pay' }, key: 'Space', submit: false }, { selector: '#plain-pay', autonomous: true }).reason,
+    'sensitive_action_confirmation'
+  )
+  // 6. Autonomous Enter+submit on activeElement inside payment form -> sensitive_action_confirmation, 0 submits!
+  p.$('#coupon').focus()
+  assert.equal(
+    p.act({ kind: 'key', key: 'Enter', submit: true }, { autonomous: true }).reason,
+    'sensitive_action_confirmation'
+  )
+  assert.equal(hits, 0)
+  p.window.close()
+})
+
+test('observe masks revealed password, OTP, and data-sensitive fields and sets hasPasswordField=true with 0B leakage', () => {
+  const p = page(`
+    <main>
+      <input id="user_pwd" type="text" value="MyPass!99">
+      <input id="otp_box" type="text" autocomplete="one-time-code" value="987654">
+      <div data-sensitive="1"><input id="card_sec" type="text" value="CVV-999"></div>
+      <input id="shipping_addr" type="text" value="Seoul">
+    </main>
+  `)
+  p.sent.length = 0
+  p.run({ action: 'observe', max_elements: 40 }, 'id')
+  const obs = p.sent.find((m) => m.type === 'rpc_reply').result
+  assert.equal(obs.hasPasswordField, true)
+  const raw = JSON.stringify(obs)
+  assert.ok(!raw.includes('MyPass!99'), 'revealed pwd value leaked')
+  assert.ok(!raw.includes('987654'), 'OTP value leaked')
+  assert.ok(!raw.includes('CVV-999'), 'data-sensitive value leaked')
+  const pwdEl = obs.elements.find((e) => e.selector === '#user_pwd')
+  assert.equal(pwdEl?.state?.sensitive, true)
+  assert.equal(pwdEl?.state?.value, undefined)
+  const shipEl = obs.elements.find((e) => e.selector === '#shipping_addr')
+  assert.equal(shipEl?.state?.value, 'Seoul')
+  p.window.close()
+})
+
+test('recorder accumulates container scroll deltas on the same element', () => {
+  const p = page('<div id="scroller"></div><button id="done">Done</button>')
+  p.record()
+  const scroller = p.$('#scroller')
+  scroller.scrollTop = 120
+  p.fire(scroller, 'scroll')
+  scroller.scrollTop = 280
+  p.fire(scroller, 'scroll')
+  p.fire(p.$('#done'), 'click', { detail: 1 }, 'MouseEvent')
+  const scrolls = p.events().filter((e) => e.kind === 'scroll')
+  assert.equal(scrolls.length, 1)
+  assert.equal(scrolls[0].dy, 280)
+  assert.equal(scrolls[0].anchor?.css, '#scroller')
+  p.window.close()
+})

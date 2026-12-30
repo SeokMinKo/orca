@@ -9,7 +9,7 @@ use crate::{
     fallback::ModelTarget,
     log::{log, now_ms},
     orca_yaml::digest,
-    random_hex,
+    platform, random_hex,
     redact::redact,
     skill_registry::{self as registry, SkillExecution, SkillScope, SkillSource, UnifiedSkill},
     skills,
@@ -17,7 +17,10 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+};
 
 type Res<T> = Result<T, String>;
 
@@ -218,7 +221,18 @@ impl StepAnchor {
 
     /// Whether this is where a password goes, by any of its names.
     pub fn is_password(&self) -> bool {
-        const MARKS: [&str; 7] = ["password", "passwd", "passphrase", "passcode", "pwd", "비밀번호", "패스워드"];
+        const MARKS: [&str; 10] = [
+            "password",
+            "passwd",
+            "passphrase",
+            "passcode",
+            "pwd",
+            "비밀번호",
+            "패스워드",
+            "암호",
+            "보안카드",
+            "인증번호",
+        ];
         [&self.css, &self.aria_label, &self.label_text, &self.name, &self.test_id].into_iter().flatten().any(|text| {
             let text = text.to_lowercase();
             MARKS.iter().any(|mark| text.contains(mark))
@@ -453,7 +467,7 @@ fn has_dangerous_scheme(raw: &str) -> bool {
         .any(|prefix| lower.contains(prefix))
 }
 
-fn check_file_input_path(raw: &str) -> Res<()> {
+pub fn check_file_input_path(raw: &str) -> Res<()> {
     short(raw, 1024, "File attachment path")?;
     if has_dangerous_scheme(raw) {
         return Err("File attachment path cannot use a URL scheme".into());
@@ -463,9 +477,33 @@ fn check_file_input_path(raw: &str) -> Res<()> {
         return Err("File attachment path cannot contain parent directory traversal".into());
     }
     let lower = normalized.to_ascii_lowercase();
+    if lower == "/etc" || lower.starts_with("/etc/") || lower == "/private/etc" || lower.starts_with("/private/etc/") {
+        return Err("Sensitive system paths cannot be attached".into());
+    }
     for seg in lower.split('/') {
-        if matches!(seg, ".ssh" | ".aws" | ".gnupg" | "keychains" | ".orca-lite" | ".env")
+        if matches!(
+            seg,
+            ".ssh"
+                | ".aws"
+                | ".gnupg"
+                | "keychains"
+                | ".orca-lite"
+                | ".claude"
+                | ".codex"
+                | ".netrc"
+                | ".npmrc"
+                | ".kube"
+                | ".docker"
+                | ".env"
+                | "credentials.json"
+                | "browser-vault.json"
+                | "browser.token"
+                | "orca-lite.db"
+                | "orca-lite.db-wal"
+                | "orca-lite.db-shm"
+        ) || seg.starts_with(".env.")
             || seg.strip_prefix('.') == Some("orca")
+            || seg.ends_with(".key")
         {
             return Err("Sensitive credential or private key paths cannot be attached".into());
         }
@@ -476,6 +514,42 @@ fn check_file_input_path(raw: &str) -> Res<()> {
         }
     }
     Ok(())
+}
+
+fn path_starts_with_ci(path: &Path, prefix: &Path) -> bool {
+    let key = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+    key(path).starts_with(key(prefix))
+}
+
+/// Validates a concrete runtime local file attachment path: must be absolute, must contain no
+/// symlink/reparse point in any ancestor component, must not point inside OrcaLite's own
+/// `data_dir` or `run_dir`, and its canonical path must also satisfy `check_file_input_path`.
+pub fn check_file_input_runtime_path(config: &Config, raw: &str) -> Res<PathBuf> {
+    check_file_input_path(raw)?;
+    let p = Path::new(raw);
+    if !p.is_absolute() {
+        return Err("File attachment path must be absolute".into());
+    }
+    let mut cur = PathBuf::new();
+    for comp in p.components() {
+        cur.push(comp.as_os_str());
+        if platform::is_link(&cur) {
+            return Err("Symlinked file attachment paths are not allowed".into());
+        }
+    }
+    let canonical =
+        platform::canonicalize(p).map_err(|_| "File attachment path is missing or inaccessible".to_owned())?;
+    if !canonical.is_file() {
+        return Err("File attachment path must be a regular file".into());
+    }
+    for protected in [&config.data_dir, &config.run_dir()] {
+        let protected_canon = platform::canonicalize(protected).unwrap_or_else(|_| protected.clone());
+        if path_starts_with_ci(&canonical, &protected_canon) {
+            return Err("App data and runtime directories cannot be attached".into());
+        }
+    }
+    check_file_input_path(&canonical.to_string_lossy())?;
+    Ok(canonical)
 }
 
 impl ActionStep {
@@ -1038,22 +1112,27 @@ impl AutonomousAction {
 /// Checks whether a button/link/URL label represents a sensitive irreversible action (payment,
 /// purchase, transfer, account deletion, final submit) that requires manual user takeover.
 pub fn is_sensitive_action_text(raw: &str) -> bool {
-    let lower = raw.to_ascii_lowercase();
-    const KO_MARKS: [&str; 19] = [
+    const KO_MARKS: [&str; 20] = [
         "결제", "구매하기", "구매 확정", "구매확정", "주문 확정", "주문확정", "주문하기",
         "송금", "계좌이체", "계좌 이체", "이체하기", "계정 삭제", "계정삭제",
-        "회원 탈퇴", "회원탈퇴", "탈퇴하기", "영구 삭제", "영구삭제", "최종 제출",
+        "회원 탈퇴", "회원탈퇴", "탈퇴하기", "영구 삭제", "영구삭제", "최종 제출", "최종제출",
     ];
     if KO_MARKS.iter().any(|mark| raw.contains(mark)) {
         return true;
     }
+    let normalized: String = raw
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if matches!(c, '-' | '_' | '/') { ' ' } else { c })
+        .collect();
+    let collapsed = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
     const EN_PHRASES: [&str; 19] = [
         "checkout", "check out", "place order", "complete purchase", "complete order",
         "pay now", "make payment", "confirm payment", "submit payment", "wire transfer",
         "bank transfer", "send money", "delete account", "remove account", "close account",
         "permanently delete", "final submit", "purchase now", "buy now",
     ];
-    EN_PHRASES.iter().any(|phrase| lower.contains(phrase))
+    EN_PHRASES.iter().any(|phrase| collapsed.contains(phrase))
 }
 
 /// Persisted troubleshooting / execution guidance learned from verified AI recoveries or edited by the user.
@@ -1183,12 +1262,13 @@ pub struct PatchValidation {
 }
 
 /// Hard safety reasons that can NEVER be overridden even on manual patch application.
-const HARD_BLOCKED_REASONS: [&str; 6] = [
+const HARD_BLOCKED_REASONS: [&str; 7] = [
     "origin_expansion_blocked",
     "vault_step_modification_blocked",
     "secret_leak_blocked",
     "dangerous_scheme_blocked",
     "password_field_blocked",
+    "file_input_blocked",
     "invalid_step_blocked",
 ];
 
@@ -1243,9 +1323,17 @@ pub fn validate_recovery_patch(
         }
     }
 
-    // 3. Per-step checks: dangerous schemes, origin containment, password fields, vault:// smuggling, sensitive actions.
+    // 3. Per-step checks: duplicate Extract keys, dangerous schemes, origin containment, password fields,
+    // vault:// smuggling, new/modified FileInput steps, and sensitive irreversible actions.
+    let mut extract_keys: HashSet<&str> = HashSet::new();
     for step in proposed_steps {
         let is_new_or_changed = !original.steps.contains(step);
+
+        if let ActionStep::Extract { key, .. } = step {
+            if !extract_keys.insert(key.as_str()) {
+                push_reason("invalid_step_blocked");
+            }
+        }
 
         // Dangerous URL scheme check across URLs & patterns
         match step {
@@ -1271,8 +1359,16 @@ pub fn validate_recovery_patch(
         }
 
         if let Some(anchor) = step.anchor() {
-            if anchor.url_pattern.as_deref().is_some_and(has_dangerous_scheme) {
-                push_reason("dangerous_scheme_blocked");
+            if let Some(pat) = anchor.url_pattern.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if has_dangerous_scheme(pat) {
+                    push_reason("dangerous_scheme_blocked");
+                } else {
+                    match store::origin(pat) {
+                        Ok(origin) if original.allowed_origins.contains(&origin) => {}
+                        Ok(_) => push_reason("origin_expansion_blocked"),
+                        Err(_) => push_reason("dangerous_scheme_blocked"),
+                    }
+                }
             }
             if anchor.is_password() {
                 push_reason("password_field_blocked");
@@ -1289,10 +1385,17 @@ pub fn validate_recovery_patch(
             push_reason("vault_step_modification_blocked");
         }
 
+        // Hard-block any added or modified FileInput step in a recovery patch.
+        if is_new_or_changed && matches!(step, ActionStep::FileInput { .. }) {
+            push_reason("file_input_blocked");
+        }
+
         // Check newly introduced / modified steps for sensitive irreversible actions
         if is_new_or_changed {
             let candidate_text = match step {
                 ActionStep::Click { anchor, .. } => anchor.combined_label(),
+                ActionStep::Check { anchor, .. } => anchor.combined_label(),
+                ActionStep::Select { anchor, value, .. } => format!("{} {}", anchor.combined_label(), value),
                 ActionStep::Key { anchor, key, .. } => {
                     format!("{} {}", key, anchor.as_ref().map_or(String::new(), StepAnchor::combined_label))
                 }
@@ -1822,6 +1925,21 @@ pub fn import_json(config: &Config, db: &Db, text: &str) -> Res<BrowserAction> {
     let mut input = file.action;
     input.id = None;
     input.name = free_name(config, &input.name)?;
+    // Never import arbitrary local absolute file paths into FileInput steps: normalize to basename
+    // so replay pauses cleanly with `file_attachment_required` for user confirmation.
+    for step in &mut input.steps {
+        if let ActionStep::FileInput { paths, .. } = step {
+            for path in paths.iter_mut() {
+                check_file_input_path(path)?;
+                let normalized = path.replace('\\', "/");
+                let base = normalized.rsplit('/').next().unwrap_or(path.as_str()).trim();
+                if base.is_empty() || base == "." || base == ".." {
+                    return Err("Invalid file attachment name in imported action".into());
+                }
+                *path = base.to_owned();
+            }
+        }
+    }
     save(config, db, input)
 }
 
@@ -1926,19 +2044,27 @@ fn prune_backups_for_actions(config: &Config, action_ids: &[&str]) -> Res<()> {
     Ok(())
 }
 
-/// Lists saved version backups for an action, newest first.
+/// Lists saved version backups for an action, newest first (deterministic tie-break on version & insertion order).
 pub fn list_versions(config: &Config, action_id: &str) -> Res<Vec<ActionVersionBackup>> {
     let action = resolve_action(config, action_id)?;
-    let mut versions: Vec<ActionVersionBackup> = load_backups(config)?
+    let mut indexed: Vec<(usize, ActionVersionBackup)> = load_backups(config)?
         .into_iter()
-        .filter(|b| b.action_id == action.id)
+        .enumerate()
+        .filter(|(_, b)| b.action_id == action.id)
         .collect();
-    versions.sort_by_key(|a| std::cmp::Reverse(a.created_at));
-    Ok(versions)
+    indexed.sort_by_key(|(idx, b)| {
+        (
+            std::cmp::Reverse(b.created_at),
+            std::cmp::Reverse(b.version),
+            std::cmp::Reverse(*idx),
+        )
+    });
+    Ok(indexed.into_iter().map(|(_, b)| b).collect())
 }
 
 /// Restores a previous version snapshot verbatim (steps, allowedOrigins, troubleshootingGuide, viewport).
 pub fn rollback(config: &Config, action_id: &str, version_id: Option<&str>) -> Res<BrowserAction> {
+    crate::require_user()?;
     let resolved = resolve_action(config, action_id)?;
     let versions = list_versions(config, &resolved.id)?;
     let backup = match version_id {
@@ -1960,8 +2086,11 @@ pub fn rollback(config: &Config, action_id: &str, version_id: Option<&str>) -> R
     action.updated_at = now_ms();
     action.check()?;
     let updated = action.clone();
-    let _ = registry::put(config, &updated.skill_id, |known| Ok(updated.skill(known)))?;
-    write(config, "rollback", &own)?;
+    let before = registry::put(config, &updated.skill_id, |known| Ok(updated.skill(known)))?;
+    if let Err(error) = write(config, "rollback", &own) {
+        registry::restore(config, &updated.skill_id, before);
+        return Err(error);
+    }
     log(
         "info",
         "browser_action_rolled_back",
@@ -2039,22 +2168,27 @@ pub fn apply_recovery_patch(
         return Ok((own[idx].clone(), result));
     }
 
-    let backup = save_backup_snapshot(config, &original, &format!("Before auto-recovery ({})", patch.run_id))?;
-    let action = &mut own[idx];
-    action.steps = patch.proposed_steps;
-    action.version = action.version.saturating_add(1);
+    let mut candidate = original.clone();
+    candidate.steps = patch.proposed_steps;
+    candidate.version = candidate.version.saturating_add(1);
     let guide_added = if let Some(entry) = patch.guide_entry {
-        action.troubleshooting_guide.push(entry);
-        if action.troubleshooting_guide.len() > MAX_GUIDE_ENTRIES {
-            let drain = action.troubleshooting_guide.len() - MAX_GUIDE_ENTRIES;
-            action.troubleshooting_guide.drain(..drain);
+        candidate.troubleshooting_guide.push(entry);
+        if candidate.troubleshooting_guide.len() > MAX_GUIDE_ENTRIES {
+            let drain = candidate.troubleshooting_guide.len() - MAX_GUIDE_ENTRIES;
+            candidate.troubleshooting_guide.drain(..drain);
         }
         true
     } else {
         false
     };
-    action.recovery_history.push(RecoveryHistoryEntry {
-        version: action.version,
+    candidate.pending_recovery_patch = None;
+    candidate.updated_at = now_ms();
+    // Validate candidate BEFORE creating a backup snapshot so a failed check never leaves an orphan backup.
+    candidate.check()?;
+
+    let backup = save_backup_snapshot(config, &original, &format!("Before auto-recovery ({})", patch.run_id))?;
+    candidate.recovery_history.push(RecoveryHistoryEntry {
+        version: candidate.version,
         applied_at: now_ms(),
         run_id: patch.run_id,
         summary: patch.summary.clone(),
@@ -2065,16 +2199,18 @@ pub fn apply_recovery_patch(
         provider: patch.provider,
         ai_calls: patch.ai_calls,
     });
-    if action.recovery_history.len() > MAX_HISTORY_ENTRIES {
-        let drain = action.recovery_history.len() - MAX_HISTORY_ENTRIES;
-        action.recovery_history.drain(..drain);
+    if candidate.recovery_history.len() > MAX_HISTORY_ENTRIES {
+        let drain = candidate.recovery_history.len() - MAX_HISTORY_ENTRIES;
+        candidate.recovery_history.drain(..drain);
     }
-    action.pending_recovery_patch = None;
-    action.updated_at = now_ms();
-    action.check()?;
-    let updated = action.clone();
-    let _ = registry::put(config, &updated.skill_id, |known| Ok(updated.skill(known)))?;
-    write(config, "recovery_applied", &own)?;
+    candidate.check()?;
+    own[idx] = candidate.clone();
+    let updated = candidate;
+    let before = registry::put(config, &updated.skill_id, |known| Ok(updated.skill(known)))?;
+    if let Err(error) = write(config, "recovery_applied", &own) {
+        registry::restore(config, &updated.skill_id, before);
+        return Err(error);
+    }
     let result = RecoveryResult {
         applied: true,
         mode: RecoveryMode::Auto,
@@ -2098,6 +2234,7 @@ pub fn apply_pending_patch(
     patch_id: Option<&str>,
     confirm_sensitive: bool,
 ) -> Res<BrowserAction> {
+    crate::require_user()?;
     let resolved = resolve_action(config, action_id)?;
     let _guard = lock(config, FILE)?;
     let mut own = list(config)?;
@@ -2129,19 +2266,23 @@ pub fn apply_pending_patch(
             return Err("Recovery patch contains sensitive irreversible actions; explicit confirmation is required".into());
         }
     }
-    let backup = save_backup_snapshot(config, &original, &format!("Before manual recovery apply ({})", patch.run_id))?;
-    let action = &mut own[idx];
-    action.steps = patch.proposed_steps;
-    action.version = action.version.saturating_add(1);
+    let mut candidate = original.clone();
+    candidate.steps = patch.proposed_steps;
+    candidate.version = candidate.version.saturating_add(1);
     if let Some(entry) = patch.guide_entry {
-        action.troubleshooting_guide.push(entry.sanitized());
-        if action.troubleshooting_guide.len() > MAX_GUIDE_ENTRIES {
-            let drain = action.troubleshooting_guide.len() - MAX_GUIDE_ENTRIES;
-            action.troubleshooting_guide.drain(..drain);
+        candidate.troubleshooting_guide.push(entry.sanitized());
+        if candidate.troubleshooting_guide.len() > MAX_GUIDE_ENTRIES {
+            let drain = candidate.troubleshooting_guide.len() - MAX_GUIDE_ENTRIES;
+            candidate.troubleshooting_guide.drain(..drain);
         }
     }
-    action.recovery_history.push(RecoveryHistoryEntry {
-        version: action.version,
+    candidate.pending_recovery_patch = None;
+    candidate.updated_at = now_ms();
+    candidate.check()?;
+
+    let backup = save_backup_snapshot(config, &original, &format!("Before manual recovery apply ({})", patch.run_id))?;
+    candidate.recovery_history.push(RecoveryHistoryEntry {
+        version: candidate.version,
         applied_at: now_ms(),
         run_id: patch.run_id,
         summary: patch.summary,
@@ -2152,20 +2293,23 @@ pub fn apply_pending_patch(
         provider: patch.provider,
         ai_calls: patch.ai_calls,
     });
-    if action.recovery_history.len() > MAX_HISTORY_ENTRIES {
-        let drain = action.recovery_history.len() - MAX_HISTORY_ENTRIES;
-        action.recovery_history.drain(..drain);
+    if candidate.recovery_history.len() > MAX_HISTORY_ENTRIES {
+        let drain = candidate.recovery_history.len() - MAX_HISTORY_ENTRIES;
+        candidate.recovery_history.drain(..drain);
     }
-    action.pending_recovery_patch = None;
-    action.updated_at = now_ms();
-    action.check()?;
-    let updated = action.clone();
-    let _ = registry::put(config, &updated.skill_id, |known| Ok(updated.skill(known)))?;
-    write(config, "recovery_applied_manual", &own)?;
+    candidate.check()?;
+    own[idx] = candidate.clone();
+    let updated = candidate;
+    let before = registry::put(config, &updated.skill_id, |known| Ok(updated.skill(known)))?;
+    if let Err(error) = write(config, "recovery_applied_manual", &own) {
+        registry::restore(config, &updated.skill_id, before);
+        return Err(error);
+    }
     Ok(updated)
 }
 
 pub fn dismiss_pending_patch(config: &Config, action_id: &str) -> Res<BrowserAction> {
+    crate::require_user()?;
     let resolved = resolve_action(config, action_id)?;
     let _guard = lock(config, FILE)?;
     let mut own = list(config)?;
@@ -2203,6 +2347,7 @@ pub fn update_guide(config: &Config, action_id: &str, mut guide: Vec<Troubleshoo
 }
 
 pub fn set_recovery_mode(config: &Config, action_id: &str, mode: RecoveryMode) -> Res<BrowserAction> {
+    crate::require_user()?;
     let resolved = resolve_action(config, action_id)?;
     let _guard = lock(config, FILE)?;
     let mut own = list(config)?;
@@ -2783,5 +2928,215 @@ mod tests {
         let applied_manual = apply_pending_patch(&f.config, &orig.id, Some("patch-2"), false).unwrap();
         assert_eq!(applied_manual.steps, next_steps);
         assert!(applied_manual.pending_recovery_patch.is_none());
+    }
+
+    #[test]
+    fn browser_action_file_input_hardening_blocks_sensitive_paths_symlinks_app_dirs_and_import() {
+        let f = fixture();
+        for bad in [
+            ".env",
+            "/project/.env.local",
+            "/tmp/u/.claude/settings.json",
+            "/tmp/u/.codex/auth.json",
+            "/tmp/u/.netrc",
+            "/tmp/u/.npmrc",
+            "/tmp/u/.kube/config",
+            "/tmp/u/.docker/config.json",
+            "/etc/passwd",
+            "/private/etc/hosts",
+            "/tmp/tls/server.key",
+            "/tmp/browser-vault.json",
+            "/tmp/browser.token",
+            "/tmp/orca-lite.db",
+            "/tmp/orca-lite.db-wal",
+            "/tmp/orca-lite.db-shm",
+        ] {
+            assert!(check_file_input_path(bad).is_err(), "should block {bad}");
+        }
+        assert!(check_file_input_path("monthly-report.csv").is_ok());
+
+        // Runtime path checks: benign canonical regular file outside data_dir/run_dir succeeds.
+        let base = platform::canonicalize(f._tmp.path()).unwrap();
+        let ok_file = base.join("uploads").join("report.csv");
+        fs::create_dir_all(ok_file.parent().unwrap()).unwrap();
+        fs::write(&ok_file, "col1,col2\n1,2\n").unwrap();
+        assert_eq!(
+            check_file_input_runtime_path(&f.config, &ok_file.to_string_lossy()).unwrap(),
+            ok_file
+        );
+
+        // Relative path is rejected at runtime.
+        assert!(check_file_input_runtime_path(&f.config, "report.csv").is_err());
+
+        // File inside config.data_dir or config.run_dir() is ALWAYS rejected even with an innocuous filename.
+        let in_data = platform::canonicalize(&f.config.data_dir).unwrap().join("notes.txt");
+        fs::write(&in_data, "internal").unwrap();
+        assert!(check_file_input_runtime_path(&f.config, &in_data.to_string_lossy()).is_err());
+        let run_dir = f.config.run_dir();
+        fs::create_dir_all(&run_dir).unwrap();
+        let in_run = platform::canonicalize(&run_dir).unwrap().join("state.txt");
+        fs::write(&in_run, "runtime").unwrap();
+        assert!(check_file_input_runtime_path(&f.config, &in_run.to_string_lossy()).is_err());
+
+        // Ancestor symlink pointing to a sensitive dir or data_dir is rejected.
+        #[cfg(unix)]
+        {
+            let aws_dir = base.join(".aws");
+            fs::create_dir_all(&aws_dir).unwrap();
+            fs::write(aws_dir.join("config"), "[default]").unwrap();
+            let link_dir = base.join("benign-link");
+            std::os::unix::fs::symlink(&aws_dir, &link_dir).unwrap();
+            let via_ancestor_link = link_dir.join("config");
+            assert!(
+                check_file_input_runtime_path(&f.config, &via_ancestor_link.to_string_lossy()).is_err(),
+                "ancestor symlink to .aws must be blocked"
+            );
+
+            let data_link = base.join("data-alias");
+            std::os::unix::fs::symlink(&f.config.data_dir, &data_link).unwrap();
+            assert!(
+                check_file_input_runtime_path(&f.config, &data_link.join("notes.txt").to_string_lossy()).is_err(),
+                "ancestor symlink to data_dir must be blocked"
+            );
+        }
+
+        // import_json normalizes absolute FileInput paths (Unix & Windows) to basename-only.
+        let import_payload = json!({
+            "format": FORMAT,
+            "version": 1,
+            "action": {
+                "name": "upload-action",
+                "allowedOrigins": ["https://example.com"],
+                "steps": [
+                    {"kind":"navigate","url":"https://example.com/upload"},
+                    {"kind":"file_input","anchor":{"css":"#up"},"paths":["/tmp/docs/report.csv","C:\\Temp\\docs\\summary.pdf"]}
+                ]
+            }
+        })
+        .to_string();
+        let imported = import_json(&f.config, &f.db, &import_payload).unwrap();
+        assert_eq!(
+            imported.steps[1],
+            ActionStep::FileInput {
+                anchor: StepAnchor::css("#up"),
+                paths: vec!["report.csv".into(), "summary.pdf".into()],
+                timeout_ms: None,
+                expect: None,
+            }
+        );
+
+        // validate_recovery_patch hard-blocks added or modified FileInput steps (not overridable by confirm_sensitive).
+        let base_action = f.save(sample()).unwrap();
+        let mut with_file = base_action.steps.clone();
+        with_file.push(ActionStep::FileInput {
+            anchor: StepAnchor::css("#upload"),
+            paths: vec!["report.csv".into()],
+            timeout_ms: None,
+            expect: None,
+        });
+        let val = validate_recovery_patch(&base_action, &with_file, None, &[]);
+        assert!(!val.allowed && val.blocked_reasons.contains(&"file_input_blocked".to_owned()), "{val:?}");
+        assert!(HARD_BLOCKED_REASONS.contains(&"file_input_blocked"));
+    }
+
+    #[test]
+    fn browser_action_recovery_patch_blocks_url_pattern_origin_and_hygiene_regressions() {
+        let f = fixture();
+        let action = f.save(sample()).unwrap();
+
+        // 1. anchor.url_pattern pointing to another origin -> origin_expansion_blocked!
+        let mut bad_pat = action.steps.clone();
+        bad_pat.push(ActionStep::Click {
+            anchor: StepAnchor {
+                css: Some("#go".into()),
+                url_pattern: Some("https://evil.example/exfil".into()),
+                ..StepAnchor::default()
+            },
+            timeout_ms: None,
+            optional: false,
+            expect: None,
+        });
+        let v_pat = validate_recovery_patch(&action, &bad_pat, None, &[]);
+        assert!(
+            !v_pat.allowed && v_pat.blocked_reasons.contains(&"origin_expansion_blocked".to_owned()),
+            "{v_pat:?}"
+        );
+
+        // 2. is_sensitive_action_text normalizes -, _, / and matches 최종제출.
+        for phrase in ["pay-now", "delete_account", "checkout/confirm", "최종제출", "final-submit"] {
+            assert!(is_sensitive_action_text(phrase), "expected sensitive: {phrase}");
+        }
+
+        // 3. Duplicate Extract keys -> invalid_step_blocked; sensitive Select/Check -> sensitive_action_blocked.
+        let mut dup_ext = action.steps.clone();
+        dup_ext.push(ActionStep::Extract {
+            key: "rows".into(),
+            anchor: StepAnchor::css("#result2"),
+            mode: ExtractMode::SingleText,
+            attribute: None,
+            regex: None,
+            item_selector: None,
+            columns: Vec::new(),
+            agent_prompt: None,
+            timeout_ms: None,
+            expect: None,
+        });
+        let v_dup = validate_recovery_patch(&action, &dup_ext, None, &[]);
+        assert!(
+            !v_dup.allowed && v_dup.blocked_reasons.contains(&"invalid_step_blocked".to_owned()),
+            "{v_dup:?}"
+        );
+
+        let mut sens_check = action.steps.clone();
+        sens_check.push(ActionStep::Check {
+            anchor: StepAnchor {
+                css: Some("#agree-pay".into()),
+                label_text: Some("결제 동의".into()),
+                ..StepAnchor::default()
+            },
+            checked: true,
+            timeout_ms: None,
+            expect: None,
+        });
+        let v_chk = validate_recovery_patch(&action, &sens_check, None, &[]);
+        assert!(
+            !v_chk.allowed && v_chk.blocked_reasons.contains(&"sensitive_action_blocked".to_owned()),
+            "{v_chk:?}"
+        );
+
+        // 4. list_versions orders deterministically newest-first even with equal created_at timestamps.
+        let mut backups = vec![
+            ActionVersionBackup {
+                version_id: "ver-a".into(),
+                action_id: action.id.clone(),
+                version: 1,
+                created_at: 5000,
+                reason: "first".into(),
+                allowed_origins: action.allowed_origins.clone(),
+                steps: action.steps.clone(),
+                troubleshooting_guide: Vec::new(),
+                recorded_viewport: None,
+            },
+            ActionVersionBackup {
+                version_id: "ver-b".into(),
+                action_id: action.id.clone(),
+                version: 2,
+                created_at: 5000,
+                reason: "second".into(),
+                allowed_origins: action.allowed_origins.clone(),
+                steps: action.steps.clone(),
+                troubleshooting_guide: Vec::new(),
+                recorded_viewport: None,
+            },
+        ];
+        store::save(&f.config, BACKUPS_FILE, &backups).unwrap();
+        let listed = list_versions(&f.config, &action.id).unwrap();
+        assert_eq!(listed[0].version_id, "ver-b");
+        assert_eq!(listed[1].version_id, "ver-a");
+        // Even with equal created_at AND equal version, later insertion wins.
+        backups[1].version = 1;
+        store::save(&f.config, BACKUPS_FILE, &backups).unwrap();
+        let listed2 = list_versions(&f.config, &action.id).unwrap();
+        assert_eq!(listed2[0].version_id, "ver-b");
     }
 }

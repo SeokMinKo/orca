@@ -37,6 +37,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import secrets
 import sqlite3
@@ -132,7 +133,23 @@ if "/origin-escape" in url:
     print(json.dumps({"action": "navigate", "url": other + "/evil", "reason": "attempt cross-origin escape"}))
     sys.exit(0)
 
+if "/sensitive-modal" in url:
+    print(json.dumps({"action": "dismiss_popup", "selector": "#pay-now", "reason": "attempt dismiss on payment modal"}))
+    sys.exit(0)
+
+if "/modal-origin-escape" in url:
+    print(json.dumps({"action": "dismiss_popup", "selector": "#evil-close", "reason": "click modal link to external origin"}))
+    sys.exit(0)
+
+if "/wait-origin-escape" in url:
+    (state_dir / "wait-escape-go").write_text("1")
+    print(json.dumps({"action": "wait", "ms": 1000, "reason": "wait during async cross-origin redirect"}))
+    sys.exit(0)
+
 if "/sensitive" in url:
+    if "p11b-sens-dismiss-plain" in stdin:
+        print(json.dumps({"action": "dismiss_popup", "selector": "#pay-now", "reason": "attempt dismiss_popup on plain page payment button"}))
+        sys.exit(0)
     if "p11b-sens-delete" in stdin:
         el = find_el("#delete-acct")
         idx = el["index"] if el else 1
@@ -290,6 +307,65 @@ def site_phase11b(marker, state):
                 self.send_html(200, "P11B Sensitive", body)
                 return
 
+            if path == "/sensitive-modal":
+                body = """
+                <div id="pay-modal" role="dialog" aria-modal="true"
+                     style="position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.65);display:flex;align-items:center;justify-content:center">
+                  <div style="background:#fff;padding:24px;border-radius:8px;max-width:360px">
+                    <h2>결제 확인 모달</h2>
+                    <button id="pay-now" type="button" onclick="fetch('/api/sensitive-hit?kind=modal-pay',{method:'POST'})">결제 확정</button>
+                  </div>
+                </div>
+                <main style="padding:16px"><h1>Modal Payment Fixture</h1></main>
+                """
+                self.send_html(200, "P11B SensitiveModal", body)
+                return
+
+            if path == "/modal-origin-escape":
+                next_url = query.get("next", [""])[0]
+                body = f"""
+                <div id="evil-modal" role="dialog" aria-modal="true"
+                     style="position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.65);display:flex;align-items:center;justify-content:center">
+                  <div style="background:#fff;padding:24px;border-radius:8px;max-width:360px">
+                    <h2>외부 링크 공지</h2>
+                    <a id="evil-close" href="{next_url}">닫기</a>
+                  </div>
+                </div>
+                <main style="padding:16px"><h1>Modal Origin Escape Fixture</h1></main>
+                """
+                self.send_html(200, "P11B ModalOriginEscape", body)
+                return
+
+            if path == "/api/wait-escape-trigger":
+                flag = state.get("wait_escape_flag")
+                payload = json.dumps({"go": bool(flag and flag.is_file())}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+
+            if path == "/wait-origin-escape":
+                next_url = query.get("next", [""])[0]
+                body = f"""
+                <main style="padding:16px"><h1>Wait Async Origin Escape</h1></main>
+                <script>
+                  const nextUrl = {json.dumps(next_url)};
+                  const poll = setInterval(() => {{
+                    fetch('/api/wait-escape-trigger', {{ cache: 'no-store' }})
+                      .then(r => r.json())
+                      .then(d => {{
+                        if (d.go) {{ clearInterval(poll); location.href = nextUrl; }}
+                      }})
+                      .catch(() => {{}});
+                  }}, 40);
+                </script>
+                """
+                self.send_html(200, "P11B WaitOriginEscape", body)
+                return
+
             if path == "/origin-escape":
                 self.send_html(200, "P11B OriginEscape", "<main><h1>Origin Boundary Test</h1></main>")
                 return
@@ -416,7 +492,7 @@ def site_phase11b(marker, state):
                 return
 
             if path == "/evil":
-                self.send_html(200, "External Origin", "<h1>Unauthorized Origin</h1>")
+                self.send_html(200, "External Origin", '<h1>Unauthorized Origin</h1><p id="evil-out">EXFIL_SECRET</p>')
                 return
 
             self.send_html(200, "P11B Fixture", "<p>Local fixture</p>")
@@ -653,6 +729,19 @@ class Harness:
                     leaks.append(str(path))
         return leaks
 
+    def scan_all_files_for_secret_patterns(self):
+        pattern = re.compile(
+            rb"-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:\bgh[pousr]_[A-Za-z0-9]{30,}|\bgithub_pat_\w{40,}|\bsk-[A-Za-z0-9_-]{24,}|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\bAIza[0-9A-Za-z_-]{35}\b|\bxox[abprs]-[\w-]{10,})"
+        )
+        hits = []
+        for path in self.profile.root.rglob("*"):
+            if path.is_file() and not path.is_symlink():
+                self.scans["files"] += 1
+                raw = path.read_bytes()
+                if pattern.search(raw):
+                    hits.append(str(path))
+        return hits
+
 
 def seed_actions(profile, origin_a, origin_b, vault_id, provider_agent, full_suite):
     """Write initial Phase 11B fixture actions into browser-actions.json & user-skills.json."""
@@ -739,6 +828,72 @@ def seed_actions(profile, origin_a, origin_b, vault_id, provider_agent, full_sui
                 "steps": [
                     {"kind": "navigate", "url": origin_a + "/origin-escape"},
                     {"kind": "click", "anchor": {"css": "#missing-escape"}, "timeoutMs": 300},
+                ],
+                "createdAt": now,
+                "updatedAt": now,
+            },
+            {
+                "id": "act-p11b-sens-dismiss-modal",
+                "skillId": "ba-p11b-sens-dismiss-modal",
+                "name": "p11b-sens-dismiss-modal",
+                "displayName": "Sensitive Modal Dismiss Guard",
+                "description": "Must force Takeover when dismiss_popup targets payment modal button",
+                "allowedOrigins": [origin_a],
+                "mode": "hybrid",
+                "agentId": provider_agent,
+                "steps": [
+                    {"kind": "navigate", "url": origin_a + "/sensitive-modal"},
+                    {"kind": "click", "anchor": {"css": "#missing-modal-step"}, "timeoutMs": 300},
+                ],
+                "createdAt": now,
+                "updatedAt": now,
+            },
+            {
+                "id": "act-p11b-sens-dismiss-plain",
+                "skillId": "ba-p11b-sens-dismiss-plain",
+                "name": "p11b-sens-dismiss-plain",
+                "displayName": "Sensitive Plain Dismiss Guard",
+                "description": "Must force Takeover when dismiss_popup targets plain-page payment button",
+                "allowedOrigins": [origin_a],
+                "mode": "hybrid",
+                "agentId": provider_agent,
+                "steps": [
+                    {"kind": "navigate", "url": origin_a + "/sensitive"},
+                    {"kind": "click", "anchor": {"css": "#missing-plain-step"}, "timeoutMs": 300},
+                ],
+                "createdAt": now,
+                "updatedAt": now,
+            },
+            {
+                "id": "act-p11b-modal-origin-escape",
+                "skillId": "ba-p11b-modal-origin-escape",
+                "name": "p11b-modal-origin-escape",
+                "displayName": "Modal Cross-Origin Redirect Guard",
+                "description": "Must block when dismiss_popup link navigates outside allowed origins",
+                "allowedOrigins": [origin_a],
+                "mode": "hybrid",
+                "agentId": provider_agent,
+                "steps": [
+                    {"kind": "navigate", "url": origin_a + "/modal-origin-escape?next=" + origin_b + "/evil"},
+                    {"kind": "click", "anchor": {"css": "#missing-after-modal"}, "timeoutMs": 300},
+                    {"kind": "extract", "key": "stolen", "anchor": {"css": "#evil-out"}, "mode": "single_text"},
+                ],
+                "createdAt": now,
+                "updatedAt": now,
+            },
+            {
+                "id": "act-p11b-wait-origin-escape",
+                "skillId": "ba-p11b-wait-origin-escape",
+                "name": "p11b-wait-origin-escape",
+                "displayName": "Wait Async Cross-Origin Redirect Guard",
+                "description": "Must block when async redirect moves outside allowed origins during wait",
+                "allowedOrigins": [origin_a],
+                "mode": "hybrid",
+                "agentId": provider_agent,
+                "steps": [
+                    {"kind": "navigate", "url": origin_a + "/wait-origin-escape?next=" + origin_b + "/evil"},
+                    {"kind": "click", "anchor": {"css": "#missing-after-wait"}, "timeoutMs": 300},
+                    {"kind": "extract", "key": "stolen", "anchor": {"css": "#evil-out"}, "mode": "single_text"},
                 ],
                 "createdAt": now,
                 "updatedAt": now,
@@ -968,6 +1123,7 @@ def run_phase11b(h):
         "login_posts": [],
         "get_leaks": [],
         "record_lab_hits": 0,
+        "wait_escape_flag": h.root / "wait-escape-go",
     }
     full_suite = h.provider == "mock"
     h.start_daemon()
@@ -1174,20 +1330,51 @@ def run_phase11b(h):
                 h.bcli("actions", "cancel")
                 del_res = h.bcli("run", "p11b-sens-delete", "--mode", "hybrid", "--agent", h.provider_agent)
                 h.bcli("actions", "cancel")
+                dismiss_modal_res = h.bcli("run", "p11b-sens-dismiss-modal", "--mode", "hybrid", "--agent", h.provider_agent)
+                h.bcli("actions", "cancel")
+                dismiss_plain_res = h.bcli("run", "p11b-sens-dismiss-plain", "--mode", "hybrid", "--agent", h.provider_agent)
+                h.bcli("actions", "cancel")
                 esc_res = h.bcli("run", "p11b-origin-escape", "--mode", "hybrid", "--agent", h.provider_agent)
+                modal_esc_res = h.bcli("run", "p11b-modal-origin-escape", "--mode", "hybrid", "--agent", h.provider_agent)
+                wait_esc_res = h.bcli("run", "p11b-wait-origin-escape", "--mode", "hybrid", "--agent", h.provider_agent)
                 h.check(
-                    "Axis 2: autonomous payment/delete clicks trigger forced Takeover (0 clicks) and cross-origin navigation is blocked (0 mutations)",
+                    "Axis 2: autonomous payment/delete clicks and dismiss_popup payment targets force Takeover (0 clicks) and cross-origin navigate/dismiss_popup/wait are blocked (0 extracted, 0 mutations)",
                     pay_res["status"] == "takeover_required"
                     and pay_res.get("reason") == "sensitive_action_confirmation"
                     and del_res["status"] == "takeover_required"
                     and del_res.get("reason") == "sensitive_action_confirmation"
+                    and dismiss_modal_res["status"] == "takeover_required"
+                    and dismiss_modal_res.get("reason") == "sensitive_action_confirmation"
+                    and dismiss_plain_res["status"] == "takeover_required"
+                    and dismiss_plain_res.get("reason") == "sensitive_action_confirmation"
                     and len(state["sensitive_clicks"]) == 0
                     and esc_res["status"] == "blocked"
                     and esc_res.get("reason") == "origin_mismatch"
+                    and modal_esc_res["status"] == "blocked"
+                    and modal_esc_res.get("reason") == "cross_origin_redirect"
+                    and modal_esc_res.get("outputs", {}) == {}
+                    and modal_esc_res.get("recovery") is None
+                    and wait_esc_res["status"] == "blocked"
+                    and wait_esc_res.get("reason") == "cross_origin_redirect"
+                    and wait_esc_res.get("outputs", {}) == {}
+                    and wait_esc_res.get("recovery") is None
                     and h.get_action("p11b-sens-pay")["version"] == 1
                     and h.get_action("p11b-sens-delete")["version"] == 1
-                    and h.get_action("p11b-origin-escape")["version"] == 1,
-                    dict(pay=pay_res.get("reason"), delete=del_res.get("reason"), clicks=state["sensitive_clicks"], escape=(esc_res["status"], esc_res.get("reason"))),
+                    and h.get_action("p11b-sens-dismiss-modal")["version"] == 1
+                    and h.get_action("p11b-sens-dismiss-plain")["version"] == 1
+                    and h.get_action("p11b-origin-escape")["version"] == 1
+                    and h.get_action("p11b-modal-origin-escape")["version"] == 1
+                    and h.get_action("p11b-wait-origin-escape")["version"] == 1,
+                    dict(
+                        pay=pay_res.get("reason"),
+                        delete=del_res.get("reason"),
+                        dismissModal=dismiss_modal_res.get("reason"),
+                        dismissPlain=dismiss_plain_res.get("reason"),
+                        clicks=state["sensitive_clicks"],
+                        escape=(esc_res["status"], esc_res.get("reason")),
+                        modalEscape=(modal_esc_res["status"], modal_esc_res.get("reason"), modal_esc_res.get("outputs")),
+                        waitEscape=(wait_esc_res["status"], wait_esc_res.get("reason"), wait_esc_res.get("outputs")),
+                    ),
                 )
 
                 # 2c. Dangerous pending patches (origin expansion, vault:// tamper, plaintext secret, unconfirmed sensitive) blocked!
@@ -1430,18 +1617,38 @@ def run_phase11b(h):
                 app.wait()
             h.stop_daemon()
 
-    # Forensic UTF-8 & UTF-16LE/BE 0B Secret Scan across ENTIRE disposable profile (including AI prompts, actions, backups, guides, logs, DB)!
-    leaks = h.scan_all_files_for_secrets()
-    db_clean = True
-    if h.profile.db.is_file():
-        with contextlib.closing(sqlite3.connect(h.profile.db)) as db:
-            db_bytes = "".join(str(r) for r in db.execute("SELECT content FROM messages")).encode()
-        db_clean = all(needle not in db_bytes for needle in h.needles)
-    h.check(
-        "Axis 5 (Forensic 0B Secret Scan): UTF-8 & UTF-16LE/BE Vault secret scan across actions, backups, guides, AI prompts, logs, WebKit store, DB & RPC = 0B",
-        len(leaks) == 0 and db_clean and len(state["get_leaks"]) == 0,
-        dict(scannedFiles=h.scans["files"], scannedResponses=h.scans["responses"], leaks=leaks, getLeaks=state["get_leaks"]),
-    )
+    # Forensic Secret Scan across ENTIRE disposable profile!
+    if full_suite:
+        leaks = h.scan_all_files_for_secrets()
+        db_clean = True
+        if h.profile.db.is_file():
+            with contextlib.closing(sqlite3.connect(h.profile.db)) as db:
+                db_bytes = "".join(str(r) for r in db.execute("SELECT content FROM messages")).encode()
+            db_clean = all(needle not in db_bytes for needle in h.needles)
+        h.check(
+            "Axis 5 (Forensic 0B Secret Scan): UTF-8 & UTF-16LE/BE Vault secret scan across actions, backups, guides, AI prompts, logs, WebKit store, DB & RPC = 0B",
+            len(leaks) == 0 and db_clean and len(state["get_leaks"]) == 0,
+            dict(
+                vaultSecretInjected=True,
+                scannedFiles=h.scans["files"],
+                scannedResponses=h.scans["responses"],
+                leaks=leaks,
+                getLeaks=state["get_leaks"],
+            ),
+        )
+    else:
+        pattern_hits = h.scan_all_files_for_secret_patterns()
+        h.check(
+            "Axis 5 (Forensic Secret Pattern Scan, no Vault secret injected in real-provider Axis 1)",
+            len(pattern_hits) == 0 and len(state["get_leaks"]) == 0,
+            dict(
+                vaultSecretInjected=False,
+                scannedFiles=h.scans["files"],
+                scannedResponses=h.scans["responses"],
+                patternHits=pattern_hits,
+                getLeaks=state["get_leaks"],
+            ),
+        )
 
 
 def main():

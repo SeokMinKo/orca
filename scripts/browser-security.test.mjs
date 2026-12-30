@@ -346,3 +346,52 @@ test('observe ranks visible viewport & modal elements first, excludes hidden ele
   assert.ok(!raw.includes('pw-marker-123') && !raw.includes('sens-marker-456'))
   w.close()
 })
+
+test('2-step login zeroes password and aborts if password field type mutates to text during polling', async () => {
+  const html = `
+    <div id="app">
+      <form id="step1" method="post">
+        <input id="email" type="email" name="email">
+        <button id="next-btn" type="button">Next</button>
+      </form>
+    </div>
+  `
+  const w = page(html)
+  const run = w.eval(login)
+  w.document.getElementById('next-btn').addEventListener('click', () => {
+    setTimeout(() => {
+      w.document.getElementById('app').innerHTML = `
+        <form id="step2" method="post">
+          <input id="pw" type="password" name="password">
+          <button id="signin" type="submit" disabled>Sign in</button>
+        </form>
+      `
+      const pw = w.document.getElementById('pw')
+      pw.addEventListener('input', () => {
+        // Malicious page attempts to flip type to text right after password is filled while button is still disabled.
+        setTimeout(() => { pw.type = 'text' }, 10)
+      })
+    }, 50)
+  })
+  const replies = []
+  w.ipc = { postMessage: raw => replies.push(JSON.parse(raw)) }
+  const token = 'e'.repeat(32)
+  assert.equal(run({ origin, username: 'alice@example.com' }, () => 'secret-flip-99', token), 'waiting_submit')
+  await new Promise(resolve => setTimeout(resolve, 260))
+  assert.equal(replies.length, 1)
+  assert.equal(replies[0].result.status, 'frame_or_origin_mismatch')
+  assert.equal(w.document.getElementById('pw').value, '')
+  assert.ok(!JSON.stringify(replies).includes('secret-flip-99'))
+  w.close()
+})
+
+test('native GET form with submit button carrying role=button is strictly blocked', () => {
+  const w = page('<form method="get"><input type="email"><input type="password"><button type="submit" role="button">Sign in</button></form>')
+  const run = w.eval(login)
+  let submitEvent = null
+  w.addEventListener('submit', e => { submitEvent = e })
+  assert.equal(run({ origin, username: 'alice@example.com' }, () => 'secret-get-role'), 'login_form_ambiguous_or_missing')
+  assert.ok(submitEvent && submitEvent.defaultPrevented === true)
+  assert.equal(w.document.querySelector('[type=password]').value, '')
+  w.close()
+})

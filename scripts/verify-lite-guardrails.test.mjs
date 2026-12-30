@@ -1442,18 +1442,25 @@ describe('Phase 11B Post-Task Failure Guardrails (5 Pillars)', () => {
   const actions = 'crates/orca-lite-core/src/browser_actions.rs'
   const replay = 'src-tauri/src/browser_replay.rs'
   const dom = 'src-tauri/src/browser_dom.js'
+  const cli = 'crates/orca-lite-cli/src/browser.rs'
   const sidecar = 'src/renderer/src/components/sidecar/'
 
   it.each([
     // Pillar 1: Failed/cancelled/aborted runs MUST NOT auto-mutate saved recordings
     [replay, 'if state.autonomous_used && !state.recovery_segments.is_empty() {', 'if false {', 'never auto-mutate saved recordings'],
+    [replay, '    // --- Verified Completion & Closed-Loop Self-Hardening ---\n    if ctx.cancelled.load(Ordering::Acquire) {', '    // --- Verified Completion & Closed-Loop Self-Hardening ---\n    if false {', 'never auto-mutate saved recordings'],
     [replay, 'if mode == Some(ResumeMode::Abort) {', 'if mode == Some(ResumeMode::Abort) { let _ = browser_actions::apply_recovery_patch; ', 'never auto-mutate saved recordings'],
     [replay, 'let snap = cancel_playback_internal();', 'let _ = browser_actions::apply_recovery_patch; let snap = cancel_playback_internal();', 'never auto-mutate saved recordings'],
     [replay, 'fn browser_replay_cancelled_and_failed_autonomous_runs_never_mutate_saved_action(', 'fn gone(', 'lost the regression test'],
-    // Pillar 2: Dangerous recovery patches blocked (origin expansion, vault:// tamper, secrets, dangerous schemes, sensitive)
+    [replay, 'fn browser_replay_wait_cancellation_after_autonomous_recovery_never_mutates_action(', 'fn gone(', 'lost the regression test'],
+    // Pillar 2: Dangerous recovery patches blocked (origin expansion, url_pattern, file_input, vault:// tamper, secrets, dangerous schemes, sensitive) + CLI require_user
+    [cli, 'orca_lite_core::require_user().map_err(invalid)?;\n            let config = Config::from_env().map_err(failed)?;\n            let restored = browser_actions::rollback', 'let config = Config::from_env().map_err(failed)?;\n            let restored = browser_actions::rollback', 'recovery patches block secret leaks'],
+    [cli, 'orca_lite_core::require_user().map_err(invalid)?;\n            let config = Config::from_env().map_err(failed)?;\n            let updated = browser_actions::apply_pending_patch', 'let config = Config::from_env().map_err(failed)?;\n            let updated = browser_actions::apply_pending_patch', 'recovery patches block secret leaks'],
     [actions, 'push_reason("vault_step_modification_blocked");', '', 'recovery patches block secret leaks'],
     [actions, 'push_reason("secret_leak_blocked");', '', 'recovery patches block secret leaks'],
     [actions, 'push_reason("origin_expansion_blocked")', '()', 'recovery patches block secret leaks'],
+    [actions, 'if let Some(pat) = anchor.url_pattern.as_deref().map(str::trim).filter(|s| !s.is_empty()) {', 'if let Some(pat) = Option::<&str>::None {', 'recovery patches block secret leaks'],
+    [actions, 'push_reason("file_input_blocked");', '', 'recovery patches block secret leaks'],
     [actions, 'push_reason("dangerous_scheme_blocked")', '()', 'recovery patches block secret leaks'],
     [actions, 'push_reason("password_field_blocked")', '()', 'recovery patches block secret leaks'],
     [actions, 'push_reason("sensitive_action_blocked");', '', 'recovery patches block secret leaks'],
@@ -1461,19 +1468,23 @@ describe('Phase 11B Post-Task Failure Guardrails (5 Pillars)', () => {
     [actions, 'if !hard_blocked.is_empty() {', 'if false {', 'recovery patches block secret leaks'],
     [actions, 'if !confirm_sensitive {', 'if false {', 'recovery patches block secret leaks'],
     [actions, 'fn browser_action_recovery_patch_validator_blocks_all_unsafe_mutations(', 'fn gone(', 'lost the regression test'],
-    // Pillar 3: Autonomous loop caps, AutonomousLoopGuard, <untrusted_web_content> wrapping, password screenshot skip, sensitive takeover
+    // Pillar 3: Autonomous loop caps, AutonomousLoopGuard, <untrusted_web_content> wrapping, raw password scrub, top-of-loop origin check, DismissPopup guard, password screenshot skip, sensitive takeover
     [actions, 'pub const HARD_MAX_AI_ACTIONS_PER_STEP: usize = 12;', 'pub const HARD_MAX_AI_ACTIONS_PER_STEP: usize = 999;', 'autonomous AI loop enforces'],
     [actions, '*count >= self.max_per_step || self.total >= self.max_per_run', 'false', 'autonomous AI loop enforces'],
     [actions, 'if *seen >= 2 {', 'if *seen >= 99 {', 'autonomous AI loop enforces'],
     [replay, '<untrusted_web_content>\\n{}\\n</untrusted_web_content>', '{}', 'autonomous AI loop enforces'],
+    [replay, 'st.remove("value");', '', 'autonomous AI loop enforces'],
     [replay, 'redact_value(&mut raw);', '', 'autonomous AI loop enforces'],
+    [replay, 'let live = ctx.driver.page_info().await?;\n                if let Err(reason) = verify_origin(&state.action.allowed_origins, &live) {', 'let live = ctx.driver.page_info().await?;\n                if let Err(reason) = Ok::<(), &str>(()) {', 'autonomous AI loop enforces'],
     [replay, 'if !obs.has_password_field {', 'if true {', 'autonomous AI loop enforces'],
     [replay, 'if browser_actions::is_sensitive_action_text(&sens_text) {', 'if false {', 'autonomous AI loop enforces'],
+    [replay, 'if let Err(reason) = verify_origin(&state.action.allowed_origins, &after) {\n                                        let code = if reason == "origin_mismatch" {\n                                            "cross_origin_redirect"\n                                        } else {\n                                            reason\n                                        };\n                                        let (_, payload) = finish_with(\n                                            "blocked",\n                                            i,\n                                            &after,\n                                            Some(code),\n                                            Some("Popup dismissal', 'if let Err(reason) = Ok::<(), &str>(()) {\n                                        let code = reason;\n                                        let (_, payload) = finish_with(\n                                            "blocked",\n                                            i,\n                                            &after,\n                                            Some(code),\n                                            Some("Popup dismissal', 'autonomous AI loop enforces'],
     [actions, 'fn browser_action_autonomous_loop_guard_enforces_caps_and_cycle_detection(', 'fn gone(', 'lost the regression test'],
     // Pillar 4: Visible-first observation (0B password values) & lossless version rollback
     [dom, 'const el = raw[domIdx]\n      if (!strictVisible(el)) continue', 'const el = raw[domIdx]', 'visible-first observation masks password values'],
     [dom, 'const tier = inModal && inViewport ? 0 : inViewport ? 1 : nearViewport ? 2 : 3', 'const tier = 0', 'visible-first observation masks password values'],
     [dom, 'if (sensitive) {\n          st.sensitive = true\n        } else', 'if (false) { st.sensitive = true } else', 'visible-first observation masks password values'],
+    [dom, "const hasPasswordField = Array.from(document.querySelectorAll('input,textarea,[contenteditable],[data-sensitive]')).some((el) => strictVisible(el) && isSensitiveField(el))", 'const hasPasswordField = false', 'visible-first observation masks password values'],
     [actions, 'no_secret(&json!(&backup))?;', '', 'version backups restore losslessly'],
     [actions, 'action.steps = backup.steps;', '', 'version backups restore losslessly'],
     [actions, 'fn browser_action_recovery_auto_apply_backup_and_lossless_rollback(', 'fn gone(', 'lost the regression test'],

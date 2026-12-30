@@ -25,6 +25,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 type Res<T> = Result<T, String>;
 const WAIT: Duration = Duration::from_secs(10);
+/// 2-step login polls up to 10s + disabled submit enablement up to 2s + Keychain roundtrip.
+const FILL_LOGIN_WAIT: Duration = Duration::from_secs(25);
 /// A recorded action waits for pages and perhaps for an agent.
 const RUN_WAIT: Duration = Duration::from_secs(600);
 const MAX_FRAME: usize = 128 * 1024;
@@ -271,7 +273,13 @@ impl Request {
     }
 
     fn patience(&self) -> Duration {
-        if self.runs() { RUN_WAIT } else { WAIT }
+        if self.runs() {
+            RUN_WAIT
+        } else if matches!(self, Self::FillLogin { .. }) {
+            FILL_LOGIN_WAIT
+        } else {
+            WAIT
+        }
     }
 }
 
@@ -458,7 +466,13 @@ pub fn call(config: &Config, request: Request) -> Res<Value> {
     request.validate(&mode)?;
     let status = matches!(request, Request::Status);
     // A little longer than the app itself waits, so that its own words arrive.
-    let patience = if request.runs() { RUN_WAIT + WAIT } else { WAIT };
+    let patience = if request.runs() {
+        RUN_WAIT + WAIT
+    } else if matches!(request, Request::FillLogin { .. }) {
+        FILL_LOGIN_WAIT + WAIT
+    } else {
+        WAIT
+    };
     let closed = || Ok(json!({"open":false,"rpcReady":false}));
     let token_path = config.run_dir().join("browser.token");
     if !token_path.is_file() {
@@ -621,5 +635,16 @@ mod tests {
                 assert_eq!(response.unwrap(), "closed");
             }
         }
+    }
+
+    #[test]
+    fn browser_fill_login_rpc_patience_accommodates_two_step_polling() {
+        let req = Request::FillLogin {
+            credential_ref: Some("vault://work".into()),
+            credential_id: None,
+            expected_origin: "https://example.com".into(),
+        };
+        assert!(req.patience() >= Duration::from_secs(25));
+        assert_eq!(Request::Status.patience(), WAIT);
     }
 }

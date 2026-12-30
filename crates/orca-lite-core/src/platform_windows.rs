@@ -291,7 +291,7 @@ pub fn is_link(path: &Path) -> bool {
 }
 
 /// Opens a file for reading unless its last component is a link.
-pub(crate) fn open_no_follow(path: &Path) -> io::Result<File> {
+pub fn open_no_follow(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
     if is_reparse_point(&file.metadata()?) {
         return Err(io::Error::other("refusing a link"));

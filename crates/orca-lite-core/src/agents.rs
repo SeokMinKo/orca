@@ -2178,6 +2178,14 @@ async fn ask_override_cmd(
     } else {
         env.find(cmd).ok_or_else(|| format!("Browser AI override command not found: {cmd}"))?
     };
+    diagnostics::log(
+        "info",
+        "browser_ai_override_cmd_active",
+        json!({
+            "program": program.file_name().and_then(|n| n.to_str()).unwrap_or("override"),
+            "hasScreenshot": screenshot_path.is_some(),
+        }),
+    );
     let cwd = config.run_dir().join("browser-agent");
     crate::platform::create_private_dir(&cwd).map_err(|e| e.to_string())?;
     let mut command = Command::new(&program);
@@ -2213,10 +2221,9 @@ async fn ask_override_cmd(
             let mut buf = Vec::new();
             let mut chunk = [0u8; 8192];
             while let Ok(n @ 1..) = stdout.read(&mut chunk).await {
-                let take = n.min(MAX_REPLY_BYTES.saturating_sub(buf.len()));
-                buf.extend_from_slice(&chunk[..take]);
-                if buf.len() >= MAX_REPLY_BYTES {
-                    break;
+                if buf.len() < MAX_REPLY_BYTES {
+                    let take = n.min(MAX_REPLY_BYTES - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
                 }
             }
             String::from_utf8_lossy(&buf).into_owned()
@@ -2237,12 +2244,18 @@ async fn ask_override_cmd(
     // Support both raw JSON/text output and Claude stream-json lines.
     let mut parser = Parser::new(Kind::Claude);
     let mut parsed_stream = String::new();
+    let mut stream_failure: Option<String> = None;
     for line in raw_out.lines() {
         for ev in parser.line(line) {
-            if let Event::Text(t) = ev {
-                parsed_stream.push_str(&t);
+            match ev {
+                Event::Text(t) => parsed_stream.push_str(&t),
+                Event::Failed(reason) => stream_failure = Some(reason),
+                _ => {}
             }
         }
+    }
+    if let Some(reason) = stream_failure {
+        return Err(reason);
     }
     let final_out = if !parsed_stream.trim().is_empty() {
         parsed_stream
@@ -3830,5 +3843,49 @@ sleep 60"#);
             apply_browser_ai_claude_args(kind, &mut other, Some(Some(shot_dir)));
             assert_eq!(other.args, before, "{kind:?} should not get Claude browser-AI flags");
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn browser_ai_override_cmd_drains_oversized_stdout_and_propagates_stream_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = Config::at(&tmp.path().join("data")).unwrap();
+        let env = ChildEnv::with_path("/usr/bin:/bin");
+
+        // 1. Oversized stdout (> 4 MiB) must be drained completely without pipe deadlock.
+        let flood = tmp.path().join("flood.sh");
+        fs::write(&flood, "#!/bin/sh\ndd if=/dev/zero bs=65536 count=72 2>/dev/null | tr '\\0' 'a'\n").unwrap();
+        fs::set_permissions(&flood, fs::Permissions::from_mode(0o755)).unwrap();
+        let out = ask_override_cmd(
+            &config,
+            &env,
+            &flood.to_string_lossy(),
+            "hello",
+            None,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.len(), MAX_REPLY_BYTES);
+
+        // 2. Claude stream-json Event::Failed must propagate as Err even when exit status is 0.
+        let fail_stream = tmp.path().join("fail_stream.sh");
+        fs::write(
+            &fail_stream,
+            "#!/bin/sh\necho '{\"type\":\"result\",\"is_error\":true,\"result\":\"rate_limited\"}'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fail_stream, fs::Permissions::from_mode(0o755)).unwrap();
+        let err = ask_override_cmd(
+            &config,
+            &env,
+            &fail_stream.to_string_lossy(),
+            "hello",
+            None,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("rate_limited"), "{err}");
     }
 }

@@ -152,8 +152,10 @@
           }
           const submitStep2 = (pwEl, pwForm, pwSubmit) => {
             let submitted = false
+            let sawSubmit = false
             const guard = event => {
               if (event.target !== pwForm) return
+              sawSubmit = true
               const method = event.submitter?.getAttribute('formmethod') ?? pwForm.getAttribute('method') ?? 'get'
               submitted = topOrigin() && destinationSafe(pwForm, pwSubmit) && (event.defaultPrevented || method.toLowerCase() === 'post')
               if (!submitted) event.preventDefault()
@@ -164,7 +166,8 @@
               if (pwSubmit) {
                 if (!pwSubmit.isConnected || (pwForm && pwSubmit.form && pwSubmit.form !== pwForm) || isButtonDisabled(pwSubmit)) return ambiguous
                 pwSubmit.click()
-                if (isRoleButton(pwSubmit) || pwSubmit.type === 'button') return 'submitted'
+                if (sawSubmit) return submitted ? 'submitted' : ambiguous
+                if ((isRoleButton(pwSubmit) && pwSubmit.type !== 'submit') || pwSubmit.type === 'button') return 'submitted'
               } else if (pwForm) {
                 HTMLFormElement.prototype.requestSubmit.call(pwForm)
               } else {
@@ -180,6 +183,11 @@
           const timer = setInterval(() => {
             if (finished) return
             if (!topOrigin()) return replyAsync(mismatch)
+            if (filledPw && (filledPw.type !== 'password' || !filledPw.isConnected)) {
+              try { set.call(filledPw, '') } catch {}
+              filledPw = null
+              return replyAsync(mismatch)
+            }
             const ch = detectChallenge()
             if (ch) return replyAsync(ch)
             const pwsNow = all('input[type="password" i]')
@@ -234,8 +242,10 @@
     // defaultPrevented reflects SPA handlers while still blocking native GET secret leaks.
     const submitNow = () => {
       let submitted = false
+      let sawSubmit = false
       const guard = event => {
         if (event.target !== form) return
+        sawSubmit = true
         const method = event.submitter?.getAttribute('formmethod') ?? form.getAttribute('method') ?? 'get'
         submitted = topOrigin() && safeDestination() && (event.defaultPrevented || method.toLowerCase() === 'post')
         if (!submitted) event.preventDefault()
@@ -246,14 +256,15 @@
         if (submit) {
           if (!submit.isConnected || (form && submit.form && submit.form !== form) || isButtonDisabled(submit)) return ambiguous
           submit.click()
-          if (isRoleButton(submit) || submit.type === 'button') return 'submitted'
+          if (sawSubmit) return submitted ? 'submitted' : ambiguous
+          if ((isRoleButton(submit) && submit.type !== 'submit') || submit.type === 'button') return 'submitted'
         } else if (form) {
           HTMLFormElement.prototype.requestSubmit.call(form)
         } else {
           enterKeySubmit(password)
           return 'submitted'
         }
-        return submitted || submit?.type === 'button' ? 'submitted' : ambiguous
+        return submitted ? 'submitted' : ambiguous
       } finally {
         if (form) window.removeEventListener('submit', guard)
         set.call(password, '')

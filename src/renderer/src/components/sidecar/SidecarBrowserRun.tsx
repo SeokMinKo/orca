@@ -201,6 +201,7 @@ const BLOCKED: Record<string, string> = {
   secret_leak_blocked: '비밀값으로 보이는 내용이 들어 있습니다',
   dangerous_scheme_blocked: '허용되지 않는 주소 형식이 들어 있습니다',
   password_field_blocked: '비밀번호 필드를 다루려 합니다',
+  file_input_blocked: '로컬 파일 첨부 스텝을 추가하거나 바꾸려 합니다',
   invalid_step_blocked: '실행할 수 없는 스텝이 들어 있습니다',
   sensitive_action_blocked: '결제·삭제·전송 같은 민감한 동작이 들어 있습니다'
 }

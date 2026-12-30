@@ -6,6 +6,16 @@
     while (encoder.encode(result).length > bytes) result = result.slice(0, Math.floor(result.length * 0.8))
     return result
   }
+  const tidy = (value, bytes = 512) => text(String(value ?? '').replace(/\s+/g, ' ').trim(), bytes)
+  const labelled = (el) => {
+    const parts = Array.from(el.labels ?? [])
+    for (const id of (el.getAttribute?.('aria-labelledby') || '').split(/\s+/)) parts.push(id && document.getElementById(id))
+    return tidy(parts.filter(Boolean).map((part) => {
+      const copy = part.cloneNode(true)
+      copy.querySelectorAll?.('input,select,textarea,button').forEach((control) => control.remove())
+      return copy.textContent
+    }).join(' '))
+  }
   const secret = (el) => el instanceof HTMLInputElement && (el.type === 'password' || /\b(?:current|new)-password\b/i.test(el.autocomplete))
   const isSensitiveField = (el) => {
     if (!el || !(el instanceof Element)) return false
@@ -13,14 +23,73 @@
     if (el.hasAttribute?.('data-sensitive') || el.closest?.('[data-sensitive]')) return true
     const ac = String(el.getAttribute?.('autocomplete') || '')
     if (/password|one-time-code|cc-/i.test(ac)) return true
-    if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
-      const hint = [el.name, el.id, el.getAttribute('aria-label'), el.getAttribute('placeholder')].join(' ')
-      if (/password|passwd|passphrase|passcode|\bpwd\b|비밀번호|패스워드/i.test(hint)) return true
+    if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el.isContentEditable) {
+      const rawHint = [
+        el.name,
+        el.id,
+        el.getAttribute?.('aria-label'),
+        el.getAttribute?.('placeholder'),
+        el.getAttribute?.('data-testid'),
+        el.getAttribute?.('data-test-id'),
+        labelled(el),
+      ].join(' ')
+      const hint = rawHint.replace(/([a-z])([A-Z])/g, '$1 $2')
+      if (/password|passwd|passphrase|passcode|pwd|secret|비밀번호|암호|패스워드|보안카드|인증번호/i.test(hint)) return true
+      if (/(?:^|[^a-z])(?:pin|otp|cvv|cvc)(?:$|[^a-z])/i.test(hint)) return true
     }
     return false
   }
+  const KO_SENSITIVE = [
+    '결제', '구매하기', '구매 확정', '구매확정', '주문 확정', '주문확정', '주문하기',
+    '송금', '계좌이체', '계좌 이체', '이체하기', '계정 삭제', '계정삭제',
+    '회원 탈퇴', '회원탈퇴', '탈퇴하기', '영구 삭제', '영구삭제', '최종 제출', '최종제출',
+  ]
+  const EN_SENSITIVE = [
+    'checkout', 'check out', 'place order', 'complete purchase', 'complete order',
+    'pay now', 'make payment', 'confirm payment', 'submit payment', 'wire transfer',
+    'bank transfer', 'send money', 'delete account', 'remove account', 'close account',
+    'permanently delete', 'final submit', 'purchase now', 'buy now',
+  ]
+  const isSensitiveActionText = (raw) => {
+    const src = String(raw ?? '')
+    if (!src) return false
+    if (KO_SENSITIVE.some((mark) => src.includes(mark))) return true
+    const norm = src.toLowerCase().replace(/[-_/]+/g, ' ').replace(/\s+/g, ' ')
+    return EN_SENSITIVE.some((phrase) => norm.includes(phrase))
+  }
   const label = (el) => isSensitiveField(el) ? '' : text(el.getAttribute('aria-label') || el.getAttribute('placeholder') ||
     el.innerText || el.getAttribute('title'), 512)
+  const sensitiveElText = (el) => {
+    if (!el || !(el instanceof Element) || isSensitiveField(el)) return ''
+    return [
+      label(el),
+      tidy(el.innerText ?? el.textContent, 512),
+      el.getAttribute?.('aria-label') || '',
+      el.getAttribute?.('title') || '',
+      el.matches?.('input[type="submit" i],input[type="button" i]') ? (el.value || '') : '',
+      el.id || '',
+      el.getAttribute?.('name') || '',
+      el.getAttribute?.('data-testid') || '',
+      el.getAttribute?.('href') || '',
+      el.getAttribute?.('formaction') || '',
+    ].join(' ')
+  }
+  const isSensitiveActionEl = (el) => isSensitiveActionText(sensitiveElText(el))
+  const isSensitiveForm = (form) => {
+    if (!form || !(form instanceof Element)) return false
+    const parts = [
+      form.getAttribute?.('action') || '',
+      form.id || '',
+      form.getAttribute?.('name') || '',
+      form.getAttribute?.('aria-label') || '',
+    ]
+    for (const node of form.querySelectorAll('button,input[type="submit" i],input[type="button" i],[role="button"],h1,h2,h3,h4,legend')) {
+      if (isSensitiveField(node)) continue
+      parts.push(sensitiveElText(node))
+      parts.push(tidy(node.innerText ?? node.textContent, 256))
+    }
+    return isSensitiveActionText(parts.join(' '))
+  }
   const selector = (el) => {
     const parts = []
     for (let node = el; node && parts.length < 48; node = node.parentElement) {
@@ -44,7 +113,6 @@
     input: ({ checkbox: 'checkbox', radio: 'radio', submit: 'button' })[el.type] || 'textbox' })[el.localName] || el.localName
   const post = (msg) => window.ipc.postMessage(JSON.stringify(msg))
   const reply = (result) => post({ type: 'rpc_reply', reqId, result })
-  const tidy = (value, bytes = 512) => text(String(value ?? '').replace(/\s+/g, ' ').trim(), bytes)
   const shown = (el) => el.innerText ?? el.textContent
   const visible = (el) => {
     const style = getComputedStyle(el)
@@ -67,15 +135,8 @@
   }
   const writes = (el) => el instanceof HTMLTextAreaElement || el.isContentEditable ||
     el instanceof HTMLInputElement && !/^(?:button|submit|reset|image|checkbox|radio|file|hidden)$/.test(el.type)
-  const labelled = (el) => {
-    const parts = Array.from(el.labels ?? [])
-    for (const id of (el.getAttribute('aria-labelledby') || '').split(/\s+/)) parts.push(id && document.getElementById(id))
-    return tidy(parts.filter(Boolean).map((part) => {
-      const copy = part.cloneNode(true)
-      copy.querySelectorAll?.('input,select,textarea,button').forEach((control) => control.remove())
-      return copy.textContent
-    }).join(' '))
-  }
+  const hasSensitiveDescendant = (node) =>
+    Boolean(node && (isSensitiveField(node) || Array.from(node.querySelectorAll?.('input,textarea,[contenteditable],[data-sensitive]') ?? []).some((el) => isSensitiveField(el) && (secret(el) || strictVisible(el)))))
   const traits = {
     testId: (el) => tidy(el.getAttribute('data-testid') || el.getAttribute('data-test-id')),
     name: (el) => tidy(el.getAttribute('name')),
@@ -266,7 +327,7 @@
       for (let node = walker.nextNode(); node && ++scanned <= 12000; node = walker.nextNode()) {
         const parent = node.parentElement
         if (!parent || parent.closest('script,style,noscript,input,textarea,select,[hidden],[aria-hidden="true" i],[data-orca-lite-picker],[data-sensitive]')) continue
-        if (!strictVisible(parent)) continue
+        if (isSensitiveField(parent) || !strictVisible(parent)) continue
         const chunk = (node.data || '').replace(/\s+/g, ' ').trim()
         if (!chunk) continue
         if (inVp(parent)) {
@@ -283,7 +344,7 @@
   let left = 200 * 1024
   let truncated = false
   const read = (el, attribute) => {
-    if (!el || secret(el)) return null
+    if (!el || secret(el) || isSensitiveField(el)) return null
     let value = attribute ? el.getAttribute(attribute) : el.matches('input,textarea,select') ? el.value : tidy(shown(el), 65536)
     if (attribute === 'value' && 'value' in el) value = el.value
     if (value === null) return null
@@ -343,9 +404,16 @@
       let closeEl = null
       if (request.selector) {
         try { closeEl = document.querySelector(request.selector) } catch {}
-      }
-      if (!closeEl && modals.length) {
+        if (!closeEl) return fail(modals.length ? 'not_found' : 'not_in_modal')
+        if (secret(closeEl) || isSensitiveField(closeEl)) return fail('password_field')
+        if (isSensitiveActionEl(closeEl)) return fail('sensitive_action_confirmation')
+        if (!modals.some((m) => m.contains(closeEl))) return fail('not_in_modal')
+      } else if (modals.length) {
         closeEl = findModalCloseButton(modals[0])
+        if (closeEl) {
+          if (secret(closeEl) || isSensitiveField(closeEl)) return fail('password_field')
+          if (isSensitiveActionEl(closeEl)) return fail('sensitive_action_confirmation')
+        }
       }
       if (closeEl && strictVisible(closeEl) && !closeEl.matches(':disabled')) {
         const resolvedAnchor = anchor(closeEl)
@@ -395,11 +463,13 @@
     if (!el) return fail(found.reason ?? 'not_found')
     if (op.kind === 'extract') {
       if (secret(el)) return fail('password_field')
+      if (isSensitiveField(el)) return fail('password_field')
       const value = extract(op, el)
       return value === null ? fail('no_value') : reply({ ok: true, value, truncated, resolvedAnchor: anchor(el, true) })
     }
     if (op.kind === 'file_input') {
       if (secret(el)) return fail('password_field')
+      if (isSensitiveField(el)) return fail('password_field')
       if (!(el instanceof HTMLInputElement) || el.type !== 'file' || el.matches(':disabled')) return fail('not_ready')
       if (!Array.isArray(request.files) || !request.files.length) return fail('file_attachment_required')
       try {
@@ -422,6 +492,11 @@
     el.scrollIntoView({ block: 'center' })
     if (op.kind === 'click') {
       if (!el.isConnected || el.matches(':disabled') || !visible(el)) return fail('not_ready')
+      if (request.autonomous) {
+        if (secret(el) || isSensitiveField(el)) return fail('password_field')
+        const clickable = el.closest?.('button,a[href],[role="button"]') ?? el
+        if (isSensitiveActionEl(el) || isSensitiveActionEl(clickable)) return fail('sensitive_action_confirmation')
+      }
       const resolvedAnchor = isSensitiveField(el) ? undefined : anchor(el)
       const urlBefore = location.href
       try {
@@ -431,13 +506,17 @@
       }
       return reply({ ok: true, clicked: true, urlBefore, urlAfter: location.href, resolvedAnchor })
     }
-    if (secret(el) && (op.kind === 'type' || op.key?.length === 1)) return fail('password_field')
+    if ((secret(el) || isSensitiveField(el)) && (op.kind === 'type' || op.key?.length === 1)) return fail('password_field')
     if (op.kind === 'type') {
       if (!writes(el) || el.readOnly) return fail('not_ready')
       const resolvedAnchor = anchor(el)
       return reply({ ok: fill(el, op.text, op.clear), resolvedAnchor })
     }
     if (op.kind === 'select') {
+      if (request.autonomous) {
+        if (secret(el) || isSensitiveField(el)) return fail('password_field')
+        if (isSensitiveActionEl(el) || isSensitiveActionText(op.value)) return fail('sensitive_action_confirmation')
+      }
       const option = el instanceof HTMLSelectElement &&
         (Array.from(el.options).find((o) => o.value === op.value) ?? Array.from(el.options).find((o) => tidy(o.text) === tidy(op.value)))
       if (!option) return fail('no_option')
@@ -447,6 +526,10 @@
       return reply({ ok: true, resolvedAnchor: anchor(el) })
     }
     if (op.kind === 'check') {
+      if (request.autonomous) {
+        if (secret(el) || isSensitiveField(el)) return fail('password_field')
+        if (isSensitiveActionEl(el)) return fail('sensitive_action_confirmation')
+      }
       try {
         if ((el.checked ?? el.getAttribute('aria-checked') === 'true') !== op.checked) el.click()
       } catch (err) {
@@ -455,6 +538,15 @@
       return reply({ ok: true, resolvedAnchor: anchor(el) })
     }
     if (op.kind !== 'key') return fail('not_ready')
+    if (request.autonomous) {
+      if (secret(el) || isSensitiveField(el)) return fail('password_field')
+      if (op.key === 'Enter' || op.key === 'Space' || op.key === ' ' || op.submit) {
+        const clickable = el.closest?.('button,a[href],[role="button"]')
+        if (isSensitiveActionEl(el) || (clickable && isSensitiveActionEl(clickable)) || (el.form && isSensitiveForm(el.form))) {
+          return fail('sensitive_action_confirmation')
+        }
+      }
+    }
     try {
       const wasFocused = document.activeElement === el
       el.focus()
@@ -560,6 +652,7 @@
         lastScrollX = nx
         lastScrollY = ny
         if (dx === 0 && dy === 0) return
+        if (pendingScroll && pendingScroll.anchor) flushScroll()
         pendingScroll = pendingScroll && !pendingScroll.anchor
           ? { dx: pendingScroll.dx + dx, dy: pendingScroll.dy + dy }
           : { dx, dy }
@@ -573,7 +666,10 @@
         const dx = nx - prevX
         const dy = ny - prevY
         if (dx === 0 && dy === 0) return
-        pendingScroll = { dx, dy, anchor: anchor(target) }
+        if (pendingScroll && pendingScroll.target !== target) flushScroll()
+        pendingScroll = pendingScroll && pendingScroll.target === target
+          ? { target, dx: pendingScroll.dx + dx, dy: pendingScroll.dy + dy, anchor: pendingScroll.anchor }
+          : { target, dx, dy, anchor: anchor(target) }
       } else {
         return
       }
@@ -815,7 +911,7 @@
       let errorMessage = null
       const alertNodes = document.querySelectorAll('[role="alert"],[aria-live="assertive"],.error,.alert-danger,.login-error,[class*="error" i]')
       for (const node of alertNodes) {
-        if (!strictVisible(node) || node.querySelector('input[type="password" i]')) continue
+        if (!strictVisible(node) || hasSensitiveDescendant(node)) continue
         const msg = tidy(shown(node), 256)
         if (msg && errRe.test(msg)) { errorMessage = msg; break }
       }
@@ -879,7 +975,7 @@
         const closeBtn = findModalCloseButton(m)
         const closeSel = closeBtn ? selector(closeBtn) : ''
         const closeRef = closeBtn ? elRefMap.get(closeBtn) : undefined
-        const modalText = m.querySelector('input[type="password" i]') ? '' : tidy(shown(m), 400)
+        const modalText = hasSensitiveDescendant(m) ? '' : tidy(shown(m), 400)
         return {
           selector: selector(m),
           title: heading ? tidy(shown(heading), 120) : '',
@@ -892,7 +988,7 @@
       const alerts = []
       for (const node of document.querySelectorAll('[role="alert"],[role="status"],[aria-live="assertive"],[aria-live="polite"],.alert,.error,.toast,.banner,.notice,[class*="error" i],[class*="alert" i]')) {
         if (alerts.length >= 8) break
-        if (!strictVisible(node) || node.querySelector('input[type="password" i]')) continue
+        if (!strictVisible(node) || hasSensitiveDescendant(node)) continue
         const msg = tidy(shown(node), 300)
         if (msg && !alertSet.has(msg)) {
           alertSet.add(msg)
@@ -919,7 +1015,7 @@
       for (const el of document.querySelectorAll('table[id],table[data-testid],[role="table"],ul[id],ol[id],[data-testid]')) {
         if (landmarks.length >= 12) break
         if (seenLandmarks.has(el) || elRefMap.has(el) || !strictVisible(el)) continue
-        if (isSensitiveField(el) || el.closest?.('[data-sensitive]') || el.querySelector?.('input[type="password" i],[data-sensitive]')) continue
+        if (isSensitiveField(el) || el.closest?.('[data-sensitive]') || hasSensitiveDescendant(el)) continue
         const css = selector(el)
         if (!css) continue
         seenLandmarks.add(el)
@@ -934,7 +1030,7 @@
         if (rc !== undefined) lm.rowCount = rc
         landmarks.push(lm)
       }
-      const probeRe = /password|passwd|passphrase|passcode|pwd|비밀번호|패스워드/i
+      const probeRe = /password|passwd|passphrase|passcode|pwd|비밀번호|암호|패스워드|보안카드|인증번호/i
       const matchedTargets = []
       if (Array.isArray(request.probe_selectors)) {
         const seenProbes = new Set()
@@ -946,7 +1042,7 @@
           seenProbes.add(sel)
           let el = null
           try { el = document.querySelector(sel) } catch { continue }
-          if (el && (isSensitiveField(el) || el.closest?.('[data-sensitive]') || el.querySelector?.('input[type="password" i],[data-sensitive]'))) continue
+          if (el && (isSensitiveField(el) || el.closest?.('[data-sensitive]') || hasSensitiveDescendant(el))) continue
           const vis = Boolean(el && strictVisible(el))
           const inV = Boolean(vis && inVp(el))
           const entry = {
@@ -961,7 +1057,7 @@
         }
       }
       const bodySummary = collectBodySummary(2500)
-      const hasPasswordField = Array.from(document.querySelectorAll('input[type="password" i]')).some(strictVisible)
+      const hasPasswordField = Array.from(document.querySelectorAll('input,textarea,[contenteditable],[data-sensitive]')).some((el) => strictVisible(el) && isSensitiveField(el))
       const fpSource = [
         location.href,
         String(Math.round((window.scrollY || 0) / 100)),

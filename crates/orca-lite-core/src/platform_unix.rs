@@ -51,7 +51,7 @@ pub fn is_link(path: &Path) -> bool {
 }
 
 /// Opens a file for reading unless its last component is a link.
-pub(crate) fn open_no_follow(path: &Path) -> io::Result<File> {
+pub fn open_no_follow(path: &Path) -> io::Result<File> {
     OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path)
 }
 
