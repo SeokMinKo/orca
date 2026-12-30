@@ -476,6 +476,7 @@ const WORKSPACE_VERIFY_BASH_TOOLS: &[&str] = &[
     "Bash(git status)", "Bash(git status *)",
     "Bash(git diff)", "Bash(git diff *)",
     "Bash(git log)", "Bash(git log *)",
+    "Bash(orca-lite cmd *)",
 ];
 
 /// `mcp`: the enabled servers and the file that lists them for CLIs that read one.
@@ -935,6 +936,7 @@ impl Partial {
 struct Running {
     db: Arc<Db>,
     message_id: i64,
+    access: AccessMode,
     cancel: Arc<Notify>,
     /// The agent that is running now; None between two of them.
     tree: Arc<Mutex<Option<ProcessTree>>>,
@@ -944,6 +946,7 @@ struct Running {
 #[derive(Default)]
 pub struct AgentRunner {
     running: Mutex<HashMap<i64, Running>>,
+    perf_snapshots: Arc<Mutex<HashMap<i64, crate::usage::SessionPerfSnapshot>>>,
     /// Set for good by `shutdown`; read and written while `running` is locked.
     stopping: AtomicBool,
 }
@@ -1004,6 +1007,7 @@ struct Job {
     cancel: Arc<Notify>,
     tree: Arc<Mutex<Option<ProcessTree>>>,
     partial: Arc<Mutex<Partial>>,
+    perf_snapshots: Arc<Mutex<HashMap<i64, crate::usage::SessionPerfSnapshot>>>,
 }
 
 /// How one agent's try ended.
@@ -1151,6 +1155,7 @@ impl Job {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        let turn_started = Instant::now();
         let (mut child, tree) = match ProcessTree::spawn_async(&mut command) {
             Ok(started) => started,
             Err(e) => return Attempt::unavailable(format!("Could not start {}: {e}", program.display())),
@@ -1172,7 +1177,36 @@ impl Job {
 
         let mut session_seen = None;
         let mut calls = crate::tool_calls::Calls::default();
-        let mut usage = Usage { agent_id: Some(target.agent_id.clone()), model: target.model.clone(), ..Usage::default() };
+        let usage = Mutex::new(Usage { agent_id: Some(target.agent_id.clone()), model: target.model.clone(), ..Usage::default() });
+        let first_output: Mutex<Option<Instant>> = Mutex::new(None);
+        let last_perf_emit: Mutex<Option<Instant>> = Mutex::new(None);
+        let emit_live_perf = |now: Instant, force: bool| {
+            let mut last = lock(&last_perf_emit);
+            if !force && last.is_some_and(|prev| now.saturating_duration_since(prev) < Duration::from_millis(250)) {
+                return;
+            }
+            *last = Some(now);
+            drop(last);
+            let first = *lock(&first_output);
+            let timing = crate::usage::TurnTiming {
+                ttft_ms: first.and_then(|f| f.checked_duration_since(turn_started)).map(|d| d.as_millis() as u64),
+                decode_ms: first.and_then(|f| now.checked_duration_since(f)).map(|d| d.as_millis() as u64),
+                total_duration_ms: Some(now.saturating_duration_since(turn_started).as_millis() as u64),
+            };
+            let current_usage = lock(&usage).clone();
+            let metrics = current_usage.compute_perf(&timing, false, true);
+            let snapshot = crate::usage::SessionPerfSnapshot {
+                thread_id: self.thread_id,
+                message_id: self.message_id,
+                agent_id: current_usage.agent_id.clone(),
+                model: current_usage.model.clone(),
+                status: "running".into(),
+                metrics,
+                updated_at: diagnostics::now_ms(),
+            };
+            lock(&self.perf_snapshots).insert(self.thread_id, snapshot.clone());
+            (self.emit)("turn:perf-metrics", json!(snapshot));
+        };
         let mut failure = None;
         let mut signals = fallback::Signals::default();
         let mut midway = false;
@@ -1215,13 +1249,26 @@ impl Job {
                     signals.error(error, diagnostics::now_ms());
                 }
                 calls.accept(value);
-                usage.accept(&target.agent_id, value);
+                lock(&usage).accept(&target.agent_id, value);
             };
             // A CLI that prints only its final answer is quiet while it works, which proves nothing.
             let timed = backup && parser.is_json();
             let mut on_event = |event| match event {
                 Event::Started => heard.store(true, Ordering::Relaxed),
                 Event::Text(text) => {
+                    if !text.is_empty() {
+                        let now = Instant::now();
+                        let is_first = {
+                            let mut first = lock(&first_output);
+                            if first.is_none() {
+                                *first = Some(now);
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        emit_live_perf(now, is_first);
+                    }
                     let mut partial = lock(&self.partial);
                     if partial.content.len() + text.len() <= MAX_REPLY_BYTES {
                         partial.content.push_str(&text);
@@ -1309,6 +1356,7 @@ impl Job {
             }
         };
 
+        let mut usage = usage.into_inner().unwrap_or_else(|e| e.into_inner());
         if kind == Kind::Gemini {
             if let Ok(value) = serde_json::from_str(lock(&self.partial).content.trim()) {
                 usage.accept(&target.agent_id, &value);
@@ -1345,6 +1393,14 @@ impl Job {
             let code = status.map_or_else(|e| e.to_string(), |s| s.to_string());
             ("failed", Some(if stderr.is_empty() { format!("The agent stopped: {code}") } else { stderr }))
         };
+        let ended = Instant::now();
+        let first = *lock(&first_output);
+        let timing = crate::usage::TurnTiming {
+            ttft_ms: first.and_then(|f| f.checked_duration_since(turn_started)).map(|d| d.as_millis() as u64),
+            decode_ms: first.and_then(|f| ended.checked_duration_since(f)).map(|d| d.as_millis() as u64),
+            total_duration_ms: Some(ended.saturating_duration_since(turn_started).as_millis() as u64),
+        };
+        usage.perf = Some(usage.compute_perf(&timing, status == "done", false));
         Attempt { signals, exit, status, error, session: session_seen, calls: calls.rows, usage, limits, unavailable: silent, ran: true, midway:midway || incomplete }
     }
 
@@ -1474,6 +1530,27 @@ impl Job {
 impl AgentRunner {
     pub fn is_running(&self, thread_id: i64) -> bool {
         lock(&self.running).contains_key(&thread_id)
+    }
+
+    /// Authoritative `AccessMode` of a currently running turn for this thread, if any.
+    pub fn active_access(&self, thread_id: i64) -> Option<AccessMode> {
+        lock(&self.running).get(&thread_id).map(|run| run.access)
+    }
+
+    /// Most restrictive `AccessMode` across all active turns (`read < ask < edit < full`).
+    pub fn most_restrictive_active_access(&self) -> Option<AccessMode> {
+        let rank = |mode: AccessMode| match mode {
+            AccessMode::Read => 0,
+            AccessMode::Ask => 1,
+            AccessMode::Edit => 2,
+            AccessMode::Full => 3,
+        };
+        lock(&self.running).values().map(|run| run.access).min_by_key(|m| rank(*m))
+    }
+
+    /// Latest live or completed turn performance snapshot for `thread_id`.
+    pub fn perf_snapshot(&self, thread_id: i64) -> Option<crate::usage::SessionPerfSnapshot> {
+        lock(&self.perf_snapshots).get(&thread_id).cloned()
     }
 
     /// Adds the text streamed so far to a reply that is still running.
@@ -1606,12 +1683,14 @@ impl AgentRunner {
             cancel: Arc::default(),
             tree: Arc::default(),
             partial: Arc::default(),
+            perf_snapshots: Arc::clone(&self.perf_snapshots),
         };
         running.insert(
             turn.thread_id,
             Running {
                 db: Arc::clone(db),
                 message_id,
+                access,
                 cancel: Arc::clone(&job.cancel),
                 tree: Arc::clone(&job.tree),
                 partial: Arc::clone(&job.partial),
@@ -1704,6 +1783,26 @@ impl AgentRunner {
                 }),
             );
             finished(&outcome);
+            let final_metrics = if outcome.status == "done" {
+                attempt.usage.perf.clone().unwrap_or_default()
+            } else {
+                crate::usage::TurnPerfMetrics {
+                    total_duration_ms: Some(started.elapsed().as_millis() as u64),
+                    streaming: false,
+                    ..crate::usage::TurnPerfMetrics::default()
+                }
+            };
+            let perf_snapshot = crate::usage::SessionPerfSnapshot {
+                thread_id,
+                message_id,
+                agent_id: attempt.usage.agent_id.clone(),
+                model: attempt.usage.model.clone(),
+                status: outcome.status.to_string(),
+                metrics: final_metrics,
+                updated_at: diagnostics::now_ms(),
+            };
+            lock(&job.perf_snapshots).insert(thread_id, perf_snapshot.clone());
+            (job.emit)("turn:perf-metrics", json!(perf_snapshot));
             (job.emit)("agent://usage", json!({ "threadId": thread_id, "messageId": message_id, "usage": attempt.usage }));
             (job.emit)("agent://done", json!({
                 "threadId": thread_id, "messageId": message_id, "status": outcome.status, "error": outcome.error, "toolIssues": issues,
@@ -3887,5 +3986,92 @@ sleep 60"#);
         .await
         .unwrap_err();
         assert!(err.contains("rate_limited"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn streaming_turn_emits_and_persists_honest_perf_metrics_and_clears_rates_on_error() {
+        let f = fixture(
+            "claude",
+            r#"cat >/dev/null
+echo '{"type":"system","subtype":"init","session_id":"s-perf","model":"claude-sonnet-4"}'
+sleep 0.05
+echo '{"type":"stream_event","event":{"type":"message_start","message":{"model":"claude-sonnet-4","usage":{"input_tokens":100,"cache_read_input_tokens":900,"cache_creation_input_tokens":0,"output_tokens":1}}}}'
+echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"hello "}}}'
+sleep 0.05
+echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"world"}}}'
+echo '{"type":"result","subtype":"success","total_cost_usd":0.01,"usage":{"input_tokens":100,"cache_read_input_tokens":900,"cache_creation_input_tokens":0,"output_tokens":40}}'
+"#,
+        );
+        let tid = f.db.create_thread("worktree", "/w", "claude", "read").unwrap().id;
+        let turn = Turn {
+            thread_id: tid,
+            message: "hi",
+            prompt: "hi",
+            resumed: None,
+            bot: None,
+            skills_hash: None,
+            skills_prompt: "",
+            cwd: f.tmp.path(),
+            approved: false,
+            origin: Origin::New,
+            extra_env: vec![],
+            mcp: (&[], Path::new("/unused")),
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        f.runner.start(&f.db, &f.env, &f.emit, &turn, |o| tx.send(o.status).unwrap()).unwrap();
+        assert_eq!(rx.await.unwrap(), "done");
+
+        let perf_events: Vec<Value> = lock(&f.events)
+            .iter()
+            .filter(|(name, _)| name == "turn:perf-metrics")
+            .map(|(_, payload)| payload.clone())
+            .collect();
+        assert!(perf_events.len() >= 2, "expected live + final turn:perf-metrics events: {perf_events:?}");
+        let final_ev = perf_events.last().unwrap();
+        assert_eq!(final_ev["status"], "done");
+        assert_eq!(final_ev["metrics"]["streaming"], false);
+        assert_eq!(final_ev["metrics"]["totalPromptTokens"], 1_000);
+        assert_eq!(final_ev["metrics"]["cacheHitPct"], 90.0);
+        assert_eq!(final_ev["metrics"]["prefillTpsSource"], "ttft_estimate");
+        assert!(final_ev["metrics"]["prefillTps"].as_f64().is_some_and(|v| v.is_finite() && v > 0.0));
+        assert!(final_ev["metrics"]["decodeTps"].as_f64().is_some_and(|v| v.is_finite() && v > 0.0));
+
+        // Live in-memory snapshot and persisted DB usage both carry the metrics.
+        let snap = f.runner.perf_snapshot(tid).unwrap();
+        assert_eq!(snap.metrics.cache_hit_pct, Some(90.0));
+        let stored = f.db.thread(tid).unwrap().usage.unwrap();
+        assert_eq!(stored["last"]["perf"]["cacheHitPct"], 90.0);
+
+        // Error turn emits honest None metrics so UI renders `—`.
+        let err_f = fixture(
+            "claude",
+            r#"cat >/dev/null
+echo '{"type":"result","is_error":true,"result":"boom","usage":{"input_tokens":50,"cache_read_input_tokens":50,"output_tokens":5}}'
+"#,
+        );
+        let err_tid = err_f.db.create_thread("worktree", "/w", "claude", "read").unwrap().id;
+        let err_turn = Turn {
+            thread_id: err_tid,
+            message: "fail",
+            prompt: "fail",
+            resumed: None,
+            bot: None,
+            skills_hash: None,
+            skills_prompt: "",
+            cwd: err_f.tmp.path(),
+            approved: false,
+            origin: Origin::New,
+            extra_env: vec![],
+            mcp: (&[], Path::new("/unused")),
+        };
+        let (etx, erx) = tokio::sync::oneshot::channel();
+        err_f.runner.start(&err_f.db, &err_f.env, &err_f.emit, &err_turn, |o| etx.send(o.status).unwrap()).unwrap();
+        assert_eq!(erx.await.unwrap(), "failed");
+        let err_snap = err_f.runner.perf_snapshot(err_tid).unwrap();
+        assert_eq!(err_snap.status, "failed");
+        assert_eq!(err_snap.metrics.prefill_tps, None);
+        assert_eq!(err_snap.metrics.decode_tps, None);
+        assert_eq!(err_snap.metrics.cache_hit_pct, None);
     }
 }

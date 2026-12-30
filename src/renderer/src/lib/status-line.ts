@@ -127,6 +127,11 @@ export function useAgentReports(): void {
           (error) => log('warn', 'usage_not_read', { thread: threadId, reason: errorText(error) })
         )
       }),
+      on('turn:perf-metrics', (snapshot) =>
+        useApp.setState(({ perfMetrics }) => ({
+          perfMetrics: { ...perfMetrics, [snapshot.threadId]: snapshot }
+        }))
+      ),
       on('agent://limits', ({ thread, details, fallback }) =>
         useApp.setState(({ limits }) => ({
           limits: { ...limits, [thread]: fallback ? [...(limits[thread] ?? []), ...details] : details }

@@ -84,6 +84,119 @@ export type Agent = {
 }
 /** What a CLI can be told about MCP servers for one session. */
 export type McpSupport = { stdio: boolean; http: boolean; sse: boolean; allowTools: boolean }
+/** Whether prefill TPS came from an exact server timing or from client TTFT. */
+export type PrefillTpsSource = 'exact' | 'ttft_estimate'
+/** Honest per-turn throughput and cache-hit metrics. Null means unavailable (render as `—`). */
+export type TurnPerfMetrics = {
+  inputTokens: number | null
+  outputTokens: number | null
+  cacheReadTokens: number | null
+  cacheCreationTokens: number | null
+  totalPromptTokens: number | null
+  cacheHitPct: number | null
+  ttftMs: number | null
+  prefillMs: number | null
+  prefillTps: number | null
+  prefillTpsSource: PrefillTpsSource | null
+  decodeMs: number | null
+  decodeTps: number | null
+  totalDurationMs: number | null
+  streaming: boolean
+}
+/** Live or persisted performance snapshot for one chat thread. */
+export type SessionPerfSnapshot = {
+  threadId: number
+  messageId: number
+  agentId: string | null
+  model: string | null
+  status: string
+  metrics: TurnPerfMetrics
+  updatedAt: number
+}
+/** Result of safely revealing a selected path or fallback directory in the host file manager. */
+export type RevealResult = {
+  ok: boolean
+  blocked: boolean
+  reason: string | null
+  openedPath: string | null
+  revealedFile: boolean
+  fallbackUsed: boolean
+  dryRun: boolean
+}
+export type ShellKind = 'pwsh' | 'powershell' | 'zsh' | 'bash' | 'sh'
+export type PasteResult = {
+  text: string
+  stripped: boolean
+  truncated: boolean
+  writtenBytes: number
+}
+export type SidecarCmdPendingApproval = {
+  requestId: string
+  command: string
+  cwd: string
+  shellKind: ShellKind
+  reason: string | null
+  accessMode: AccessMode
+  dangerous: boolean
+  dangerReasons: string[]
+  outOfWorkspace: boolean
+  createdAt: number
+}
+export type SidecarCmdStatus = {
+  open: boolean
+  alive: boolean
+  sessionId: number | null
+  pid: number | null
+  cwd: string | null
+  shell: string
+  shellKind: ShellKind
+  cols: number
+  rows: number
+  busy: boolean
+  pendingApprovals: SidecarCmdPendingApproval[]
+}
+export type SidecarCmdScrollback = {
+  sessionId: number | null
+  alive: boolean
+  data: string
+  seq: number
+  cols: number
+  rows: number
+}
+export type SidecarCmdExecStatus =
+  | 'completed'
+  | 'permission_denied'
+  | 'rejected'
+  | 'approval_timeout'
+  | 'timed_out'
+  | 'error'
+export type SidecarCmdExecResult = {
+  status: SidecarCmdExecStatus
+  requestId: string
+  accessMode: AccessMode
+  shellKind: ShellKind
+  cwd: string
+  exitCode: number | null
+  output: string
+  truncated: boolean
+  timedOut: boolean
+  durationMs: number
+  dangerous: boolean
+  approvalRequired: boolean
+  error: string | null
+}
+export type SidecarCmdActivityEvent = {
+  sessionId: number | null
+  kind: 'exec_started' | 'exec_completed' | 'exec_timed_out'
+  requestId: string
+  command: string
+  cwd: string
+  shellKind: ShellKind
+  accessMode: AccessMode
+  exitCode?: number | null
+  durationMs?: number
+  status?: SidecarCmdExecStatus
+}
 /** What a CLI reported. Null is a number nobody gave, never a guess. */
 export type Usage = {
   agentId: string | null
@@ -96,6 +209,9 @@ export type Usage = {
   contextWindow: number | null
   contextPercent: number | null
   costUsd: number | null
+  serverPrefillMs?: number | null
+  serverDecodeMs?: number | null
+  perf?: TurnPerfMetrics | null
 }
 export type ThreadUsage = Pick<Usage, 'inputTokens' | 'outputTokens' | 'cacheReadTokens' | 'cacheWriteTokens' | 'costUsd'> & {
   /** The latest reply that reported anything. */
@@ -367,6 +483,14 @@ type Events = {
   /** With `fallback`, of an agent that took over during the turn. */
   'agent://limits': { thread: number; limits: string[]; details: Limit[]; messageId?: number; fallback?: boolean }
   'agent://usage': { threadId: number; messageId: number; usage: Usage }
+  'turn:perf-metrics': SessionPerfSnapshot
+  'sidecar_cmd:data': { sessionId: number; data: string; seq: number }
+  'sidecar_cmd:exit': { sessionId: number; exitCode: number; signal: number | null }
+  'sidecar_cmd:state': SidecarCmdStatus
+  'sidecar_cmd:activity': SidecarCmdActivityEvent
+  'sidecar_cmd:reveal': { reason: string; command: string | null; requestId: string | null }
+  'sidecar_cmd:approval-needed': SidecarCmdPendingApproval
+  'sidecar_cmd:approval-resolved': { requestId: string; status: 'approved' | 'rejected' | 'timed_out' | 'cancelled' }
   'worktree://hook': { phase: 'setup' | 'archive'; workspace: string; status: string; output: string }
   'pty://data': { id: number; end: number; data: string }
   'pty://exit': { id: number; exit: Exit }

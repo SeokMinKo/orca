@@ -12,6 +12,11 @@ use orca_lite_core::skill_registry::{self, Place, SkillInput, SkillScope, Unifie
 use orca_lite_core::view_context::{self, SidecarViewContext, ViewKind};
 use orca_lite_core::interrupted::{Interruption, Origin};
 use orca_lite_core::computer_use::Failure;
+use orca_lite_core::reveal::{self, RevealResult};
+use orca_lite_core::sidecar_cmd::{
+    PasteResult, SidecarCmdExecResult, SidecarCmdPendingApproval, SidecarCmdScrollback, SidecarCmdStatus,
+};
+use orca_lite_core::usage::{SessionPerfSnapshot, ThreadUsage};
 use orca_lite_core::{sidecar_package, sidecars, statusline};
 use orca_lite_core::daemon_proto::{Attached, Launch, TerminalInfo};
 use serde::{Deserialize, Serialize};
@@ -106,6 +111,19 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         diagnostics_read,
         open_external,
         reveal,
+        reveal_path_in_file_manager,
+        get_session_perf_metrics,
+        sidecar_cmd_open,
+        sidecar_cmd_status,
+        sidecar_cmd_write,
+        sidecar_cmd_resize,
+        sidecar_cmd_close,
+        sidecar_cmd_scrollback,
+        sidecar_cmd_paste,
+        sidecar_cmd_exec,
+        sidecar_cmd_approve,
+        sidecar_cmd_reject,
+        sidecar_cmd_pending_approvals,
         repos_list,
         repo_pick,
         repo_add,
@@ -479,6 +497,95 @@ async fn reveal(app: Ctx<'_>, workspace: String, path: String) -> Res<()> {
     let root = app.workspace(&workspace).await?;
     let target = fs_watch::resolve(&root, &path)?;
     show_in_folder(&target)
+}
+
+#[tauri::command(async)]
+fn reveal_path_in_file_manager(candidate_text: Option<String>, fallback_dir: String) -> RevealResult {
+    reveal::reveal_path_in_file_manager(candidate_text.as_deref(), &fallback_dir)
+}
+
+// --- Sidecar CMD (`:cmd`) PTY & AI direct execution bridge
+
+#[tauri::command(async)]
+fn sidecar_cmd_open(
+    app: Ctx<'_>,
+    cwd: Option<String>,
+    cols: Option<u16>,
+    rows: Option<u16>,
+) -> Res<SidecarCmdStatus> {
+    app.sidecar_cmd.open(cwd.as_deref(), cols, rows)
+}
+
+#[tauri::command(async)]
+fn sidecar_cmd_status(app: Ctx<'_>) -> SidecarCmdStatus {
+    app.sidecar_cmd.status()
+}
+
+#[tauri::command]
+fn sidecar_cmd_write(app: Ctx<'_>, data: String) -> Res<()> {
+    app.sidecar_cmd.write(&data)
+}
+
+#[tauri::command(async)]
+fn sidecar_cmd_resize(app: Ctx<'_>, cols: u16, rows: u16) -> Res<()> {
+    app.sidecar_cmd.resize(cols, rows)
+}
+
+#[tauri::command(async)]
+fn sidecar_cmd_close(app: Ctx<'_>) -> SidecarCmdStatus {
+    app.sidecar_cmd.close()
+}
+
+#[tauri::command(async)]
+fn sidecar_cmd_scrollback(app: Ctx<'_>) -> SidecarCmdScrollback {
+    app.sidecar_cmd.scrollback()
+}
+
+#[tauri::command(async)]
+fn sidecar_cmd_paste(app: Ctx<'_>, text: String, cwd: Option<String>) -> Res<PasteResult> {
+    app.sidecar_cmd.paste(&text, cwd.as_deref())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn sidecar_cmd_exec(
+    app: Ctx<'_>,
+    command: String,
+    cwd: Option<String>,
+    timeout_ms: Option<u64>,
+    reason: Option<String>,
+    thread_id: Option<i64>,
+    bot: Option<String>,
+    workspace: Option<String>,
+) -> Res<SidecarCmdExecResult> {
+    let is_agent = orca_lite_core::require_user().is_err();
+    app.sidecar_cmd
+        .exec(crate::sidecar_cmd::ExecRequest {
+            command,
+            cwd,
+            timeout_ms,
+            reason,
+            thread_id,
+            bot,
+            workspace,
+            is_agent,
+        })
+        .await
+}
+
+#[tauri::command(async)]
+fn sidecar_cmd_approve(app: Ctx<'_>, request_id: String) -> Res<()> {
+    app.sidecar_cmd.approve(&request_id)
+}
+
+#[tauri::command(async)]
+fn sidecar_cmd_reject(app: Ctx<'_>, request_id: String) -> Res<()> {
+    app.sidecar_cmd.reject(&request_id)
+}
+
+#[tauri::command(async)]
+fn sidecar_cmd_pending_approvals(app: Ctx<'_>) -> Vec<SidecarCmdPendingApproval> {
+    app.sidecar_cmd.pending_approvals()
 }
 
 // --- repositories and Git
@@ -981,7 +1088,8 @@ impl App {
         let slug = bot.as_ref().map(|b| b.slug.as_str());
         let asked = options.ask(self, &Place { root: Some(&cwd), bot: slug, shared: None }, message)?;
         let skills = skills_mcp::discover(&self.config, &self.db, Some(&cwd), slug, None)?;
-        let skills = skills_mcp::skills_prompt(&skills);
+        let mut skills = skills_mcp::skills_prompt(&skills);
+        skills.push_str(&orca_lite_core::sidecar_cmd::agent_cmd_guidance());
         let history = self.db.messages(thread.id)?;
         let mut context = match &bot {
             Some(bot) => context::for_bot(thread, bot, &self.db.items(Some(&thread.scope))?, &history, &asked),
@@ -991,14 +1099,17 @@ impl App {
         let access = orca_lite_core::access::AccessMode::parse(&thread.mode)?.approved(approved);
         let session = Arc::new(skills_mcp::session_for_bot(&self.config, &self.db, &cwd, &thread.agent_id, slug, Some(access))?);
         let cleanup = Arc::clone(&session);
-        let mut extra_env = vec![(
-            crate::config::DATA_DIR_ENV.into(),
-            self.config.data_dir.to_string_lossy().into_owned(),
-        )];
+        let mut extra_env = vec![
+            (
+                crate::config::DATA_DIR_ENV.into(),
+                self.config.data_dir.to_string_lossy().into_owned(),
+            ),
+            ("ORCA_LITE_CHAT".into(), thread.id.to_string()),
+            ("ORCA_LITE_WORKSPACE".into(), cwd.to_string_lossy().into_owned()),
+        ];
         if let Some(slug) = slug {
             extra_env.push(("ORCA_LITE_SENDER".into(), format!("bot:{slug}")));
             extra_env.push(("ORCA_LITE_BOT".into(), slug.into()));
-            extra_env.push(("ORCA_LITE_CHAT".into(), thread.id.to_string()));
         }
         if !session.limits.is_empty() {
             (self.emit)("agent://limits", json!({"thread":thread.id,"limits":session.limit_messages(),"details":session.limits}));
@@ -1833,6 +1944,61 @@ fn chat_usage(app: Ctx<'_>, thread_id: i64) -> Res<Value> {
     orca_lite_core::usage::of_chat(&app.db, Some(thread_id), None)
 }
 
+#[tauri::command(async)]
+fn get_session_perf_metrics(
+    app: Ctx<'_>,
+    thread_id: Option<i64>,
+    workspace: Option<String>,
+) -> Res<Option<SessionPerfSnapshot>> {
+    let target_thread = match (thread_id, workspace.as_deref()) {
+        (Some(tid), _) => Some(tid),
+        (None, Some(ws)) => {
+            let canonical = orca_lite_core::platform::canonicalize(Path::new(ws))
+                .unwrap_or_else(|_| PathBuf::from(ws));
+            app.db
+                .threads("worktree", &canonical.to_string_lossy())?
+                .into_iter()
+                .next()
+                .map(|t| t.id)
+        }
+        (None, None) => None,
+    };
+    let Some(tid) = target_thread else {
+        return Ok(None);
+    };
+    if let Some(live) = app.agents.perf_snapshot(tid) {
+        return Ok(Some(live));
+    }
+    let thread = match app.db.thread(tid) {
+        Ok(t) => t,
+        Err(_) => return Ok(None),
+    };
+    let Some(usage_val) = thread.usage else {
+        return Ok(None);
+    };
+    let Ok(tu) = serde_json::from_value::<ThreadUsage>(usage_val) else {
+        return Ok(None);
+    };
+    let Some(metrics) = tu.last.perf else {
+        return Ok(None);
+    };
+    let last_msg = app
+        .db
+        .messages(tid)?
+        .into_iter()
+        .rev()
+        .find(|m| m.role == "assistant");
+    Ok(Some(SessionPerfSnapshot {
+        thread_id: tid,
+        message_id: last_msg.as_ref().map_or(0, |m| m.id),
+        agent_id: tu.last.agent_id,
+        model: tu.last.model,
+        status: last_msg.map_or_else(|| "done".into(), |m| m.status),
+        metrics,
+        updated_at: thread.updated_at,
+    }))
+}
+
 // --- status line
 
 #[tauri::command(async)]
@@ -2435,13 +2601,24 @@ mod tests {
     fn app(root: &Path) -> App {
         let config = crate::config::Config::at(&root.join("data")).unwrap();
         let emit: crate::Emit = Arc::new(|_: &str, _: Value| {});
+        let db = Arc::new(crate::storage::Db::open(&config.database()).unwrap());
+        let env = child_env::ChildEnv::with_path("/usr/bin:/bin");
+        let agents: Arc<agents::AgentRunner> = Arc::default();
+        let sidecar_cmd = crate::sidecar_cmd::SidecarCmdManager::new(
+            config.clone(),
+            Arc::clone(&db),
+            Arc::clone(&env),
+            Arc::clone(&agents),
+            Arc::clone(&emit),
+        );
         App {
-            db: Arc::new(crate::storage::Db::open(&config.database()).unwrap()),
+            db,
             ptys: crate::pty::PtyManager::new(config.clone(), Arc::clone(&emit)),
+            sidecar_cmd,
             config,
-            env: child_env::ChildEnv::with_path("/usr/bin:/bin"),
+            env,
             workspaces: Default::default(),
-            agents: Arc::default(),
+            agents,
             side_chats: Arc::default(),
             watch: Default::default(),
             sidecar: Default::default(),

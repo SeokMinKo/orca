@@ -153,7 +153,7 @@ fn forward(emit: &Emit, running: &Running, event: Event) {
         Event::Automation { .. } => {}
         // The page follows replies of the daemon like the ones it started itself.
         Event::Agent { name, payload } => {
-            if name.starts_with("agent://") || name == "interrupted://changed" {
+            if name.starts_with("agent://") || name == "interrupted://changed" || name == "turn:perf-metrics" {
                 emit(&name, payload);
             }
         }

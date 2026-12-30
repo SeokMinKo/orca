@@ -6,6 +6,8 @@ import {
   type BotSkills,
   type Limit,
   type ModelTarget,
+  type RevealResult,
+  type SessionPerfSnapshot,
   type SidecarContextPreview,
   type SidecarViewContext,
   type Skill,
@@ -91,6 +93,16 @@ export const local = {
   orchestrate: (action: string, input: RecordData = {}) => call<unknown>('orchestration_action', { action, input }),
   answer: (id: number, answer: string) => call<unknown>('item_answer', { id, answer }),
   usage: (threadId: number) => call<{ threadId: number; usage: ThreadUsage | null } | null>('chat_usage', { threadId }),
+  perfMetrics: (query: { threadId?: number | null; workspace?: string | null }) =>
+    call<SessionPerfSnapshot | null>('get_session_perf_metrics', {
+      threadId: query.threadId ?? null,
+      workspace: query.workspace ?? null
+    }),
+  revealPath: (candidateText: string | null | undefined, fallbackDir: string) =>
+    call<RevealResult>('reveal_path_in_file_manager', {
+      candidateText: candidateText ?? null,
+      fallbackDir
+    }),
   /** The commands of `orca-lite bot skill`. */
   botSkill: <T = BotSkills>(cmd: 'list' | 'show' | 'create' | 'save' | 'delete' | 'set' | 'policy', bot: string, input: RecordData = {}) =>
     call<T>('bot_skill', { cmd, input: { ...input, bot } }),

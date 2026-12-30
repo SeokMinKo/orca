@@ -334,6 +334,18 @@ pub async fn input(config: &Config, db: &Db, params: &Value) -> Res<Value> {
         },
         None => Value::Null,
     };
+    let perf = last.perf.as_ref().map(|p| json!({
+        "prefill_tps": p.prefill_tps,
+        "prefill_tps_source": p.prefill_tps_source,
+        "decode_tps": p.decode_tps,
+        "cache_hit_pct": p.cache_hit_pct,
+        "cache_read_tokens": p.cache_read_tokens,
+        "cache_creation_tokens": p.cache_creation_tokens,
+        "total_prompt_tokens": p.total_prompt_tokens,
+        "ttft_ms": p.ttft_ms,
+        "prefill_ms": p.prefill_ms,
+        "decode_ms": p.decode_ms,
+    }));
     Ok(json!({
         "session_id": thread.as_ref().and_then(|t| t.session_ref.clone()),
         "cwd": workspace,
@@ -352,6 +364,7 @@ pub async fn input(config: &Config, db: &Db, params: &Value) -> Res<Value> {
             "remaining_percentage": last.context_percent.map(|p| (1000.0 - p * 10.0).round().max(0.0) / 10.0),
             "current_usage": request,
         },
+        "performance": perf,
         "bot": bot.as_ref().map(|b| json!({ "slug": b.slug, "name": b.meta.name })),
         "thread": thread.as_ref().map(|t| json!({ "id": t.id, "title": t.title, "kind": t.kind, "mode": t.mode, "agent_id": agent })),
         "fallback": messages.last().and_then(|m| m.fallback.clone()),
@@ -603,10 +616,12 @@ mod tests {
         let usage = serde_json::from_value(json!({
             "agentId": "claude", "model": "opus-x", "contextTokens": 50_000, "contextWindow": 200_000, "contextPercent": 25.0, "costUsd": 0.5,
             "lastRequest": { "inputTokens": 1, "outputTokens": 2, "cacheReadTokens": 3, "cacheWriteTokens": 4 },
+            "perf": { "prefillTps": 2500.0, "prefillTpsSource": "ttft_estimate", "decodeTps": 68.4, "cacheHitPct": 75.0, "cacheReadTokens": 3, "totalPromptTokens": 8, "ttftMs": 400, "decodeMs": 200 }
         })).unwrap();
         f.db.save_usage(id, &usage).unwrap();
         let full = input(&f.config, &f.db, &json!({ "thread": thread.to_string() })).await.unwrap();
         assert_eq!((&full["model"]["id"], &full["cost"]["total_cost_usd"], &full["cost"]["total_duration_ms"]), (&json!("opus-x"), &json!(0.5), &json!(40)));
+        assert_eq!((&full["performance"]["prefill_tps"], &full["performance"]["decode_tps"], &full["performance"]["cache_hit_pct"]), (&json!(2500.0), &json!(68.4), &json!(75.0)));
         let window = &full["context_window"];
         assert_eq!((&window["context_window_size"], &window["used_percentage"], &window["remaining_percentage"]), (&json!(200_000), &json!(25.0), &json!(75.0)));
         assert_eq!(window["current_usage"], json!({ "input_tokens": 1, "output_tokens": 2, "cache_read_input_tokens": 3, "cache_creation_input_tokens": 4 }));

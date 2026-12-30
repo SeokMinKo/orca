@@ -2,6 +2,7 @@
 
 mod args;
 mod browser;
+mod cmd;
 mod live;
 mod local;
 mod search;
@@ -41,6 +42,8 @@ orca-lite <command> [flags]        Every command prints one JSON object.
   browser record start [--url URL] | pause | resume | status | undo | delete-step INDEX | discard | extract STEP_JSON
   browser record stop [--name NAME [--title T] [--description D] [--mode MODE]]
   browser annotations [--all]    TARGET is @e1 or a CSS selector. All commands accept --json.
+  cmd status | run [--cwd DIR] [--timeout-ms N] [--reason TEXT] (--command CMD | -- CMD...)
+    Runs shell commands visibly inside OrcaLite's Sidecar CMD window (enforces active AccessMode server-side).
   daemon schema
   daemon autostart status|enable|disable [--dir PATH]
   update check [--endpoint URL]
@@ -203,7 +206,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut out = std::io::stdout().lock();
     let area_help = matches!(args.as_slice(), [area, flag]
-        if matches!(area.as_str(), "browser" | "account" | "cooldown" | "terminal" | "agent" | "search" | "update" | "daemon" | "worktree" | "bot" | "orchestration" | "orchestrate" | "automations" | "mcp" | "computer" | "sidecar" | "statusline" | "interrupted"
+        if matches!(area.as_str(), "browser" | "cmd" | "account" | "cooldown" | "terminal" | "agent" | "search" | "update" | "daemon" | "worktree" | "bot" | "orchestration" | "orchestrate" | "automations" | "mcp" | "computer" | "sidecar" | "statusline" | "interrupted"
             | "ports" | "file" | "reference" | "hook" | "notifications")
         && matches!(flag.as_str(), "--help" | "-h"));
     if area_help || matches!(args.first().map(String::as_str), None | Some("help" | "--help" | "-h")) {
@@ -238,6 +241,7 @@ fn only_the_user(what: &str) -> Res<()> {
 fn run(args: &[String]) -> Res<Value> {
     let (area, args) = args.split_first().ok_or_else(|| invalid("a command is missing"))?;
     if area == "browser" { return browser::run(args); }
+    if area == "cmd" { return cmd::run(args); }
     if matches!(area.as_str(), "account" | "cooldown")
         || area == "agent" && matches!(args.first().map(String::as_str), Some("models" | "capabilities" | "settings"))
     {

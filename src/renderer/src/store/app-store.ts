@@ -14,6 +14,7 @@ import {
   type Limit,
   type ModelTarget,
   type Repo,
+  type SessionPerfSnapshot,
   type SidecarViewContext,
   type StatusLineRun,
   type StatusLineState,
@@ -45,6 +46,12 @@ export type Settings = {
   statusBar: boolean
   /** Seconds between two runs of the custom status line without an event; 0 is off. */
   statusLinePoll: number
+  /** Show Prefill TPS metric in the default status bar (defaults to true). */
+  showPrefillTps: boolean
+  /** Show Decode TPS metric in the default status bar (defaults to true). */
+  showDecodeTps: boolean
+  /** Show Cache Hit amount & percentage in the default status bar (defaults to true). */
+  showCacheHit: boolean
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -60,7 +67,10 @@ export const DEFAULT_SETTINGS: Settings = {
   sidecarWidth: 340,
   sidecarTab: null,
   statusBar: true,
-  statusLinePoll: 0
+  statusLinePoll: 0,
+  showPrefillTps: true,
+  showDecodeTps: true,
+  showCacheHit: true
 }
 
 export const MIN_STATUS_LINE_POLL = 5
@@ -135,6 +145,8 @@ type State = {
   chat: ActiveChat | null
   /** By chat, as last reported. */
   usage: Record<number, ThreadUsage | null>
+  /** By chat, latest streaming or finalized throughput and cache-hit metrics. */
+  perfMetrics: Record<number, SessionPerfSnapshot | null>
   /** By chat: what the agents of its latest turn do without. */
   limits: Record<number, Limit[]>
   statusLine: StatusLineState | null
@@ -193,6 +205,7 @@ export const useApp = create<State>(() => ({
   shownBot: null,
   chat: null,
   usage: {},
+  perfMetrics: {},
   limits: {},
   statusLine: null,
   statusLineRun: null,
@@ -235,7 +248,10 @@ export function readSettings(raw: Record<string, unknown>): Settings {
     sidecarWidth: clamp(raw.sidecarWidth, 260, 560, d.sidecarWidth),
     sidecarTab: typeof raw.sidecarTab === 'string' ? raw.sidecarTab : null,
     statusBar: raw.statusBar !== false,
-    statusLinePoll: pollSeconds(raw.statusLinePoll)
+    statusLinePoll: pollSeconds(raw.statusLinePoll),
+    showPrefillTps: raw.showPrefillTps !== false,
+    showDecodeTps: raw.showDecodeTps !== false,
+    showCacheHit: raw.showCacheHit !== false
   }
 }
 
