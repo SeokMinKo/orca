@@ -11,6 +11,7 @@ use std::{
     collections::BTreeMap,
     fs::File,
     io::{self, Read},
+    time::{Duration, Instant},
 };
 use url::Url;
 
@@ -18,6 +19,8 @@ type Res<T> = Result<T, String>;
 const PREFS: &str = "browser-prefs.json";
 const BOOKMARKS: &str = "browser-bookmarks.json";
 const LIMIT: u64 = 4 * 1024 * 1024;
+const LOCK_TIMEOUT: Duration = Duration::from_millis(500);
+const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(5);
 pub const ZOOM_STEPS: [f64; 11] = [0.5, 0.67, 0.75, 0.8, 0.9, 1., 1.1, 1.25, 1.5, 1.75, 2.];
 
 pub fn clamp_zoom(scale: f64) -> f64 {
@@ -46,13 +49,27 @@ pub fn origin(raw: &str) -> Res<String> {
 }
 
 pub(crate) fn lock(config: &Config, name: &str) -> Res<File> {
+    lock_within(config, name, LOCK_TIMEOUT)
+}
+
+fn lock_within(config: &Config, name: &str, timeout: Duration) -> Res<File> {
     let path = config.run_dir().join(format!("{name}.lock"));
-    if platform::is_link(&path) {
-        return Err("Linked browser lock".into());
+    let deadline = Instant::now() + timeout;
+    loop {
+        if platform::is_link(&path) {
+            return Err("Linked browser lock".into());
+        }
+        match platform::try_lock(&path).map_err(|e| e.to_string())? {
+            Some(file) => return Ok(file),
+            None => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err("Browser data is busy".into());
+                }
+                std::thread::sleep(remaining.min(LOCK_RETRY_INTERVAL));
+            }
+        }
     }
-    platform::try_lock(&path)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "Browser data is busy".into())
 }
 
 pub(crate) fn load<T: Default + DeserializeOwned>(config: &Config, name: &str) -> Res<T> {
@@ -272,4 +289,30 @@ pub fn remove_bookmark(config: &Config, id: &str) -> Res<()> {
     let index = list.iter().position(|b| b.id == id).ok_or("Unknown bookmark")?;
     list.remove(index);
     persist_bookmarks(config, &mut list)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browser_store_lock_retries_brief_contention_and_times_out_when_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::at(dir.path()).unwrap();
+
+        let held = lock(&config, "retry-test").unwrap();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            drop(held);
+        });
+        let acquired = lock(&config, "retry-test").expect("lock should succeed after brief contention");
+        holder.join().unwrap();
+        drop(acquired);
+
+        let held = lock(&config, "busy-test").unwrap();
+        let err = lock_within(&config, "busy-test", Duration::from_millis(40))
+            .expect_err("lock_within should fail while another handle holds the lock");
+        assert_eq!(err, "Browser data is busy");
+        drop(held);
+    }
 }
