@@ -96,8 +96,21 @@ export function summarizeStep(step: ActionStep): {
     case 'key':
       return {
         kind: 'key',
-        detail: `${step.key}${step.submit ? ' (제출)' : ''}${step.anchor ? ' · ' + anchorSummary(step.anchor) : ''}`
+        detail: `${step.key}${step.multiline ? ' (줄바꿈)' : step.submit ? ' (제출)' : ''}${step.anchor ? ' · ' + anchorSummary(step.anchor) : ''}`
       }
+    case 'scroll':
+      return {
+        kind: 'scroll',
+        detail: `(${Math.round(step.dx ?? 0)}, ${Math.round(step.dy ?? 0)})${step.anchor ? ' · ' + anchorSummary(step.anchor) : ''}`
+      }
+    case 'reload':
+      return { kind: 'reload', detail: '페이지 새로고침' }
+    case 'back':
+      return { kind: 'back', detail: '뒤로 이동' }
+    case 'forward':
+      return { kind: 'forward', detail: '앞으로 이동' }
+    case 'file_input':
+      return { kind: 'file_input', detail: `${step.paths.join(', ')} → ${anchorSummary(step.anchor)}` }
     case 'wait':
       return {
         kind: 'wait',

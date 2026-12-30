@@ -59,6 +59,8 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         browser_record_stop,
         browser_record_state,
         browser_record_add_extract,
+        browser_record_delete_step,
+        browser_record_undo_step,
         browser_record_discard,
         browser_actions_list,
         browser_action_get,
@@ -68,6 +70,12 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         browser_action_duplicate,
         browser_action_export,
         browser_action_import,
+        browser_action_versions,
+        browser_action_rollback,
+        browser_action_apply_patch,
+        browser_action_dismiss_patch,
+        browser_action_update_guide,
+        browser_action_set_recovery_mode,
         browser_action_run,
         browser_action_resume,
         browser_action_cancel,
@@ -860,7 +868,12 @@ impl TurnOptions {
             let Ok(action) = orca_lite_core::browser_actions::resolve_action(&app.config, &skill_id) else {
                 continue;
             };
-            let result = crate::sidecar_browser::run_action_for_turn(handle, action.clone()).await?;
+            let chat_ctx = orca_lite_core::browser_actions::ChatRunContext {
+                session_id: thread.id.to_string(),
+                turn_id: None,
+                skill_slug: Some(action.name.clone()),
+            };
+            let result = crate::sidecar_browser::run_action_for_turn(handle, action.clone(), Some(chat_ctx)).await?;
             let status = result["status"].as_str().unwrap_or("failed");
             if status != "completed" {
                 let why = result["error"]

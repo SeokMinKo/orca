@@ -95,6 +95,16 @@ function defaultStep(kind: StepKind, defaultOrigin: string, firstVault?: VaultEn
       return { kind: 'check', anchor: { css: 'input[type="checkbox"]' }, checked: true }
     case 'key':
       return { kind: 'key', key: 'Enter', submit: true }
+    case 'scroll':
+      return { kind: 'scroll', dx: 0, dy: 400 }
+    case 'reload':
+      return { kind: 'reload' }
+    case 'back':
+      return { kind: 'back' }
+    case 'forward':
+      return { kind: 'forward' }
+    case 'file_input':
+      return { kind: 'file_input', anchor: { css: 'input[type="file"]' }, paths: ['file.txt'] }
     case 'wait':
       return { kind: 'wait', ms: 1000 }
     case 'vault_login':

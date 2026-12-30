@@ -364,19 +364,22 @@ mod macos_impl {
 
                 let origin = store::origin(valid_url.strip_prefix("blob:").unwrap_or(&valid_url))
                     .unwrap_or_default();
-                if let Some(active) = self.ivars().downloads.borrow_mut().get_mut(&key) {
-                    active.id = id.clone();
-                    active.filename = filename.clone();
-                } else {
-                    self.ivars().downloads.borrow_mut().insert(
-                        key,
-                        ActiveMacDownload {
-                            _download: download.retain(),
-                            id: id.clone(),
-                            filename: filename.clone(),
-                            dest_path: None,
-                        },
-                    );
+                {
+                    let mut downloads = self.ivars().downloads.borrow_mut();
+                    if let Some(active) = downloads.get_mut(&key) {
+                        active.id = id.clone();
+                        active.filename = filename.clone();
+                    } else {
+                        downloads.insert(
+                            key,
+                            ActiveMacDownload {
+                                _download: download.retain(),
+                                id: id.clone(),
+                                filename: filename.clone(),
+                                dest_path: None,
+                            },
+                        );
+                    }
                 }
 
                 (self.ivars().callbacks.on_download_requested)(

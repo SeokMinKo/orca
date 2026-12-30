@@ -215,3 +215,134 @@ test('page_context prioritizes dragged selection, viewport text, and structure w
   assert.ok(!JSON.stringify(response).includes('hunter2'))
   w.close()
 })
+
+test('2-step (multi-step) login fills email, clicks Next, waits for password screen, and submits with 0B password exposure', async () => {
+  const html = `
+    <div id="app">
+      <form id="step1" method="post">
+        <label>이메일 <input id="email" type="email" name="email"></label>
+        <button id="next-btn" type="button">다음</button>
+      </form>
+    </div>
+  `
+  const w = page(html)
+  const run = w.eval(login)
+  const meta = { origin, username: 'alice@example.com' }
+  assert.equal(run(meta), 'ready')
+
+  let capturedCreds = null
+  w.document.getElementById('next-btn').addEventListener('click', () => {
+    const enteredEmail = w.document.getElementById('email').value
+    setTimeout(() => {
+      w.document.getElementById('app').innerHTML = `
+        <form id="step2" method="post">
+          <input id="pw" type="password" name="password">
+          <div id="signin-role" role="button">로그인</div>
+        </form>
+      `
+      w.document.getElementById('signin-role').addEventListener('click', () => {
+        capturedCreds = [enteredEmail, w.document.getElementById('pw').value]
+      })
+    }, 90)
+  })
+
+  const replies = []
+  w.ipc = { postMessage: raw => replies.push(JSON.parse(raw)) }
+  const token = 'c'.repeat(32)
+  assert.equal(run(meta, () => 'two-step-secret-99', token), 'waiting_submit')
+  await new Promise(resolve => setTimeout(resolve, 280))
+  assert.equal(replies.length, 1)
+  assert.equal(replies[0].reqId, token)
+  assert.equal(replies[0].result.status, 'submitted')
+  assert.deepEqual(capturedCreds, ['alice@example.com', 'two-step-secret-99'])
+  assert.equal(w.document.getElementById('pw').value, '')
+  assert.ok(!JSON.stringify(replies).includes('two-step-secret-99'))
+  w.close()
+})
+
+test('2-step login stops safely if Screen 2 presents a 2FA challenge instead of password', async () => {
+  const html = `
+    <div id="app">
+      <form id="step1" method="post">
+        <input id="email" type="email" name="email">
+        <button id="next-btn" type="button">Continue</button>
+      </form>
+    </div>
+  `
+  const w = page(html)
+  const run = w.eval(login)
+  w.document.getElementById('next-btn').addEventListener('click', () => {
+    setTimeout(() => {
+      w.document.getElementById('app').innerHTML = '<h2>Two-factor authentication</h2><input autocomplete="one-time-code">'
+    }, 60)
+  })
+  const replies = []
+  w.ipc = { postMessage: raw => replies.push(JSON.parse(raw)) }
+  const token = 'd'.repeat(32)
+  assert.equal(run({ origin, username: 'alice@example.com' }, () => 'secret-never-used', token), 'waiting_submit')
+  await new Promise(resolve => setTimeout(resolve, 220))
+  assert.equal(replies.length, 1)
+  assert.equal(replies[0].result.status, 'two_factor_detected')
+  assert.ok(!JSON.stringify(replies).includes('secret-never-used'))
+  w.close()
+})
+
+test('observe ranks visible viewport & modal elements first, excludes hidden elements, and keeps password/sensitive values 0B', () => {
+  const html = `
+    <button id="hidden-btn" style="display:none">Hidden</button>
+    <button id="opacity-zero" style="opacity:0">Ghost</button>
+    <button id="aria-hidden" aria-hidden="true">AriaHidden</button>
+    <button id="zero-area">Zero</button>
+    <button id="far-below">FarBelow</button>
+    <button id="near-below">NearBelow</button>
+    <button id="in-vp">InViewport</button>
+    <input id="pw" type="password" value="pw-marker-123" placeholder="pw-marker-123" aria-label="pw-marker-123">
+    <input id="sens" type="text" data-sensitive="1" value="sens-marker-456">
+    <input id="search" type="text" value="visible-query">
+    <div role="alert">Invalid filter applied</div>
+    <dialog open id="notice"><h2>공지</h2><p>시스템 점검</p><button id="close-notice">닫기</button></dialog>
+  `
+  const w = page(html)
+  w.innerWidth = 1000
+  w.innerHeight = 800
+  const setBox = (id, y, width = 100, height = 30) => {
+    const el = w.document.getElementById(id)
+    const box = { x: 20, y, left: 20, top: y, right: 20 + width, bottom: y + height, width, height }
+    el.getBoundingClientRect = () => box
+    el.getClientRects = () => [box]
+  }
+  setBox('zero-area', 50, 0, 0)
+  setBox('far-below', 4000)
+  setBox('near-below', 1050)
+  setBox('in-vp', 200)
+  setBox('pw', 260)
+  setBox('sens', 300)
+  setBox('search', 340)
+  setBox('notice', 80, 400, 200)
+  setBox('close-notice', 120)
+
+  let response
+  w.ipc = { postMessage: text => { response = JSON.parse(text).result } }
+  w.eval(dom)({ action: 'observe', max_elements: 20 }, 'id')
+
+  const ids = response.elements.map(e => e.selector)
+  assert.ok(!ids.includes('#hidden-btn') && !ids.includes('#opacity-zero') && !ids.includes('#aria-hidden') && !ids.includes('#zero-area'))
+  // Modal button in viewport comes first, then in-viewport elements, then near-viewport, then far-below.
+  assert.equal(ids[0], '#close-notice')
+  assert.ok(ids.indexOf('#in-vp') < ids.indexOf('#near-below'))
+  assert.ok(ids.indexOf('#near-below') < ids.indexOf('#far-below'))
+  assert.equal(response.modals.length, 1)
+  assert.equal(response.modals[0].closeSelector, '#close-notice')
+  assert.ok(response.alerts.some(a => a.includes('Invalid filter applied')))
+  assert.equal(response.hasPasswordField, true)
+  assert.ok(response.domFingerprint.length === 8)
+
+  const searchEl = response.elements.find(e => e.selector === '#search')
+  assert.equal(searchEl.state.value, 'visible-query')
+  const pwEl = response.elements.find(e => e.selector === '#pw')
+  assert.equal(pwEl.state.sensitive, true)
+  assert.equal(pwEl.state.value, undefined)
+  const raw = JSON.stringify(response)
+  assert.ok(!raw.includes('pw-marker-123') && !raw.includes('sens-marker-456'))
+  w.close()
+})

@@ -2006,6 +2006,18 @@ pub(crate) async fn run_isolated(
 
 /// One question, one answer: no chat, no tools of the app, no session, nothing written. Dropping it ends the CLI.
 pub async fn ask_once(config: &Config, db: &Db, env: &ChildEnv, target: &ModelTarget, prompt: &str, limit: Duration) -> Res<String> {
+    ask_once_inner(config, db, env, target, prompt, false, limit).await
+}
+
+async fn ask_once_inner(
+    config: &Config,
+    db: &Db,
+    env: &ChildEnv,
+    target: &ModelTarget,
+    prompt: &str,
+    disable_tools: bool,
+    limit: Duration,
+) -> Res<String> {
     struct Tree(ProcessTree);
     impl Drop for Tree {
         fn drop(&mut self) {
@@ -2018,6 +2030,9 @@ pub async fn ask_once(config: &Config, db: &Db, env: &ChildEnv, target: &ModelTa
     crate::platform::create_private_dir(&cwd).map_err(|e| e.to_string())?;
     let prompt = format!("Read only. Do not write files, run commands or open pages.\n{prompt}");
     let mut call = invocation(kind, &with_placeholders(base, target), &prompt, access, None, (&[], &cwd));
+    if disable_tools && kind == Kind::Claude {
+        call.args.extend(strings(&["--tools", ""]));
+    }
     choose_model(kind, target, &mut call);
     let mut vars = env.vars();
     vars.extend(call.env);
@@ -2065,6 +2080,148 @@ pub async fn ask_once(config: &Config, db: &Db, env: &ChildEnv, target: &ModelTa
         Some(reason) => Err(reason),
         None if errors.is_empty() => Err("The agent finished without a reply".into()),
         None => Err(errors),
+    }
+}
+
+/// Autonomous browser recovery AI call: supports `ORCA_LITE_BROWSER_AI_CMD` override for deterministic
+/// offline/CI testing, or invokes the configured real CLI provider (with automatic fallback to any
+/// installed built-in CLI if the configured one is absent). Returns `(reply_text, provider_label)`.
+pub async fn ask_browser_ai(
+    config: &Config,
+    db: &Db,
+    env: &ChildEnv,
+    target: &ModelTarget,
+    prompt: &str,
+    screenshot_path: Option<&Path>,
+    limit: Duration,
+) -> Res<(String, String)> {
+    if let Some(override_cmd) = std::env::var("ORCA_LITE_BROWSER_AI_CMD")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        let answer = ask_override_cmd(config, env, &override_cmd, prompt, screenshot_path, limit).await?;
+        return Ok((answer, "override_cmd".into()));
+    }
+    let disable_tools = screenshot_path.is_none();
+    let full_prompt = match screenshot_path {
+        Some(path) => format!("{prompt}\n\n[Viewport screenshot file path (read-only visual context)]: {}", path.display()),
+        None => prompt.to_owned(),
+    };
+    match ask_once_inner(config, db, env, target, &full_prompt, disable_tools, limit).await {
+        Ok(reply) => Ok((reply, target.agent_id.clone())),
+        Err(err) if err.contains("is not installed") || err.contains("was not found") => {
+            for builtin in BUILT_IN {
+                if builtin.id == target.agent_id {
+                    continue;
+                }
+                if builtin.programs.iter().any(|p| env.find(p).is_some()) {
+                    let fallback_target = ModelTarget::agent(builtin.id);
+                    if let Ok(reply) = ask_once_inner(config, db, env, &fallback_target, &full_prompt, disable_tools, limit).await {
+                        return Ok((reply, builtin.id.to_owned()));
+                    }
+                }
+            }
+            Err(err)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn ask_override_cmd(
+    config: &Config,
+    env: &ChildEnv,
+    cmd: &str,
+    prompt: &str,
+    screenshot_path: Option<&Path>,
+    limit: Duration,
+) -> Res<String> {
+    struct Tree(ProcessTree);
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            self.0.kill();
+        }
+    }
+    let program = if Path::new(cmd).is_absolute() {
+        PathBuf::from(cmd)
+    } else {
+        env.find(cmd).ok_or_else(|| format!("Browser AI override command not found: {cmd}"))?
+    };
+    let cwd = config.run_dir().join("browser-agent");
+    crate::platform::create_private_dir(&cwd).map_err(|e| e.to_string())?;
+    let mut command = Command::new(&program);
+    command
+        .current_dir(&cwd)
+        .env_clear()
+        .envs(env.vars())
+        .env("ORCA_LITE_ACCESS_MODE", AccessMode::Read.as_str())
+        .env(AGENT_ENV, "1")
+        .env("NO_COLOR", "1")
+        .env("TERM", "dumb")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(path) = screenshot_path {
+        command.env("ORCA_LITE_BROWSER_SCREENSHOT", path);
+    }
+    let (mut child, tree) = ProcessTree::spawn_async(&mut command)
+        .map_err(|e| format!("Could not start {}: {e}", program.display()))?;
+    let _tree = Tree(tree);
+    let (mut stdin, mut stdout, stderr) = (
+        child.stdin.take(),
+        child.stdout.take().ok_or("Browser AI command has no stdout")?,
+        child.stderr.take(),
+    );
+    let work = async {
+        let feed = async {
+            if let Some(mut pipe) = stdin.take() {
+                let _ = pipe.write_all(prompt.as_bytes()).await;
+            }
+        };
+        let read_out = async {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            while let Ok(n @ 1..) = stdout.read(&mut chunk).await {
+                let take = n.min(MAX_REPLY_BYTES.saturating_sub(buf.len()));
+                buf.extend_from_slice(&chunk[..take]);
+                if buf.len() >= MAX_REPLY_BYTES {
+                    break;
+                }
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        };
+        let ((), raw_out, errors) = tokio::join!(feed, read_out, read_tail(stderr));
+        (child.wait().await, raw_out, errors)
+    };
+    let (status, raw_out, errors) = tokio::time::timeout(limit, work)
+        .await
+        .map_err(|_| format!("Browser AI override did not answer within {} s", limit.as_secs()))?;
+    if !status.as_ref().is_ok_and(|s| s.success()) {
+        return Err(if errors.is_empty() {
+            "Browser AI override command failed".into()
+        } else {
+            errors
+        });
+    }
+    // Support both raw JSON/text output and Claude stream-json lines.
+    let mut parser = Parser::new(Kind::Claude);
+    let mut parsed_stream = String::new();
+    for line in raw_out.lines() {
+        for ev in parser.line(line) {
+            if let Event::Text(t) = ev {
+                parsed_stream.push_str(&t);
+            }
+        }
+    }
+    let final_out = if !parsed_stream.trim().is_empty() {
+        parsed_stream
+    } else {
+        raw_out
+    };
+    if final_out.trim().is_empty() {
+        Err("Browser AI override returned an empty reply".into())
+    } else {
+        Ok(final_out)
     }
 }
 

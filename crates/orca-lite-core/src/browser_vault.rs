@@ -341,7 +341,9 @@ pub fn prepare_submission(config: &Config, entry: &VaultEntryMeta, current_origi
     let value = backend::read(&namespace(config), &entry.id)?;
     let password = bound(&value, entry)?;
     let mut script = Zeroizing::new(script_start(entry));
-    script.reserve(password.len() * 6 + 32);
+    // Reserve full UTF-16 escape room plus wrapper and `with_done_token` (+80) so zero
+    // reallocation can ever leave a stale copy of the secret buffer on the heap.
+    script.reserve(password.len() * 6 + 32 + 80);
     script.push_str(",()=>'");
     for unit in password.encode_utf16() {
         write!(script, "\\u{unit:04x}").map_err(|_| "Cannot encode credential")?;
@@ -424,6 +426,18 @@ mod tests {
         assert_eq!(bound(&blob, &kept).unwrap(), "test-marker");
         prepare_submission(&config, &kept, &kept.origin)
             .unwrap()
+            .evaluate(|code| {
+                assert!(!code.contains("test-marker"));
+                Ok(())
+            })
+            .unwrap();
+        let pre_done = prepare_submission(&config, &kept, &kept.origin).unwrap();
+        let cap_before = pre_done.0.capacity();
+        let ptr_before = pre_done.0.as_ptr();
+        let with_done = pre_done.with_done_token(&"a".repeat(32)).unwrap();
+        assert_eq!(with_done.0.capacity(), cap_before, "with_done_token must not reallocate");
+        assert_eq!(with_done.0.as_ptr(), ptr_before, "with_done_token must keep original Zeroizing buffer");
+        with_done
             .evaluate(|code| {
                 assert!(!code.contains("test-marker"));
                 Ok(())

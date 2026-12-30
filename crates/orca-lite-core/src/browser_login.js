@@ -30,36 +30,194 @@
       return false
     }
     const captchaSelector = '.g-recaptcha,.h-captcha,.cf-turnstile,[data-sitekey],iframe[src*="recaptcha" i],iframe[src*="hcaptcha" i],iframe[src*="turnstile" i],iframe[src*="challenges.cloudflare" i],[id*="captcha" i],[class*="captcha" i],[name*="captcha" i]'
-    const captchaNodes = all(captchaSelector).filter(el => !isPassiveRecaptchaV3(el))
-    const bodyCopy = (() => {
-      const raw = document.body?.innerText ?? document.body?.textContent ?? ''
-      const badges = Array.from(document.querySelectorAll('.grecaptcha-badge'))
-      if (!badges.length) return raw
-      let text = raw
-      for (const b of badges) {
-        const bt = (b.innerText ?? b.textContent ?? '').trim()
-        if (bt) text = text.replace(bt, '')
-      }
-      return text
-    })()
-    if (captchaNodes.length || /verify (?:that )?you are human|i'?m not a robot|보안\s*문자|사람인지 확인/i.test(bodyCopy)) return 'captcha_detected'
     const otp = /(?:^|[^a-z])(?:t?otp|2fa|mfa)|two[\s-]*factor|verification[\s_-]*code|authenticator|인증\s*번호|2\s*단계\s*인증/i
+    const detectChallenge = () => {
+      const captchaNodes = all(captchaSelector).filter(el => !isPassiveRecaptchaV3(el))
+      const bodyCopy = (() => {
+        const raw = document.body?.innerText ?? document.body?.textContent ?? ''
+        const badges = Array.from(document.querySelectorAll('.grecaptcha-badge'))
+        if (!badges.length) return raw
+        let text = raw
+        for (const b of badges) {
+          const bt = (b.innerText ?? b.textContent ?? '').trim()
+          if (bt) text = text.replace(bt, '')
+        }
+        return text
+      })()
+      if (captchaNodes.length || /verify (?:that )?you are human|i'?m not a robot|보안\s*문자|사람인지 확인/i.test(bodyCopy)) return 'captcha_detected'
+      const pws = all('input[type="password" i]')
+      const challenge = all('input').some(el => {
+        const hint = [el.name, el.id, el.placeholder, el.getAttribute('aria-label'), ...Array.from(el.labels || [], l => l.textContent)].join(' ')
+        return el.autocomplete === 'one-time-code' ||
+          (otp.test(hint) && (!pws.length || el.required || el === document.activeElement || (!el.disabled && !el.readOnly)))
+      })
+      if (challenge || (!pws.length && all('h1,h2,h3,h4,h5,h6,[role="heading"]').some(el => otp.test(el.textContent)))) return 'two_factor_detected'
+      return null
+    }
+    const initialChallenge = detectChallenge()
+    if (initialChallenge) return initialChallenge
     const passwords = all('input[type="password" i]')
-    const challenge = all('input').some(el => {
-      const hint = [el.name, el.id, el.placeholder, el.getAttribute('aria-label'), ...Array.from(el.labels || [], l => l.textContent)].join(' ')
-      return el.autocomplete === 'one-time-code' ||
-        (otp.test(hint) && (!passwords.length || el.required || el === document.activeElement || !el.disabled && !el.readOnly))
-    })
-    if (challenge || (!passwords.length && all('h1,h2,h3,h4,h5,h6,[role="heading"]').some(el => otp.test(el.textContent)))) return 'two_factor_detected'
     if (!passwords.length && all('iframe[src]').some(frame => new URL(frame.src, document.baseURI).origin !== entry.origin)) return mismatch
-    const password = entry.password_selector ? single(entry.password_selector) : passwords.length === 1 && passwords[0]
     const writable = el => el instanceof HTMLInputElement && el.isConnected && visible(el) && !el.matches(':disabled') && !el.readOnly
+    const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
+    const change = el => {
+      el.dispatchEvent(new Event('input', { bubbles: true }))
+      el.dispatchEvent(new Event('change', { bubbles: true }))
+    }
+    const isRoleButton = el => Boolean(el && el.getAttribute?.('role') === 'button')
+    const isButtonDisabled = el => Boolean(el && (el.matches?.(':disabled') || el.getAttribute?.('aria-disabled') === 'true'))
+    const destinationSafe = (form, submit) => !form || (new URL(submit?.getAttribute('formaction') ?? form.getAttribute('action') ?? '', document.baseURI).origin === entry.origin &&
+      !(submit?.getAttribute('formtarget') || form.getAttribute('target') || '').match(/^(?!_self$).+/i))
+    const resolveSubmit = (form, fallbackPattern) => {
+      if (entry.submit_selector) {
+        const chosen = single(entry.submit_selector)
+        if (!chosen) return { error: ambiguous }
+        const okTag = chosen.matches('button,input[type=submit],input[type=button],[role="button"]')
+        if (!okTag || (form && chosen.form && chosen.form !== form)) return { error: ambiguous }
+        return { submit: chosen }
+      }
+      if (form) {
+        const buttons = all('button,input[type="submit" i]').filter(el => el.form === form && el.type === 'submit')
+        if (buttons.length > 1) return { error: ambiguous }
+        if (buttons.length === 1) return { submit: buttons[0] }
+        const softBtns = Array.from(form.querySelectorAll('button,input[type="button" i],[role="button"]')).filter(visible)
+        if (softBtns.length === 1) return { submit: softBtns[0] }
+        const matched = softBtns.filter(el => {
+          const txt = (el.innerText || el.textContent || el.value || el.getAttribute('aria-label') || '').trim()
+          return fallbackPattern.test(txt)
+        })
+        if (matched.length === 1) return { submit: matched[0] }
+        return { submit: null }
+      }
+      const actionBtns = all('button,input[type="submit" i],[role="button"]').filter(el => {
+        const txt = (el.innerText || el.textContent || el.value || el.getAttribute('aria-label') || '').trim()
+        return fallbackPattern.test(txt)
+      })
+      if (actionBtns.length === 1) return { submit: actionBtns[0] }
+      return { submit: null }
+    }
+    const enterKeySubmit = el => {
+      el.focus()
+      const init = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }
+      el.dispatchEvent(new KeyboardEvent('keydown', init))
+      el.dispatchEvent(new KeyboardEvent('keypress', init))
+      el.dispatchEvent(new KeyboardEvent('keyup', init))
+    }
+
+    // 2-step (multi-step) login support: Screen 1 has only username/email input (no visible password yet).
+    if (!passwords.length) {
+      const userHintRe = /email|e-mail|user|login|account|identifier|(?:^|[^a-z])id(?:$|[^a-z])|phone|아이디|이메일|계정|휴대폰/i
+      const nextBtnRe = /next|continue|proceed|sign\s*in|log\s*in|다음|계속|로그인/i
+      const allTextInputs = all('input').filter(el => writable(el) && ['text', 'email', 'tel'].includes(el.type))
+      const step1User = entry.username_selector
+        ? single(entry.username_selector)
+        : allTextInputs.length === 1 && (
+            allTextInputs[0].type === 'email' ||
+            /username|email/i.test(allTextInputs[0].autocomplete || '') ||
+            userHintRe.test([
+              allTextInputs[0].name,
+              allTextInputs[0].id,
+              allTextInputs[0].placeholder,
+              allTextInputs[0].getAttribute('aria-label'),
+              ...Array.from(allTextInputs[0].labels || [], l => l.textContent)
+            ].join(' '))
+          ) ? allTextInputs[0] : null
+      if (step1User && writable(step1User)) {
+        const step1Form = step1User.form
+        const resolvedNext = resolveSubmit(step1Form, nextBtnRe)
+        const nextTrigger = resolvedNext.submit
+        const hasStep1Action = !resolvedNext.error && (Boolean(nextTrigger) || Boolean(step1Form))
+        if (hasStep1Action && destinationSafe(step1Form, nextTrigger)) {
+          if (!secret) return 'ready'
+          if (!doneToken || !window.ipc?.postMessage) return ambiguous
+          if (!topOrigin() || !destinationSafe(step1Form, nextTrigger)) return mismatch
+          set.call(step1User, entry.username)
+          change(step1User)
+          if (nextTrigger && !isButtonDisabled(nextTrigger)) {
+            nextTrigger.click()
+          } else if (step1Form) {
+            try { HTMLFormElement.prototype.requestSubmit.call(step1Form) } catch { enterKeySubmit(step1User) }
+          } else {
+            enterKeySubmit(step1User)
+          }
+          const deadline = Date.now() + 10000
+          let finished = false
+          let filledPw = null
+          const replyAsync = status => {
+            if (finished) return
+            finished = true
+            clearInterval(timer)
+            if (filledPw) { try { set.call(filledPw, '') } catch {} }
+            try { window.ipc.postMessage(JSON.stringify({ type: 'rpc_reply', reqId: doneToken, result: { status } })) } catch {}
+          }
+          const submitStep2 = (pwEl, pwForm, pwSubmit) => {
+            let submitted = false
+            const guard = event => {
+              if (event.target !== pwForm) return
+              const method = event.submitter?.getAttribute('formmethod') ?? pwForm.getAttribute('method') ?? 'get'
+              submitted = topOrigin() && destinationSafe(pwForm, pwSubmit) && (event.defaultPrevented || method.toLowerCase() === 'post')
+              if (!submitted) event.preventDefault()
+            }
+            if (pwForm) window.addEventListener('submit', guard)
+            try {
+              if (!topOrigin() || !destinationSafe(pwForm, pwSubmit) || !pwEl.isConnected || pwEl.type !== 'password' || pwEl.form !== pwForm) return mismatch
+              if (pwSubmit) {
+                if (!pwSubmit.isConnected || (pwForm && pwSubmit.form && pwSubmit.form !== pwForm) || isButtonDisabled(pwSubmit)) return ambiguous
+                pwSubmit.click()
+                if (isRoleButton(pwSubmit) || pwSubmit.type === 'button') return 'submitted'
+              } else if (pwForm) {
+                HTMLFormElement.prototype.requestSubmit.call(pwForm)
+              } else {
+                enterKeySubmit(pwEl)
+                return 'submitted'
+              }
+              return submitted ? 'submitted' : ambiguous
+            } finally {
+              if (pwForm) window.removeEventListener('submit', guard)
+              set.call(pwEl, '')
+            }
+          }
+          const timer = setInterval(() => {
+            if (finished) return
+            if (!topOrigin()) return replyAsync(mismatch)
+            const ch = detectChallenge()
+            if (ch) return replyAsync(ch)
+            const pwsNow = all('input[type="password" i]')
+            const pwEl = entry.password_selector ? single(entry.password_selector) : (pwsNow.length === 1 ? pwsNow[0] : null)
+            if (pwEl && writable(pwEl) && pwEl.autocomplete !== 'new-password') {
+              const pwForm = pwEl.form
+              const res2 = resolveSubmit(pwForm, /sign\s*in|log\s*in|submit|확인|로그인/i)
+              if (res2.error) return replyAsync(ambiguous)
+              const pwSubmit = res2.submit
+              if (!destinationSafe(pwForm, pwSubmit)) return replyAsync(mismatch)
+              if (filledPw !== pwEl) {
+                filledPw = pwEl
+                set.call(pwEl, secret())
+                change(pwEl)
+              }
+              if (!topOrigin() || !destinationSafe(pwForm, pwSubmit) || pwEl.type !== 'password' || pwEl.form !== pwForm) {
+                return replyAsync(mismatch)
+              }
+              if (!pwSubmit || !isButtonDisabled(pwSubmit)) {
+                return replyAsync(submitStep2(pwEl, pwForm, pwSubmit))
+              }
+            }
+            if (Date.now() >= deadline) {
+              return replyAsync(ambiguous)
+            }
+          }, 60)
+          return 'waiting_submit'
+        }
+      }
+    }
+
+    const password = entry.password_selector ? single(entry.password_selector) : passwords.length === 1 && passwords[0]
     if (!writable(password) || password.type !== 'password' || password.autocomplete === 'new-password') return ambiguous
     const form = password.form
-    const buttons = form ? all('button,input[type="submit" i]').filter(el => el.form === form && el.type === 'submit') : []
-    if (!entry.submit_selector && buttons.length > 1) return ambiguous
-    const submit = entry.submit_selector ? single(entry.submit_selector) : buttons[0]
-    if ((entry.submit_selector && !submit) || (!form && !submit) || (submit && (submit.form !== form || !submit.matches('button,input[type=submit]')))) return ambiguous
+    const resolved = resolveSubmit(form, /sign\s*in|log\s*in|submit|확인|로그인/i)
+    if (resolved.error) return resolved.error
+    const submit = resolved.submit
+    if ((entry.submit_selector && !submit) || (!form && !submit && !entry.password_selector)) return ambiguous
     const safeDestination = () => !form || (new URL(submit?.getAttribute('formaction') ?? form.getAttribute('action') ?? '', document.baseURI).origin === entry.origin &&
       !(submit?.getAttribute('formtarget') || form.getAttribute('target') || '').match(/^(?!_self$).+/i))
     if (!safeDestination()) return mismatch
@@ -67,11 +225,6 @@
     const user = entry.username_selector ? single(entry.username_selector) : candidates.length === 1 ? candidates[0] : null
     if ((entry.username_selector && !user) || (user && !candidates.includes(user)) || (!entry.username_selector && candidates.length > 1)) return ambiguous
     if (!secret) return 'ready'
-    const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
-    const change = el => {
-      el.dispatchEvent(new Event('input', { bubbles: true }))
-      el.dispatchEvent(new Event('change', { bubbles: true }))
-    }
     if (user) {
       set.call(user, entry.username)
       change(user)
@@ -91,10 +244,14 @@
       try {
         if (!topOrigin() || !safeDestination() || !password.isConnected || password.type !== 'password' || password.form !== form) return mismatch
         if (submit) {
-          if (!submit.isConnected || submit.form !== form || submit.matches(':disabled')) return ambiguous
+          if (!submit.isConnected || (form && submit.form && submit.form !== form) || isButtonDisabled(submit)) return ambiguous
           submit.click()
-        } else {
+          if (isRoleButton(submit) || submit.type === 'button') return 'submitted'
+        } else if (form) {
           HTMLFormElement.prototype.requestSubmit.call(form)
+        } else {
+          enterKeySubmit(password)
+          return 'submitted'
         }
         return submitted || submit?.type === 'button' ? 'submitted' : ambiguous
       } finally {
@@ -108,7 +265,7 @@
       set.call(password, '')
       return mismatch
     }
-    if (!submit || !submit.matches(':disabled')) {
+    if (!submit || !isButtonDisabled(submit)) {
       return submitNow()
     }
     if (!doneToken || !window.ipc?.postMessage) {
@@ -129,10 +286,10 @@
       if (!topOrigin() || !safeDestination() || !password.isConnected || password.type !== 'password' || password.form !== form) {
         return replyAsync(mismatch)
       }
-      if (!submit.isConnected || submit.form !== form) {
+      if (!submit.isConnected || (form && submit.form && submit.form !== form)) {
         return replyAsync(ambiguous)
       }
-      if (!submit.matches(':disabled')) {
+      if (!isButtonDisabled(submit)) {
         return replyAsync(submitNow())
       }
       if (Date.now() >= deadline) {

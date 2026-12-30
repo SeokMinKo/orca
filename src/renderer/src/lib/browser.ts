@@ -147,6 +147,20 @@ export type PageContext = ExternalContent<{
 }>
 
 export type ExecutionMode = 'hybrid' | 'deterministic' | 'agent'
+export type RecoveryMode = 'auto' | 'manual'
+export type ResumeMode = 'retry' | 'ai_resume' | 'skip' | 'abort'
+export type ViewportSize = { width: number; height: number }
+export type ChatRunContext = {
+  sessionId: string
+  turnId?: string | null
+  skillSlug?: string | null
+}
+export type StepExpectation = {
+  urlContains?: string
+  selector?: string
+  textContains?: string
+  timeoutMs?: number
+}
 export type StepAnchor = {
   css?: string
   ariaLabel?: string
@@ -160,15 +174,20 @@ export type StepAnchor = {
 export type ExtractMode = 'single_text' | 'single_attr' | 'list' | 'table' | 'regex' | 'agent_json'
 export type ExtractColumn = { key: string; selector?: string; attribute?: string }
 export type ActionStep =
-  | { kind: 'navigate'; url: string }
-  | { kind: 'click'; anchor: StepAnchor; timeoutMs?: number }
-  | { kind: 'type'; anchor: StepAnchor; text: string; clear?: boolean; timeoutMs?: number }
-  | { kind: 'select'; anchor: StepAnchor; value: string; timeoutMs?: number }
-  | { kind: 'check'; anchor: StepAnchor; checked: boolean; timeoutMs?: number }
-  | { kind: 'key'; anchor?: StepAnchor; key: string; submit?: boolean; timeoutMs?: number }
+  | { kind: 'navigate'; url: string; expect?: StepExpectation }
+  | { kind: 'click'; anchor: StepAnchor; timeoutMs?: number; optional?: boolean; expect?: StepExpectation }
+  | { kind: 'type'; anchor: StepAnchor; text: string; clear?: boolean; timeoutMs?: number; expect?: StepExpectation }
+  | { kind: 'select'; anchor: StepAnchor; value: string; timeoutMs?: number; expect?: StepExpectation }
+  | { kind: 'check'; anchor: StepAnchor; checked: boolean; timeoutMs?: number; expect?: StepExpectation }
+  | { kind: 'key'; anchor?: StepAnchor; key: string; submit?: boolean; multiline?: boolean; timeoutMs?: number; expect?: StepExpectation }
+  | { kind: 'scroll'; anchor?: StepAnchor; dx?: number; dy?: number; timeoutMs?: number; expect?: StepExpectation }
+  | { kind: 'reload'; timeoutMs?: number; expect?: StepExpectation }
+  | { kind: 'back'; timeoutMs?: number; expect?: StepExpectation }
+  | { kind: 'forward'; timeoutMs?: number; expect?: StepExpectation }
+  | { kind: 'file_input'; anchor: StepAnchor; paths: string[]; timeoutMs?: number; expect?: StepExpectation }
   | { kind: 'wait'; ms?: number; anchor?: StepAnchor; text?: string; urlContains?: string }
-  | { kind: 'vault_login'; vaultRef: string; expectedOrigin: string; timeoutMs?: number }
-  | { kind: 'vault_fill'; vaultRef: string; expectedOrigin: string; timeoutMs?: number }
+  | { kind: 'vault_login'; vaultRef: string; expectedOrigin: string; timeoutMs?: number; expect?: StepExpectation }
+  | { kind: 'vault_fill'; vaultRef: string; expectedOrigin: string; timeoutMs?: number; expect?: StepExpectation }
   | {
       kind: 'extract'
       key: string
@@ -180,7 +199,83 @@ export type ActionStep =
       columns?: ExtractColumn[]
       agentPrompt?: string
       timeoutMs?: number
+      expect?: StepExpectation
     }
+export type TroubleshootingEntry = {
+  id: string
+  symptom: string
+  cause: string
+  resolution: string
+  guidance: string
+  updatedAt: number
+  sourceRunId?: string | null
+  stepIndex?: number | null
+}
+export type RecoveryHistoryEntry = {
+  version: number
+  appliedAt: number
+  runId: string
+  summary: string
+  diffSummary: string
+  stepsAdded: number
+  stepsUpdated: number
+  backupVersionId: string
+  provider?: string | null
+  aiCalls: number
+}
+export type PendingRecoveryPatch = {
+  id: string
+  createdAt: number
+  runId: string
+  summary: string
+  diffSummary: string
+  proposedSteps: ActionStep[]
+  stepsAdded: number
+  stepsUpdated: number
+  guideEntry?: TroubleshootingEntry | null
+  blockedReasons?: string[]
+  provider?: string | null
+  aiCalls: number
+}
+export type ActionVersionBackup = {
+  versionId: string
+  actionId: string
+  version: number
+  createdAt: number
+  reason: string
+  allowedOrigins: string[]
+  steps: ActionStep[]
+  troubleshootingGuide: TroubleshootingEntry[]
+  recordedViewport?: ViewportSize | null
+}
+export type RecoveryResult = {
+  applied: boolean
+  mode: RecoveryMode
+  newVersion?: number | null
+  backupVersionId?: string | null
+  summary: string
+  diffSummary: string
+  stepsAdded: number
+  stepsUpdated: number
+  blockedReasons?: string[]
+  pendingReview: boolean
+  guideEntryAdded: boolean
+}
+export type AutonomousDiagnosis = {
+  symptom?: string | null
+  cause?: string | null
+  guidance?: string | null
+}
+export type AiTraceEntry = {
+  stepIndex: number
+  turn: number
+  action: string
+  targetSummary: string
+  outcome: string
+  url: string
+  latencyMs: number
+  diagnosis?: AutonomousDiagnosis | null
+}
 export type PostActionConfig = {
   prompt?: string | null
   agentId?: string | null
@@ -197,6 +292,8 @@ export type ActionRunSummary = {
   healedSteps: number
   error: string | null
   outputsPreview: string | null
+  aiCalls?: number | null
+  autonomousUsed?: boolean | null
 }
 export type BrowserAction = {
   id: string
@@ -212,6 +309,12 @@ export type BrowserAction = {
   effort: string | null
   postAction: PostActionConfig | null
   lastRun: ActionRunSummary | null
+  version?: number
+  recoveryMode?: RecoveryMode
+  troubleshootingGuide?: TroubleshootingEntry[]
+  recoveryHistory?: RecoveryHistoryEntry[]
+  pendingRecoveryPatch?: PendingRecoveryPatch | null
+  recordedViewport?: ViewportSize | null
   createdAt: number
   updatedAt: number
 }
@@ -227,6 +330,9 @@ export type ActionInput = {
   model?: string | null
   effort?: string | null
   postAction?: PostActionConfig | null
+  recoveryMode?: RecoveryMode | null
+  troubleshootingGuide?: TroubleshootingEntry[]
+  recordedViewport?: ViewportSize | null
 }
 export type RecordSave = {
   name: string
@@ -239,6 +345,9 @@ export type RunOverrides = {
   model?: string | null
   effort?: string | null
   mode?: ExecutionMode | null
+  chatContext?: ChatRunContext | null
+  maxAiSteps?: number | null
+  maxAiRunSteps?: number | null
 }
 export type RecorderState = {
   status: 'idle' | 'recording' | 'paused'
@@ -248,6 +357,7 @@ export type RecorderState = {
   allowedOrigins: string[]
   lastStepPreview: string | null
   warnings: string[]
+  recordedViewport?: ViewportSize | null
 }
 export type ExtractPickEvent = {
   anchor: StepAnchor
@@ -258,6 +368,7 @@ export type RecordStopResult = {
   action?: BrowserAction
   steps?: ActionStep[]
   allowedOrigins?: string[]
+  recordedViewport?: ViewportSize | null
   warnings: string[]
   state: RecorderState
 }
@@ -272,6 +383,11 @@ export type PlaybackState = {
   stepDescription: string | null
   healedSteps: number
   stoppedOnVault?: boolean
+  resumable?: boolean
+  autonomousUsed?: boolean
+  aiCalls?: number
+  aiProvider?: string | null
+  lastAiAction?: string | null
   reason: string | null
   error: string | null
 }
@@ -280,12 +396,21 @@ export type ActionRunResult = {
   runId: string
   actionId: string
   actionName: string
+  displayName?: string
   mode: ExecutionMode
   durationMs: number
   stepCount: number
   completedSteps: number
   healedSteps: number
   stoppedOnVault?: boolean
+  resumable?: boolean
+  autonomousUsed?: boolean
+  aiCalls?: number
+  aiProvider?: string | null
+  aiLatencyMs?: number
+  aiTrace?: AiTraceEntry[]
+  recovery?: RecoveryResult
+  chatContext?: ChatRunContext
   outputs: Record<string, unknown>
   untrusted_web_content: {
     untrusted: true
@@ -303,6 +428,9 @@ export type ActionRunResult = {
     stepCount: number
     completedSteps: number
     healedSteps: number
+    aiCalls?: number
+    autonomousUsed?: boolean
+    recordedViewport?: ViewportSize | null
     sourceUrl: string
     sourceTitle: string
   }
@@ -341,6 +469,8 @@ export const browser = {
   recordStop: (save?: RecordSave) => call<RecordStopResult>('browser_record_stop', { save }),
   recordState: () => call<RecorderState>('browser_record_state'),
   recordAddExtract: (step?: ActionStep, pick?: boolean) => call<RecorderState>('browser_record_add_extract', { step, pick }),
+  recordDeleteStep: (index: number) => call<RecorderState>('browser_record_delete_step', { index }),
+  recordUndoStep: () => call<RecorderState>('browser_record_undo_step'),
   recordDiscard: () => call<RecorderState>('browser_record_discard'),
   actionsList: () => call<BrowserAction[]>('browser_actions_list'),
   actionGet: (id: string) => call<BrowserAction>('browser_action_get', { id }),
@@ -351,9 +481,28 @@ export const browser = {
   actionDuplicate: (id: string) => call<BrowserAction>('browser_action_duplicate', { id }),
   actionExport: (id: string) => call<string>('browser_action_export', { id }),
   actionImport: (json: string) => call<BrowserAction>('browser_action_import', { json }),
+  actionVersions: (id: string) => call<ActionVersionBackup[]>('browser_action_versions', { id }),
+  actionRollback: (id: string, versionId?: string) =>
+    call<BrowserAction>('browser_action_rollback', { id, versionId }),
+  actionApplyPatch: (id: string, patchId?: string, confirmSensitive?: boolean) =>
+    call<BrowserAction>('browser_action_apply_patch', { id, patchId, confirmSensitive }),
+  actionDismissPatch: (id: string) => call<BrowserAction>('browser_action_dismiss_patch', { id }),
+  actionUpdateGuide: (id: string, guide: TroubleshootingEntry[]) =>
+    call<BrowserAction>('browser_action_update_guide', { id, guide }),
+  actionSetRecoveryMode: (id: string, mode: RecoveryMode) =>
+    call<BrowserAction>('browser_action_set_recovery_mode', { id, mode }),
   actionRun: (idOrName: string, overrides?: RunOverrides) =>
     call<ActionRunResult>('browser_action_run', { idOrName, overrides }),
-  actionResume: (runId: string, skip?: boolean) => call<ActionRunResult>('browser_action_resume', { runId, skip }),
+  actionResume: (
+    runId: string,
+    skipOrOptions?: boolean | { skip?: boolean; mode?: ResumeMode; agent?: string; model?: string }
+  ) =>
+    call<ActionRunResult>(
+      'browser_action_resume',
+      typeof skipOrOptions === 'object' && skipOrOptions !== null
+        ? { runId, ...skipOrOptions }
+        : { runId, skip: skipOrOptions }
+    ),
   actionCancel: () => call<PlaybackState>('browser_action_cancel'),
   actionStatus: () => call<PlaybackState>('browser_action_status'),
   status: () => call<BrowserState>('browser_status'),
@@ -392,6 +541,7 @@ export const browser = {
   onRecorderState: (handler: (state: RecorderState) => void) => on('browser:recorder-state', handler),
   onExtractPicked: (handler: (pick: ExtractPickEvent) => void) => on('browser:extract-picked', handler),
   onPlaybackState: (handler: (state: PlaybackState) => void) => on('browser:playback-state', handler),
+  onActionRunCompleted: (handler: (result: ActionRunResult) => void) => on('browser:action-run-completed', handler),
   onActionsChanged: (handler: () => void) => on('browser:actions-changed', handler),
   onShortcut: (handler: (event: BrowserShortcutEvent) => void) => on('browser:shortcut', handler),
   onDialogRequested: (handler: (dialog: PendingDialog) => void) => on('browser:dialog-requested', handler),

@@ -6,7 +6,20 @@
     while (encoder.encode(result).length > bytes) result = result.slice(0, Math.floor(result.length * 0.8))
     return result
   }
-  const label = (el) => el.matches('input[type="password" i]') ? '' : text(el.getAttribute('aria-label') || el.getAttribute('placeholder') ||
+  const secret = (el) => el instanceof HTMLInputElement && (el.type === 'password' || /\b(?:current|new)-password\b/i.test(el.autocomplete))
+  const isSensitiveField = (el) => {
+    if (!el || !(el instanceof Element)) return false
+    if (secret(el)) return true
+    if (el.hasAttribute?.('data-sensitive') || el.closest?.('[data-sensitive]')) return true
+    const ac = String(el.getAttribute?.('autocomplete') || '')
+    if (/password|one-time-code|cc-/i.test(ac)) return true
+    if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+      const hint = [el.name, el.id, el.getAttribute('aria-label'), el.getAttribute('placeholder')].join(' ')
+      if (/password|passwd|passphrase|passcode|\bpwd\b|비밀번호|패스워드/i.test(hint)) return true
+    }
+    return false
+  }
+  const label = (el) => isSensitiveField(el) ? '' : text(el.getAttribute('aria-label') || el.getAttribute('placeholder') ||
     el.innerText || el.getAttribute('title'), 512)
   const selector = (el) => {
     const parts = []
@@ -37,7 +50,21 @@
     const style = getComputedStyle(el)
     return el.getClientRects().length > 0 && style.visibility !== 'hidden' && style.display !== 'none'
   }
-  const secret = (el) => el instanceof HTMLInputElement && (el.type === 'password' || /\b(?:current|new)-password\b/i.test(el.autocomplete))
+  const strictVisible = (el) => {
+    if (!el || !el.isConnected) return false
+    if (el.closest?.('[hidden],[inert],[aria-hidden="true" i],[data-orca-lite-picker]')) return false
+    const rects = el.getClientRects()
+    if (!rects.length) return false
+    const style = getComputedStyle(el)
+    if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') return false
+    if (parseFloat(style.opacity || '1') === 0) return false
+    if (style.clip === 'rect(0px, 0px, 0px, 0px)' || style.clipPath === 'inset(50%)' || style.clipPath === 'inset(100%)') return false
+    const r = el.getBoundingClientRect()
+    const hasGeom = typeof rects[0]?.width === 'number' || r.width > 0 || r.height > 0 || r.top !== 0 || r.left !== 0
+    if (hasGeom && (r.width <= 0 || r.height <= 0)) return false
+    if (hasGeom && (r.right < -2000 || r.left < -5000)) return false
+    return true
+  }
   const writes = (el) => el instanceof HTMLTextAreaElement || el.isContentEditable ||
     el instanceof HTMLInputElement && !/^(?:button|submit|reset|image|checkbox|radio|file|hidden)$/.test(el.type)
   const labelled = (el) => {
@@ -52,9 +79,10 @@
   const traits = {
     testId: (el) => tidy(el.getAttribute('data-testid') || el.getAttribute('data-test-id')),
     name: (el) => tidy(el.getAttribute('name')),
-    ariaLabel: (el) => tidy(el.getAttribute('aria-label')),
-    labelText: labelled,
-    text: (el) => el.matches('input[type="submit" i],input[type="button" i]') ? tidy(el.value, 256)
+    ariaLabel: (el) => isSensitiveField(el) ? '' : tidy(el.getAttribute('aria-label')),
+    labelText: (el) => isSensitiveField(el) ? '' : labelled(el),
+    text: (el) => isSensitiveField(el) ? ''
+      : el.matches('input[type="submit" i],input[type="button" i]') ? tidy(el.value, 256)
       : writes(el) || el.matches('input,select') ? '' : tidy(shown(el), 256),
     role: (el) => tidy(role(el), 64),
   }
@@ -101,6 +129,155 @@
     el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: value }))
     el.dispatchEvent(new Event('change', { bubbles: true }))
     return true
+  }
+  const insertNewline = (el, wasFocused = false) => {
+    el.focus()
+    if (el instanceof HTMLTextAreaElement) {
+      const start = wasFocused ? (el.selectionStart ?? el.value.length) : el.value.length
+      const end = wasFocused ? (el.selectionEnd ?? el.value.length) : el.value.length
+      const next = el.value.slice(0, start) + '\n' + el.value.slice(end)
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, next)
+      try { el.setSelectionRange(start + 1, start + 1) } catch {}
+      el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertLineBreak', data: null }))
+      return true
+    }
+    if (el.isContentEditable) {
+      el.textContent = (el.textContent ?? '') + '\n'
+      el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertLineBreak', data: null }))
+      return true
+    }
+    return false
+  }
+  const fnv1a = (str) => {
+    let h = 0x811c9dc5
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i)
+      h = Math.imul(h, 0x01000193)
+    }
+    return (h >>> 0).toString(16).padStart(8, '0')
+  }
+  const sanitizeHref = (el) => {
+    if (!el.matches?.('a[href]')) return undefined
+    try {
+      const u = new URL(el.getAttribute('href'), document.baseURI)
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return undefined
+      for (const k of Array.from(u.searchParams.keys())) {
+        if (/pass|token|secret|key|auth/i.test(k)) u.searchParams.set(k, 'REDACTED')
+      }
+      return text(u.href, 256)
+    } catch {
+      return undefined
+    }
+  }
+  const findOpenModals = () => {
+    const seen = new Set()
+    const list = []
+    const candidates = document.querySelectorAll('dialog[open],[role="dialog"],[role="alertdialog"],[aria-modal="true"],.modal.show,.modal.open,.modal-backdrop')
+    for (const el of candidates) {
+      if (!strictVisible(el)) continue
+      if (seen.has(el)) continue
+      seen.add(el)
+      list.push(el)
+    }
+    // Also detect custom fixed overlays with high z-index that contain buttons.
+    if (list.length < 3 && document.body) {
+      const vpW = window.innerWidth || 1280
+      const vpH = window.innerHeight || 900
+      for (const el of document.querySelectorAll('div,section,aside')) {
+        if (list.length >= 5 || seen.has(el) || !strictVisible(el)) continue
+        const style = getComputedStyle(el)
+        const z = parseInt(style.zIndex || '0', 10)
+        if ((style.position === 'fixed' || style.position === 'absolute') && z >= 100) {
+          const r = el.getBoundingClientRect()
+          if (r.width >= vpW * 0.15 && r.height >= vpH * 0.1 && el.querySelector('button,[role="button"]')) {
+            if (!list.some((existing) => existing.contains(el) || el.contains(existing))) {
+              seen.add(el)
+              list.push(el)
+            }
+          }
+        }
+      }
+    }
+    return list.slice(0, 5)
+  }
+  const findModalCloseButton = (modal) => {
+    if (!modal) return null
+    const explicit = modal.querySelector('button[aria-label*="close" i],button[aria-label*="닫기"],button[data-dismiss],button[data-close],[role="button"][aria-label*="close" i],[role="button"][aria-label*="닫기"]')
+    if (explicit && strictVisible(explicit) && !explicit.matches(':disabled')) return explicit
+    const btns = Array.from(modal.querySelectorAll('button,[role="button"],a[href]')).filter((b) => strictVisible(b) && !b.matches(':disabled'))
+    const closeRe = /^(?:×|✕|✖|x|close|dismiss|ok|확인|닫기|창\s*닫기|공지\s*닫기|오늘\s*하루\s*보지\s*않기|그만\s*보기|나중에)$/i
+    return btns.find((b) => closeRe.test(tidy(shown(b) || b.getAttribute('aria-label') || '', 64))) || null
+  }
+  const rankInteractive = (maxElements) => {
+    const vpW = window.innerWidth || 1280
+    const vpH = window.innerHeight || 900
+    const modals = findOpenModals()
+    const raw = Array.from(document.querySelectorAll(interactive))
+    const ranked = []
+    let skipped = false
+    for (let domIdx = 0; domIdx < raw.length; domIdx++) {
+      const el = raw[domIdx]
+      if (!strictVisible(el)) continue
+      const css = selector(el)
+      if (!css) { skipped = true; continue }
+      const rects = el.getClientRects()
+      const r = el.getBoundingClientRect()
+      const hasGeom = typeof rects[0]?.width === 'number' || r.width > 0 || r.height > 0 || r.top !== 0 || r.left !== 0
+      const inViewport = hasGeom ? (r.bottom > 0 && r.top < vpH && r.right > 0 && r.left < vpW) : true
+      const nearViewport = !inViewport && hasGeom && r.bottom > -vpH * 1.5 && r.top < vpH * 2.5 && r.right > -vpW && r.left < vpW * 2
+      const inModal = modals.some((m) => m.contains(el))
+      const tier = inModal && inViewport ? 0 : inViewport ? 1 : nearViewport ? 2 : 3
+      const dist = hasGeom ? Math.abs((r.top + r.height / 2) - vpH / 2) : domIdx
+      ranked.push({ el, css, rect: r, inViewport, nearViewport, inModal, tier, dist, domIdx })
+    }
+    ranked.sort((a, b) => {
+      if (a.tier !== b.tier) return a.tier - b.tier
+      if (a.tier <= 1) {
+        const yDiff = Math.round(a.rect.top / 8) - Math.round(b.rect.top / 8)
+        if (yDiff !== 0) return yDiff
+        const xDiff = Math.round(a.rect.left) - Math.round(b.rect.left)
+        if (xDiff !== 0) return xDiff
+      } else if (a.tier === 2) {
+        if (Math.abs(a.dist - b.dist) > 16) return a.dist - b.dist
+      }
+      return a.domIdx - b.domIdx
+    })
+    const truncated = skipped || ranked.length > maxElements
+    return { items: ranked.slice(0, maxElements), truncated, modals, vpW, vpH }
+  }
+  const collectBodySummary = (maxChars) => {
+    const vpW = window.innerWidth || 1280
+    const vpH = window.innerHeight || 900
+    const inVp = (el) => {
+      const r = el.getBoundingClientRect()
+      const rects = el.getClientRects()
+      const hasGeom = typeof rects[0]?.width === 'number' || r.width > 0 || r.height > 0 || r.top !== 0 || r.left !== 0
+      if (!hasGeom) return true
+      if (r.width <= 0 || r.height <= 0) return false
+      return r.bottom > 0 && r.top < vpH && r.right > 0 && r.left < vpW
+    }
+    const vpParts = []
+    const otherParts = []
+    let vpLen = 0
+    let otherLen = 0
+    if (document.body) {
+      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
+      let scanned = 0
+      for (let node = walker.nextNode(); node && ++scanned <= 12000; node = walker.nextNode()) {
+        const parent = node.parentElement
+        if (!parent || parent.closest('script,style,noscript,input,textarea,select,[hidden],[aria-hidden="true" i],[data-orca-lite-picker],[data-sensitive]')) continue
+        if (!strictVisible(parent)) continue
+        const chunk = (node.data || '').replace(/\s+/g, ' ').trim()
+        if (!chunk) continue
+        if (inVp(parent)) {
+          if (vpLen < maxChars) { vpParts.push(chunk); vpLen += chunk.length + 1 }
+        } else if (otherLen < maxChars) {
+          otherParts.push(chunk); otherLen += chunk.length + 1
+        }
+      }
+    }
+    const combined = [vpParts.join(' '), otherParts.join(' ')].filter(Boolean).join('\n')
+    return Array.from(combined).slice(0, maxChars).join('')
   }
   // Keeps one reply well below the size the app accepts.
   let left = 200 * 1024
@@ -161,6 +338,51 @@
       return reply({ ok: (!op.urlContains || location.href.includes(op.urlContains)) &&
         (!op.text || shown(document.body).includes(op.text)) && (!op.anchor || Boolean(resolve(op.anchor).el)) })
     }
+    if (op.kind === 'dismiss_popup') {
+      const modals = findOpenModals()
+      let closeEl = null
+      if (request.selector) {
+        try { closeEl = document.querySelector(request.selector) } catch {}
+      }
+      if (!closeEl && modals.length) {
+        closeEl = findModalCloseButton(modals[0])
+      }
+      if (closeEl && strictVisible(closeEl) && !closeEl.matches(':disabled')) {
+        const resolvedAnchor = anchor(closeEl)
+        try {
+          closeEl.click()
+          return reply({ ok: true, method: 'click', selector: resolvedAnchor.css, anchor: resolvedAnchor })
+        } catch (err) {
+          return reply({ ok: false, reason: 'click_failed', error: text(err?.message ?? err, 256) })
+        }
+      }
+      const targetEl = document.activeElement ?? document.body
+      try {
+        const init = { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true }
+        targetEl?.dispatchEvent(new KeyboardEvent('keydown', init))
+        targetEl?.dispatchEvent(new KeyboardEvent('keyup', init))
+        return reply({ ok: true, method: 'escape' })
+      } catch {
+        return fail('dismiss_failed')
+      }
+    }
+    if (op.kind === 'scroll') {
+      let targetEl = null
+      if (request.selector) {
+        try { targetEl = document.querySelector(request.selector) } catch {}
+      } else if (op.anchor) {
+        targetEl = resolve(op.anchor).el ?? null
+      }
+      const dx = Number(op.dx || 0)
+      const dy = Number(op.dy || 0)
+      if (targetEl) {
+        if (dx === 0 && dy === 0) targetEl.scrollIntoView({ block: 'center' })
+        else targetEl.scrollBy?.(dx, dy)
+      } else {
+        window.scrollBy?.(dx, dy)
+      }
+      return reply({ ok: true, scrollX: Math.round(window.scrollX || 0), scrollY: Math.round(window.scrollY || 0) })
+    }
     let found = { el: document.activeElement ?? document.body }
     if (request.selector) {
       try {
@@ -174,22 +396,47 @@
     if (op.kind === 'extract') {
       if (secret(el)) return fail('password_field')
       const value = extract(op, el)
-      return value === null ? fail('no_value') : reply({ ok: true, value, truncated })
+      return value === null ? fail('no_value') : reply({ ok: true, value, truncated, resolvedAnchor: anchor(el, true) })
+    }
+    if (op.kind === 'file_input') {
+      if (secret(el)) return fail('password_field')
+      if (!(el instanceof HTMLInputElement) || el.type !== 'file' || el.matches(':disabled')) return fail('not_ready')
+      if (!Array.isArray(request.files) || !request.files.length) return fail('file_attachment_required')
+      try {
+        const dt = new DataTransfer()
+        for (const f of request.files) {
+          const bin = atob(f.base64)
+          const bytes = new Uint8Array(bin.length)
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+          dt.items.add(new File([bytes], f.name, { type: f.mimeType || 'application/octet-stream' }))
+        }
+        el.files = dt.files
+        el.dispatchEvent(new Event('input', { bubbles: true }))
+        el.dispatchEvent(new Event('change', { bubbles: true }))
+        return reply({ ok: true })
+      } catch (err) {
+        return reply({ ok: false, reason: 'file_attachment_failed', error: text(err?.message ?? err, 256) })
+      }
     }
     if (el.matches(':disabled')) return fail('not_ready')
     el.scrollIntoView({ block: 'center' })
     if (op.kind === 'click') {
       if (!el.isConnected || el.matches(':disabled') || !visible(el)) return fail('not_ready')
+      const resolvedAnchor = isSensitiveField(el) ? undefined : anchor(el)
       const urlBefore = location.href
       try {
         el.click()
       } catch (err) {
         return reply({ ok: false, reason: 'click_failed', error: text(err?.message ?? err, 256) })
       }
-      return reply({ ok: true, clicked: true, urlBefore, urlAfter: location.href })
+      return reply({ ok: true, clicked: true, urlBefore, urlAfter: location.href, resolvedAnchor })
     }
     if (secret(el) && (op.kind === 'type' || op.key?.length === 1)) return fail('password_field')
-    if (op.kind === 'type') return writes(el) && !el.readOnly ? reply({ ok: fill(el, op.text, op.clear) }) : fail('not_ready')
+    if (op.kind === 'type') {
+      if (!writes(el) || el.readOnly) return fail('not_ready')
+      const resolvedAnchor = anchor(el)
+      return reply({ ok: fill(el, op.text, op.clear), resolvedAnchor })
+    }
     if (op.kind === 'select') {
       const option = el instanceof HTMLSelectElement &&
         (Array.from(el.options).find((o) => o.value === op.value) ?? Array.from(el.options).find((o) => tidy(o.text) === tidy(op.value)))
@@ -197,7 +444,7 @@
       el.value = option.value
       el.dispatchEvent(new Event('input', { bubbles: true }))
       el.dispatchEvent(new Event('change', { bubbles: true }))
-      return reply({ ok: true })
+      return reply({ ok: true, resolvedAnchor: anchor(el) })
     }
     if (op.kind === 'check') {
       try {
@@ -205,15 +452,19 @@
       } catch (err) {
         return reply({ ok: false, reason: 'click_failed', error: text(err?.message ?? err, 256) })
       }
-      return reply({ ok: true })
+      return reply({ ok: true, resolvedAnchor: anchor(el) })
     }
     if (op.kind !== 'key') return fail('not_ready')
     try {
+      const wasFocused = document.activeElement === el
       el.focus()
       const init = { key: op.key, code: op.key, bubbles: true, cancelable: true }
       const go = el.dispatchEvent(new KeyboardEvent('keydown', init))
+      if (go && op.multiline && op.key === 'Enter' && (el instanceof HTMLTextAreaElement || el.isContentEditable)) {
+        insertNewline(el, wasFocused)
+      }
       el.dispatchEvent(new KeyboardEvent('keyup', init))
-      if (go && op.submit && el.form) el.form.requestSubmit()
+      if (go && !op.multiline && op.submit && el.form) el.form.requestSubmit()
     } catch (err) {
       return reply({ ok: false, reason: 'key_failed', error: text(err?.message ?? err, 256) })
     }
@@ -255,7 +506,25 @@
     let typing = null
     let entered = null
     let loose = false
+    // Coalesced scroll recording (debounced 250ms, threshold >= 40px).
+    let lastScrollX = Math.round(window.scrollX || 0)
+    let lastScrollY = Math.round(window.scrollY || 0)
+    let scrollTimer = null
+    let pendingScroll = null
+    const flushScroll = () => {
+      if (scrollTimer) { clearTimeout(scrollTimer); scrollTimer = null }
+      const p = pendingScroll
+      pendingScroll = null
+      if (!p) return
+      const dx = Math.round(p.dx)
+      const dy = Math.round(p.dy)
+      if (Math.abs(dx) < 40 && Math.abs(dy) < 40) return
+      const ev = { kind: 'scroll', dx, dy }
+      if (p.anchor) ev.anchor = p.anchor
+      say(ev)
+    }
     const flush = () => {
+      flushScroll()
       const el = typing
       typing = null
       if (el && !hidden(el) && !isUser(el)) say({ kind: 'type', anchor: anchor(el), text: text(el.value ?? shown(el), 16384) })
@@ -263,6 +532,54 @@
     const listen = (type, handle) => window.addEventListener(type, (event) => {
       if (event.isTrusted && event.target instanceof Element && !picking()) handle(event.target, event)
     }, options)
+    // Track SPA history direction for popstate back/forward detection.
+    const histStack = [location.href]
+    let histPos = 0
+    window.addEventListener('popstate', () => {
+      if (picking()) return
+      flush()
+      const nowUrl = location.href
+      if (histPos > 0 && histStack[histPos - 1] === nowUrl) {
+        histPos--
+        say({ kind: 'back' })
+      } else if (histPos + 1 < histStack.length && histStack[histPos + 1] === nowUrl) {
+        histPos++
+        say({ kind: 'forward' })
+      } else {
+        say({ kind: 'back' })
+      }
+    }, options)
+    window.addEventListener('scroll', (event) => {
+      if (!event.isTrusted || picking()) return
+      const target = event.target
+      if (target === document || target === window || target === document.documentElement || target === document.body) {
+        const nx = Math.round(window.scrollX || 0)
+        const ny = Math.round(window.scrollY || 0)
+        const dx = nx - lastScrollX
+        const dy = ny - lastScrollY
+        lastScrollX = nx
+        lastScrollY = ny
+        if (dx === 0 && dy === 0) return
+        pendingScroll = pendingScroll && !pendingScroll.anchor
+          ? { dx: pendingScroll.dx + dx, dy: pendingScroll.dy + dy }
+          : { dx, dy }
+      } else if (target instanceof Element && !hidden(target)) {
+        const prevX = Number(target.dataset.__orcaScrollX ?? 0)
+        const prevY = Number(target.dataset.__orcaScrollY ?? 0)
+        const nx = Math.round(target.scrollLeft || 0)
+        const ny = Math.round(target.scrollTop || 0)
+        target.dataset.__orcaScrollX = String(nx)
+        target.dataset.__orcaScrollY = String(ny)
+        const dx = nx - prevX
+        const dy = ny - prevY
+        if (dx === 0 && dy === 0) return
+        pendingScroll = { dx, dy, anchor: anchor(target) }
+      } else {
+        return
+      }
+      if (scrollTimer) clearTimeout(scrollTimer)
+      scrollTimer = setTimeout(flushScroll, 250)
+    }, { capture: true, passive: true, signal: controller.signal })
     listen('input', (el) => {
       if (!writes(el)) return
       if (hidden(el)) {
@@ -277,15 +594,36 @@
     listen('change', (el) => {
       if (el instanceof HTMLSelectElement) return say({ kind: 'select', anchor: anchor(el), value: text(el.value, 1024) })
       if (el.matches('input[type="checkbox" i],input[type="radio" i]')) return say({ kind: 'check', anchor: anchor(el), checked: el.checked })
+      if (el.matches('input[type="file" i]')) {
+        const paths = Array.from(el.files || []).map((f) => text(f.name || '', 256)).filter(Boolean).slice(0, 16)
+        if (paths.length) return say({ kind: 'file_input', anchor: anchor(el), paths })
+        return
+      }
       flush()
     })
     listen('focusout', flush)
+    const specialKeys = new Set(['Tab', 'Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'])
     listen('keydown', (el, event) => {
-      if (event.key !== 'Enter' || event.isComposing || !(el instanceof HTMLInputElement) || !writes(el)) return
-      flush()
-      entered = { form: el.form, at: event.timeStamp }
-      if (loginField(el)) return sayOnce('password_detected')
-      say({ kind: 'key', anchor: anchor(el), key: 'Enter', submit: Boolean(el.form) })
+      if (event.isComposing) return
+      if (event.key === 'Enter') {
+        if (el instanceof HTMLTextAreaElement || el.isContentEditable) {
+          flush()
+          if (hidden(el)) return sayOnce('password_detected')
+          return say({ kind: 'key', anchor: anchor(el), key: 'Enter', submit: false, multiline: true })
+        }
+        if (!(el instanceof HTMLInputElement) || !writes(el)) return
+        flush()
+        entered = { form: el.form, at: event.timeStamp }
+        if (loginField(el)) return sayOnce('password_detected')
+        return say({ kind: 'key', anchor: anchor(el), key: 'Enter', submit: Boolean(el.form) })
+      }
+      if (specialKeys.has(event.key)) {
+        if (hidden(el)) return
+        // Avoid spamming ArrowLeft/ArrowRight while actively editing text inside an input.
+        if ((event.key === 'ArrowLeft' || event.key === 'ArrowRight') && writes(el) && typing === el) return
+        flush()
+        say({ kind: 'key', anchor: el !== document.body && el !== document.documentElement ? anchor(el) : undefined, key: event.key, submit: false })
+      }
     })
     listen('click', (target, event) => {
       flush()
@@ -298,6 +636,13 @@
       if (submits && loginField(el)) return sayOnce('password_detected')
       if (loose && el.matches('button,input,[role="button"]')) return void (loose = false)
       say({ kind: 'click', anchor: anchor(el) })
+      setTimeout(() => {
+        if (location.href !== histStack[histPos]) {
+          histStack.splice(histPos + 1)
+          histStack.push(location.href)
+          histPos = histStack.length - 1
+        }
+      }, 0)
     })
     window.addEventListener('pagehide', flush, options)
     document.addEventListener('orca-lite-recorder-ping', (event) => event.preventDefault(), options)
@@ -464,6 +809,125 @@
     if (request.action === 'recorder') return recorder()
     if (request.action === 'act') return act()
     if (request.action === 'find') return findInPage()
+    if (request.action === 'login_outcome') {
+      const hasVisiblePassword = Array.from(document.querySelectorAll('input[type="password" i]')).some(strictVisible)
+      const errRe = /invalid (?:password|credentials|email|username|login)|wrong password|incorrect password|authentication failed|login failed|sign[- ]?in failed|비밀번호가\s*(?:틀|일치하지)|아이디\s*또는\s*비밀번호|로그인(?:에)?\s*실패|인증에\s*실패/i
+      let errorMessage = null
+      const alertNodes = document.querySelectorAll('[role="alert"],[aria-live="assertive"],.error,.alert-danger,.login-error,[class*="error" i]')
+      for (const node of alertNodes) {
+        if (!strictVisible(node) || node.querySelector('input[type="password" i]')) continue
+        const msg = tidy(shown(node), 256)
+        if (msg && errRe.test(msg)) { errorMessage = msg; break }
+      }
+      return reply({ hasVisiblePassword, loginFailed: Boolean(hasVisiblePassword && errorMessage), errorMessage })
+    }
+    if (request.action === 'observe') {
+      const max = Math.min(Math.max(Number(request.max_elements || 80), 1), 150)
+      const { items: ranked, truncated: isTrunc, modals, vpW, vpH } = rankInteractive(max)
+      const elements = []
+      const elRefMap = new Map()
+      for (let i = 0; i < ranked.length; i++) {
+        const item = ranked[i]
+        const el = item.el
+        const idx = i + 1
+        const ref = '@e' + idx
+        elRefMap.set(el, ref)
+        const sensitive = isSensitiveField(el)
+        const st = {}
+        if (el.matches?.(':disabled') || el.getAttribute?.('aria-disabled') === 'true') st.disabled = true
+        if (el.matches?.('input[type="checkbox" i],input[type="radio" i]')) st.checked = Boolean(el.checked)
+        else if (el.hasAttribute?.('aria-checked')) st.checked = el.getAttribute('aria-checked') === 'true'
+        if (el.hasAttribute?.('aria-selected')) st.selected = el.getAttribute('aria-selected') === 'true'
+        if (el.hasAttribute?.('aria-expanded')) st.expanded = el.getAttribute('aria-expanded') === 'true'
+        if (el.readOnly) st.readOnly = true
+        if (el.required) st.required = true
+        if (el instanceof HTMLInputElement && el.type) st.type = text(el.type, 32)
+        if (sensitive) {
+          st.sensitive = true
+        } else if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) {
+          const val = el instanceof HTMLSelectElement
+            ? (el.selectedOptions?.[0]?.textContent ?? el.value ?? '')
+            : (el.value ?? '')
+          if (val) st.value = tidy(val, 256)
+        }
+        const entry = {
+          index: idx,
+          ref,
+          tag: text(el.localName, 64),
+          role: text(role(el), 64),
+          ariaLabel: sensitive ? '' : tidy(el.getAttribute('aria-label') || '', 256),
+          text: sensitive ? '' : label(el),
+          selector: item.css,
+          anchors: sensitive ? { css: item.css, role: text(role(el), 64) } : anchor(el),
+          state: st,
+          rect: {
+            x: Math.round(item.rect.x || 0),
+            y: Math.round(item.rect.y || 0),
+            w: Math.round(item.rect.width || 0),
+            h: Math.round(item.rect.height || 0),
+          },
+          inViewport: item.inViewport,
+          nearViewport: item.nearViewport,
+          inModal: item.inModal,
+        }
+        const href = sanitizeHref(el)
+        if (href) entry.href = href
+        elements.push(entry)
+      }
+      const modalInfos = modals.map((m) => {
+        const heading = m.querySelector('h1,h2,h3,h4,[role="heading"]')
+        const closeBtn = findModalCloseButton(m)
+        const closeSel = closeBtn ? selector(closeBtn) : ''
+        const closeRef = closeBtn ? elRefMap.get(closeBtn) : undefined
+        const modalText = m.querySelector('input[type="password" i]') ? '' : tidy(shown(m), 400)
+        return {
+          selector: selector(m),
+          title: heading ? tidy(shown(heading), 120) : '',
+          text: modalText,
+          closeSelector: closeSel || undefined,
+          closeRef: closeRef || undefined,
+        }
+      })
+      const alertSet = new Set()
+      const alerts = []
+      for (const node of document.querySelectorAll('[role="alert"],[role="status"],[aria-live="assertive"],[aria-live="polite"],.alert,.error,.toast,.banner,.notice,[class*="error" i],[class*="alert" i]')) {
+        if (alerts.length >= 8) break
+        if (!strictVisible(node) || node.querySelector('input[type="password" i]')) continue
+        const msg = tidy(shown(node), 300)
+        if (msg && !alertSet.has(msg)) {
+          alertSet.add(msg)
+          alerts.push(msg)
+        }
+      }
+      const bodySummary = collectBodySummary(2500)
+      const hasPasswordField = Array.from(document.querySelectorAll('input[type="password" i]')).some(strictVisible)
+      const fpSource = [
+        location.href,
+        String(modalInfos.length),
+        alerts.join('|'),
+        elements.slice(0, 25).map((e) => e.selector + ':' + e.text + ':' + (e.state.value || '') + ':' + (e.inViewport ? 1 : 0)).join('|'),
+        bodySummary.slice(0, 400),
+      ].join('||')
+      const domFingerprint = fnv1a(fpSource)
+      return reply({
+        viewport: { width: vpW, height: vpH },
+        scroll: {
+          x: Math.round(window.scrollX || 0),
+          y: Math.round(window.scrollY || 0),
+          maxX: Math.max(0, Math.round((document.documentElement?.scrollWidth || 0) - vpW)),
+          maxY: Math.max(0, Math.round((document.documentElement?.scrollHeight || 0) - vpH)),
+          viewportW: vpW,
+          viewportH: vpH,
+        },
+        elements,
+        modals: modalInfos,
+        alerts,
+        bodySummary,
+        hasPasswordField,
+        domFingerprint,
+        truncated: isTrunc,
+      })
+    }
     if (request.action === 'challenge') {
       const shownVisible = (el) => el && visible(el) && !el.closest('[hidden],[inert]') && getComputedStyle(el).opacity !== '0'
       const all = (css) => Array.from(document.querySelectorAll(css)).filter(shownVisible)
@@ -639,16 +1103,16 @@
       })
     }
     if (request.action === 'snapshot') {
-      const nodes = document.querySelectorAll(interactive)
-      const elements = []
-      let truncated = nodes.length > request.max_elements
-      for (let i = 0; i < Math.min(nodes.length, request.max_elements); i++) {
-        const el = nodes[i]
-        const css = selector(el)
-        if (!css) { truncated = true; continue }
-        elements.push({ ref: '@e' + (i + 1), selector: css, tag: text(el.localName, 64), role: text(role(el), 64), text: label(el), rect: rect(el) })
-      }
-      return reply({ elements, truncated })
+      const { items: ranked, truncated: isTrunc } = rankInteractive(request.max_elements)
+      const elements = ranked.map((item, i) => ({
+        ref: '@e' + (i + 1),
+        selector: item.css,
+        tag: text(item.el.localName, 64),
+        role: text(role(item.el), 64),
+        text: label(item.el),
+        rect: rect(item.el),
+      }))
+      return reply({ elements, truncated: isTrunc })
     }
     const el = request.target ? document.querySelector(request.target) : window
     if (!el) return reply({ ok: false })

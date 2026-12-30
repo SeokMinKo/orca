@@ -352,6 +352,7 @@ type Events = {
   'browser:recorder-state': import('./browser').RecorderState
   'browser:extract-picked': import('./browser').ExtractPickEvent
   'browser:playback-state': import('./browser').PlaybackState
+  'browser:action-run-completed': import('./browser').ActionRunResult
   'browser:actions-changed': { actionId?: string; skillId?: string }
   'browser:shortcut': import('./browser').BrowserShortcutEvent
   'browser:dialog-requested': import('./browser').PendingDialog

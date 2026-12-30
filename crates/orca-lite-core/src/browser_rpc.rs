@@ -1,7 +1,7 @@
 //! One authenticated, length-limited request per connection. No endpoint while the tab is closed.
 use crate::{
     access::AccessMode,
-    browser_actions::{ActionStep, ExecutionMode, RecordSave, RunOverrides},
+    browser_actions::{ActionStep, ExecutionMode, RecordSave, ResumeMode, RunOverrides},
     browser_policy::*,
     config::{self, Config},
     log::log,
@@ -119,6 +119,12 @@ pub enum Request {
         run_id: String,
         /// Leaves out the step it stopped at. Without it, a login that a person finished is left out.
         skip: Option<bool>,
+        #[serde(default)]
+        mode: Option<ResumeMode>,
+        #[serde(default)]
+        agent: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
     },
     CancelAction,
     ActionStatus,
@@ -134,6 +140,10 @@ pub enum Request {
     RecordAddExtract {
         step: Box<ActionStep>,
     },
+    RecordDeleteStep {
+        index: usize,
+    },
+    RecordUndoStep,
     RecordDiscard,
 }
 
@@ -214,13 +224,28 @@ impl Request {
             Self::RecordStart { url: Some(url) } | Self::Open { url } | Self::Navigate { url } => destination(url).map(drop),
             Self::RunAction { action, .. } if !valid(action) => Err("Name a browser action".into()),
             Self::RunAction { agent, model, effort, .. } => {
-                RunOverrides { agent: agent.clone(), model: model.clone(), effort: effort.clone(), mode: None }.check()
+                RunOverrides {
+                    agent: agent.clone(),
+                    model: model.clone(),
+                    effort: effort.clone(),
+                    mode: None,
+                    chat_context: None,
+                    max_ai_steps: None,
+                    max_ai_run_steps: None,
+                }
+                .check()
             }
             Self::ResumeAction { run_id, .. } if !valid(run_id) => Err("Name the run to resume".into()),
-            Self::RecordAddExtract { step } => step.check(),
-            Self::RecordStop { save: Some(save) } if !crate::skills::valid_name(&save.name) => {
-                Err("Use letters, digits, - and _ in the name of an action".into())
+            Self::ResumeAction { agent, model, .. } => {
+                RunOverrides {
+                    agent: agent.clone(),
+                    model: model.clone(),
+                    ..RunOverrides::default()
+                }
+                .check()
             }
+            Self::RecordAddExtract { step } => step.check(),
+            Self::RecordStop { save: Some(save) } => save.check_raw(),
             Self::Snapshot { max_elements } if !(1..=MAX_ELEMENTS).contains(max_elements) => {
                 Err("Use 1 to 200 elements".into())
             }

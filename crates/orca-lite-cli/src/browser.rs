@@ -4,7 +4,7 @@ use crate::{
 };
 use base64::Engine;
 use orca_lite_core::{
-    browser_actions::{self, ExecutionMode, RecordSave},
+    browser_actions::{self, ExecutionMode, RecordSave, RecoveryMode, ResumeMode},
     browser_policy::MAX_PNG,
     browser_rpc::{self, BookmarkOp, Request, ZoomOp},
     browser_vault::{self, VaultInput, VaultSecret},
@@ -41,7 +41,15 @@ pub fn run(args: &[String]) -> Res<Value> {
             ("effort", "effort", Text),
             ("mode", "mode", Text),
         ],
-        "actions" => &[("skip", "skip", Switch)],
+        "actions" => &[
+            ("skip", "skip", Switch),
+            ("mode", "mode", Text),
+            ("agent", "agent", Text),
+            ("model", "model", Text),
+            ("version", "version", Text),
+            ("patch", "patch", Text),
+            ("confirm-sensitive", "confirmSensitive", Switch),
+        ],
         "record" => &[
             ("url", "url", Text),
             ("name", "name", Text),
@@ -59,7 +67,11 @@ pub fn run(args: &[String]) -> Res<Value> {
     let flag = |name: &str| args.params.get(name) == Some(&Value::Bool(true));
     let delta = |name: &str| args.params.get(name).and_then(Value::as_f64).unwrap_or_default();
     let text = |name: &str| args.text(name).map(str::to_owned);
-    let mode = args.text("mode").map(ExecutionMode::parse).transpose().map_err(invalid)?;
+    let mode = if verb == "actions" {
+        None
+    } else {
+        args.text("mode").map(ExecutionMode::parse).transpose().map_err(invalid)?
+    };
     let request = match (verb.as_str(), args.words.as_slice()) {
         ("status", []) => Request::Status,
         ("run", [action]) => Request::RunAction {
@@ -75,12 +87,53 @@ pub fn run(args: &[String]) -> Res<Value> {
             let all = browser_actions::list(&config).map_err(failed)?;
             return Ok(json!(all.iter().map(|a| a.summary()).collect::<Vec<_>>()));
         }
+        ("actions", [cmd, action]) if cmd == "versions" && args.params.is_empty() => {
+            let config = Config::from_env().map_err(failed)?;
+            let versions = browser_actions::list_versions(&config, action).map_err(failed)?;
+            return Ok(json!(versions));
+        }
+        ("actions", [cmd, action]) if cmd == "rollback" => {
+            let config = Config::from_env().map_err(failed)?;
+            let restored = browser_actions::rollback(&config, action, args.text("version")).map_err(failed)?;
+            return Ok(json!(restored));
+        }
+        ("actions", [cmd, action]) if cmd == "recovery-mode" => {
+            let rec_mode = args
+                .text("mode")
+                .ok_or_else(|| invalid("Missing --mode auto|manual"))
+                .and_then(|m| RecoveryMode::parse(m).map_err(invalid))?;
+            let config = Config::from_env().map_err(failed)?;
+            let updated = browser_actions::set_recovery_mode(&config, action, rec_mode).map_err(failed)?;
+            return Ok(json!(updated));
+        }
+        ("actions", [cmd, action]) if cmd == "patch-apply" => {
+            let config = Config::from_env().map_err(failed)?;
+            let updated = browser_actions::apply_pending_patch(
+                &config,
+                action,
+                args.text("patch"),
+                flag("confirmSensitive"),
+            )
+            .map_err(failed)?;
+            return Ok(json!(updated));
+        }
+        ("actions", [cmd, action]) if cmd == "patch-dismiss" && args.params.is_empty() => {
+            let config = Config::from_env().map_err(failed)?;
+            let updated = browser_actions::dismiss_pending_patch(&config, action).map_err(failed)?;
+            return Ok(json!(updated));
+        }
         ("actions", [cmd]) if cmd == "status" && args.params.is_empty() => Request::ActionStatus,
         ("actions", [cmd]) if cmd == "cancel" && args.params.is_empty() => Request::CancelAction,
-        ("actions", [cmd, run]) if cmd == "resume" => Request::ResumeAction {
-            run_id: run.clone(),
-            skip: flag("skip").then_some(true),
-        },
+        ("actions", [cmd, run]) if cmd == "resume" => {
+            let resume_mode = args.text("mode").map(ResumeMode::parse).transpose().map_err(invalid)?;
+            Request::ResumeAction {
+                run_id: run.clone(),
+                skip: flag("skip").then_some(true),
+                mode: resume_mode,
+                agent: text("agent"),
+                model: text("model"),
+            }
+        }
         ("record", [cmd]) if cmd == "start" && args.params.keys().all(|k| k == "url") => Request::RecordStart { url: text("url") },
         ("record", [cmd]) if cmd == "stop" && (args.params.is_empty() || text("name").is_some() && text("url").is_none()) => Request::RecordStop {
             save: text("name").map(|name| RecordSave {
@@ -94,9 +147,14 @@ pub fn run(args: &[String]) -> Res<Value> {
             "pause" => Request::RecordPause,
             "resume" => Request::RecordResume,
             "status" => Request::RecordState,
+            "undo" => Request::RecordUndoStep,
             "discard" => Request::RecordDiscard,
             _ => return Err(invalid("Invalid record command")),
         },
+        ("record", [cmd, idx]) if cmd == "delete-step" && args.params.is_empty() => {
+            let index = idx.parse::<usize>().map_err(|_| invalid("Step index must be a non-negative integer"))?;
+            Request::RecordDeleteStep { index }
+        }
         ("record", [cmd, step]) if cmd == "extract" && args.params.is_empty() => Request::RecordAddExtract {
             step: Box::new(serde_json::from_str(step).map_err(|e| invalid(format!("Invalid step: {e}")))?),
         },

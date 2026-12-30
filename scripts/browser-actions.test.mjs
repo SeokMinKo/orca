@@ -279,3 +279,72 @@ test('in-page find highlights matches, cycles next/prev, skips inputs/scripts, a
   assert.equal(p.window.document.querySelector('p').textContent, 'Alpha beta alpha')
   p.window.close()
 })
+
+test('recorder captures scroll coalescing, special keys, multiline textarea Enter, file input, and SPA popstate', async () => {
+  const p = page(`
+    <textarea id="bio"></textarea>
+    <input id="q" type="text">
+    <input id="up" type="file">
+    <button id="done">Done</button>
+  `)
+  p.record()
+
+  // 1. Multiline Enter inside textarea vs special keys Tab/Escape/ArrowDown
+  p.type(p.$('#bio'), 'line1')
+  p.press(p.$('#bio'), 'Enter')
+  p.press(p.$('#bio'), 'Tab')
+  p.press(p.$('#done'), 'Escape')
+  p.press(p.$('#done'), 'ArrowDown')
+
+  // 2. Scroll coalescing (>= 40px flushed before next action)
+  p.window.scrollY = 320
+  p.window.dispatchEvent(new p.window.Event('scroll'))
+  p.fire(p.$('#done'), 'click', { detail: 1 }, 'MouseEvent')
+
+  // 3. File attachment records sanitized filenames
+  Object.defineProperty(p.$('#up'), 'files', { value: [{ name: 'monthly.csv' }], configurable: true })
+  p.fire(p.$('#up'), 'change')
+
+  // 4. SPA popstate records back
+  p.window.dispatchEvent(new p.window.PopStateEvent('popstate'))
+
+  const evs = p.events()
+  assert.ok(evs.some((e) => e.kind === 'key' && e.key === 'Enter' && e.multiline === true && e.submit === false))
+  assert.ok(evs.some((e) => e.kind === 'key' && e.key === 'Tab'))
+  assert.ok(evs.some((e) => e.kind === 'key' && e.key === 'Escape'))
+  assert.ok(evs.some((e) => e.kind === 'key' && e.key === 'ArrowDown'))
+  assert.ok(evs.some((e) => e.kind === 'scroll' && e.dy === 320))
+  assert.ok(evs.some((e) => e.kind === 'file_input' && e.paths[0] === 'monthly.csv'))
+  assert.ok(evs.some((e) => e.kind === 'back'))
+  p.window.close()
+})
+
+test('act executes multiline Enter, scroll, dismiss_popup, and login_outcome detects visible login errors with 0B password reads', () => {
+  const p = page(`
+    <form><textarea id="bio">hello</textarea></form>
+    <dialog open id="dlg"><button id="cls">닫기</button></dialog>
+    <form id="login"><input id="pw" type="password" value="secret-pw-00"><div role="alert">비밀번호가 일치하지 않습니다</div></form>
+  `)
+  let submitted = false
+  p.$('form').addEventListener('submit', (e) => { e.preventDefault(); submitted = true })
+  const keyRes = p.act({ kind: 'key', anchor: { css: '#bio' }, key: 'Enter', submit: false, multiline: true })
+  assert.equal(keyRes.ok, true)
+  assert.equal(submitted, false)
+  assert.equal(p.$('#bio').value, 'hello\n')
+
+  let closed = false
+  p.$('#cls').addEventListener('click', () => { closed = true })
+  const dismissRes = p.act({ kind: 'dismiss_popup' })
+  assert.equal(dismissRes.ok, true)
+  assert.equal(dismissRes.method, 'click')
+  assert.equal(closed, true)
+
+  p.sent.length = 0
+  p.run({ action: 'login_outcome' }, 'id')
+  const outcome = p.sent.find((m) => m.type === 'rpc_reply').result
+  assert.equal(outcome.hasVisiblePassword, true)
+  assert.equal(outcome.loginFailed, true)
+  assert.ok(outcome.errorMessage.includes('비밀번호가 일치하지 않습니다'))
+  assert.ok(!JSON.stringify(outcome).includes('secret-pw-00'))
+  p.window.close()
+})

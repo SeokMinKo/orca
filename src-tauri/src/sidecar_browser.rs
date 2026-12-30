@@ -439,6 +439,7 @@ impl Session {
             }
             "reload" => {
                 if let Some(view) = self.view.borrow().upgrade() {
+                    replay::recorded_reload(handle);
                     let _ = view.reload();
                     let mut state = self.state.borrow_mut();
                     state.loading = true;
@@ -453,7 +454,7 @@ impl Session {
             "back" => {
                 if let Some(view) = self.view.borrow().upgrade() {
                     if view.can_go_back().unwrap_or(false) {
-                        replay::moved(None);
+                        replay::recorded_history_nav(handle, false);
                         let _ = view.go_back();
                         self.publish(handle);
                     }
@@ -463,7 +464,7 @@ impl Session {
             "forward" => {
                 if let Some(view) = self.view.borrow().upgrade() {
                     if view.can_go_forward().unwrap_or(false) {
-                        replay::moved(None);
+                        replay::recorded_history_nav(handle, true);
                         let _ = view.go_forward();
                         self.publish(handle);
                     }
@@ -830,6 +831,22 @@ fn build(handle: &AppHandle) -> Res<Rc<Browser>> {
                     drop(responder);
                     return;
                 }
+                // Cancel and clean up any prior unresponded pending download before replacing it.
+                let prior: Vec<_> = s_dl.pending_downloads.borrow_mut().drain().collect();
+                for (_, (prev_dl, prev_responder)) in prior {
+                    let _ = prev_responder.respond(None);
+                    emit(
+                        &h_dl,
+                        "browser:download-finished",
+                        json!(DownloadFinishedEvent {
+                            id: prev_dl.id,
+                            filename: prev_dl.filename,
+                            status: "cancelled",
+                            path: None,
+                            error: Some("Superseded by a newer download request".into()),
+                        }),
+                    );
+                }
                 s_dl.pending_downloads
                     .borrow_mut()
                     .insert(dl.id.clone(), (dl.clone(), responder));
@@ -1102,14 +1119,15 @@ fn start(handle: &AppHandle, request: Request, key: Option<String>) -> Res<Respo
             }
         }
         Request::Back => {
-            replay::moved(None);
+            replay::recorded_history_nav(handle, false);
             view.go_back().map_err(error)?;
         }
         Request::Forward => {
-            replay::moved(None);
+            replay::recorded_history_nav(handle, true);
             view.go_forward().map_err(error)?;
         }
         Request::Reload => {
+            replay::recorded_reload(handle);
             view.reload().map_err(error)?;
             let mut state = session.state.borrow_mut();
             state.loading = true;
@@ -2126,7 +2144,8 @@ async fn fill_login(app: &AppHandle, key: Option<String>, reference: VaultRef, e
     };
     let mut status = login_result(rx).await;
     if status == "waiting_submit" {
-        let async_val = tokio::time::timeout(Duration::from_secs(3), done_rx).await;
+        // 12s accommodates both disabled-button enablement (2s) and 2-step login polling (10s).
+        let async_val = tokio::time::timeout(Duration::from_secs(12), done_rx).await;
         let cleanup_id = done_id.clone();
         let cleanup_key = key.clone();
         let _ = main_thread(app, move |_| {
