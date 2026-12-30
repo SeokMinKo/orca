@@ -2009,6 +2009,34 @@ pub async fn ask_once(config: &Config, db: &Db, env: &ChildEnv, target: &ModelTa
     ask_once_inner(config, db, env, target, prompt, None, limit).await
 }
 
+const BROWSER_AI_CLAUDE_SYSTEM_PROMPT: &str = "You are a deterministic browser recovery JSON controller. Output ONLY one raw JSON object matching the requested action schema. Never add prose or markdown fences.";
+
+fn apply_browser_ai_claude_args(kind: Kind, call: &mut Invocation, browser_ai_screenshot_dir: Option<Option<&Path>>) {
+    if let (Some(shot_dir), Kind::Claude) = (browser_ai_screenshot_dir, kind) {
+        if !call.args.iter().any(|s| s == "--strict-mcp-config") {
+            call.args.push("--strict-mcp-config".into());
+        }
+        call.args.extend(strings(&[
+            "--mcp-config",
+            r#"{"mcpServers":{}}"#,
+            "--disable-slash-commands",
+            "--system-prompt",
+            BROWSER_AI_CLAUDE_SYSTEM_PROMPT,
+            "--no-session-persistence",
+        ]));
+        match shot_dir {
+            Some(dir) => {
+                call.args.extend(strings(&["--tools", "Read"]));
+                call.args.push("--add-dir".into());
+                call.args.push(dir.to_string_lossy().into_owned());
+            }
+            None => {
+                call.args.extend(strings(&["--tools", ""]));
+            }
+        }
+    }
+}
+
 /// Optional browser-AI restrictions for Claude one-shot calls (`Some(None)` disables all tools;
 /// `Some(Some(dir))` enables only `Read` within `dir` for optional screenshot inspection).
 async fn ask_once_inner(
@@ -2032,19 +2060,7 @@ async fn ask_once_inner(
     crate::platform::create_private_dir(&cwd).map_err(|e| e.to_string())?;
     let prompt = format!("Read only. Do not write files, run commands or open pages.\n{prompt}");
     let mut call = invocation(kind, &with_placeholders(base, target), &prompt, access, None, (&[], &cwd));
-    if let (Some(shot_dir), Kind::Claude) = (browser_ai_screenshot_dir, kind) {
-        call.args.push("--no-session-persistence".into());
-        match shot_dir {
-            Some(dir) => {
-                call.args.extend(strings(&["--tools", "Read"]));
-                call.args.push("--add-dir".into());
-                call.args.push(dir.to_string_lossy().into_owned());
-            }
-            None => {
-                call.args.extend(strings(&["--tools", ""]));
-            }
-        }
-    }
+    apply_browser_ai_claude_args(kind, &mut call, browser_ai_screenshot_dir);
     choose_model(kind, target, &mut call);
     let mut vars = env.vars();
     vars.extend(call.env);
@@ -3764,5 +3780,55 @@ sleep 60"#);
             assert_eq!(asks_natively(agent.id), agent.kind != Kind::Gemini, "{}", agent.id);
         }
         assert!(known(&db, "nobody").is_err() && !asks_natively("nobody"));
+    }
+
+    #[test]
+    fn browser_ai_claude_headless_flags_apply_only_to_browser_ai_claude_calls() {
+        let shot_dir = Path::new("/tmp/orca-lite-shots");
+
+        // 1. Browser-AI Claude without screenshot: strict empty MCP, no slash commands, JSON controller system prompt, no tools, never --bare.
+        let mut no_shot = call(Kind::Claude, AccessMode::Read, None);
+        apply_browser_ai_claude_args(Kind::Claude, &mut no_shot, Some(None));
+        assert_eq!(no_shot.args.iter().filter(|a| a.as_str() == "--strict-mcp-config").count(), 1);
+        assert!(no_shot.args.windows(2).any(|w| w == ["--mcp-config", r#"{"mcpServers":{}}"#]), "{:?}", no_shot.args);
+        assert!(no_shot.args.iter().any(|a| a == "--disable-slash-commands"));
+        assert!(
+            no_shot.args.windows(2).any(|w| w == ["--system-prompt", BROWSER_AI_CLAUDE_SYSTEM_PROMPT]),
+            "{:?}",
+            no_shot.args
+        );
+        assert!(no_shot.args.iter().any(|a| a == "--no-session-persistence"));
+        assert!(no_shot.args.windows(2).any(|w| w == ["--tools", ""]), "{:?}", no_shot.args);
+        assert!(!no_shot.args.iter().any(|a| a == "--add-dir"));
+        assert!(!no_shot.args.iter().any(|a| a == "--bare"));
+
+        // 2. Browser-AI Claude with screenshot directory: keeps headless flags + Read tool scoped to shot_dir, never --bare.
+        let mut with_shot = call(Kind::Claude, AccessMode::Read, None);
+        apply_browser_ai_claude_args(Kind::Claude, &mut with_shot, Some(Some(shot_dir)));
+        assert_eq!(with_shot.args.iter().filter(|a| a.as_str() == "--strict-mcp-config").count(), 1);
+        assert!(with_shot.args.windows(2).any(|w| w == ["--mcp-config", r#"{"mcpServers":{}}"#]));
+        assert!(with_shot.args.iter().any(|a| a == "--disable-slash-commands"));
+        assert!(with_shot.args.windows(2).any(|w| w == ["--system-prompt", BROWSER_AI_CLAUDE_SYSTEM_PROMPT]));
+        assert!(with_shot.args.iter().any(|a| a == "--no-session-persistence"));
+        assert!(with_shot.args.windows(2).any(|w| w == ["--tools", "Read"]));
+        assert!(with_shot.args.windows(2).any(|w| w == ["--add-dir", "/tmp/orca-lite-shots"]));
+        assert!(!with_shot.args.iter().any(|a| a == "--bare"));
+
+        // 3. Regular (non-browser-AI) Claude ask_once call: MUST NOT receive browser-AI headless flags.
+        let mut normal_claude = call(Kind::Claude, AccessMode::Read, None);
+        let before_normal = normal_claude.args.clone();
+        apply_browser_ai_claude_args(Kind::Claude, &mut normal_claude, None);
+        assert_eq!(normal_claude.args, before_normal);
+        for flag in ["--mcp-config", "--disable-slash-commands", "--system-prompt", "--no-session-persistence", "--tools", "--bare"] {
+            assert!(!normal_claude.args.iter().any(|a| a == flag), "{flag} leaked into non-browser-AI Claude args");
+        }
+
+        // 4. Non-Claude browser-AI calls (e.g. Codex, Gemini, Antigravity, OpenCode): MUST NOT receive Claude flags.
+        for kind in [Kind::Codex, Kind::Antigravity, Kind::Gemini, Kind::OpenCode, Kind::Custom] {
+            let mut other = call(kind, AccessMode::Read, None);
+            let before = other.args.clone();
+            apply_browser_ai_claude_args(kind, &mut other, Some(Some(shot_dir)));
+            assert_eq!(other.args, before, "{kind:?} should not get Claude browser-AI flags");
+        }
     }
 }

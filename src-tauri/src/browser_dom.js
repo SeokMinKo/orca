@@ -899,6 +899,67 @@
           alerts.push(msg)
         }
       }
+      const inVp = (el) => {
+        const r = el.getBoundingClientRect()
+        const rects = el.getClientRects()
+        const hasGeom = typeof rects[0]?.width === 'number' || r.width > 0 || r.height > 0 || r.top !== 0 || r.left !== 0
+        if (!hasGeom) return true
+        if (r.width <= 0 || r.height <= 0) return false
+        return r.bottom > 0 && r.top < vpH && r.right > 0 && r.left < vpW
+      }
+      const countRows = (el) => {
+        if (!el) return undefined
+        if (el.localName === 'table') return el.rows?.length ?? el.querySelectorAll('tr').length
+        if (el.getAttribute?.('role') === 'table') return el.querySelectorAll('[role="row"]').length
+        if (el.localName === 'ul' || el.localName === 'ol') return el.children?.length ?? 0
+        return undefined
+      }
+      const landmarks = []
+      const seenLandmarks = new Set()
+      for (const el of document.querySelectorAll('table[id],table[data-testid],[role="table"],ul[id],ol[id],[data-testid]')) {
+        if (landmarks.length >= 12) break
+        if (seenLandmarks.has(el) || elRefMap.has(el) || !strictVisible(el)) continue
+        if (isSensitiveField(el) || el.closest?.('[data-sensitive]') || el.querySelector?.('input[type="password" i],[data-sensitive]')) continue
+        const css = selector(el)
+        if (!css) continue
+        seenLandmarks.add(el)
+        const lm = {
+          selector: css,
+          tag: text(el.localName, 64),
+          id: text(el.id || '', 128),
+          role: text(role(el), 64),
+          inViewport: inVp(el),
+        }
+        const rc = countRows(el)
+        if (rc !== undefined) lm.rowCount = rc
+        landmarks.push(lm)
+      }
+      const probeRe = /password|passwd|passphrase|passcode|pwd|비밀번호|패스워드/i
+      const matchedTargets = []
+      if (Array.isArray(request.probe_selectors)) {
+        const seenProbes = new Set()
+        for (const rawSel of request.probe_selectors) {
+          if (matchedTargets.length >= 8) break
+          if (typeof rawSel !== 'string') continue
+          const sel = rawSel.trim()
+          if (!sel || sel.length > 1024 || seenProbes.has(sel) || probeRe.test(sel)) continue
+          seenProbes.add(sel)
+          let el = null
+          try { el = document.querySelector(sel) } catch { continue }
+          if (el && (isSensitiveField(el) || el.closest?.('[data-sensitive]') || el.querySelector?.('input[type="password" i],[data-sensitive]'))) continue
+          const vis = Boolean(el && strictVisible(el))
+          const inV = Boolean(vis && inVp(el))
+          const entry = {
+            selector: text(sel, 1024),
+            present: Boolean(el),
+            visible: vis,
+            inViewport: inV,
+          }
+          const rc = countRows(el)
+          if (rc !== undefined) entry.rowCount = rc
+          matchedTargets.push(entry)
+        }
+      }
       const bodySummary = collectBodySummary(2500)
       const hasPasswordField = Array.from(document.querySelectorAll('input[type="password" i]')).some(strictVisible)
       const fpSource = [
@@ -907,6 +968,7 @@
         String(modalInfos.length),
         alerts.join('|'),
         elements.slice(0, 25).map((e) => e.selector + ':' + e.text + ':' + (e.state.value || '') + ':' + (e.inViewport ? 1 : 0)).join('|'),
+        matchedTargets.map((t) => t.selector + ':' + (t.present ? 1 : 0) + ':' + (t.visible ? 1 : 0) + ':' + (t.rowCount ?? '')).join('|'),
         bodySummary.slice(0, 400),
       ].join('||')
       const domFingerprint = fnv1a(fpSource)
@@ -923,6 +985,8 @@
         elements,
         modals: modalInfos,
         alerts,
+        landmarks,
+        matchedTargets,
         bodySummary,
         hasPasswordField,
         domFingerprint,

@@ -1051,12 +1051,16 @@ def run_phase11b(h):
             versions_after_run1 = h.bcli("actions", "versions", "p11b-spa-orders")
             backups_file = h.profile.data / "browser-action-backups.json"
             h.metrics["axis1_run1"] = dict(
+                status=run1_ai.get("status"),
                 provider=run1_ai.get("aiProvider"),
                 aiCalls=run1_ai.get("aiCalls"),
                 aiLatencyMs=run1_ai.get("aiLatencyMs"),
                 wallSeconds=run1_secs,
                 newVersion=rec.get("newVersion"),
                 stepsCount=len(hardened_action["steps"]) if hardened_action else 0,
+                reason=run1_ai.get("reason"),
+                error=run1_ai.get("error"),
+                aiTrace=run1_ai.get("aiTrace"),
             )
             h.check(
                 f"Axis 1 (Run 1b, provider={h.provider}): AI autonomous resume recovers mutated SPA v2 & auto-applies RecoveryPatch (v2, backup, guide, history)",
@@ -1079,8 +1083,11 @@ def run_phase11b(h):
                 and stat.S_IMODE(backups_file.stat().st_mode) == 0o600,
                 dict(
                     status=run1_ai["status"],
+                    reason=run1_ai.get("reason"),
+                    error=run1_ai.get("error"),
                     aiCalls=run1_ai.get("aiCalls"),
                     aiProvider=run1_ai.get("aiProvider"),
+                    aiTrace=run1_ai.get("aiTrace"),
                     wallSeconds=run1_secs,
                     recovery=rec,
                     rows=run1_rows,

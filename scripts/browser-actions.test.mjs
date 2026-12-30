@@ -348,3 +348,76 @@ test('act executes multiline Enter, scroll, dismiss_popup, and login_outcome det
   assert.ok(!JSON.stringify(outcome).includes('secret-pw-00'))
   p.window.close()
 })
+
+test('observe reports non-interactive data landmarks and matchedTargets readiness while blocking password probes (0B secrets)', () => {
+  const p = page(`
+    <main>
+      <button id="query-run-v2" data-testid="query-run-v2" type="button">조회</button>
+      <table id="result-table">
+        <thead><tr><th>Order</th><th>Status</th></tr></thead>
+        <tbody><tr><td>ORDER-7741</td><td>STATUS-CONFIRMED</td></tr></tbody>
+      </table>
+      <ul id="items-list"><li>A</li><li>B</li><li>C</li></ul>
+      <div id="summary-card" data-testid="summary-card">Ready</div>
+      <table id="hidden-table" hidden><tr><td>Hidden</td></tr></table>
+      <div id="login-box" data-testid="login-box">
+        <input id="pw" type="password" value="hunter2-secret">
+      </div>
+      <div id="late-host"></div>
+    </main>
+  `)
+  const observe = (probe_selectors) => {
+    p.sent.length = 0
+    p.run({ action: 'observe', max_elements: 80, probe_selectors }, 'id')
+    return p.sent.find((m) => m.type === 'rpc_reply').result
+  }
+
+  const probes = ['#result-table', '#late-table', '#hidden-table', '#user-password', 'input[type="password"]', '#pw']
+  const obs1 = observe(probes)
+
+  // Landmarks include visible non-interactive data containers, exclude interactive elements, hidden tables, and password containers.
+  const lmBySel = Object.fromEntries(obs1.landmarks.map((l) => [l.selector, l]))
+  assert.ok(lmBySel['#result-table'], 'result table should be reported in landmarks')
+  assert.equal(lmBySel['#result-table'].tag, 'table')
+  assert.equal(lmBySel['#result-table'].id, 'result-table')
+  assert.equal(lmBySel['#result-table'].rowCount, 2)
+  assert.equal(lmBySel['#result-table'].inViewport, true)
+  assert.equal(lmBySel['#items-list']?.rowCount, 3)
+  assert.ok(lmBySel['#summary-card'], 'visible non-interactive data-testid container should be in landmarks')
+  assert.equal(lmBySel['#query-run-v2'], undefined, 'interactive button already in elements must not duplicate in landmarks')
+  assert.equal(lmBySel['#hidden-table'], undefined, 'hidden table must not appear in landmarks')
+  assert.equal(lmBySel['#login-box'], undefined, 'container holding password input must not appear in landmarks')
+
+  // matchedTargets reports presence/visibility/rowCount and strictly blocks password selectors & password nodes.
+  const mtBySel = Object.fromEntries(obs1.matchedTargets.map((m) => [m.selector, m]))
+  assert.deepEqual(mtBySel['#result-table'], {
+    selector: '#result-table',
+    present: true,
+    visible: true,
+    inViewport: true,
+    rowCount: 2,
+  })
+  assert.deepEqual(mtBySel['#late-table'], {
+    selector: '#late-table',
+    present: false,
+    visible: false,
+    inViewport: false,
+  })
+  assert.equal(mtBySel['#hidden-table']?.present, true)
+  assert.equal(mtBySel['#hidden-table']?.visible, false)
+  assert.equal(mtBySel['#hidden-table']?.inViewport, false)
+  assert.equal(mtBySel['#user-password'], undefined, 'password selector must be blocked')
+  assert.equal(mtBySel['input[type="password"]'], undefined, 'password input selector must be blocked')
+  assert.equal(mtBySel['#pw'], undefined, 'password element match must be blocked even without password in selector')
+  assert.ok(!JSON.stringify(obs1).includes('hunter2-secret'), '0B password value exposure')
+
+  // domFingerprint reflects matchedTargets changes immediately when a new table renders.
+  p.$('#late-host').innerHTML = '<table id="late-table"><tr><td>Row1</td></tr></table>'
+  const obs2 = observe(probes)
+  assert.notEqual(obs2.domFingerprint, obs1.domFingerprint)
+  const lateAfter = obs2.matchedTargets.find((m) => m.selector === '#late-table')
+  assert.equal(lateAfter?.present, true)
+  assert.equal(lateAfter?.visible, true)
+  assert.equal(lateAfter?.rowCount, 1)
+  p.window.close()
+})
