@@ -65,6 +65,7 @@ pub struct NativeCallbacks {
     pub on_main_frame_blocked: Rc<dyn Fn(String)>,
     pub on_main_http_status: Rc<dyn Fn(u16)>,
     pub on_load_failed: Rc<dyn Fn(BrowserLoadError)>,
+    pub on_loading_stopped: Rc<dyn Fn()>,
     pub on_did_commit: Rc<dyn Fn()>,
     pub on_zoom_changed: Rc<dyn Fn(f64)>,
     pub on_shortcut: Rc<dyn Fn(&'static str)>,
@@ -493,17 +494,30 @@ mod macos_impl {
         let domain = error.domain().to_string();
         // Ignore benign cancellation (-999) and policy-interrupted-for-download (WebKit 102).
         if (domain == "NSURLErrorDomain" && code == -999) || (domain == "WebKitErrorDomain" && code == 102) {
+            // SAFETY: querying main-thread WKWebView loading state.
+            if !unsafe { webview.isLoading() } {
+                (callbacks.on_loading_stopped)();
+            }
             return;
         }
         let message = error.localizedDescription().to_string();
         let user_info = error.userInfo();
-        // SAFETY: reading standard NSErrorFailingURLStringKey from NSError userInfo dictionary.
+        // SAFETY: reading standard NSURLErrorFailingURLStringErrorKey / NSURLErrorFailingURLErrorKey from NSError userInfo.
         let failing_url: Option<String> = unsafe {
-            let obj: Option<Retained<AnyObject>> =
+            let str_obj: Option<Retained<AnyObject>> =
                 msg_send![&user_info, objectForKey: ns_string!("NSErrorFailingURLStringKey")];
-            obj.and_then(|o| o.downcast::<NSString>().ok())
+            let url_obj: Option<Retained<AnyObject>> =
+                msg_send![&user_info, objectForKey: ns_string!("NSErrorFailingURLKey")];
+            str_obj
+                .and_then(|o| o.downcast::<NSString>().ok())
                 .map(|s| s.to_string())
-                .or_else(|| webview.URL().and_then(|u| u.absoluteString()).map(|s| s.to_string()))
+                .or_else(|| {
+                    url_obj
+                        .and_then(|o| o.downcast::<NSURL>().ok())
+                        .and_then(|u| u.absoluteString())
+                        .map(|s| s.to_string())
+                })
+                .filter(|s| !s.is_empty())
         };
         (callbacks.on_load_failed)(BrowserLoadError {
             code,
@@ -991,6 +1005,78 @@ mod macos_impl {
         }
     }
 
+    fn commit_macos_magnification(webview: &WKWebView, on_zoom_changed: &dyn Fn(f64)) -> f64 {
+        // SAFETY: reading and updating WKWebView magnification/pageZoom on the main thread.
+        unsafe {
+            let mag = webview.magnification();
+            let page_zoom = webview.pageZoom();
+            if (mag - 1.0).abs() > 0.01 {
+                let effective = store::clamp_zoom(page_zoom * mag);
+                webview.setMagnification(1.0);
+                webview.setPageZoom(effective);
+                on_zoom_changed(effective);
+                effective
+            } else {
+                page_zoom
+            }
+        }
+    }
+
+    fn classify_macos_shortcut(chars: &str, shift: bool, code: u16) -> Option<&'static str> {
+        match (chars, shift, code) {
+            ("=", _, _) | ("+", _, _) | (_, _, 69) => Some("zoom_in"),
+            ("-", _, _) | ("_", _, _) | (_, _, 78) => Some("zoom_out"),
+            ("0", false, _) | (_, false, 82) => Some("zoom_reset"),
+            ("l", false, _) => Some("focus_address"),
+            ("r", false, _) => Some("reload"),
+            ("[", false, _) => Some("back"),
+            ("]", false, _) => Some("forward"),
+            ("f", false, _) => Some("find"),
+            ("m", true, _) => Some("toggle_maximize"),
+            _ => None,
+        }
+    }
+
+    fn dispatch_macos_shortcut(webview: &WKWebView, action: &'static str, on_shortcut: &dyn Fn(&'static str)) {
+        if matches!(action, "focus_address" | "find") {
+            if let Some(window) = webview.window() {
+                // SAFETY: querying WKWebView superview on the main thread.
+                let parent = unsafe { webview.superview() };
+                if let Some(parent) = parent {
+                    window.makeFirstResponder(Some(&parent));
+                }
+            }
+        }
+        on_shortcut(action);
+    }
+
+    pub(crate) fn qa_probe_magnify(view: &WebView, factor: f64, on_zoom_changed: &dyn Fn(f64)) -> (bool, f64) {
+        let webview: Retained<WKWebView> = Retained::into_super(view.webview());
+        // SAFETY: called on the main thread while `view` is alive in disposable QA Scene 27.
+        let allows = unsafe { webview.allowsMagnification() };
+        // SAFETY: updating WKWebView magnification on the main thread in disposable QA Scene 27.
+        unsafe { webview.setMagnification(factor) };
+        let effective = commit_macos_magnification(&webview, on_zoom_changed);
+        (allows, effective)
+    }
+
+    pub(crate) fn qa_probe_key(
+        view: &WebView,
+        chars: &str,
+        shift: bool,
+        code: u16,
+        on_shortcut: &dyn Fn(&'static str),
+    ) -> Option<&'static str> {
+        let lower = chars.to_ascii_lowercase();
+        let action = classify_macos_shortcut(&lower, shift, code)?;
+        let webview: Retained<WKWebView> = Retained::into_super(view.webview());
+        if let Some(window) = webview.window() {
+            window.makeFirstResponder(Some(&webview));
+        }
+        dispatch_macos_shortcut(&webview, action, on_shortcut);
+        Some(action)
+    }
+
     pub fn install(view: &WebView, callbacks: NativeCallbacks) -> Result<NativeHooks, String> {
         let mtm = MainThreadMarker::new().ok_or("Must install browser hooks on main thread")?;
         let webview: Retained<WKWebView> = Retained::into_super(view.webview());
@@ -1019,14 +1105,7 @@ mod macos_impl {
                 let kind = ev.r#type();
                 if kind == NSEventType::Magnify {
                     if !mon_webview.isHiddenOrHasHiddenAncestor() && ev.phase() == NSEventPhase::Ended {
-                        let mag = mon_webview.magnification();
-                        if (mag - 1.0).abs() > 0.01 {
-                            let page_zoom = mon_webview.pageZoom();
-                            let effective = store::clamp_zoom(page_zoom * mag);
-                            mon_webview.setMagnification(1.0);
-                            mon_webview.setPageZoom(effective);
-                            (mon_cb.on_zoom_changed)(effective);
-                        }
+                        commit_macos_magnification(&mon_webview, &*mon_cb.on_zoom_changed);
                     }
                     return event.as_ptr();
                 }
@@ -1046,27 +1125,8 @@ mod macos_impl {
                     .map(|s| s.to_string().to_ascii_lowercase())
                     .unwrap_or_default();
                 let code = ev.keyCode();
-                let action = match (chars.as_str(), shift, code) {
-                    ("=", _, _) | ("+", _, _) | (_, _, 69) => Some("zoom_in"),
-                    ("-", _, _) | ("_", _, _) | (_, _, 78) => Some("zoom_out"),
-                    ("0", false, _) | (_, false, 82) => Some("zoom_reset"),
-                    ("l", false, _) => Some("focus_address"),
-                    ("r", false, _) => Some("reload"),
-                    ("[", false, _) => Some("back"),
-                    ("]", false, _) => Some("forward"),
-                    ("f", false, _) => Some("find"),
-                    ("m", true, _) => Some("toggle_maximize"),
-                    _ => None,
-                };
-                if let Some(action) = action {
-                    if matches!(action, "focus_address" | "find") {
-                        if let Some(window) = mon_webview.window() {
-                            if let Some(parent) = mon_webview.superview() {
-                                window.makeFirstResponder(Some(&parent));
-                            }
-                        }
-                    }
-                    (mon_cb.on_shortcut)(action);
+                if let Some(action) = classify_macos_shortcut(chars.as_str(), shift, code) {
+                    dispatch_macos_shortcut(&mon_webview, action, &*mon_cb.on_shortcut);
                     return ptr::null_mut();
                 }
                 event.as_ptr()
@@ -1089,6 +1149,8 @@ mod macos_impl {
 
 #[cfg(target_os = "macos")]
 use macos_impl::{PlatformDialogReply, PlatformDownloadReply};
+#[cfg(target_os = "macos")]
+pub(crate) use macos_impl::{qa_probe_key, qa_probe_magnify};
 #[cfg(target_os = "macos")]
 pub use macos_impl::{install, NativeHooks};
 
@@ -1369,7 +1431,9 @@ mod windows_impl {
                             let mut err_status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
                             let _ = args.WebErrorStatus(&mut err_status);
                             let is_http_response = (400..=599).contains(&http_code);
-                            if err_status != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED && !is_http_response {
+                            if err_status == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
+                                (nav_cb.on_loading_stopped)();
+                            } else if !is_http_response {
                                 let url = webview
                                     .as_ref()
                                     .and_then(|w| {
@@ -1646,6 +1710,22 @@ mod windows_impl {
 use windows_impl::{PlatformDialogReply, PlatformDownloadReply};
 #[cfg(windows)]
 pub use windows_impl::{install, NativeHooks};
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn qa_probe_magnify(_view: &WebView, _factor: f64, _on_zoom_changed: &dyn Fn(f64)) -> (bool, f64) {
+    (false, 1.0)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn qa_probe_key(
+    _view: &WebView,
+    _chars: &str,
+    _shift: bool,
+    _code: u16,
+    _on_shortcut: &dyn Fn(&'static str),
+) -> Option<&'static str> {
+    None
+}
 
 #[cfg(windows)]
 pub fn capture(view: &WebView, send: Snapshot) -> Result<(), String> {

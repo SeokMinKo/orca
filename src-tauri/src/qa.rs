@@ -16,6 +16,8 @@ pub const WAVE_A: u8 = 24;
 pub const WAVE_B: u8 = 25;
 /// Impeccable v4.13.22 live visual audit & screenshot capture across Light/Dark themes and 900/1280/1440px widths.
 pub const IMPECCABLE: u8 = 26;
+/// Phase 11A live E2E: maximize/restore, webview lifecycle & restart persistence, basic browser features, replay/Vault P0s, and Page Chat.
+pub const PHASE11A: u8 = 27;
 
 pub fn scene(hidden: bool, data: &Path, value: &str) -> Option<u8> {
     let folder = data.parent()?;
@@ -25,7 +27,7 @@ pub fn scene(hidden: bool, data: &Path, value: &str) -> Option<u8> {
     {
         return None;
     }
-    value.parse().ok().filter(|n| *n <= IMPECCABLE)
+    value.parse().ok().filter(|n| *n <= PHASE11A)
 }
 
 #[cfg(target_os = "macos")]
@@ -79,6 +81,24 @@ pub fn watch_probe(handle: tauri::AppHandle) {
                 if handle.state::<crate::App>().qa_scene == Some(IMPECCABLE) {
                     if let Ok(seq) = rest.trim().parse::<u32>() {
                         capture_framed(&handle, seq);
+                    }
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("browser_magnify ") {
+                if handle.state::<crate::App>().qa_scene == Some(PHASE11A) {
+                    if let Ok(factor) = rest.trim().parse::<f64>() {
+                        let h = handle.clone();
+                        let _ = handle.run_on_main_thread(move || crate::sidecar_browser::qa_probe_magnify(&h, factor));
+                    }
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("browser_key ") {
+                if handle.state::<crate::App>().qa_scene == Some(PHASE11A) {
+                    let mut parts = rest.split_whitespace();
+                    if let Some(ch) = parts.next() {
+                        let shift = parts.next().is_some_and(|s| s == "1" || s == "true");
+                        let code = parts.next().and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+                        let ch = ch.to_owned();
+                        let h = handle.clone();
+                        let _ = handle.run_on_main_thread(move || crate::sidecar_browser::qa_probe_key(&h, &ch, shift, code));
                     }
                 }
             }

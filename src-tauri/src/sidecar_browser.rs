@@ -238,6 +238,9 @@ fn emit(handle: &AppHandle, event: &str, payload: Value) {
         );
     }
 }
+pub(super) fn reveal(handle: &AppHandle) {
+    emit(handle, "browser:reveal", Value::Null);
+}
 impl Session {
     // A same-document navigation changes the engine URL without a page-load callback.
     fn sync_url(&self, view: &WebView) -> bool {
@@ -736,6 +739,7 @@ fn build(handle: &AppHandle) -> Res<Rc<Browser>> {
         let (s_will, s_blk, h_blk) = (session.clone(), session.clone(), handle.clone());
         let (s_http, h_http) = (session.clone(), handle.clone());
         let (s_fail, h_fail) = (session.clone(), handle.clone());
+        let (s_stop, h_stop) = (session.clone(), handle.clone());
         let s_commit = session.clone();
         let (s_zoom, h_zoom) = (session.clone(), handle.clone());
         let (s_key, h_key) = (session.clone(), handle.clone());
@@ -758,7 +762,7 @@ fn build(handle: &AppHandle) -> Res<Rc<Browser>> {
                 s_http.state.borrow_mut().http_status = Some(status);
                 s_http.publish(&h_http);
             }),
-            on_load_failed: Rc::new(move |err| {
+            on_load_failed: Rc::new(move |mut err| {
                 log(
                     "warn",
                     "browser_load_failed",
@@ -766,12 +770,27 @@ fn build(handle: &AppHandle) -> Res<Rc<Browser>> {
                 );
                 {
                     let mut state = s_fail.state.borrow_mut();
+                    if err.url.is_empty() && !state.url.is_empty() && state.url != "about:blank" {
+                        err.url = state.url.clone();
+                    }
                     state.loading = false;
                     state.can_stop = false;
                     state.load_error = Some(err);
                 }
                 replay::load_failed();
                 s_fail.publish(&h_fail);
+            }),
+            on_loading_stopped: Rc::new(move || {
+                let was_loading = {
+                    let mut state = s_stop.state.borrow_mut();
+                    let prev = state.loading;
+                    state.loading = false;
+                    state.can_stop = false;
+                    prev
+                };
+                if was_loading {
+                    s_stop.publish(&h_stop);
+                }
             }),
             on_did_commit: Rc::new(move || {
                 s_commit.state.borrow_mut().load_error = None;
@@ -1057,6 +1076,7 @@ fn start(handle: &AppHandle, request: Request, key: Option<String>) -> Res<Respo
     if synced && session.state.borrow().url != previous {
         session.publish(handle);
     }
+    let is_open_request = matches!(request, Request::Open { .. });
     match request {
         Request::Open { url } | Request::Navigate { url } => {
             let url = browser_policy::destination(&url)?;
@@ -1076,6 +1096,10 @@ fn start(handle: &AppHandle, request: Request, key: Option<String>) -> Res<Respo
             state.picker_enabled = false;
             session.draft.take();
             session.refs.borrow_mut().clear();
+            drop(state);
+            if is_open_request {
+                reveal(handle);
+            }
         }
         Request::Back => {
             replay::moved(None);
@@ -1332,6 +1356,7 @@ pub async fn browser_open(app: AppHandle, url: Option<String>) -> Res<Value> {
     }
     main_thread(&app, |handle| {
         if let Some(browser) = current() {
+            reveal(handle);
             browser.session.publish(handle);
             let out = json!(*browser.session.state.borrow());
             return Ok(out);
@@ -1352,6 +1377,9 @@ pub async fn browser_hide(app: AppHandle) -> Res<Value> {
         };
         browser.view.set_visible(false).map_err(error)?;
         browser.session.state.borrow_mut().visible = false;
+        if handle.state::<App>().qa_scene == Some(crate::qa::PHASE11A) {
+            log("info", "qa_browser_visible", json!({"visible":false}));
+        }
         browser.session.publish(handle);
         let out = json!(*browser.session.state.borrow());
         Ok(out)
@@ -1379,6 +1407,7 @@ pub async fn browser_show(
         }
         browser.view.set_visible(true).map_err(error)?;
         browser.session.state.borrow_mut().visible = true;
+        reveal(handle);
         browser.session.publish(handle);
         let out = json!(*browser.session.state.borrow());
         Ok(out)
@@ -1621,7 +1650,7 @@ pub async fn browser_set_bounds(app: AppHandle, x: f64, y: f64, width: f64, heig
     main_thread(&app, move |handle| {
         let browser = active()?;
         browser.view.set_bounds(bounds(x, y, width, height, scale_factor)?).map_err(error)?;
-        if handle.state::<App>().qa_scene == Some(crate::qa::BROWSER_TOOLS) {
+        if matches!(handle.state::<App>().qa_scene, Some(crate::qa::BROWSER_TOOLS | crate::qa::PHASE11A)) {
             let actual = browser.view.bounds().map_err(error)?;
             let pos = actual.position.to_logical::<f64>(scale_factor);
             let size = actual.size.to_logical::<f64>(scale_factor);
@@ -1637,12 +1666,46 @@ pub async fn browser_set_visible(app: AppHandle, visible: bool) -> Res<()> {
         let browser = active()?;
         browser.view.set_visible(visible).map_err(error)?;
         browser.session.state.borrow_mut().visible = visible;
-        if handle.state::<App>().qa_scene == Some(crate::qa::COMPOSER) {
+        if matches!(handle.state::<App>().qa_scene, Some(crate::qa::COMPOSER | crate::qa::PHASE11A)) {
             log("info", "qa_browser_visible", json!({"visible":visible}));
         }
         Ok(())
     })
     .await
+}
+
+pub(crate) fn qa_probe_magnify(handle: &AppHandle, factor: f64) {
+    if handle.state::<App>().qa_scene != Some(crate::qa::PHASE11A) {
+        return;
+    }
+    let Some(browser) = current() else {
+        return;
+    };
+    let (allows, effective) = browser_native::qa_probe_magnify(&browser.view, factor, &|z| {
+        browser.session.sync_native_zoom(handle, z);
+    });
+    log(
+        "info",
+        "qa_browser_magnify",
+        json!({"allows":allows,"factor":factor,"effective":effective}),
+    );
+}
+
+pub(crate) fn qa_probe_key(handle: &AppHandle, chars: &str, shift: bool, code: u16) {
+    if handle.state::<App>().qa_scene != Some(crate::qa::PHASE11A) {
+        return;
+    }
+    let Some(browser) = current() else {
+        return;
+    };
+    let action = browser_native::qa_probe_key(&browser.view, chars, shift, code, &|act| {
+        browser.session.handle_shortcut(handle, act);
+    });
+    log(
+        "info",
+        "qa_browser_key",
+        json!({"chars":chars,"shift":shift,"code":code,"action":action}),
+    );
 }
 #[tauri::command]
 pub async fn browser_screenshot(app: AppHandle) -> Res<Value> {

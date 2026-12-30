@@ -99,15 +99,20 @@ export function App({ onReady }: { onReady?: () => void }) {
     const asked = on('sidecar://ask-bot', ({ bot, prompt, context, includeContext }) =>
       receiveHandoff(prompt, () => askInChat(bot, prompt, { context, includeContext })))
     let browserOpen = false
+    const showBrowser = () => {
+      const { sidecarOpen, sidecarTab } = useApp.getState().settings
+      if (!sidecarOpen || sidecarTab !== ':browser') {
+        updateSettings({ sidecarOpen: true, sidecarTab: ':browser' })
+      }
+    }
     const browserState = on('browser:state', ({ open }) => {
       if (!active || browserOpen === open) return
       browserOpen = open
-      const { sidecarOpen, sidecarTab } = useApp.getState().settings
-      if (open && (!sidecarOpen || sidecarTab !== ':browser')) {
-        updateSettings({ sidecarOpen: true, sidecarTab: ':browser' })
-      } else if (!open) {
-        browserClosed()
-      }
+      if (open) showBrowser()
+      else browserClosed()
+    })
+    const browserRevealed = on('browser:reveal', () => {
+      if (active) showBrowser()
     })
     // The browser itself says so while it is on screen.
     const downloaded = on('browser:download-finished', (event) => {
@@ -116,7 +121,7 @@ export function App({ onReady }: { onReady?: () => void }) {
       else toast.error(`${event.filename} 다운로드 실패`, { description: event.error ?? undefined })
     })
     const shown = on('file://request', (request) => void showFile(request))
-    return () => { active = false; stop(); exited(); asked(); browserState(); downloaded(); shown() }
+    return () => { active = false; stop(); exited(); asked(); browserState(); browserRevealed(); downloaded(); shown() }
   }, [])
   useAgentReports()
   useStatusLine()

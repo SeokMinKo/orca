@@ -227,13 +227,18 @@ const steps = [0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2]
 
 function Zoom({ factor, enabled, fail }: { factor: number; enabled: boolean; fail: (reason: unknown) => void }) {
   const [scale, setScale] = useState(factor)
-  useEffect(() => setScale(factor), [factor])
+  const scaleRef = useRef(factor)
+  useEffect(() => { scaleRef.current = factor; setScale(factor) }, [factor])
   const zoom = useCallback((direction: number) => {
+    const prev = scaleRef.current
     const next = direction === 0 ? 1 : direction > 0
-      ? steps.find(x => x > scale) ?? 2 : steps.findLast(x => x < scale) ?? 0.5
+      ? steps.find(x => x > prev) ?? 2 : steps.findLast(x => x < prev) ?? 0.5
+    scaleRef.current = next
     setScale(next)
-    void browser.setZoom(next).catch(error => { setScale(factor); fail(error) })
-  }, [factor, scale, fail])
+    void browser.setZoom(next).catch(error => { scaleRef.current = factor; setScale(factor); fail(error) })
+  }, [factor, fail])
+  const latestZoom = useRef(zoom)
+  latestZoom.current = zoom
   useEffect(() => {
     if (!enabled) return
     const shortcut = (e: KeyboardEvent) => {
@@ -241,14 +246,14 @@ function Zoom({ factor, enabled, fail }: { factor: number; enabled: boolean; fai
       if (!['=', '+', '-', '0'].includes(e.key)) return
       e.preventDefault()
       e.stopImmediatePropagation()
-      zoom(e.key === '0' ? 0 : e.key === '-' ? -1 : 1)
+      latestZoom.current(e.key === '0' ? 0 : e.key === '-' ? -1 : 1)
     }
     window.addEventListener('keydown', shortcut, true)
     const stop = on('browser:zoom-key', direction => {
-      if (!document.querySelector(overlay)) zoom(direction)
+      if (!document.querySelector(overlay)) latestZoom.current(direction)
     })
     return () => { stop(); window.removeEventListener('keydown', shortcut, true) }
-  }, [enabled, zoom])
+  }, [enabled])
   return <>
     <IconButton label="Zoom out" disabled={!enabled || scale <= 0.5} onClick={() => zoom(-1)}><Minus /></IconButton>
     <Button size="xs" variant="ghost" className="px-1 tabular-nums" aria-label="Reset zoom" disabled={!enabled}

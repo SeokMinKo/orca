@@ -214,3 +214,15 @@ it('clears masked input at submission and omits unchanged secrets during setting
   await press('Delete credential')
   expect(ipc).toHaveBeenCalledWith('browser_vault_remove', { id: 'v' })
 })
+
+it('handles rapid consecutive browser:zoom-key events without dropping steps', async () => {
+  const ipc = await setup()
+  await act(async () => {
+    await emit('browser:zoom-key', 1)
+    await emit('browser:zoom-key', 1)
+    await emit('browser:zoom-key', -1)
+    await emit('browser:zoom-key', 0)
+  })
+  const zooms = ipc.mock.calls.filter(([name]) => name === 'browser_set_zoom').map(([, args]) => (args as { factor: number }).factor)
+  expect(zooms).toEqual([1.1, 1.25, 1.1, 1])
+})

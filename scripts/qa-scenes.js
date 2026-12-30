@@ -51,6 +51,370 @@ async (scene) => {
     return
   }
   try {
+    if (scene === 27) {
+      // scripts/qa-phase11a-e2e.py coordinates Phase 11A live E2E across Sessions 1 & 2 (App Restart).
+      const record = (event, data) => invoke('log_event', { level: 'info', event, data })
+      const detailsSheet = new CSSStyleSheet()
+      detailsSheet.replaceSync('details::details-content { transition: none !important } [data-slot="dialog-overlay"][data-state="closed"], [data-slot="dialog-content"][data-state="closed"], [data-slot="popover-content"][data-state="closed"] { animation: none !important; transition: none !important }')
+      document.adoptedStyleSheets = [...document.adoptedStyleSheets, detailsSheet]
+
+      const name = el => (
+        el.getAttribute('aria-label') ||
+        [...(el.labels ?? [])].map(l => l.querySelector('span')?.textContent?.trim()).find(Boolean) ||
+        el.textContent || ''
+      ).trim()
+      const findEl = (label, within = () => document, prefix = false) =>
+        [...within()?.querySelectorAll('button, [role=tab], [role=checkbox], textarea, select, input') ?? []]
+          .find(el => {
+            const n = name(el)
+            return (prefix ? n.startsWith(label) : n === label) && !el.disabled
+          })
+      const get = (label, within = () => document, prefix = false, ms = 15000) =>
+        wait(label, () => findEl(label, within, prefix), ms)
+      const click = async (label, within, prefix = false) => (await get(label, within, prefix)).click()
+      const set = async (label, value, within) => {
+        const node = await get(label, within)
+        await wait(label + ' offers ' + value, () => node.tagName !== 'SELECT' || [...node.options].some(o => o.value === value))
+        Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), 'value').set.call(node, value)
+        if (node.tagName !== 'SELECT' && typeof node.setSelectionRange === 'function') {
+          try { node.setSelectionRange(value.length, value.length) } catch {}
+        }
+        node.dispatchEvent(new Event(node.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }))
+        return node
+      }
+      const browserSection = () => document.querySelector('section[aria-label="Browser"]')
+      const dock = () => document.querySelector('aside[aria-label="Sidecar"]')
+      const alertDialog = () => document.querySelector('[role="alertdialog"]')
+      const waitTitle = (expected, ms = 60000) => wait('page title ' + expected, async () => {
+        const st = await invoke('browser_status')
+        return st.open && st.title === expected && !st.loading ? st : null
+      }, ms)
+      const rectOf = el => {
+        if (!el) return null
+        const { x, y, width, height, top, left, right, bottom } = el.getBoundingClientRect()
+        return { x, y, width, height, top, left, right, bottom }
+      }
+      const ensureToolsVisible = async () => {
+        const more = browserSection()?.querySelector('button[aria-label="More browser tools"]')
+        if (more && getComputedStyle(more).display !== 'none' && more.getAttribute('aria-expanded') !== 'true') {
+          more.click()
+          await delay(80)
+        }
+      }
+
+      // Detect Session 2 (App Restart): last_url already points to /persist from Session 1.
+      const initialPrefs = await invoke('browser_preferences')
+      if (initialPrefs?.last_url && initialPrefs.last_url.endsWith('/persist')) {
+        const restored = await wait('restored /persist on restart', async () => {
+          const st = await invoke('browser_status')
+          return st.open && st.url.endsWith('/persist') && st.title === 'P11A Persist' && !st.loading ? st : null
+        }, 30000)
+        await record('qa_p11a_restart_restored', { url: restored.url, title: restored.title, lastUrl: restored.lastUrl })
+
+        // Wait for Python to verify persistent cookies + localStorage + replay auth cookie, then navigate to /persist?stage=reveal
+        await wait('reveal test signal', async () => {
+          const st = await invoke('browser_status')
+          return st.title === 'P11A RevealReady'
+        }, 45000)
+
+        // Switch to Files tab -> browser hides; Python will call `browser open /revealed` -> must switch back to :browser!
+        await click('Files', dock)
+        await wait('on files tab', () => !browserSection())
+        await record('qa_p11a_on_files_for_open', { tab: ':files' })
+        await wait('browser revealed by CLI open', async () =>
+          !!browserSection() && (await invoke('browser_status')).title === 'P11A Revealed', 30000)
+
+        // Switch to Files tab again; Python will call `browser run p11a-auth-check` -> must switch back to :browser!
+        await click('Files', dock)
+        await wait('on files tab 2', () => !browserSection())
+        await record('qa_p11a_on_files_for_run', { tab: ':files' })
+        await wait('browser revealed by CLI run', () => !!browserSection(), 30000)
+        await record('qa_p11a_session2_complete', { revealedByOpen: true, revealedByRun: true })
+        return
+      }
+
+      // --- Session 1 ---
+      const echoAgentId = await invoke('custom_agent_add', { name: 'P11A Echo', command: '/bin/cat', args: [] })
+      await record('qa_p11a_ready', { scene, echoAgentId })
+
+      // Stage 1 (Axis 1): Wait until Python opens /axis1, types draft, scrolls, starts recording, and marks title Ready.
+      await waitTitle('P11A Axis1 Ready')
+      await wait('browser mounted', () => !!browserSection())
+
+      // 1a. Verify >560px browser dock resize (distinct from 560px cap on other tabs).
+      const dockHandle = await wait('browser dock resize handle', () =>
+        dock()?.querySelector('[role="separator"][aria-label="Resize sidecar"]'))
+      const initialDockWidth = rectOf(dock()).width
+      for (let i = 0; i < 8; i++) {
+        dockHandle.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }))
+        await delay(40)
+      }
+      const grownDockWidth = await wait('dock > 680px', () => {
+        const w = rectOf(dock()).width
+        return w > 680 ? w : null
+      })
+
+      // 1b. Maximize via button -> verify full window width, 0px horizontal scroll, macOS traffic-light clearance.
+      await click('Maximize or restore browser', browserSection, true)
+      await wait('maximized layout', () => {
+        const mainEl = document.querySelector('main[data-workspace-shell-content]')
+        const vp = browserSection()?.querySelector('[aria-label="Browser viewport"]')
+        return mainEl?.hidden && vp && vp.getBoundingClientRect().width >= window.innerWidth - 4
+      })
+      await delay(150)
+      const maxMetrics = {
+        windowWidth: window.innerWidth,
+        docScrollWidth: document.documentElement.scrollWidth,
+        browserScrollWidth: browserSection().scrollWidth,
+        browserClientWidth: browserSection().clientWidth,
+        viewport: rectOf(browserSection().querySelector('[aria-label="Browser viewport"]')),
+        trafficPad: rectOf(dock().querySelector('.titlebar-traffic-light-pad')),
+        firstTab: rectOf(dock().querySelector('[role="tablist"] button')),
+        toolbar: rectOf(browserSection().querySelector('[role="toolbar"][aria-label="Browser controls"]')),
+        sidebarHidden: !!document.querySelector('.app-shell-frame > div')?.hidden,
+        mainHidden: !!document.querySelector('main[data-workspace-shell-content]')?.hidden
+      }
+
+      // 1c. Restore via Cmd+Shift+M shortcut, then verify layout restored.
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'm', code: 'KeyM', metaKey: true, shiftKey: true, bubbles: true, cancelable: true }))
+      await wait('restored layout', () => {
+        const mainEl = document.querySelector('main[data-workspace-shell-content]')
+        return mainEl && !mainEl.hidden
+      })
+      await delay(150)
+      const restoredDockWidth = rectOf(dock()).width
+      await record('qa_p11a_axis1_done', { initialDockWidth, grownDockWidth, restoredDockWidth, maxMetrics })
+
+      // Stage 2 (Axis 2): Tab switch + Settings/Bots switch + Close confirm cancel -> verify 0 destruction!
+      await waitTitle('P11A Axis2 Switch')
+      await click('Files', dock)
+      await wait('files tab shown', () => !browserSection())
+      const filesHandleMax = dock()?.querySelector('[role="separator"][aria-label="Resize sidecar"]')?.getAttribute('aria-valuemax')
+      const hiddenStatus = await wait('browser hidden not closed', async () => {
+        const st = await invoke('browser_status')
+        return st.open && st.visible === false ? st : null
+      })
+
+      // Navigate to Settings -> Local Bots -> Workspaces -> Browser
+      await click('Settings & Diagnostics')
+      await wait('settings mounted', () => !!document.querySelector('aside[aria-label="Settings & Diagnostics"]'))
+      await click('Local Bots')
+      await wait('bots mounted', () => !!document.querySelector('aside[aria-label="Local Bots"]'))
+      await click('Workspaces')
+      await wait('workspaces mounted', () => !!document.querySelector('main[data-workspace-shell-content]'))
+      await click('Browser', dock)
+      await wait('browser returned', () => !!browserSection())
+      await delay(150)
+
+      // Attempt explicit Close while recording is active -> Airspace-safe confirmation warning -> Cancel keeps recording alive!
+      await click('Close browser', browserSection)
+      const confirmTitle = await wait('close confirm dialog', () => alertDialog()?.textContent)
+      await delay(100)
+      await click('계속 사용', alertDialog)
+      await wait('close confirm dismissed', () => !alertDialog())
+      const afterCancel = await invoke('browser_status')
+      await record('qa_p11a_axis2_hide_done', {
+        filesHandleMax,
+        hiddenOpen: hiddenStatus.open,
+        hiddenVisible: hiddenStatus.visible,
+        confirmTitle: confirmTitle.slice(0, 120),
+        afterCancelOpen: afterCancel.open,
+        afterCancelRecording: afterCancel.activeRecording
+      })
+
+      // Stage 2b: Explicit close (confirm) -> reopen restores last_url (not about:blank)
+      await waitTitle('P11A Axis2 Close')
+      await click('Close browser', browserSection)
+      await wait('close confirm 2', () => alertDialog())
+      await click('중단하고 닫기', alertDialog)
+      await wait('browser closed after confirm', async () => !(await invoke('browser_status')).open)
+      // Re-open Browser tab (calls browser.open() with NO URL!)
+      await click('Toggle sidecar', () => document, true)
+      await wait('sidecar reopened', () => !!dock())
+      await click('Browser', dock)
+      const reopened = await wait('reopened last_url', async () => {
+        const st = await invoke('browser_status')
+        return st.open && st.url.endsWith('/axis1') && st.title === 'P11A Axis1' && !st.loading ? st : null
+      }, 20000)
+      await record('qa_p11a_axis2_reopen_done', { url: reopened.url, title: reopened.title, lastUrl: reopened.lastUrl })
+
+      // Stage 3 (Axis 3): Scheme normalization, dangerous scheme block, Find, Zoom, Stop, Load Error, Dialogs, Downloads
+      await waitTitle('P11A Axis3 Ready')
+      const origin = new URL((await invoke('browser_status')).url).origin
+      const hostPort = origin.replace(/^http:\/\//, '')
+
+      // 3a. Scheme-less loopback address normalization via address bar
+      const addrInput = await set('Browser address', hostPort + '/axis1?norm=1', browserSection)
+      addrInput.closest('form').requestSubmit()
+      await wait('normalized navigation', async () => {
+        const st = await invoke('browser_status')
+        return st.url === origin + '/axis1?norm=1' && !st.loading
+      })
+
+      // 3b. Dangerous schemes rejected with explicit notice
+      const blockedSchemes = []
+      for (const bad of ['javascript:alert(1)', 'file:///etc/passwd', 'data:text/html,hi', 'tauri://localhost', 'ipc://localhost']) {
+        const f = await set('Browser address', bad, browserSection)
+        f.closest('form').requestSubmit()
+        const alertText = await wait('blocked notice for ' + bad, () =>
+          [...browserSection().querySelectorAll('[role="alert"]')].map(n => n.textContent).find(t => t && t.trim().length > 0))
+        blockedSchemes.push({ bad, alertText: alertText.slice(0, 80) })
+        const closeBtn = browserSection().querySelector('button[aria-label="오류 안내 닫기"], button[aria-label="차단 안내 닫기"]')
+        if (closeBtn) closeBtn.click()
+        await delay(50)
+      }
+
+      // 3c. In-page Find via button / keyboard + Next/Prev + Esc + 0 conflict with Chat FindBar
+      await ensureToolsVisible()
+      await click('Find in page', browserSection, true)
+      await set('페이지에서 찾기', 'OrcaFindToken', browserSection)
+      const find1 = await wait('find 1/3', () => {
+        const st = browserSection()?.querySelector('[aria-label="찾은 결과"]')?.textContent?.trim()
+        return st === '1 / 3' ? st : null
+      })
+      await click('다음 찾기 결과', browserSection)
+      const find2 = await wait('find 2/3', () => {
+        const st = browserSection()?.querySelector('[aria-label="찾은 결과"]')?.textContent?.trim()
+        return st === '2 / 3' ? st : null
+      })
+      await click('다음 찾기 결과', browserSection)
+      const find3 = await wait('find 3/3', () => {
+        const st = browserSection()?.querySelector('[aria-label="찾은 결과"]')?.textContent?.trim()
+        return st === '3 / 3' ? st : null
+      })
+      await click('이전 찾기 결과', browserSection)
+      const findPrev = await wait('find prev 2/3', () => {
+        const st = browserSection()?.querySelector('[aria-label="찾은 결과"]')?.textContent?.trim()
+        return st === '2 / 3' ? st : null
+      })
+      const chatFindConflict = !!document.querySelector('main [role="search"]')
+      const findInput = browserSection().querySelector('input[aria-label="페이지에서 찾기"]')
+      findInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+      await wait('find bar closed', () => !browserSection()?.querySelector('[role="search"][aria-label="페이지 내 찾기"]'))
+
+      await record('qa_p11a_axis3_ui_part1', {
+        normalizedUrl: (await invoke('browser_status')).url,
+        blockedCount: blockedSchemes.length,
+        find: { find1, find2, find3, findPrev, chatFindConflict }
+      })
+
+      // 3d. Wait for Python to drive native zoom/magnify + target="_blank" + slow/stop + connection-refused!
+      await wait('stop loading active on /slow', async () => {
+        const st = await invoke('browser_status')
+        return st.loading && st.url.endsWith('/slow') && !!browserSection()?.querySelector('button[aria-label="Stop loading"]')
+      }, 45000)
+      const stopStart = Date.now()
+      await click('Stop loading', browserSection)
+      await wait('spinner cleared after stop', async () => !(await invoke('browser_status')).loading, 5000)
+      const stopElapsedMs = Date.now() - stopStart
+      await record('qa_p11a_axis3_stopped', { stopElapsedMs })
+
+      // 3e. Load failure UI on connection refused
+      const loadErrText = await wait('load error overlay', () => {
+        const box = [...browserSection()?.querySelectorAll('[role="alert"]') ?? []]
+          .find(el => el.textContent.includes('페이지를 열지 못했습니다'))
+        const retry = box && [...box.querySelectorAll('button')].find(b => b.textContent.trim() === '다시 시도')
+        return box && retry ? box.textContent.trim().slice(0, 140) : null
+      }, 30000)
+      const loadErrStatus = await invoke('browser_status')
+      await record('qa_p11a_axis3_load_error', {
+        loadErrText,
+        loading: loadErrStatus.loading,
+        hasLoadError: !!loadErrStatus.loadError
+      })
+
+      // 3f. Dialogs & Confirmed Downloads on /dialogs
+      await waitTitle('P11A Dialogs')
+      // Alert
+      await wait('alert dialog', () => alertDialog()?.textContent.includes('P11A Alert Msg'), 30000)
+      await click('확인', alertDialog)
+      await wait('alert dialog closed', () => !alertDialog())
+      // Confirm (accept)
+      await wait('confirm dialog', () => alertDialog()?.textContent.includes('P11A Confirm Msg'), 30000)
+      await click('확인', alertDialog)
+      await wait('confirm dialog closed', () => !alertDialog())
+      // Safe download confirmation
+      await wait('download dialog', () => alertDialog()?.textContent.includes('sample-report.txt'), 30000)
+      await click('저장', alertDialog)
+      await wait('download dialog closed', () => !alertDialog())
+      const dlCompletedText = await wait('download completed notice', () =>
+        [...browserSection()?.querySelectorAll('[role="status"], [role="alert"]') ?? []]
+          .map(el => el.textContent)
+          .find(t => t && t.includes('sample-report.txt') && t.includes('저장됨')), 20000)
+      await record('qa_p11a_axis3_dialogs_dl_done', { dlCompletedText: dlCompletedText.slice(0, 140) })
+
+      // Stage 4 (Axis 4): Takeover UI Resume button click (omits skip -> skips completed login step!)
+      await wait('takeover resume button', () => browserSection()?.querySelector('button[aria-label="액션 재개"]'), 45000)
+      // Wait for Python to finish simulated manual login (/axis4-after-takeover)
+      await waitTitle('P11A AfterTakeover')
+      await click('액션 재개', browserSection)
+      await record('qa_p11a_axis4_resumed_clicked', { clicked: true })
+
+      // Stage 5 (Axis 5): Page Chat default-ON, persistent across consecutive sends, summary badge, empty canvas warning
+      await waitTitle('P11A PageChat Ready')
+      // Selection is already active; turn picker ON so Python can click #pin-target to create an unsaved activePin!
+      await ensureToolsVisible()
+      await click('Pick element', browserSection)
+      await record('qa_p11a_axis5_picker_on', { ready: true })
+      await wait('active pin draft shown', () => browserSection()?.querySelector('textarea[aria-label="Comment"]'), 20000)
+
+      // Open Page chat
+      await click('Page chat', browserSection)
+      const pageChat = () => browserSection()?.querySelector('section[aria-label="Page chat"]')
+      await wait('page chat open', () => !!pageChat())
+      await wait('echo agent listed', () => {
+        const sel = pageChat()?.querySelector('select[aria-label="Page agent"]')
+        return sel && [...sel.options].some(o => o.value === 'cli:' + echoAgentId)
+      })
+      await set('Page agent', 'cli:' + echoAgentId, pageChat)
+
+      // Default ON check
+      const includeBox = () => pageChat()?.querySelector('[role="checkbox"][aria-label="Include page context"]')
+      const defaultOn = includeBox()?.getAttribute('aria-checked') === 'true'
+
+      // Focus Question to refresh summary with selection + active pin
+      const qField = await get('Question', pageChat)
+      qField.focus()
+      const summaryText = await wait('pre-send summary with selection & active pin', () => {
+        const box = pageChat()?.querySelector('[aria-label="첨부될 페이지"]')
+        return box && box.textContent.includes('P11A PageChat') && box.textContent.includes('선택 텍스트') && box.textContent.includes('활성 핀')
+          ? box.textContent.trim()
+          : null
+      }, 15000)
+
+      // Send Message 1 -> wait for echo reply -> assert Include page context STAYS ON!
+      await set('Question', 'P11A_MSG_1', pageChat)
+      await click('Send question', pageChat)
+      await wait('msg 1 assistant reply', () => {
+        const replies = [...pageChat()?.querySelectorAll('article[data-role="assistant"]') ?? []]
+        return replies.length >= 1 && replies[0].textContent.includes('P11A_MSG_1')
+      }, 20000)
+      const afterMsg1On = includeBox()?.getAttribute('aria-checked') === 'true'
+
+      // Send Message 2 -> wait for echo reply -> assert Include page context STAYS ON!
+      await set('Question', 'P11A_MSG_2', pageChat)
+      await click('Send question', pageChat)
+      await wait('msg 2 assistant reply', () => {
+        const replies = [...pageChat()?.querySelectorAll('article[data-role="assistant"]') ?? []]
+        return replies.length >= 2 && replies[1].textContent.includes('P11A_MSG_2')
+      }, 20000)
+      const afterMsg2On = includeBox()?.getAttribute('aria-checked') === 'true'
+      await record('qa_p11a_axis5_sent', { defaultOn, afterMsg1On, afterMsg2On, summaryText, echoAgentId })
+
+      // Navigate to empty canvas page (Python navigates) -> assert empty-context warning!
+      await waitTitle('P11A CanvasEmpty')
+      const emptyWarning = await wait('empty body warning', () => {
+        const box = pageChat()?.querySelector('[aria-label="첨부될 페이지"]')
+        return box && box.textContent.includes('페이지 본문이 비어 있습니다') ? box.textContent.trim() : null
+      }, 15000)
+      await record('qa_p11a_axis5_empty_done', { emptyWarning })
+
+      // Wait until Python navigates to /persist before exiting Session 1 cleanly
+      await waitTitle('P11A Persist')
+      await delay(1200)
+      await record('qa_p11a_session1_complete', { ok: true })
+      return
+    }
     if (scene === 26) {
       // scripts/qa-impeccable-e2e.py coordinates Impeccable v4.13.22 live visual & DOM audit
       // across Light/Dark themes and 900px/1280px/1440px widths for all 4 surface groups.

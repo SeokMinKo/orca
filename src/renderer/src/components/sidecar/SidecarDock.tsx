@@ -69,10 +69,12 @@ export function SidecarDock() {
       {maximized ? null : browsing
         ? <ResizeHandle key="browser" label="Resize sidecar" side="left" width={browserWidth} min={MIN_BROWSER_WIDTH} max={maxBrowserWidth()} onResize={setBrowserWidth} />
         : <ResizeHandle label="Resize sidecar" side="left" width={width} min={260} max={560} onResize={(sidecarWidth) => updateSettings({ sidecarWidth })} />}
-      <div className="flex h-9 shrink-0 items-center gap-1 border-b border-sidebar-border px-1.5 select-none">
+      <div className="flex h-9 shrink-0 items-center gap-1 border-b border-sidebar-border px-1.5 select-none"
+        data-tauri-drag-region={maximized ? '' : undefined}>
         {maximized && <div className="titlebar-traffic-light-pad h-full" data-tauri-drag-region />}
         {/* A plain mouse wheel only scrolls down, and the bar shows no scrollbar to drag. */}
         <div ref={tabs} role="tablist" aria-label="Sidecars"
+          data-tauri-drag-region={maximized ? '' : undefined}
           className="scrollbar-none flex h-full min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto px-px"
           style={tabMask ? { maskImage: tabMask, WebkitMaskImage: tabMask } : undefined}
           onScroll={syncFade}

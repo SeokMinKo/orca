@@ -26,23 +26,29 @@ Use `browser` from `src/renderer/src/lib/browser.ts` in the main window. Subscri
 | `browser_annotation_delete`, `browser_annotation_mark_sent` | `{id}` | void |
 | `browser_annotation_clear` | none | void |
 
-`browser:state` emits `{open,url,title,loading,canGoBack,canGoForward,pickerEnabled,blockedReason,annotationCount,rpcReady,zoomFactor}`. A navigation reply means the request was accepted. Wait for loading to finish before taking a snapshot. Avoid reopening in response to a state event.
+`browser:state` emits `{open,visible,url,title,loading,canStop,canGoBack,canGoForward,pickerEnabled,blockedReason,annotationCount,rpcReady,zoomFactor,incognito,lastUrl,loadError,httpStatus,pendingDialog,pendingDownload,permissionNotice,activeRecording,activeReplay}`. A navigation reply means the request was accepted. Wait for loading to finish before taking a snapshot. Avoid reopening in response to a state event. `browser:reveal` notifies the main window to switch back to `:browser` when CLI `browser open`, `browser run`, or `browser record start` targets an already-open hidden browser.
 
 `browser:pin-selected` emits `{url,title,selector,textSnippet,rect,ref}`. The newest draft replaces the previous one. Each annotation contains `{id,pin,comment,screenshotPath,sent}`. Keep comments in the host and mark sent only after the intended chat or bot accepts the request. Render page fields as text and retain the untrusted envelope when sharing pin data.
 
 ## Dock, shortcuts and page messages
 
-The browser dock has a width of its own, 640 px at first, from 320 px up to the window minus 320 px (at least 560 px). The chat beside it keeps 260 px. Maximize hides the sidebar and the page without unmounting them and only changes the bounds of the child. Going to another page restores the layout.
+The browser dock has a width of its own, 640 px at first, from 320 px up to the window minus 320 px (at least 560 px), while non-browser sidecar tabs keep their 560 px cap. The chat beside it keeps 260 px. Maximize hides the sidebar and the page without unmounting them, reserves macOS `titlebar-traffic-light-pad` clearance above the browser toolbar with `0px` horizontal overflow, and only updates the native child `bounds` (preserving login session, scroll offset, unsaved form inputs, and active recordings/replays). Going to another page restores the layout.
+
+- **Scheme normalization**: Address bar inputs without a scheme are normalized by `browser_policy::normalize_browser_url` (`example.com` → `https://example.com`, `localhost:3000` / `127.0.0.1:8080` → `http://...`). Dangerous schemes (`javascript:`, `file:`, `data:`, `tauri:`, `ipc:`, `blob:`, `vbscript:`, `about:srcdoc`, metadata IPs, dev port `5183`) remain strictly blocked with an explicit notice.
+- **`target="_blank"` & `window.open`**: Safe HTTP(S) popup requests navigate inside the same browser view instead of being silently dropped; blocked destinations display a clear notice.
+- **Stop loading & load errors**: `browser_stop` interrupts active loads (`WKWebView.stopLoading` / `ICoreWebView2::Stop`) and clears the loading spinner immediately. Real network/DNS/TLS/process failures populate `loadError` and render an inline error overlay with `[다시 시도]` instead of an infinite spinner.
+- **Native zoom, pinch & wheel**: Child-focused shortcuts (`Cmd/Ctrl + =/+`, `-`, `0`), macOS trackpad pinch magnification (`allowsMagnification` → `pageZoom`), Windows WebView2 zoom control/pinch, and trusted `Cmd/Ctrl + wheel` zoom stay synchronized with the toolbar percentage badge and persist per-origin in `browser-prefs.json` (`isTrusted` enforced on JS listeners).
+- **Dialogs, confirmed downloads & permission notices**: Interactive JS `alert`/`confirm`/`prompt` (`browser:dialog-requested`) and safe downloads (`browser:download-requested`) present Airspace-safe `alertdialog` prompts (hiding the native webview while open) backed by Drop-safe native completion/deferral guards. Confirmed downloads save to a unique non-clobbering path inside the user's Downloads folder (`browser:download-finished`); dangerous executable/script extensions, path traversal, and downloads during automated replay are automatically blocked. During replay, JS dialogs are auto-handled non-blockingly (`browser:dialog-auto-handled`). Denied site permissions (camera, microphone, geolocation, notifications) emit `browser:permission-denied` and render a dismissible notice.
+- **macOS < 14 notice**: On macOS versions earlier than 14 (`incognito: true`), WebKit uses an ephemeral data store and the browser shows a clear notice that sessions and cookies are not persisted.
 
 | Keys (`Cmd` on macOS, `Ctrl` elsewhere) | Action |
 | --- | --- |
 | `L`, `R`, `[`, `]` | address, reload, back, forward |
-| `F` | find in the page; Enter and Shift+Enter move, Esc clears the marks |
+| `F` | find in the page (`browser_find`); Enter and Shift+Enter move, Esc clears the marks, zero conflict with Chat `FindBar` |
 | `Shift+M` | maximize or restore |
+| `=` / `+`, `-`, `0` | zoom in, zoom out, reset zoom (works both host-focused and child-focused) |
 
-The host handles them while the focus or the last click is in the browser; the chats beside the page keep their own `F`. With the page focused they arrive as `browser:shortcut`. Ignore the ones with `handled: true` and all `zoom_*`, which `browser:zoom-key` covers.
-
-`browser:dialog-requested` and `browser:download-requested` open an `alertdialog`, which hides the native page until the user answers. Failed loads, blocked addresses, denied permissions, finished downloads and a session that is not kept (macOS before 14) are shown above or in place of the page.
+The host handles them while the focus or the last click is in the browser; the chats beside the page keep their own `F`. With the page focused they arrive as `browser:shortcut` (`NSEvent` local monitor on macOS, `AcceleratorKeyPressed` on Windows). Ignore the ones with `handled: true` and all `zoom_*`, which `browser:zoom-key` covers.
 
 ## Browser preferences, page chat and credentials
 
@@ -140,3 +146,42 @@ Actions persist privately (`0600`) in `data_dir/browser-actions.json` and run vi
   - `orca-lite browser record start [--url <url>]`, `pause`, `resume`, `status`, `extract '<step-json>'`, `stop [--name <slug> --title <t> --description <d> --mode <m>]`, `discard`
 
 Run `ORCA_BACKGROUND_LAUNCH=1 python3 scripts/qa-wave-a-e2e.py --report report.json` against a rebuilt macOS release to verify Scene 24 end-to-end (live recording, $0 deterministic replay, hybrid self-healing, loop guard, 2FA/CAPTCHA takeover, cross-origin block, `@` browser skill rename & chat handoff, CLI JSON pipeline, Settings Action List Export/Import, UTF-8/UTF-16 0B secret audit, and Track A2 Automation Visual Schedule Builder Rust/UI parity).
+
+## Phase 11A reliability hardening (Replay · Vault · Page Chat · Scene 27)
+
+- **Adaptive polling & page health during replay**: Deterministic DOM steps (`click`, `type`, `select`, `check`, `key`, `extract`) and Vault steps (`vault_login`, `vault_fill`) poll adaptively up to `step.timeoutMs` (default `10000` ms, validated `100..=60000`) and advance as soon as delayed DOM elements or SPA login modals appear. `click` executes `el.click()` before reporting status (`click_failed` on exception). Network load failures (`load_failed`), navigation timeouts (`navigation_timeout`), and HTTP `4xx`/`5xx` main-frame responses (`http_error`) fail replay cleanly instead of reporting `completed`.
+- **Main-frame-only `blockedReason`**: macOS `WKNavigationDelegate` (`isMainFrame`) and Windows WebView2 (`add_FrameNavigationStarting` via `NavigationStartingEventHandler`) isolate subframe policies so benign embedded `data:`/`blob:`/`about:srcdoc` iframes never set main-frame `blockedReason` or abort replay with `navigation_blocked`, while dangerous subframe protocols (`javascript:`, `file:`, `tauri:`, `ipc:`, metadata IPs) are still silently cancelled.
+- **Vault SPA & React 17+ hardening**: `browser_login.js` fills username/password even when the submit button starts `:disabled` and waits up to 3 s for it to enable before submitting; detects React 17+ root-delegated `preventDefault()` on `window` bubble phase while still blocking plain un-prevented GET forms with 0B password leakage in URLs; and ignores passive reCAPTCHA v3 `.grecaptcha-badge` / `size=invisible` elements while still pausing on interactive CAPTCHA challenges.
+- **Page Chat context**: `"Include page context"` defaults to **ON** (`browserPageContext: true`) and retains the user's toggle across consecutive sends. `browser_page_context_summary` displays a pre-send badge (title, host, character count, truncation, selection, active pin) and warns on empty/canvas/error pages. `browser_page_context` retries once on `"Browser page changed"` during SPA navigation and prioritizes: (1) dragged text selection, (2) active unsaved pin (`activePin`), (3) viewport-visible text ahead of offscreen boilerplate, and (4) compact structure (headings, tables, `http`/`https` links), always wrapped in `untrusted_web_content` with 0B Vault password exposure.
+- **Live E2E verification (Scene 27)**: Run `ORCA_BACKGROUND_LAUNCH=1 python3 scripts/qa-phase11a-e2e.py --report report.json` against the rebuilt signed macOS release to verify all 5 Phase 11A axes (maximize/restore + traffic-light clearance + >560px dock + non-destructive resize, tab/Settings hide lifecycle + close confirmation + App Restart cookie/`localStorage`/`last_url` persistence + CLI reveal, scheme normalization + `target="_blank"` + Stop/load-error + Find + dialogs + confirmed/blocked downloads + native zoom/magnify, takeover resume + 1.5s delayed modal/DOM + disabled button/React 17+/v3 badge/`data:` iframe/GET block/HTTP 500, and Page Chat default-ON/prioritized context + UTF-8/UTF-16 0B secret audit).
+
+## Phase 11B (Item #545) Handoff Contract
+
+Phase 11B builds the AI autonomous continuation loop directly on these frozen Phase 11A contracts without breaking changes:
+
+- **Latest QA Scene number**: **Scene 27 (`qa::PHASE11A`)** in `src-tauri/src/qa.rs`, `src-tauri/src/lib.rs`, and `scripts/qa-scenes.js`. Phase 11B should allocate **Scene 28** next.
+- **`BrowserState` (`browser:state` & `browser_status`)**:
+  ```ts
+  {
+    open: boolean, visible?: boolean, url: string, title: string,
+    loading: boolean, canStop?: boolean, canGoBack: boolean, canGoForward: boolean,
+    pickerEnabled: boolean, blockedReason: string | null, annotationCount: number,
+    rpcReady: boolean, zoomFactor: number, incognito?: boolean, lastUrl?: string | null,
+    loadError?: { code: number, domain: string, message: string, url: string } | null,
+    httpStatus?: number | null,
+    pendingDialog?: { id: string, kind: 'alert' | 'confirm' | 'prompt', message: string, defaultText: string | null, origin: string } | null,
+    pendingDownload?: { id: string, filename: string, url: string, origin: string, totalBytes: number | null } | null,
+    permissionNotice?: { kind: string, origin: string, message: string } | null,
+    activeRecording?: boolean, activeReplay?: boolean
+  }
+  ```
+- **`PageContext` & `PageContextSummary` (`browser_page_context` / `browser_page_context_summary`)**:
+  - `PageContext`: `{ untrusted_web_content: { untrusted: true, source_url, source_title, notice, truncated, content: { text, annotations, activePin?, selection?, summary?: PageContextSummary } } }`
+  - `PageContextSummary`: `{ url, title, charCount, truncated, hasSelection, hasActivePin, annotationCount, viewportChars?, totalBodyChars?, headingsCount?, tableCount?, linkCount?, emptyBody, emptyReason }`
+- **`ActionStep.timeoutMs`**: Optional per-step adaptive polling deadline in milliseconds (`100..=60000`, default `10000`) on `click`, `type`, `select`, `check`, `key`, `vault_login`, `vault_fill`, and `extract`.
+- **`browser_action_resume` & `PlaybackState` / `ActionRunResult`**:
+  - `stoppedOnVault?: boolean` indicates whether a `takeover_required` pause stopped on a Vault login step.
+  - `browser_action_resume({ runId, skip?: boolean })`: omitting `skip` (`undefined`) skips when `stoppedOnVault === true` and retries otherwise; `skip: true` always skips; `skip: false` always retries.
+- **Maximize & non-destructive lifecycle API**:
+  - Renderer store (`src/renderer/src/store/app-store.ts`): `browserMaximized`, `browserWidth`, `browserFills`, `setBrowserMaximized`, `toggleBrowserMaximized`, `setBrowserWidth`, `maxBrowserWidth`.
+  - Native child bounds & visibility (`src/renderer/src/lib/browser.ts`): `browser.hide()`, `browser.show(bounds?, scaleFactor?)`, `browser.setBounds(bounds, scaleFactor)` (up to `16384×16384` / 40M px², never destroys the child), and `browser:reveal` event to focus `:browser` when CLI `browser open`/`browser run` targets a hidden session.

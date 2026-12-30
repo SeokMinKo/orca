@@ -491,7 +491,10 @@ const REQUIRED_CODE = [
   [BROWSER_VIEW, null, /^(?![\s\S]*browser\.close\(\)[\s\S]*browser\.close\(\))[\s\S]*return \(\) => \{\s*active = false\s*changed\(\)\s*selected\(\)\s*if \(!closing\.current\) hiding = browser\.hide\(\)[\s\S]*const close = async \(\) => \{[\s\S]*?await browser\.close\(\)\s*browserClosed\(\)/, KEEPS_PAGE],
   [BROWSER_VIEW, null, /state\?\.activeRecording \|\| state\?\.activeReplay \|\| recorder\.active\) setAsking\(true\)/, 'Phase 11A closing the browser asks before it ends a recording or a replay'],
   [APP_STORE, null, /^(?![\s\S]*settings\.sidecarTab === ':browser'\) \{)[\s\S]*maxBrowserWidth = \(\): number => Math\.max\(560, window\.innerWidth - MIN_BROWSER_WIDTH\)[\s\S]*clamp\(width, MIN_BROWSER_WIDTH, maxBrowserWidth\(\), DEFAULT_BROWSER_WIDTH\)/, WIDE_DOCK],
-  [COMPONENTS + 'sidecar/SidecarDock.tsx', null, /style=\{maximized \? \{ flex: '1 1 0%'[\s\S]*calc\(\$\{browserWidth\}px [\s\S]*max=\{maxBrowserWidth\(\)\} onResize=\{setBrowserWidth\}/, WIDE_DOCK],
+  [COMPONENTS + 'sidecar/SidecarDock.tsx', null, /style=\{maximized \? \{ flex: '1 1 0%'[\s\S]*calc\(\$\{browserWidth\}px [\s\S]*max=\{maxBrowserWidth\(\)\} onResize=\{setBrowserWidth\}[\s\S]*min=\{260\} max=\{560\}[\s\S]*maximized && <div className="titlebar-traffic-light-pad/, WIDE_DOCK],
+  ['src/renderer/src/App.tsx', null, /on\('browser:reveal',[\s\S]*showBrowser\(\)/, 'Phase 11A CLI browser open and run reveal a hidden browser tab'],
+  [BROWSER_CHILD, 'start', /let is_open_request = matches!\(request, Request::Open \{ \.\. \}\);[\s\S]*if is_open_request \{\s*reveal\(handle\);/, 'Phase 11A CLI browser open reveals a hidden browser tab'],
+  [BROWSER_REPLAY, 'serve', /Request::RunAction \{[\s\S]*?super::reveal\(app\);\s*Ok\(run_action_inner\(/, 'Phase 11A CLI browser run reveals a hidden browser tab'],
   [COMPONENTS + 'sidecar/SidecarBrowserRecorder.tsx', null, /aria-label="액션 재개"[\s\S]{0,120}browser\.actionResume\(play\.runId!\)\)\}[\s\S]*browser\.actionResume\(play\.runId!, true\)\)\}[\s\S]*aria-label="스텝 다시 시도"[\s\S]{0,120}browser\.actionResume\(play\.runId!, false\)\)\}/, RESUME_CHOICE],
   [COMPONENTS + 'settings/BrowserActionSettings.tsx', null, /resumeTest = async \(actionId: string, runId: string, skip\?: boolean\)[\s\S]*resumeTest\(action\.id, run\.result!\.runId\)\}\s*>\s*<Play [^>]*\/>\s*재개/, RESUME_CHOICE],
   [APP_STORE, null, /browserPageContext: true,/, PAGE_GOES_ALONG],
@@ -532,10 +535,13 @@ const REQUIRED_CODE = [
   [`${CORE}agents.rs`, 'attempt', /\.envs\(self\.extra_env\.clone\(\)\)\s*\.env\("ORCA_LITE_ACCESS_MODE", self\.access\.as_str\(\)\)\s*\.env\(AGENT_ENV, "1"\)/, 'Phase 9 ' + ALONE],
   [BROWSER_CHILD, 'build', /^(?![\s\S]*\.add_child\()(?![\s\S]*\.with_download_started_handler\(\|_, _\| true\))[\s\S]*\.with_permission_handler\(\|_\| wry::PermissionResponse::Deny\)[\s\S]*\.with_new_window_req_handler\([\s\S]*wry::NewWindowResponse::Deny[\s\S]*\.with_navigation_handler\(move \|url\| match browser_policy::validate_navigation_url\(&url\)[\s\S]*\.build_as_child\(&parent_window\)[\s\S]*browser_native::install\(&view, callbacks\)/, 'Phase 9 isolated child and navigation policy'],
   [CORE + 'browser_login.js', null, /if \(!submitted\) event\.preventDefault\(\)[\s\S]*window\.addEventListener\('submit', guard\)/, 'Phase 11A React 17+ bubble submit guard and GET secret leak block'],
-  [BROWSER_NATIVE, null, /frame\.isMainFrame\(\)[\s\S]*validate_subframe_navigation_url\(&url\)[\s\S]*add_FrameNavigationStarting\([\s\S]*validate_subframe_navigation_url\(&uri\)/, 'Phase 11A main-frame-only blocked_reason and subframe protocol filter'],
+  [BROWSER_NATIVE, null, /frame\.isMainFrame\(\)[\s\S]*validate_subframe_navigation_url\(&url\)[\s\S]*add_FrameNavigationStarting\(\s*&NavigationStartingEventHandler::create\([\s\S]*validate_subframe_navigation_url\(&uri\)/, 'Phase 11A main-frame-only blocked_reason and subframe protocol filter'],
+  [BROWSER_NATIVE, null, /impl Drop for DialogResponder[\s\S]*complete_default_cancel\(\)[\s\S]*impl Drop for DownloadResponder[\s\S]*reply\.complete\(None\)[\s\S]*impl Drop for NativeHooks[\s\S]*NSEvent::removeMonitor/, 'Phase 11A Drop-safe native completion, deferral, and monitor cleanup guards'],
   [BROWSER_NATIVE, null, /validate_download_url\(&url\)[\s\S]*sanitize_download_filename\(&raw_name\)[\s\S]*add_DownloadStarting\([\s\S]*validate_download_url\(&url\)[\s\S]*sanitize_download_filename\(&raw_name\)/, 'Phase 11A confirmed download URL and filename sanitization on macOS and Windows'],
   [BROWSER_REPLAY, 'verify_page_health', /info\.load_error[\s\S]*info\.loading[\s\S]*info\.http_status\.filter\(\|&s\| s >= 400\)/, 'Phase 11A replay load error and HTTP 4xx/5xx failure detection'],
   [BROWSER_REPLAY, 'apply_resume_choice', /if skip\.unwrap_or\(paused\.stopped_on_vault\)/, 'Phase 11A resume skip defaults cleanly for completed vault takeover'],
+  [BROWSER_REPLAY, 'run_state', /impl Drop for RunningGuard[\s\S]*ctl\.running = false;[\s\S]*browser\.session\.publish\(&h\)/, 'Phase 11A replay completion re-publishes browser:state to clear activeReplay'],
+  [BROWSER_REPLAY, 'browser_action_cancel', /cancel_playback_internal\(\)[\s\S]*browser\.session\.publish\(&h\)/, 'Phase 11A replay cancel re-publishes browser:state to clear activeReplay'],
   [BROWSER_CHILD, 'wrap', /untrusted_web_content\(&self.url, &self.title, value, truncated\)/, 'Phase 9 untrusted web content'],
   ['src-tauri/src/lib.rs', 'shutdown', /sidecar_browser::shutdown\(\);/, 'Phase 9 drop the child at shutdown'],
   ['src-tauri/src/lib.rs', 'allowed_command', /^(?![\s\S]*"browser_)[\s\S]*label == "main" \|\| label == "sidecar" && \[[\s\S]*\]\.contains\(&name\)\s*\}$/, 'Phase 9 only main can control the browser'],
@@ -827,7 +833,8 @@ const REGRESSIONS = {
     ],
     'components/sidecar/SidecarBrowserTools.test.tsx': [
       'keeps the page attached from one question to the next until the user leaves it out',
-      'shows what of the page goes along and warns when that is nothing'
+      'shows what of the page goes along and warns when that is nothing',
+      'handles rapid consecutive browser:zoom-key events without dropping steps'
     ],
     'components/settings/BrowserActionSettings.test.tsx': [
       'searches actions, shows agent_defaults inheritance vs override, renames, duplicates, deletes, and syncs on actions-changed',

@@ -1855,15 +1855,25 @@ async fn run_state(app: &AppHandle, state: PausedRun) -> Res<Value> {
         emit(app, "browser:playback-state", json!(ctl.snapshot));
     }
 
-    struct RunningGuard;
+    struct RunningGuard {
+        app: AppHandle,
+    }
     impl Drop for RunningGuard {
         fn drop(&mut self) {
-            let mut ctl = playback_lock();
-            ctl.running = false;
-            ctl.cancel = None;
+            {
+                let mut ctl = playback_lock();
+                ctl.running = false;
+                ctl.cancel = None;
+            }
+            let h = self.app.clone();
+            let _ = self.app.run_on_main_thread(move || {
+                if let Some(browser) = current() {
+                    browser.session.publish(&h);
+                }
+            });
         }
     }
-    let _guard = RunningGuard;
+    let _guard = RunningGuard { app: app.clone() };
 
     let core = app.state::<App>();
     let driver = LiveDriver { app: app.clone() };
@@ -1999,6 +2009,7 @@ pub(super) async fn serve(app: &AppHandle, request: Request) -> Result<Res<Value
                 Ok(a) => a,
                 Err(e) => return Ok(Err(e)),
             };
+            super::reveal(app);
             Ok(run_action_inner(
                 app,
                 resolved,
@@ -2015,7 +2026,10 @@ pub(super) async fn serve(app: &AppHandle, request: Request) -> Result<Res<Value
         Request::ResumeAction { run_id, skip } => Ok(resume_action_inner(app, run_id, skip).await),
         Request::CancelAction => Ok(browser_action_cancel(app.clone()).await),
         Request::ActionStatus => Ok(browser_action_status(app.clone()).await),
-        Request::RecordStart { url } => Ok(browser_record_start(app.clone(), url).await),
+        Request::RecordStart { url } => {
+            super::reveal(app);
+            Ok(browser_record_start(app.clone(), url).await)
+        }
         Request::RecordPause => Ok(browser_record_pause(app.clone()).await),
         Request::RecordResume => Ok(browser_record_resume(app.clone()).await),
         Request::RecordState => Ok(browser_record_state(app.clone()).await),
@@ -2051,6 +2065,7 @@ pub async fn browser_record_start(app: AppHandle, url: Option<String>) -> Res<Va
         browser.session.state.borrow_mut().picker_enabled = false;
         stop_picker(&browser);
         inject_recorder(&browser, &token, true, true);
+        browser.session.publish(handle);
         log("info", "browser_recording_started", json!({}));
         Ok(emit_recorder(handle))
     })
@@ -2212,6 +2227,9 @@ pub async fn browser_record_stop(app: AppHandle, save: Option<RecordSave>) -> Re
         let saved = browser_actions::save(&core.config, &core.db, input)?;
         let state = main_thread(&app, |handle| {
             RECORDER.with_borrow_mut(Recorder::clear);
+            if let Some(browser) = current() {
+                browser.session.publish(handle);
+            }
             Ok(emit_recorder(handle))
         })
         .await?;
@@ -2225,6 +2243,9 @@ pub async fn browser_record_stop(app: AppHandle, save: Option<RecordSave>) -> Re
 
     let state = main_thread(&app, |handle| {
         RECORDER.with_borrow_mut(Recorder::clear);
+        if let Some(browser) = current() {
+            browser.session.publish(handle);
+        }
         Ok(emit_recorder(handle))
     })
     .await?;
@@ -2249,6 +2270,7 @@ pub async fn browser_record_discard(app: AppHandle) -> Res<Value> {
                 inject_recorder(&browser, &token, false, false);
             }
             stop_picker(&browser);
+            browser.session.publish(handle);
         }
         Ok(emit_recorder(handle))
     })
@@ -2337,6 +2359,12 @@ pub async fn browser_action_cancel(app: AppHandle) -> Res<Value> {
     let snap = cancel_playback_internal();
     let payload = json!(snap);
     emit(&app, "browser:playback-state", payload.clone());
+    let h = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(browser) = current() {
+            browser.session.publish(&h);
+        }
+    });
     Ok(payload)
 }
 
