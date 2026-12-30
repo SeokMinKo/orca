@@ -55,6 +55,44 @@ pub struct ResolvedReveal {
 
 const MAX_CANDIDATE_BYTES: usize = 4096;
 
+/// Directory extensions that macOS LaunchServices treats as executable or openable bundles
+/// rather than plain Finder folders.
+pub const MACOS_BUNDLE_EXTENSIONS: &[&str] = &[
+    "app",
+    "workflow",
+    "action",
+    "scptd",
+    "pkg",
+    "mpkg",
+    "prefpane",
+    "saver",
+    "qlgenerator",
+    "bundle",
+    "plugin",
+    "appex",
+    "xpc",
+    "xcodeproj",
+    "xcworkspace",
+    "rtfd",
+];
+
+/// Returns `true` if `path` is a macOS bundle/package directory that `/usr/bin/open` would
+/// launch instead of merely browsing as a folder.
+pub fn is_macos_bundle(path: &Path) -> bool {
+    if !path.is_dir() {
+        return false;
+    }
+    let has_bundle_ext = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            MACOS_BUNDLE_EXTENSIONS
+                .iter()
+                .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+        });
+    has_bundle_ext || path.join("Contents").join("Info.plist").exists()
+}
+
 /// Checks whether a string contains malicious shell/scheme/UNC/flag/traversal patterns that must
 /// be actively blocked rather than silently falling back.
 fn check_malicious_input(raw: &str) -> Option<&'static str> {
@@ -249,11 +287,11 @@ pub fn resolve_reveal_target(
                 if !real.starts_with(&home) {
                     return Err(RevealResult::blocked("Path escapes home directory boundary"));
                 }
-                let is_file = real.is_file();
-                if is_file || real.is_dir() {
+                let reveal_as_item = real.is_file() || is_macos_bundle(&real);
+                if reveal_as_item || real.is_dir() {
                     return Ok(ResolvedReveal {
                         path: real,
-                        revealed_file: is_file,
+                        revealed_file: reveal_as_item,
                         fallback_used: false,
                     });
                 }
@@ -264,11 +302,11 @@ pub fn resolve_reveal_target(
         // 2. Absolute local path.
         if Path::new(candidate).is_absolute() || is_windows_drive_path(candidate) {
             if let Ok(real) = platform::canonicalize(Path::new(candidate)) {
-                let is_file = real.is_file();
-                if is_file || real.is_dir() {
+                let reveal_as_item = real.is_file() || is_macos_bundle(&real);
+                if reveal_as_item || real.is_dir() {
                     return Ok(ResolvedReveal {
                         path: real,
-                        revealed_file: is_file,
+                        revealed_file: reveal_as_item,
                         fallback_used: false,
                     });
                 }
@@ -282,11 +320,11 @@ pub fn resolve_reveal_target(
             if !real.starts_with(&canonical_fallback) {
                 return Err(RevealResult::blocked("Symlink escapes workspace boundary"));
             }
-            let is_file = real.is_file();
-            if is_file || real.is_dir() {
+            let reveal_as_item = real.is_file() || is_macos_bundle(&real);
+            if reveal_as_item || real.is_dir() {
                 return Ok(ResolvedReveal {
                     path: real,
-                    revealed_file: is_file,
+                    revealed_file: reveal_as_item,
                     fallback_used: false,
                 });
             }
@@ -327,16 +365,21 @@ pub fn reveal_path_in_file_manager(candidate_text: Option<&str>, fallback_dir: &
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn macos_open_args<'a>(path: &Path, path_str: &'a str, is_file: bool) -> Vec<&'a str> {
+    if is_file || is_macos_bundle(path) {
+        vec!["-R", "--", path_str]
+    } else {
+        vec!["--", path_str]
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn open_in_os_file_manager(path: &Path, is_file: bool) -> Result<(), String> {
     let path_str = path.to_str().ok_or("Path is not valid UTF-8")?;
     let mut cmd = std::process::Command::new("/usr/bin/open");
     child_env::drop_stale_dirs(&mut cmd);
-    if is_file {
-        cmd.args(["-R", "--", path_str]);
-    } else {
-        cmd.args(["--", path_str]);
-    }
+    cmd.args(macos_open_args(path, path_str, is_file));
     let status = cmd.status().map_err(|e| format!("Could not launch Finder: {e}"))?;
     status
         .success()
@@ -475,6 +518,56 @@ mod tests {
         let err = resolve_reveal_target(Some("escape.txt"), &workspace.to_string_lossy()).unwrap_err();
         assert!(!err.ok && err.blocked, "{err:?}");
         assert!(err.reason.as_deref().unwrap_or_default().contains("escape"));
+    }
+
+    #[test]
+    fn reveals_macos_bundles_with_finder_r_flag_and_never_launches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = platform::canonicalize(tmp.path()).unwrap();
+        let fallback = root.to_string_lossy().into_owned();
+
+        let evil_app = root.join("Evil.app");
+        fs::create_dir_all(evil_app.join("Contents")).unwrap();
+        fs::write(evil_app.join("Contents").join("Info.plist"), "<plist/>").unwrap();
+
+        let workflow = root.join("run.workflow");
+        fs::create_dir_all(&workflow).unwrap();
+
+        let scptd = root.join("script.scptd");
+        fs::create_dir_all(&scptd).unwrap();
+
+        let upper_app = root.join("Upper.APP");
+        fs::create_dir_all(&upper_app).unwrap();
+
+        let disguised = root.join("disguised-dir");
+        fs::create_dir_all(disguised.join("Contents")).unwrap();
+        fs::write(disguised.join("Contents").join("Info.plist"), "<plist/>").unwrap();
+
+        let plain_dir = root.join("plain-dir");
+        fs::create_dir_all(&plain_dir).unwrap();
+
+        for (rel, bundle_path) in [
+            ("Evil.app", &evil_app),
+            ("run.workflow", &workflow),
+            ("script.scptd", &scptd),
+            ("Upper.APP", &upper_app),
+            ("disguised-dir", &disguised),
+        ] {
+            assert!(is_macos_bundle(bundle_path), "missed bundle: {rel}");
+            let res = resolve_reveal_target(Some(rel), &fallback).unwrap();
+            assert_eq!(res.path, *bundle_path);
+            assert!(res.revealed_file && !res.fallback_used, "bundle must reveal as item: {rel}");
+
+            let pstr = bundle_path.to_string_lossy();
+            assert_eq!(macos_open_args(bundle_path, &pstr, false), vec!["-R", "--", pstr.as_ref()]);
+            assert_eq!(macos_open_args(bundle_path, &pstr, true), vec!["-R", "--", pstr.as_ref()]);
+        }
+
+        assert!(!is_macos_bundle(&plain_dir));
+        let plain_res = resolve_reveal_target(Some("plain-dir"), &fallback).unwrap();
+        assert!(!plain_res.revealed_file && !plain_res.fallback_used);
+        let plain_str = plain_dir.to_string_lossy();
+        assert_eq!(macos_open_args(&plain_dir, &plain_str, false), vec!["--", plain_str.as_ref()]);
     }
 
     #[test]

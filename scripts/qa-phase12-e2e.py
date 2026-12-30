@@ -193,8 +193,12 @@ class Stage:
         repo = profile.repo
         repo.mkdir()
         (repo / "src").mkdir()
+        (repo / "sub1").mkdir()
         (repo / "README.md").write_text("# Phase 12 QA Repo\n")
         (repo / "src" / "hello.txt").write_text("line 1\nline 2\nline 3\n")
+        (repo / "sub1" / "marker.txt").write_text("sub1\n")
+        self.outside_dir = root / "outside-dir"
+        self.outside_dir.mkdir()
         for args in (["init", "-q", "-b", "main"], ["add", "."], ["commit", "-qm", "Init"]):
             subprocess.run(
                 ["git", "-c", "user.name=QA", "-c", "user.email=qa@example.com", *args],
@@ -633,10 +637,87 @@ def run_phase12(stage):
                     dict(res=danger_box.get("res"), warnings=danger_ui["dangerWarnings"]),
                 )
 
+                # 4.4b: QA Major-1 — live PTY always syncs cwd across `--cwd <sub1>` -> default `<ws>` -> `--cwd <ws>` and manual `cd <outside>`
+                full_env = dict(ORCA_LITE_CHAT=full_tid, ORCA_LITE_AGENT="1", ORCA_LITE_SENDER="bot:qa-bot")
+                repo_real = str(stage.profile.repo.resolve())
+                sub1_real = str((stage.profile.repo / "sub1").resolve())
+                outside_real = str(stage.outside_dir.resolve())
+                r_sub1 = stage.run_cli("cmd", "run", "--cwd", sub1_real, "--", "pwd", extra_env=edit_env)
+                r_def = stage.run_cli("cmd", "run", "--", "pwd", extra_env=edit_env)
+                stage.run_cli("cmd", "run", "--cwd", sub1_real, "--", "pwd", extra_env=edit_env)
+                r_exp_ws = stage.run_cli("cmd", "run", "--cwd", repo_real, "--", "pwd", extra_env=edit_env)
+                r_cd_outside = stage.run_cli("cmd", "run", "--command", f"cd '{outside_real}' && pwd", extra_env=full_env)
+                r_edit_back = stage.run_cli("cmd", "run", "--", "pwd", extra_env=edit_env)
+                stage.check(
+                    "s4_edit_cwd_always_synced_across_sub_default_and_manual_cd",
+                    r_sub1["output"].strip() == sub1_real
+                    and r_def["output"].strip() == repo_real
+                    and r_exp_ws["output"].strip() == repo_real
+                    and r_cd_outside["output"].strip() == outside_real
+                    and r_edit_back["output"].strip() == repo_real,
+                    dict(
+                        sub1=r_sub1["output"].strip(),
+                        default=r_def["output"].strip(),
+                        explicitWs=r_exp_ws["output"].strip(),
+                        cdOutside=r_cd_outside["output"].strip(),
+                        editBack=r_edit_back["output"].strip(),
+                    ),
+                )
+
+                # 4.4c: QA Major-2 — trailing semicolon, compound loop, and inline comment complete cleanly without timeout
+                r_semi = stage.run_cli("cmd", "run", "--command", "echo P12_SEMI_OK;", extra_env=edit_env)
+                r_loop = stage.run_cli("cmd", "run", "--command", "for x in 1 2; do echo P12_L_$x; done;", extra_env=edit_env)
+                r_hash = stage.run_cli("cmd", "run", "--command", "echo P12_HASH_OK # inline comment", extra_env=edit_env)
+                stage.check(
+                    "s4_trailing_semicolon_and_compound_loop_complete_without_timeout",
+                    r_semi["status"] == "completed"
+                    and r_semi["exitCode"] == 0
+                    and r_semi["timedOut"] is False
+                    and "P12_SEMI_OK" in r_semi["output"]
+                    and r_loop["status"] == "completed"
+                    and r_loop["exitCode"] == 0
+                    and "P12_L_1" in r_loop["output"]
+                    and "P12_L_2" in r_loop["output"]
+                    and r_hash["status"] == "completed"
+                    and r_hash["exitCode"] == 0
+                    and "P12_HASH_OK" in r_hash["output"],
+                    dict(semi=r_semi, loop=r_loop, hash=r_hash),
+                )
+
+                # 4.4d: QA Major-3 — nonexistent `--cwd` returns structured error pre-PTY and NEVER runs chained `;` command
+                ghost_dir = stage.profile.repo / "nonexistent-p12-dir"
+                ghost_marker = stage.profile.repo / ".p12-ghost-ran"
+                r_ghost = stage.run_cli(
+                    "cmd", "run", "--cwd", str(ghost_dir), "--command",
+                    f"echo P12_FIRST; touch '{ghost_marker}'; echo P12_SECOND_RAN",
+                    extra_env=edit_env,
+                )
+                stage.check(
+                    "s4_nonexistent_cwd_errors_pre_pty_and_never_runs_chained_cmd",
+                    r_ghost["status"] == "error"
+                    and r_ghost["exitCode"] is None
+                    and "Working directory does not exist" in (r_ghost.get("error") or "")
+                    and "P12_SECOND_RAN" not in r_ghost["output"]
+                    and not ghost_marker.exists(),
+                    dict(res=r_ghost, markerExists=ghost_marker.exists()),
+                )
+
+                # 4.4e: QA Minor-2 — ORCA_LITE_SIDE_CHAT=1 ALWAYS fails closed to Read even with full_tid
+                r_side = stage.run_cli(
+                    "cmd", "run", "--", "echo", "P12_SIDE_ESCAPE",
+                    extra_env=dict(ORCA_LITE_CHAT=full_tid, ORCA_LITE_AGENT="1", ORCA_LITE_SIDE_CHAT="1"),
+                )
+                stage.check(
+                    "s4_side_chat_env_fails_closed_even_with_full_chat_id",
+                    r_side["status"] == "permission_denied"
+                    and r_side["accessMode"] == "read"
+                    and r_side["exitCode"] is None,
+                    r_side,
+                )
+
                 # 4.5: `full` mode immediate execution + secret masking in output & cmd-audit.jsonl
                 fake_ant = "sk-ant-" + ("A1b2C3" * 5)
                 fake_bearer = "Tok9xY8zW7vU6tS5rQ4pO3nM2lK1"
-                full_env = dict(ORCA_LITE_CHAT=full_tid, ORCA_LITE_AGENT="1", ORCA_LITE_SENDER="bot:qa-bot")
                 full_res = stage.run_cli(
                     "cmd", "run", "--command",
                     f"printf 'FULL_OK KEY=%s Authorization: Bearer %s\\n' '{fake_ant}' '{fake_bearer}'",
@@ -754,11 +835,19 @@ def run_phase12(stage):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--bin", type=Path, default=DEFAULT_BIN)
+    parser.add_argument("--bin", type=Path, default=None, help="Directory containing OrcaLite and orca-lite binaries")
+    parser.add_argument("--app", type=Path, default=None, help="Path to signed OrcaLite.app bundle (resolves to <app>/Contents/MacOS)")
     args = parser.parse_args()
 
+    if args.app is not None:
+        app_bin = (args.app / "Contents" / "MacOS").resolve()
+    elif args.bin is not None:
+        app_bin = args.bin.resolve()
+    else:
+        app_bin = DEFAULT_BIN
+
     with tempfile.TemporaryDirectory(prefix="orca-lite-qa-", dir="/private/tmp") as folder:
-        stage = Stage(Path(folder), args.bin)
+        stage = Stage(Path(folder), app_bin)
         run_phase12(stage)
         passed = sum(1 for r in stage.report if r["ok"])
         total = len(stage.report)

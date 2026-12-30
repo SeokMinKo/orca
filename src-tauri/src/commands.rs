@@ -558,7 +558,10 @@ async fn sidecar_cmd_exec(
     bot: Option<String>,
     workspace: Option<String>,
 ) -> Res<SidecarCmdExecResult> {
-    let is_agent = orca_lite_core::require_user().is_err();
+    let is_side_chat = std::env::var("ORCA_LITE_SIDE_CHAT")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    let is_agent = orca_lite_core::require_user().is_err() || is_side_chat;
     app.sidecar_cmd
         .exec(crate::sidecar_cmd::ExecRequest {
             command,
@@ -569,6 +572,7 @@ async fn sidecar_cmd_exec(
             bot,
             workspace,
             is_agent,
+            is_side_chat,
         })
         .await
 }

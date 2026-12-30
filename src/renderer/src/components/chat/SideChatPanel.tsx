@@ -546,7 +546,19 @@ function SideChatThread({
         if (!sent) keep()
       })
     }
-  })
+  }, [
+    incomingQuote,
+    mainThreadId,
+    confirm,
+    sending,
+    state,
+    loadError,
+    running,
+    pendingApprovalId,
+    agentId,
+    localDraft.snapshotTouched,
+    localDraft.includeMainSnapshot
+  ])
 
   const decide = async (accept: boolean): Promise<void> => {
     if (sending) return

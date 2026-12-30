@@ -92,6 +92,7 @@ pub struct ExecRequest {
     pub bot: Option<String>,
     pub workspace: Option<String>,
     pub is_agent: bool,
+    pub is_side_chat: bool,
 }
 
 pub struct SidecarCmdManager {
@@ -166,6 +167,7 @@ impl SidecarCmdManager {
                         bot,
                         sender,
                         is_agent,
+                        is_side_chat,
                     } => {
                         let result = manager
                             .exec(ExecRequest {
@@ -176,7 +178,8 @@ impl SidecarCmdManager {
                                 thread_id: chat_id,
                                 bot,
                                 workspace: None,
-                                is_agent: is_agent || sender.is_some(),
+                                is_agent: is_agent || is_side_chat || sender.is_some(),
+                                is_side_chat,
                             })
                             .await?;
                         Ok(json!(result))
@@ -513,6 +516,7 @@ impl SidecarCmdManager {
             req.bot.as_deref(),
             req.workspace.as_deref(),
             req.is_agent,
+            req.is_side_chat,
         );
         let exec_cwd = self.resolve_exec_cwd(req.cwd.as_deref(), workspace_root.as_deref());
         let shell_kind = self.current_shell_kind();
@@ -520,7 +524,7 @@ impl SidecarCmdManager {
         let danger = classify_command(&command);
         let out_of_workspace = workspace_root
             .as_deref()
-            .is_some_and(|root| !is_within_workspace(Path::new(&exec_cwd), root));
+            .is_none_or(|root| !is_within_workspace(Path::new(&exec_cwd), root));
         let started = Instant::now();
 
         // 1. `read` mode: hard deny immediately; NEVER open or touch the PTY.
@@ -541,6 +545,27 @@ impl SidecarCmdManager {
                 error: Some("Sidecar CMD execution is denied in read mode".into()),
             };
             self.write_audit(&command, &result, &danger.reasons, "denied");
+            return Ok(result);
+        }
+
+        // 1b. Validate target working directory exists BEFORE touching PTY or approval banner.
+        if !Path::new(&exec_cwd).is_dir() {
+            let result = SidecarCmdExecResult {
+                status: "error".into(),
+                request_id: request_id.clone(),
+                access_mode: access_mode.as_str().into(),
+                shell_kind,
+                cwd: exec_cwd.clone(),
+                exit_code: None,
+                output: String::new(),
+                truncated: false,
+                timed_out: false,
+                duration_ms: started.elapsed().as_millis() as u64,
+                dangerous: danger.dangerous,
+                approval_required: false,
+                error: Some(format!("Working directory does not exist: {exec_cwd}")),
+            };
+            self.write_audit(&command, &result, &danger.reasons, "invalid_cwd");
             return Ok(result);
         }
 
@@ -730,20 +755,20 @@ impl SidecarCmdManager {
         let token = orca_lite_core::random_hex(12);
         let notify = Arc::new(Notify::new());
         let (session, exec_tap, target_cwd) = {
-            let guard = lock(&self.active);
+            let mut guard = lock(&self.active);
             let active = guard
-                .as_ref()
+                .as_mut()
                 .filter(|s| s.session.is_alive())
                 .ok_or("Sidecar CMD session is not alive")?;
             *lock(&active.exec_tap) = Some(ExecTap {
                 raw: Vec::new(),
                 notify: Arc::clone(&notify),
             });
-            let needs_cd = active.cwd != exec_cwd;
+            active.cwd = exec_cwd.to_string();
             (
                 Arc::clone(&active.session),
                 Arc::clone(&active.exec_tap),
-                needs_cd.then(|| PathBuf::from(exec_cwd)),
+                Some(PathBuf::from(exec_cwd)),
             )
         };
 
@@ -849,14 +874,30 @@ impl SidecarCmdManager {
     }
 
     /// Server-side authoritative `AccessMode` and workspace root resolution.
-    /// Never trusts any mode string from CLI or agent callers, and never defaults to `Full`.
+    /// Never trusts any mode string from CLI or agent callers, never defaults to `Full`,
+    /// fails closed for Side Chat / unscoped agents, and clamps non-active callers against the
+    /// most restrictive active agent turn to prevent cross-thread privilege escalation.
     fn resolve_authoritative_access(
         &self,
         thread_id: Option<i64>,
         bot: Option<&str>,
         workspace: Option<&str>,
         is_agent: bool,
+        is_side_chat: bool,
     ) -> (AccessMode, Option<PathBuf>) {
+        // 0. Side Chat is strictly isolated and NEVER inherits a main turn's edit/full mode.
+        if is_side_chat {
+            return (AccessMode::Read, None);
+        }
+
+        // 0b. Unscoped agent callers (e.g. side chat or browser recovery without chat/bot context)
+        // ALWAYS fail closed to Read instead of inheriting another running turn's privileges.
+        if is_agent && thread_id.is_none() && bot.is_none() {
+            return (AccessMode::Read, None);
+        }
+
+        let active_floor = self.agents.most_restrictive_active_access();
+
         // 1. Explicit thread context: prefer live running turn's authoritative AccessMode.
         if let Some(tid) = thread_id {
             if let Ok(thread) = self.db.thread(tid) {
@@ -867,6 +908,15 @@ impl SidecarCmdManager {
                 };
                 if let Some(active) = self.agents.active_access(tid) {
                     return (active, ws_root);
+                }
+                if let Some(floor) = active_floor {
+                    if is_agent {
+                        return (AccessMode::Read, ws_root);
+                    }
+                    if let Ok(mode) = AccessMode::parse(&thread.mode) {
+                        return (min_restrictive(mode, floor), ws_root);
+                    }
+                    return (AccessMode::Read, ws_root);
                 }
                 if let Ok(mode) = AccessMode::parse(&thread.mode) {
                     return (mode, ws_root);
@@ -881,13 +931,14 @@ impl SidecarCmdManager {
             if let Ok(b) = bots::get(&self.config, slug) {
                 let ws_root = bots::workspace(&self.config, &self.db, slug).ok();
                 if let Ok(mode) = AccessMode::parse(&b.meta.mode) {
-                    return (mode, ws_root);
+                    let effective = active_floor.map_or(mode, |floor| min_restrictive(mode, floor));
+                    return (effective, ws_root);
                 }
             }
             return (AccessMode::Read, None);
         }
 
-        // 3. Workspace context: check latest thread for that worktree, else clamped UI setting.
+        // 3. Workspace context (non-agent): check latest thread for that worktree, else clamped UI setting.
         if let Some(ws) = workspace {
             let ws_path = platform::canonicalize(Path::new(ws)).unwrap_or_else(|_| PathBuf::from(ws));
             let ws_str = ws_path.to_string_lossy().into_owned();
@@ -897,22 +948,20 @@ impl SidecarCmdManager {
                         return (active, Some(ws_path));
                     }
                     if let Ok(mode) = AccessMode::parse(&latest.mode) {
-                        return (mode, Some(ws_path));
+                        let effective = active_floor.map_or(mode, |floor| min_restrictive(mode, floor));
+                        return (effective, Some(ws_path));
                     }
                 }
             }
-            return (self.clamped_ui_mode(), Some(ws_path));
+            let mode = self.clamped_ui_mode();
+            let effective = active_floor.map_or(mode, |floor| min_restrictive(mode, floor));
+            return (effective, Some(ws_path));
         }
 
-        // 4. Fallback with no explicit scope: for agents, take most restrictive running turn or fail closed.
-        if is_agent {
-            if let Some(active) = self.agents.most_restrictive_active_access() {
-                return (active, None);
-            }
-            return (AccessMode::Read, None);
-        }
-
-        (self.clamped_ui_mode(), None)
+        // 4. Fallback with no explicit scope (non-agent): clamped UI setting, clamped to active floor if any turn runs.
+        let mode = self.clamped_ui_mode();
+        let effective = active_floor.map_or(mode, |floor| min_restrictive(mode, floor));
+        (effective, None)
     }
 
     /// Reads the saved UI default mode, clamping away `full` (which is strictly per-chat opt-in).
@@ -960,12 +1009,19 @@ impl SidecarCmdManager {
 
     fn resolve_exec_cwd(&self, requested: Option<&str>, workspace_root: Option<&Path>) -> String {
         if let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Ok(real) = platform::canonicalize(Path::new(raw)) {
+            let candidate = if Path::new(raw).is_absolute() {
+                PathBuf::from(raw)
+            } else if let Some(root) = workspace_root {
+                root.join(raw)
+            } else {
+                PathBuf::from(raw)
+            };
+            if let Ok(real) = platform::canonicalize(&candidate) {
                 if real.is_dir() {
                     return real.to_string_lossy().into_owned();
                 }
             }
-            return raw.to_string();
+            return candidate.to_string_lossy().into_owned();
         }
         if let Some(root) = workspace_root {
             if let Ok(real) = platform::canonicalize(root) {
@@ -1063,6 +1119,19 @@ impl Drop for SidecarCmdManager {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+fn access_rank(mode: AccessMode) -> u8 {
+    match mode {
+        AccessMode::Read => 0,
+        AccessMode::Ask => 1,
+        AccessMode::Edit => 2,
+        AccessMode::Full => 3,
+    }
+}
+
+fn min_restrictive(a: AccessMode, b: AccessMode) -> AccessMode {
+    if access_rank(a) <= access_rank(b) { a } else { b }
 }
 
 fn build_sidecar_pty_env(env: &ChildEnv, data_dir: &Path) -> Vec<(String, String)> {
@@ -1193,20 +1262,29 @@ mod tests {
         outside: PathBuf,
         config: Config,
         db: Arc<Db>,
+        env: Arc<ChildEnv>,
+        agents: Arc<AgentRunner>,
+        emit: Emit,
         manager: Arc<SidecarCmdManager>,
         events: Receiver<(String, Value)>,
     }
 
     fn fixture() -> Fixture {
+        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::Builder::new().prefix("olsc").tempdir_in("/tmp").unwrap();
         let base = platform::canonicalize(tmp.path()).unwrap();
         let workspace = base.join("ws");
         let outside = base.join("outside");
+        let agents_bin = base.join("bin");
         std::fs::create_dir_all(&workspace).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&agents_bin).unwrap();
+        let fake_claude = agents_bin.join("claude");
+        std::fs::write(&fake_claude, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o700)).unwrap();
         let config = Config::at(&base.join("d")).unwrap();
         let db = Arc::new(Db::open(&config.database()).unwrap());
-        let env = ChildEnv::with_path("/usr/bin:/bin");
+        let env = ChildEnv::with_path(&format!("{}:/usr/bin:/bin", agents_bin.display()));
         let agents = Arc::new(AgentRunner::default());
         let (tx, rx) = channel();
         let tx = Mutex::new(tx);
@@ -1216,9 +1294,9 @@ mod tests {
         let manager = SidecarCmdManager::new_with_approval_timeout(
             config.clone(),
             Arc::clone(&db),
-            env,
-            agents,
-            emit,
+            Arc::clone(&env),
+            Arc::clone(&agents),
+            Arc::clone(&emit),
             5_000,
         );
         Fixture {
@@ -1227,9 +1305,33 @@ mod tests {
             outside,
             config,
             db,
+            env,
+            agents,
+            emit,
             manager,
             events: rx,
         }
+    }
+
+    fn start_sleeping_turn(f: &Fixture, tid: i64) {
+        let turn = orca_lite_core::agents::Turn {
+            thread_id: tid,
+            message: "hold active turn",
+            prompt: "hold active turn",
+            resumed: None,
+            bot: None,
+            skills_hash: None,
+            skills_prompt: "",
+            cwd: &f.workspace,
+            approved: false,
+            origin: orca_lite_core::interrupted::Origin::New,
+            extra_env: Vec::new(),
+            mcp: (&[], f.config.data_dir.as_path()),
+        };
+        f.agents
+            .start(&f.db, &f.env, &f.emit, &turn, |_| {})
+            .unwrap();
+        assert!(f.agents.active_access(tid).is_some());
     }
 
     fn alive(pid: u32) -> bool {
@@ -1257,6 +1359,7 @@ mod tests {
                 bot: None,
                 workspace: None,
                 is_agent: true,
+                is_side_chat: false,
             })
             .await
             .unwrap();
@@ -1277,6 +1380,7 @@ mod tests {
                 bot: None,
                 workspace: None,
                 is_agent: true,
+                is_side_chat: false,
             })
             .await
             .unwrap();
@@ -1297,6 +1401,7 @@ mod tests {
                 bot: None,
                 workspace: None,
                 is_agent: true,
+                is_side_chat: false,
             })
             .await
             .unwrap();
@@ -1331,6 +1436,7 @@ mod tests {
                 bot: None,
                 workspace: None,
                 is_agent: true,
+                is_side_chat: false,
             })
             .await
             .unwrap();
@@ -1375,6 +1481,7 @@ mod tests {
                 bot: None,
                 workspace: None,
                 is_agent: true,
+                is_side_chat: false,
             })
             .await
             .unwrap();
@@ -1392,6 +1499,7 @@ mod tests {
                 bot: None,
                 workspace: None,
                 is_agent: true,
+                is_side_chat: false,
             })
             .await
             .unwrap();
@@ -1419,6 +1527,7 @@ mod tests {
                 bot: None,
                 workspace: None,
                 is_agent: true,
+                is_side_chat: false,
             })
             .await
             .unwrap();
@@ -1440,6 +1549,7 @@ mod tests {
                     bot: None,
                     workspace: None,
                     is_agent: true,
+                    is_side_chat: false,
                 })
                 .await
                 .unwrap()
@@ -1469,6 +1579,7 @@ mod tests {
                     bot: None,
                     workspace: None,
                     is_agent: true,
+                    is_side_chat: false,
                 })
                 .await
                 .unwrap()
@@ -1500,6 +1611,7 @@ mod tests {
                     bot: None,
                     workspace: None,
                     is_agent: true,
+                    is_side_chat: false,
                 })
                 .await
                 .unwrap()
@@ -1530,6 +1642,7 @@ mod tests {
                     bot: None,
                     workspace: None,
                     is_agent: true,
+                    is_side_chat: false,
                 })
                 .await
                 .unwrap()
@@ -1558,6 +1671,7 @@ mod tests {
                 bot: None,
                 workspace: None,
                 is_agent: true,
+                is_side_chat: false,
             })
             .await
             .unwrap();
@@ -1614,6 +1728,7 @@ mod tests {
                 bot: None,
                 workspace: None,
                 is_agent: true,
+                is_side_chat: false,
             })
             .await
             .unwrap();
@@ -1660,6 +1775,7 @@ mod tests {
                     bot: None,
                     sender: Some("bot:test".into()),
                     is_agent: true,
+                    is_side_chat: false,
                 },
             )
         })
@@ -1680,5 +1796,413 @@ mod tests {
         let status = sidecar_cmd::cmd_rpc_call(&f.config, CmdRpcRequest::Status).unwrap();
         assert_eq!(status["open"], false);
         f.manager.shutdown();
+    }
+
+    #[tokio::test]
+    async fn sidecar_cmd_edit_workspace_none_fails_closed_and_active_turn_clamps_spoofing() {
+        let f = fixture();
+        let ws = f.workspace.to_string_lossy().into_owned();
+
+        // (a) `Edit` mode with `workspace_root = None` MUST fail closed (`out_of_workspace = true`) and force approval!
+        f.db.set_setting("ui", &json!({ "mode": "edit" })).unwrap();
+        let mgr_none = Arc::clone(&f.manager);
+        let ws_clone = ws.clone();
+        let none_handle = tokio::spawn(async move {
+            mgr_none
+                .exec(ExecRequest {
+                    command: "echo no-ws-root".into(),
+                    cwd: Some(ws_clone),
+                    timeout_ms: Some(10_000),
+                    reason: None,
+                    thread_id: None,
+                    bot: None,
+                    workspace: None,
+                    is_agent: false,
+                    is_side_chat: false,
+                })
+                .await
+                .unwrap()
+        });
+        let none_req = loop {
+            if let Some(p) = f.manager.pending_approvals().first() {
+                assert_eq!(p.access_mode, "edit");
+                assert!(p.out_of_workspace, "workspace_root=None must set out_of_workspace=true");
+                break p.request_id.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        f.manager.reject(&none_req).unwrap();
+        let none_res = none_handle.await.unwrap();
+        assert_eq!(none_res.status, "rejected");
+        assert!(none_res.approval_required);
+
+        // (b) Active `Read` turn blocks idle `Full` thread_id spoofing (both is_agent=true AND is_agent=false)!
+        let read_tid = f.db.create_thread("worktree", &ws, "claude", "read").unwrap().id;
+        let ask_tid = f.db.create_thread("worktree", &ws, "claude", "ask").unwrap().id;
+        let full_tid = f.db.create_thread("worktree", &ws, "claude", "full").unwrap().id;
+        start_sleeping_turn(&f, read_tid);
+
+        for spoof_agent in [true, false] {
+            let blocked = f
+                .manager
+                .exec(ExecRequest {
+                    command: "echo spoof-full-during-read".into(),
+                    cwd: Some(ws.clone()),
+                    timeout_ms: Some(5_000),
+                    reason: None,
+                    thread_id: Some(full_tid),
+                    bot: None,
+                    workspace: None,
+                    is_agent: spoof_agent,
+                    is_side_chat: false,
+                })
+                .await
+                .unwrap();
+            assert_eq!(blocked.status, "permission_denied", "spoof_agent={spoof_agent}");
+            assert_eq!(blocked.access_mode, "read");
+        }
+        f.agents.cancel(read_tid).unwrap();
+        while f.agents.is_running(read_tid) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Active `Ask` turn: is_agent=true spoofing idle `Full` fails closed to Read; is_agent=false clamps to Ask!
+        start_sleeping_turn(&f, ask_tid);
+        let agent_spoof = f
+            .manager
+            .exec(ExecRequest {
+                command: "echo spoof-full-during-ask-agent".into(),
+                cwd: Some(ws.clone()),
+                timeout_ms: Some(5_000),
+                reason: None,
+                thread_id: Some(full_tid),
+                bot: None,
+                workspace: None,
+                is_agent: true,
+                is_side_chat: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(agent_spoof.status, "permission_denied");
+        assert_eq!(agent_spoof.access_mode, "read");
+
+        let mgr_ask_clamp = Arc::clone(&f.manager);
+        let ws_clone = ws.clone();
+        let clamp_handle = tokio::spawn(async move {
+            mgr_ask_clamp
+                .exec(ExecRequest {
+                    command: "echo spoof-full-during-ask-nonagent".into(),
+                    cwd: Some(ws_clone),
+                    timeout_ms: Some(5_000),
+                    reason: None,
+                    thread_id: Some(full_tid),
+                    bot: None,
+                    workspace: None,
+                    is_agent: false,
+                    is_side_chat: false,
+                })
+                .await
+                .unwrap()
+        });
+        let clamp_req = loop {
+            if let Some(p) = f.manager.pending_approvals().first() {
+                assert_eq!(p.access_mode, "ask");
+                break p.request_id.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        f.manager.reject(&clamp_req).unwrap();
+        assert_eq!(clamp_handle.await.unwrap().status, "rejected");
+        f.agents.cancel(ask_tid).unwrap();
+        while f.agents.is_running(ask_tid) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // (c) While a `Full` turn is active, `ORCA_LITE_SIDE_CHAT` (is_side_chat=true) AND unscoped
+        // agent (is_agent=true, thread_id=None, bot=None) MUST fail closed to `Read` (permission_denied)!
+        start_sleeping_turn(&f, full_tid);
+        let side_chat_spoof = f
+            .manager
+            .exec(ExecRequest {
+                command: "echo side-chat-escape".into(),
+                cwd: Some(ws.clone()),
+                timeout_ms: Some(5_000),
+                reason: None,
+                thread_id: Some(full_tid),
+                bot: None,
+                workspace: None,
+                is_agent: true,
+                is_side_chat: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(side_chat_spoof.status, "permission_denied");
+        assert_eq!(side_chat_spoof.access_mode, "read");
+
+        let unscoped_agent = f
+            .manager
+            .exec(ExecRequest {
+                command: "echo unscoped-agent-escape".into(),
+                cwd: Some(ws.clone()),
+                timeout_ms: Some(5_000),
+                reason: None,
+                thread_id: None,
+                bot: None,
+                workspace: None,
+                is_agent: true,
+                is_side_chat: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(unscoped_agent.status, "permission_denied");
+        assert_eq!(unscoped_agent.access_mode, "read");
+
+        // The actual active `Full` turn itself remains authorized.
+        let own_full = f
+            .manager
+            .exec(ExecRequest {
+                command: "echo active-full-own-turn".into(),
+                cwd: Some(ws),
+                timeout_ms: Some(10_000),
+                reason: None,
+                thread_id: Some(full_tid),
+                bot: None,
+                workspace: None,
+                is_agent: true,
+                is_side_chat: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(own_full.status, "completed");
+        assert_eq!(own_full.access_mode, "full");
+        assert!(own_full.output.contains("active-full-own-turn"));
+
+        f.agents.shutdown();
+        f.manager.close();
+    }
+
+    #[tokio::test]
+    async fn sidecar_cmd_always_syncs_cwd_handles_semicolon_syntax_and_rejects_missing_cwd() {
+        let f = fixture();
+        let ws = f.workspace.to_string_lossy().into_owned();
+        let sub1 = f.workspace.join("sub1");
+        std::fs::create_dir_all(&sub1).unwrap();
+        let sub1_str = sub1.to_string_lossy().into_owned();
+        let outside_str = f.outside.to_string_lossy().into_owned();
+
+        let edit_tid = f.db.create_thread("worktree", &ws, "claude", "edit").unwrap().id;
+        let full_tid = f.db.create_thread("worktree", &ws, "claude", "full").unwrap().id;
+
+        // QA Major-1: `--cwd sub1` -> default `<ws>` -> `--cwd sub1` -> explicit `--cwd <ws>` -> manual `cd <outside>` + `edit`
+        let r_sub = f
+            .manager
+            .exec(ExecRequest {
+                command: "pwd".into(),
+                cwd: Some(sub1_str.clone()),
+                timeout_ms: Some(10_000),
+                reason: None,
+                thread_id: Some(edit_tid),
+                bot: None,
+                workspace: None,
+                is_agent: true,
+                is_side_chat: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(r_sub.output.trim(), sub1_str);
+
+        let r_default = f
+            .manager
+            .exec(ExecRequest {
+                command: "pwd".into(),
+                cwd: None,
+                timeout_ms: Some(10_000),
+                reason: None,
+                thread_id: Some(edit_tid),
+                bot: None,
+                workspace: None,
+                is_agent: true,
+                is_side_chat: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(r_default.output.trim(), ws);
+
+        // Move live PTY to sub1, then explicitly back to ws
+        f.manager
+            .exec(ExecRequest {
+                command: "pwd".into(),
+                cwd: Some(sub1_str.clone()),
+                timeout_ms: Some(10_000),
+                reason: None,
+                thread_id: Some(edit_tid),
+                bot: None,
+                workspace: None,
+                is_agent: true,
+                is_side_chat: false,
+            })
+            .await
+            .unwrap();
+        let r_explicit_ws = f
+            .manager
+            .exec(ExecRequest {
+                command: "pwd".into(),
+                cwd: Some(ws.clone()),
+                timeout_ms: Some(10_000),
+                reason: None,
+                thread_id: Some(edit_tid),
+                bot: None,
+                workspace: None,
+                is_agent: true,
+                is_side_chat: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(r_explicit_ws.output.trim(), ws);
+
+        // Simulate user manually `cd <outside>` inside live PTY; subsequent `edit` command MUST return to `<ws>`!
+        let r_out = f
+            .manager
+            .exec(ExecRequest {
+                command: format!("cd '{outside_str}' && pwd"),
+                cwd: Some(ws.clone()),
+                timeout_ms: Some(10_000),
+                reason: None,
+                thread_id: Some(full_tid),
+                bot: None,
+                workspace: None,
+                is_agent: true,
+                is_side_chat: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(r_out.output.trim(), outside_str);
+
+        let r_back = f
+            .manager
+            .exec(ExecRequest {
+                command: "pwd".into(),
+                cwd: Some(ws.clone()),
+                timeout_ms: Some(10_000),
+                reason: None,
+                thread_id: Some(edit_tid),
+                bot: None,
+                workspace: None,
+                is_agent: true,
+                is_side_chat: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(r_back.output.trim(), ws, "edit command ran in drifted outside dir!");
+
+        // QA Major-2: Trailing semicolon, compound loop, multiline, inline comment, and syntax error NEVER time out
+        let r_semi = f
+            .manager
+            .exec(ExecRequest {
+                command: "echo P12_SEMI_OK;".into(),
+                cwd: Some(ws.clone()),
+                timeout_ms: Some(10_000),
+                reason: None,
+                thread_id: Some(edit_tid),
+                bot: None,
+                workspace: None,
+                is_agent: true,
+                is_side_chat: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(r_semi.status, "completed");
+        assert_eq!(r_semi.exit_code, Some(0));
+        assert_eq!(r_semi.output.trim(), "P12_SEMI_OK");
+
+        let r_loop = f
+            .manager
+            .exec(ExecRequest {
+                command: "for x in 1 2; do echo L_$x; done;".into(),
+                cwd: Some(ws.clone()),
+                timeout_ms: Some(10_000),
+                reason: None,
+                thread_id: Some(edit_tid),
+                bot: None,
+                workspace: None,
+                is_agent: true,
+                is_side_chat: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(r_loop.status, "completed");
+        assert_eq!(r_loop.exit_code, Some(0));
+        assert!(r_loop.output.contains("L_1") && r_loop.output.contains("L_2"));
+
+        let r_multi = f
+            .manager
+            .exec(ExecRequest {
+                command: "echo M1 # comment\necho M2".into(),
+                cwd: Some(ws.clone()),
+                timeout_ms: Some(10_000),
+                reason: None,
+                thread_id: Some(edit_tid),
+                bot: None,
+                workspace: None,
+                is_agent: true,
+                is_side_chat: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(r_multi.status, "completed");
+        assert_eq!(r_multi.exit_code, Some(0));
+        assert!(r_multi.output.contains("M1") && r_multi.output.contains("M2"));
+
+        let r_syntax = f
+            .manager
+            .exec(ExecRequest {
+                command: "if then".into(),
+                cwd: Some(ws.clone()),
+                timeout_ms: Some(10_000),
+                reason: None,
+                thread_id: Some(edit_tid),
+                bot: None,
+                workspace: None,
+                is_agent: true,
+                is_side_chat: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(r_syntax.status, "completed");
+        assert!(!r_syntax.timed_out);
+        assert!(r_syntax.exit_code.is_some_and(|rc| rc != 0));
+
+        // QA Major-3: Non-existent `--cwd` with chained `;` command returns structured error pre-PTY and NEVER runs!
+        let missing_dir = f.workspace.join("does-not-exist-p12");
+        let must_not_create = f.workspace.join("chained-must-not-run");
+        let r_missing = f
+            .manager
+            .exec(ExecRequest {
+                command: format!("echo FIRST; touch '{}'; echo SECOND_RAN", must_not_create.display()),
+                cwd: Some(missing_dir.to_string_lossy().into_owned()),
+                timeout_ms: Some(10_000),
+                reason: None,
+                thread_id: Some(edit_tid),
+                bot: None,
+                workspace: None,
+                is_agent: true,
+                is_side_chat: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(r_missing.status, "error");
+        assert_eq!(r_missing.exit_code, None);
+        assert!(
+            r_missing
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Working directory does not exist"),
+            "{r_missing:?}"
+        );
+        assert!(!r_missing.output.contains("SECOND_RAN"));
+        assert!(!must_not_create.exists(), "chained command executed despite nonexistent cwd!");
+
+        f.manager.close();
     }
 }

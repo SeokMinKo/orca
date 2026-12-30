@@ -31,6 +31,7 @@ struct EnvContext {
     bot: Option<String>,
     sender: Option<String>,
     is_agent: bool,
+    is_side_chat: bool,
     cwd: Option<String>,
 }
 
@@ -46,7 +47,10 @@ fn env_context() -> EnvContext {
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty());
-    let is_agent = std::env::var_os(AGENT_ENV).is_some() || sender.is_some();
+    let is_side_chat = std::env::var("ORCA_LITE_SIDE_CHAT")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    let is_agent = std::env::var_os(AGENT_ENV).is_some() || sender.is_some() || is_side_chat;
     let cwd = std::env::current_dir()
         .ok()
         .map(|p| p.to_string_lossy().into_owned());
@@ -55,6 +59,7 @@ fn env_context() -> EnvContext {
         bot,
         sender,
         is_agent,
+        is_side_chat,
         cwd,
     }
 }
@@ -118,6 +123,7 @@ fn parse_cmd_args(args: &[String], ctx: &EnvContext) -> Res<CmdRpcRequest> {
                 bot: ctx.bot.clone(),
                 sender: ctx.sender.clone(),
                 is_agent: ctx.is_agent,
+                is_side_chat: ctx.is_side_chat,
             };
             req.validate().map_err(invalid)?;
             Ok(req)
@@ -141,6 +147,7 @@ mod tests {
             bot: Some("helper".into()),
             sender: Some("bot:helper".into()),
             is_agent: true,
+            is_side_chat: false,
             cwd: Some("/tmp".into()),
         };
         assert!(matches!(parse_cmd_args(&s(&["status"]), &ctx).unwrap(), CmdRpcRequest::Status));
@@ -179,7 +186,27 @@ mod tests {
         // `--mode` AFTER `--` belongs to the target command itself, not the CLI.
         let inner = parse_cmd_args(&s(&["run", "--", "tool", "--mode", "fast"]), &ctx).unwrap();
         match inner {
-            CmdRpcRequest::Run { command, .. } => assert_eq!(command, "tool --mode fast"),
+            CmdRpcRequest::Run { command, is_side_chat, .. } => {
+                assert_eq!(command, "tool --mode fast");
+                assert!(!is_side_chat);
+            }
+            _ => panic!("expected Run"),
+        }
+
+        // Side-chat marker propagates to server RPC request for fail-closed Read enforcement.
+        let side_ctx = EnvContext {
+            chat_id: None,
+            bot: None,
+            sender: None,
+            is_agent: true,
+            is_side_chat: true,
+            cwd: Some("/tmp".into()),
+        };
+        let side_req = parse_cmd_args(&s(&["run", "--", "echo", "hi"]), &side_ctx).unwrap();
+        match side_req {
+            CmdRpcRequest::Run { is_agent, is_side_chat, .. } => {
+                assert!(is_agent && is_side_chat);
+            }
             _ => panic!("expected Run"),
         }
     }

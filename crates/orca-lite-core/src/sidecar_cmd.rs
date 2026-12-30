@@ -351,15 +351,12 @@ pub struct DangerAssessment {
 pub fn classify_command(command: &str) -> DangerAssessment {
     let trimmed = command.trim();
     let lower = trimmed.to_ascii_lowercase();
-    let tokens: Vec<String> = lower
-        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '`'))
-        .filter(|t| !t.is_empty())
-        .map(str::to_string)
+    let raw_segments = extract_command_segments(trimmed);
+    let lower_segments: Vec<Vec<String>> = raw_segments
+        .iter()
+        .map(|seg| seg.iter().map(|tok| tok.to_ascii_lowercase()).collect())
         .collect();
-    let raw_tokens: Vec<&str> = trimmed
-        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '`'))
-        .filter(|t| !t.is_empty())
-        .collect();
+    let tokens: Vec<String> = lower_segments.iter().flatten().cloned().collect();
     let mut reasons: Vec<String> = Vec::new();
     let mut add = |reason: &str| {
         if !reasons.iter().any(|r| r == reason) {
@@ -368,47 +365,71 @@ pub fn classify_command(command: &str) -> DangerAssessment {
     };
 
     // 1. Destructive deletion & disk operations
-    if has_destructive_rm(&tokens) {
+    if lower_segments.iter().any(|seg| has_destructive_rm(seg)) {
         add("Destructive recursive/forced deletion");
     }
-    if has_powershell_destructive_delete(&tokens) {
+    if lower_segments
+        .iter()
+        .any(|seg| has_powershell_destructive_delete(seg))
+    {
         add("Destructive PowerShell/CMD deletion");
     }
     if tokens.iter().any(|t| {
+        let base = command_basename(t);
         matches!(
-            t.as_str(),
+            base,
             "mkfs" | "fdisk" | "diskutil" | "diskpart" | "wipefs" | "shred" | "srm" | "format" | "format-volume" | "clear-disk"
-        ) || t.starts_with("mkfs.")
-    }) || (tokens.iter().any(|t| t == "dd") && lower.contains("of="))
+        ) || base.starts_with("mkfs.")
+    }) || (tokens.iter().any(|t| command_basename(t) == "dd") && lower.contains("of="))
     {
         add("Disk or filesystem formatting/overwrite");
     }
 
     // 2. Privilege escalation & system power/service mutation
-    if tokens.iter().any(|t| matches!(t.as_str(), "sudo" | "su" | "doas" | "pkexec" | "runas"))
-        || (lower.contains("start-process") && lower.contains("-verb") && lower.contains("runas"))
+    if tokens.iter().any(|t| {
+        matches!(
+            command_basename(t),
+            "sudo" | "su" | "doas" | "pkexec" | "runas"
+        )
+    }) || (lower.contains("start-process") && lower.contains("-verb") && lower.contains("runas"))
         || lower.contains("with administrator privileges")
     {
         add("Privilege escalation");
     }
     if tokens.iter().any(|t| {
         matches!(
-            t.as_str(),
+            command_basename(t),
             "shutdown" | "reboot" | "halt" | "poweroff" | "stop-computer" | "restart-computer"
         )
     }) {
         add("System shutdown or reboot");
     }
 
-    // 3. Remote git push or destructive git history rewrite
-    if has_token_sequence(&tokens, &["git", "push"]) {
+    // 3. Remote git push or destructive git history rewrite (skipping git global flags like -C, -c, --git-dir)
+    let mut has_git_push = false;
+    let mut has_git_destructive = false;
+    for seg in &raw_segments {
+        for (sub, sub_args) in git_subcommands(seg) {
+            if sub.eq_ignore_ascii_case("push") {
+                has_git_push = true;
+            } else if (sub.eq_ignore_ascii_case("reset")
+                && sub_args.iter().any(|a| a.eq_ignore_ascii_case("--hard")))
+                || (sub.eq_ignore_ascii_case("clean")
+                    && sub_args.iter().any(|a| {
+                        let al = a.to_ascii_lowercase();
+                        al == "--force"
+                            || (al.starts_with('-') && !al.starts_with("--") && al.contains('f'))
+                    }))
+                || (sub.eq_ignore_ascii_case("branch") && has_git_force_branch_flag(sub_args))
+            {
+                has_git_destructive = true;
+            }
+        }
+    }
+    if has_git_push {
         add("Remote git push");
     }
-    if (has_token_sequence(&tokens, &["git", "reset"]) && lower.contains("--hard"))
-        || (has_token_sequence(&tokens, &["git", "clean"])
-            && tokens.iter().any(|t| t.starts_with('-') && t.contains('f')))
-        || has_git_force_branch_delete(&raw_tokens)
-    {
+    if has_git_destructive {
         add("Destructive git operation");
     }
 
@@ -416,21 +437,21 @@ pub fn classify_command(command: &str) -> DangerAssessment {
     let has_pipe = trimmed.contains('|');
     let has_fetcher = tokens.iter().any(|t| {
         matches!(
-            t.as_str(),
+            command_basename(t),
             "curl" | "wget" | "iwr" | "irm" | "invoke-webrequest" | "invoke-restmethod"
         )
     });
     let has_exec_sink = tokens.iter().any(|t| {
         matches!(
-            t.as_str(),
-            "sh" | "bash" | "zsh" | "dash" | "pwsh" | "powershell" | "powershell.exe" | "iex" | "invoke-expression"
+            command_basename(t),
+            "sh" | "bash" | "zsh" | "dash" | "pwsh" | "pwsh.exe" | "powershell" | "powershell.exe" | "iex" | "invoke-expression"
                 | "python" | "python3" | "node" | "perl" | "ruby"
         )
     });
     if has_pipe && has_fetcher && has_exec_sink {
         add("Remote script piped to shell/interpreter");
     }
-    if tokens.iter().any(|t| matches!(t.as_str(), "iex" | "invoke-expression")) {
+    if tokens.iter().any(|t| matches!(command_basename(t), "iex" | "invoke-expression")) {
         add("Dynamic PowerShell expression evaluation");
     }
 
@@ -469,12 +490,12 @@ pub fn classify_command(command: &str) -> DangerAssessment {
     // 6. Secret/env exfiltration over network
     let dumps_env = tokens
         .iter()
-        .any(|t| matches!(t.as_str(), "printenv" | "env"))
+        .any(|t| matches!(command_basename(t), "printenv" | "env"))
         || lower.contains("get-childitem env:")
         || lower.contains("ls env:");
     let sends_net = tokens.iter().any(|t| {
         matches!(
-            t.as_str(),
+            command_basename(t),
             "curl" | "wget" | "nc" | "ncat" | "scp" | "rsync" | "iwr" | "irm" | "invoke-webrequest" | "invoke-restmethod"
         )
     });
@@ -483,8 +504,9 @@ pub fn classify_command(command: &str) -> DangerAssessment {
     }
 
     // 7. World-writable chmod or recursive root chown
-    if (tokens.iter().any(|t| t == "chmod") && lower.contains("777"))
-        || (tokens.iter().any(|t| t == "chown") && tokens.iter().any(|t| t == "-r" || t == "--recursive"))
+    if (tokens.iter().any(|t| command_basename(t) == "chmod") && lower.contains("777"))
+        || (tokens.iter().any(|t| command_basename(t) == "chown")
+            && tokens.iter().any(|t| t == "-r" || t == "--recursive"))
     {
         add("Broad filesystem permission/ownership change");
     }
@@ -495,28 +517,167 @@ pub fn classify_command(command: &str) -> DangerAssessment {
     }
 }
 
-fn has_token_sequence(tokens: &[String], seq: &[&str]) -> bool {
-    tokens
-        .windows(seq.len())
-        .any(|w| w.iter().zip(seq).all(|(a, b)| a == b))
+fn command_basename(tok: &str) -> &str {
+    let trimmed = tok.trim_start_matches('\\');
+    trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed)
 }
 
-fn has_git_force_branch_delete(raw_tokens: &[&str]) -> bool {
-    let is_git_branch = raw_tokens
-        .windows(2)
-        .any(|w| w[0].eq_ignore_ascii_case("git") && w[1].eq_ignore_ascii_case("branch"));
-    if !is_git_branch {
-        return false;
+/// Tokenizes a shell command into command segments while unwrapping single/double quotes and
+/// recursively extracting nested shell command strings (e.g. `sh -c '...'`, `pwsh -c "..."`).
+fn extract_command_segments(input: &str) -> Vec<Vec<String>> {
+    let mut segments = Vec::new();
+    collect_command_segments(input, 0, &mut segments);
+    segments
+}
+
+fn collect_command_segments(input: &str, depth: usize, out: &mut Vec<Vec<String>>) {
+    const MAX_QUOTE_DEPTH: usize = 4;
+    let mut current_seg: Vec<String> = Vec::new();
+    let mut current_tok = String::new();
+    let mut nested_fragments: Vec<String> = Vec::new();
+    let mut active_quote: Option<char> = None;
+    let mut active_fragment = String::new();
+    let mut chars = input.chars().peekable();
+
+    let flush_tok = |tok: &mut String, seg: &mut Vec<String>| {
+        if !tok.is_empty() {
+            seg.push(std::mem::take(tok));
+        }
+    };
+    let flush_seg = |seg: &mut Vec<String>, out: &mut Vec<Vec<String>>| {
+        if !seg.is_empty() {
+            out.push(std::mem::take(seg));
+        }
+    };
+
+    while let Some(ch) = chars.next() {
+        match active_quote {
+            Some(q) => {
+                if q == '"' && ch == '\\' {
+                    if let Some(&next) = chars.peek() {
+                        if matches!(next, '"' | '\\') {
+                            chars.next();
+                            current_tok.push(next);
+                            active_fragment.push(next);
+                            continue;
+                        }
+                    }
+                    current_tok.push(ch);
+                    active_fragment.push(ch);
+                } else if ch == q {
+                    active_quote = None;
+                    let frag = std::mem::take(&mut active_fragment);
+                    if !frag.is_empty()
+                        && frag.chars().any(|c| {
+                            c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '`' | '\'' | '"')
+                        })
+                    {
+                        nested_fragments.push(frag);
+                    }
+                } else {
+                    current_tok.push(ch);
+                    active_fragment.push(ch);
+                }
+            }
+            None => match ch {
+                '\'' | '"' => {
+                    active_quote = Some(ch);
+                    active_fragment.clear();
+                }
+                '\\' => {
+                    if let Some(&next) = chars.peek() {
+                        if next.is_whitespace() || matches!(next, '\'' | '"' | ';' | '&' | '|' | '(' | ')' | '`') {
+                            chars.next();
+                            current_tok.push(next);
+                            continue;
+                        }
+                    }
+                    current_tok.push(ch);
+                }
+                c if c.is_whitespace() => {
+                    flush_tok(&mut current_tok, &mut current_seg);
+                }
+                ';' | '&' | '|' | '(' | ')' | '`' => {
+                    flush_tok(&mut current_tok, &mut current_seg);
+                    flush_seg(&mut current_seg, out);
+                }
+                _ => current_tok.push(ch),
+            },
+        }
     }
-    raw_tokens.iter().any(|tok| {
+
+    if !active_fragment.is_empty()
+        && active_fragment.chars().any(|c| {
+            c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '`' | '\'' | '"')
+        })
+    {
+        nested_fragments.push(active_fragment);
+    }
+    flush_tok(&mut current_tok, &mut current_seg);
+    flush_seg(&mut current_seg, out);
+
+    if depth < MAX_QUOTE_DEPTH {
+        for frag in nested_fragments {
+            collect_command_segments(&frag, depth + 1, out);
+        }
+    }
+}
+
+fn is_git_binary(tok: &str) -> bool {
+    let base = command_basename(tok);
+    base.eq_ignore_ascii_case("git") || base.eq_ignore_ascii_case("git.exe")
+}
+
+/// Finds `(subcommand, remaining_args)` for each `git` invocation in a segment, skipping all
+/// global options (such as `-C <dir>`, `-c <k=v>`, `--git-dir[=...]`, `--work-tree[=...]`,
+/// `--namespace[=...]`, `--super-prefix[=...]`, `--config-env[=...]`, `--no-pager`, etc.).
+fn git_subcommands(raw_tokens: &[String]) -> Vec<(&str, &[String])> {
+    let mut found = Vec::new();
+    for (idx, tok) in raw_tokens.iter().enumerate() {
+        if !is_git_binary(tok) {
+            continue;
+        }
+        let mut j = idx + 1;
+        while j < raw_tokens.len() {
+            let arg = raw_tokens[j].as_str();
+            let arg_lower = arg.to_ascii_lowercase();
+            if arg == "-C"
+                || arg == "-c"
+                || matches!(
+                    arg_lower.as_str(),
+                    "--git-dir"
+                        | "--work-tree"
+                        | "--namespace"
+                        | "--super-prefix"
+                        | "--config-env"
+                )
+            {
+                j += 2;
+                continue;
+            }
+            if arg.starts_with('-') {
+                j += 1;
+                continue;
+            }
+            found.push((arg, &raw_tokens[j + 1..]));
+            break;
+        }
+    }
+    found
+}
+
+fn has_git_force_branch_flag(args: &[String]) -> bool {
+    args.iter().any(|tok| {
         let bytes = tok.as_bytes();
-        bytes.len() == 2 && bytes[0] == b'-' && bytes[1] == b'D'
+        (bytes.len() >= 2 && bytes[0] == b'-' && bytes[1] != b'-' && bytes[1..].contains(&b'D'))
+            || tok.eq_ignore_ascii_case("--delete") && args.iter().any(|a| a.eq_ignore_ascii_case("--force") || a == "-f")
     })
 }
 
 fn has_destructive_rm(tokens: &[String]) -> bool {
     for (idx, tok) in tokens.iter().enumerate() {
-        if tok != "rm" && !tok.ends_with("/rm") {
+        let base = command_basename(tok);
+        if base != "rm" && base != "rm.exe" {
             continue;
         }
         let mut recursive = false;
@@ -544,7 +705,8 @@ fn has_destructive_rm(tokens: &[String]) -> bool {
 
 fn has_powershell_destructive_delete(tokens: &[String]) -> bool {
     for (idx, tok) in tokens.iter().enumerate() {
-        if matches!(tok.as_str(), "remove-item" | "ri" | "rm" | "del" | "erase" | "rd" | "rmdir") {
+        let base = command_basename(tok);
+        if matches!(base, "remove-item" | "ri" | "rm" | "del" | "erase" | "rd" | "rmdir") {
             let rest = &tokens[idx + 1..];
             let has_recurse = rest.iter().any(|a| matches!(a.as_str(), "-recurse" | "-r" | "/s"));
             let has_force = rest.iter().any(|a| matches!(a.as_str(), "-force" | "-fo" | "/f" | "/q"));
@@ -573,9 +735,54 @@ const SENTINEL_START_PREFIX: &str = "__OLC_S_";
 const SENTINEL_END_PREFIX: &str = "__OLC_E_";
 const SENTINEL_SUFFIX: &str = "__";
 
-/// Builds a shell command line that splits the cryptographic sentinel token in source text so PTY
-/// input echo never matches the literal marker, while printing exact start/end sentinels and
-/// capturing the true exit code on both POSIX and PowerShell (`$LASTEXITCODE` + `$?`).
+/// Standard RFC 4648 Base64 encoder (no external crate required in `orca-lite-core`).
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn posix_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn posix_eval_expr(normalized: &str) -> String {
+    if normalized.contains('\n') {
+        let lines: Vec<&str> = normalized.split('\n').collect();
+        let fmt = vec!["%s"; lines.len()].join("\\n");
+        let args = lines
+            .iter()
+            .map(|line| posix_single_quote(line))
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!("eval \"$(printf '{fmt}' {args})\"")
+    } else {
+        format!("eval {}", posix_single_quote(normalized))
+    }
+}
+
+/// Builds a single-line shell command that splits the cryptographic sentinel token in source text
+/// so PTY input echo never matches the literal marker, guards `cd` failure before running any
+/// command body, safely isolates trailing `;` / multiline / `# comments` / syntax errors, and
+/// captures the true exit code on both POSIX and PowerShell (`$LASTEXITCODE` + `$?`).
 pub fn build_sentinel_command(
     shell: ShellKind,
     command: &str,
@@ -584,40 +791,38 @@ pub fn build_sentinel_command(
 ) -> String {
     let split_at = token.len() / 2;
     let (tok_a, tok_b) = token.split_at(split_at);
-    let trimmed = command.trim();
+    let normalized = command.trim().replace("\r\n", "\n").replace('\r', "\n");
 
     if shell.is_powershell() {
-        let cwd_prefix = target_cwd
-            .map(|dir| {
-                let escaped = dir.to_string_lossy().replace('\'', "''");
-                format!("Set-Location -LiteralPath '{escaped}'; ")
-            })
-            .unwrap_or_default();
-        let body = if trimmed.contains('\n') || trimmed.contains('\r') || trimmed.contains('#') {
-            let single_line = trimmed.replace("\r\n", "\n").replace('\r', "\n");
-            let encoded = single_line.replace('\'', "''");
-            format!("& ([scriptblock]::Create('{encoded}'))")
-        } else {
-            trimmed.to_string()
+        let b64 = encode_base64(normalized.as_bytes());
+        let exec_core = format!(
+            "& ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b64}')))); $__ok = $?; $__rc = if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ $LASTEXITCODE }} elseif ($__ok) {{ 0 }} else {{ 1 }}"
+        );
+        let body = match target_cwd {
+            Some(dir) => {
+                let sq_dir = dir.to_string_lossy().replace('\'', "''");
+                format!(
+                    "if (Test-Path -LiteralPath '{sq_dir}' -PathType Container) {{ $global:LASTEXITCODE = 0; try {{ Set-Location -LiteralPath '{sq_dir}' -ErrorAction Stop; {exec_core} }} catch {{ [Console]::Error.WriteLine($_.ToString()); $__rc = if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ $LASTEXITCODE }} else {{ 1 }} }} }} else {{ [Console]::Error.WriteLine('Directory not found'); $global:LASTEXITCODE = 1; $__rc = 1 }}"
+                )
+            }
+            None => format!(
+                "$global:LASTEXITCODE = 0; try {{ {exec_core} }} catch {{ [Console]::Error.WriteLine($_.ToString()); $__rc = if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ $LASTEXITCODE }} else {{ 1 }} }}"
+            ),
         };
         format!(
-            "[Console]::WriteLine((\"{SENTINEL_START_PREFIX}\" + \"{tok_a}\" + \"{tok_b}\" + \"{SENTINEL_SUFFIX}\")); {cwd_prefix}$global:LASTEXITCODE = 0; {body}; $__ok = $?; $__rc = if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ $LASTEXITCODE }} elseif ($__ok) {{ 0 }} else {{ 1 }}; [Console]::WriteLine((\"{SENTINEL_END_PREFIX}\" + \"{tok_a}\" + \"{tok_b}\" + \"_\" + $__rc + \"{SENTINEL_SUFFIX}\"))\r"
+            "[Console]::WriteLine((\"{SENTINEL_START_PREFIX}\" + \"{tok_a}\" + \"{tok_b}\" + \"{SENTINEL_SUFFIX}\")); {body}; [Console]::WriteLine((\"{SENTINEL_END_PREFIX}\" + \"{tok_a}\" + \"{tok_b}\" + \"_\" + $__rc + \"{SENTINEL_SUFFIX}\"))\r"
         )
     } else {
-        let cwd_prefix = target_cwd
-            .map(|dir| {
-                let escaped = dir.to_string_lossy().replace('\'', "'\\''");
-                format!("cd -- '{escaped}' && ")
-            })
-            .unwrap_or_default();
-        let body = if trimmed.contains('\n') || trimmed.contains('\r') || trimmed.contains('#') {
-            let escaped = trimmed.replace('\'', "'\\''");
-            format!("eval '{escaped}'")
-        } else {
-            trimmed.to_string()
+        let eval_expr = posix_eval_expr(&normalized);
+        let body = match target_cwd {
+            Some(dir) => {
+                let sq_dir = posix_single_quote(&dir.to_string_lossy());
+                format!("if cd -- {sq_dir}; then {eval_expr}; __olc_rc=$?; else __olc_rc=$?; fi;")
+            }
+            None => format!("{eval_expr}; __olc_rc=$?;"),
         };
         format!(
-            "printf '\\n{SENTINEL_START_PREFIX}%s%s{SENTINEL_SUFFIX}\\n' '{tok_a}' '{tok_b}'; {cwd_prefix}{body}; __olc_rc=$?; printf '\\n{SENTINEL_END_PREFIX}%s%s_%d{SENTINEL_SUFFIX}\\n' '{tok_a}' '{tok_b}' \"$__olc_rc\"\r"
+            "printf '\\n{SENTINEL_START_PREFIX}%s%s{SENTINEL_SUFFIX}\\n' '{tok_a}' '{tok_b}'; {body} printf '\\n{SENTINEL_END_PREFIX}%s%s_%d{SENTINEL_SUFFIX}\\n' '{tok_a}' '{tok_b}' \"$__olc_rc\"\r"
         )
     }
 }
@@ -776,6 +981,8 @@ pub enum CmdRpcRequest {
         bot: Option<String>,
         sender: Option<String>,
         is_agent: bool,
+        #[serde(default)]
+        is_side_chat: bool,
     },
 }
 
@@ -904,7 +1111,22 @@ impl CmdRpcServer {
                 while live.load(Ordering::Acquire) {
                     let permit = permits.clone().acquire_owned().await.map_err(err_str)?;
                     #[cfg(unix)]
-                    let stream = listener.accept().await.map_err(err_str)?.0;
+                    let stream = {
+                        let stream = listener.accept().await.map_err(err_str)?.0;
+                        let same_uid = stream.peer_cred().ok().is_some_and(|cred| {
+                            // SAFETY: geteuid has no preconditions.
+                            cred.uid() == unsafe { libc::geteuid() }
+                        });
+                        if !same_uid {
+                            log(
+                                "warn",
+                                "cmd_rpc_rejected",
+                                json!({ "timeout": false, "reason": "peer_uid_mismatch" }),
+                            );
+                            continue;
+                        }
+                        stream
+                    };
                     #[cfg(windows)]
                     let stream = {
                         listener.connect().await.map_err(err_str)?;
@@ -1107,6 +1329,41 @@ mod tests {
     }
 
     #[test]
+    fn danger_classifier_catches_quote_wrapped_and_git_global_flag_bypasses() {
+        for safe in [
+            "git -C . status",
+            "git --no-pager -c core.pager=cat diff",
+            "sh -c 'echo P12_EXIT7; exit 7'",
+            "bash -c \"echo hello world\"",
+            "git -C . branch -d merged-branch",
+        ] {
+            let d = classify_command(safe);
+            assert!(!d.dangerous, "falsely flagged safe command {safe:?}: {d:?}");
+        }
+
+        let d_flag_c = format!("git -C . branch -{} feature", 'D');
+        let d_flag_sh = format!("sh -c 'git branch -{} feature'", 'D');
+        for bypass in [
+            "sh -c 'rm -rf /tmp/target'",
+            "bash -c 'git push origin main'",
+            "git -C . push origin main",
+            "sh -c 'sudo id'",
+            r#"pwsh -c "Remove-Item -Recurse -Force C:\temp""#,
+            "git -c foo=bar push",
+            "git -c user.name=\"foo bar\" push origin main",
+            "git --git-dir=.git reset --hard",
+            "git --git-dir .git --work-tree /tmp reset --hard HEAD~1",
+            "git --no-pager -C /tmp/repo clean -fd",
+            "sh -c \"bash -c 'rm -rf /tmp/nested'\"",
+            &d_flag_c,
+            &d_flag_sh,
+        ] {
+            let d = classify_command(bypass);
+            assert!(d.dangerous && !d.reasons.is_empty(), "bypass missed: {bypass:?}");
+        }
+    }
+
+    #[test]
     fn sentinel_command_hides_literal_marker_in_echo_and_extracts_clean_output() {
         let token = "0123456789abcdef01234567";
         for shell in [ShellKind::Zsh, ShellKind::Pwsh] {
@@ -1121,6 +1378,48 @@ mod tests {
         let (rc, out) = extract_sentinel_result(&clean, token).unwrap();
         assert_eq!(rc, 42);
         assert_eq!(out, "line1\nline2");
+    }
+
+    #[test]
+    fn sentinel_command_handles_semicolon_multiline_bad_cwd_and_single_line_powershell_base64() {
+        // RFC 4648 Base64 vectors + UTF-8
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+        assert_eq!(encode_base64("안녕".as_bytes()), "7JWI64WV");
+
+        let token = "abcdef0123456789abcdef01";
+        let cwd = Path::new("/tmp/ws");
+
+        // PowerShell: ALWAYS single-line UTF-8 Base64 with Test-Path + Set-Location -ErrorAction Stop
+        for sample in [
+            "echo P12_SEMI_OK;",
+            "echo line1\necho line2 # comment\r\nWrite-Output '안녕'",
+            "for ($i=0; $i -lt 2; $i++) { echo $i };",
+        ] {
+            let wrapped = build_sentinel_command(ShellKind::Pwsh, sample, token, Some(cwd));
+            let line = wrapped.strip_suffix('\r').expect("trailing CR");
+            assert!(!line.contains('\n') && !line.contains('\r'), "PowerShell wire had raw newline: {line:?}");
+            assert!(line.contains("FromBase64String('"), "{line}");
+            assert!(line.contains("Test-Path -LiteralPath '/tmp/ws' -PathType Container"), "{line}");
+            assert!(line.contains("Set-Location -LiteralPath '/tmp/ws' -ErrorAction Stop"), "{line}");
+        }
+
+        // POSIX: ALWAYS single-line wire, guarded `if cd -- ...; then ...; __olc_rc=$?; else __olc_rc=$?; fi;`
+        for sample in [
+            "echo P12_SEMI_OK;",
+            "echo A\necho B # comment",
+            "for x in 1 2; do echo $x; done;",
+        ] {
+            let wrapped = build_sentinel_command(ShellKind::Zsh, sample, token, Some(cwd));
+            let line = wrapped.strip_suffix('\r').expect("trailing CR");
+            assert!(!line.contains('\n') && !line.contains('\r'), "POSIX wire had raw newline: {line:?}");
+            assert!(!line.contains(";;"), "POSIX wire produced case-terminator ';;': {line:?}");
+            assert!(line.contains("if cd -- '/tmp/ws'; then eval "), "{line}");
+            assert!(line.contains("; __olc_rc=$?; else __olc_rc=$?; fi;"), "{line}");
+        }
     }
 
     #[test]
@@ -1187,6 +1486,7 @@ mod tests {
                     bot: None,
                     sender: None,
                     is_agent: true,
+                    is_side_chat: false,
                 },
             )
         })

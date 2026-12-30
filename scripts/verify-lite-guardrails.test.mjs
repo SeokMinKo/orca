@@ -1535,10 +1535,13 @@ describe('Phase 12 Post-Task Failure Guardrails (5 Pillars)', () => {
   const ui = 'src/renderer/src/components/'
 
   it.each([
-    // Pillar 1: Reveal path/command injection & safe CMD paste
+    // Pillar 1: Reveal path/command injection, macOS bundle reveal safety, & safe CMD paste
     [reveal, 'if trimmed.contains(\'`\') || trimmed.contains("$(") {', 'if false {', 'blocks reveal path/scheme/traversal injection'],
     [reveal, 'if has_parent_traversal(trimmed) {', 'if false {', 'blocks reveal path/scheme/traversal injection'],
     [reveal, 'if !real.starts_with(&canonical_fallback) {', 'if false {', 'blocks reveal path/scheme/traversal injection'],
+    [reveal, 'has_bundle_ext || path.join("Contents").join("Info.plist").exists()', 'false', 'blocks reveal path/scheme/traversal injection'],
+    [reveal, 'if is_file || is_macos_bundle(path) {\n        vec!["-R", "--", path_str]', 'if is_file {\n        vec!["-R", "--", path_str]', 'blocks reveal path/scheme/traversal injection'],
+    [reveal, 'let reveal_as_item = real.is_file() || is_macos_bundle(&real);', 'let reveal_as_item = real.is_file();', 'blocks reveal path/scheme/traversal injection'],
     [cmdCore, 'if code <= 0x1F || code == 0x7F || (0x80..=0x9F).contains(&code)', 'if false', 'strips CMD paste control characters'],
     [cmdTauri, 'active.session.write_raw(sanitized.text.as_bytes())?;', 'active.session.write_raw(format!("{}\\n", sanitized.text).as_bytes())?;', 'without auto-execution'],
     ['src/renderer/src/lib/chat-selection.ts', 'return httpAddress(address) ? address : null', 'return address', 'blocks reveal path/scheme/traversal injection'],
@@ -1547,14 +1550,28 @@ describe('Phase 12 Post-Task Failure Guardrails (5 Pillars)', () => {
     [usage, 'if !succeeded && !streaming {', 'if false {', 'zero-duration division, NaN/Infinity'],
     [perf, 'Number.isFinite(value) && value >= 0', 'true', 'zero-duration division, NaN/Infinity'],
     [perf, 'isCount(cached) && isCount(percent) && percent <= 100', 'true', 'zero-duration division, NaN/Infinity'],
-    // Pillar 3: Sidecar CMD AccessMode, CLI anti-spoofing, user-only approval, stale-dir strip, 0 orphans, main-only IPC
+    // Pillar 3: Sidecar CMD AccessMode, R2 hardening (quote/git bypass, workspace_root=None fail-closed, active-turn clamp, side-chat fail-closed, cwd sync, nonexistent cwd, Base64 PS sentinel, peer_cred UID)
+    [cmdCli, 'let is_side_chat = std::env::var("ORCA_LITE_SIDE_CHAT")', 'let is_side_chat = Err::<String, ()>(())', 'enforces Sidecar CMD AccessMode'],
     [cmdCli, 'arg == "--mode" || arg.starts_with("--mode=")', 'false', 'blocks CLI mode spoofing'],
     [cmdCore, '#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]', '#[serde(tag = "action", rename_all = "snake_case")]', 'blocks CLI mode spoofing'],
+    [cmdCore, 'let raw_segments = extract_command_segments(trimmed);', 'let raw_segments: Vec<Vec<String>> = vec![];', 'enforces Sidecar CMD AccessMode'],
+    [cmdCore, 'nested_fragments.push(frag);', '', 'enforces Sidecar CMD AccessMode'],
+    [cmdCore, 'if arg == "-C"', 'if false', 'enforces Sidecar CMD AccessMode'],
+    [cmdCore, 'let b64 = encode_base64(normalized.as_bytes());', 'let b64 = String::new();', 'enforces Sidecar CMD AccessMode'],
+    [cmdCore, 'Set-Location -LiteralPath \'{sq_dir}\' -ErrorAction Stop;', 'Set-Location -LiteralPath \'{sq_dir}\';', 'enforces Sidecar CMD AccessMode'],
+    [cmdCore, 'format!("if cd -- {sq_dir}; then {eval_expr}; __olc_rc=$?; else __olc_rc=$?; fi;")', 'format!("cd -- {sq_dir} && {eval_expr}; __olc_rc=$?;")', 'enforces Sidecar CMD AccessMode'],
+    [cmdCore, 'stream.peer_cred().ok().is_some_and(|cred| {', 'true || stream.peer_addr().ok().is_some_and(|_| {', 'enforces Sidecar CMD AccessMode'],
     [cmdTauri, 'pub fn approve(&self, request_id: &str) -> Res<()> {\n        orca_lite_core::require_user()?;', 'pub fn approve(&self, request_id: &str) -> Res<()> {', 'and self-approval'],
     [cmdTauri, '.then(tauri::async_runtime::handle);', '.then(|| panic!());', 'enforces Sidecar CMD AccessMode'],
+    [cmdTauri, '.is_none_or(|root| !is_within_workspace(Path::new(&exec_cwd), root));', '.is_some_and(|root| !is_within_workspace(Path::new(&exec_cwd), root));', 'enforces Sidecar CMD AccessMode'],
     [cmdTauri, 'if access_mode == AccessMode::Read {', 'if false {', 'enforces Sidecar CMD AccessMode'],
+    [cmdTauri, 'if !Path::new(&exec_cwd).is_dir() {', 'if false {', 'enforces Sidecar CMD AccessMode'],
     [cmdTauri, 'AccessMode::Ask => true,', 'AccessMode::Ask => false,', 'enforces Sidecar CMD AccessMode'],
     [cmdTauri, 'AccessMode::Edit => danger.dangerous || out_of_workspace,', 'AccessMode::Edit => false,', 'enforces Sidecar CMD AccessMode'],
+    [cmdTauri, 'active.cwd = exec_cwd.to_string();\n            (\n                Arc::clone(&active.session),\n                Arc::clone(&active.exec_tap),\n                Some(PathBuf::from(exec_cwd)),\n            )', 'let needs_cd = active.cwd != exec_cwd;\n            (\n                Arc::clone(&active.session),\n                Arc::clone(&active.exec_tap),\n                needs_cd.then(|| PathBuf::from(exec_cwd)),\n            )', 'enforces Sidecar CMD AccessMode'],
+    [cmdTauri, 'if is_side_chat {\n            return (AccessMode::Read, None);\n        }', '', 'enforces Sidecar CMD AccessMode'],
+    [cmdTauri, 'if is_agent && thread_id.is_none() && bot.is_none() {\n            return (AccessMode::Read, None);\n        }', '', 'enforces Sidecar CMD AccessMode'],
+    [cmdTauri, 'let active_floor = self.agents.most_restrictive_active_access();', 'let active_floor: Option<AccessMode> = None;', 'enforces Sidecar CMD AccessMode'],
     [cmdTauri, 'vars.retain(|(k, _)| !child_env::is_stale_dir(k));', '', 'strips stale dirs'],
     [cmdTauri, 'drain_pending_dispose_escalations(&[Arc::clone(&active.session)]);', '', 'leaves zero orphan processes'],
     ['src-tauri/src/lib.rs', '"sidecar_window_set", "sidecar_window_state",', '"sidecar_window_set", "sidecar_window_state", "sidecar_cmd_approve",', 'enforces Sidecar CMD AccessMode'],
@@ -1565,7 +1582,12 @@ describe('Phase 12 Post-Task Failure Guardrails (5 Pillars)', () => {
     // Pillar 5: macOS/Windows compatibility & regression test retention
     [cmdCore, 'pub const POWERSHELL_UTF8_INIT:', 'const REMOVED_INIT:', 'macOS/Windows shell'],
     [reveal, 'child_env::drop_stale_dirs(&mut explorer);', '', 'file-manager compatibility'],
+    [cmdCore, 'fn danger_classifier_catches_quote_wrapped_and_git_global_flag_bypasses(', 'fn gone(', 'lost the regression test'],
+    [cmdCore, 'fn sentinel_command_handles_semicolon_multiline_bad_cwd_and_single_line_powershell_base64(', 'fn gone(', 'lost the regression test'],
+    [reveal, 'fn reveals_macos_bundles_with_finder_r_flag_and_never_launches(', 'fn gone(', 'lost the regression test'],
     [cmdTauri, 'fn sidecar_cmd_enforces_read_deny_ask_approval_edit_danger_gate_and_full_audit(', 'fn gone(', 'lost the regression test'],
+    [cmdTauri, 'fn sidecar_cmd_edit_workspace_none_fails_closed_and_active_turn_clamps_spoofing(', 'fn gone(', 'lost the regression test'],
+    [cmdTauri, 'fn sidecar_cmd_always_syncs_cwd_handles_semicolon_syntax_and_rejects_missing_cwd(', 'fn gone(', 'lost the regression test'],
     [reveal, 'fn blocks_shell_injection_schemes_unc_flags_control_chars_and_traversal(', 'fn gone(', 'lost the regression test'],
     [usage, 'fn perf_metrics_blocks_zero_duration_negative_clock_nan_infinity_and_turn_errors(', 'fn gone(', 'lost the regression test']
   ])('enforces %s (%s)', (path, from, to, why) => {

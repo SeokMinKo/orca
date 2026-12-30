@@ -326,7 +326,9 @@ async (scene) => {
         const st = await invoke('browser_status')
         return !!dock()?.querySelector('section[aria-label="Browser"]') && st.open && !st.loading && st.title === 'P12 Browser Target'
       }, 25000)
-      await invoke('browser_close')
+      await click('Close browser', dock)
+      await wait('sidecar browser closed cleanly', async () =>
+        !dock()?.querySelector('section[aria-label="Browser"]') && !(await invoke('browser_status')).open, 10000)
 
       // Action 6: Conditional code/command -> "Sidecar CMD 창에 붙여넣기" (strips newline/control chars, NO auto-exec!)
       const codeTarget = await selectCodeBlock('P12_CMD_PASTE_LINE1')
