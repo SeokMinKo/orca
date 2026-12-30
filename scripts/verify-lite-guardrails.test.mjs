@@ -1394,6 +1394,29 @@ describe('Wave B search, overflow, and isolated side chat guardrails', () => {
   })
 })
 
+describe('Phase 12 CMD tab and chat menu', () => {
+  const ui = 'src/renderer/src/components/'
+  const pane = ui + 'sidecar/SidecarCmdPane.tsx'
+  const first = (path, line) => after(path, line + '\n' + repo.get(path))
+  it('keeps the terminal out of the sidecar window', () => {
+    for (const path of ['SidecarWindowApp.tsx', 'SidecarContent.tsx', 'SidecarCards.tsx']) {
+      expect(first(ui + 'sidecar/' + path, "import SidecarCmdPane from './SidecarCmdPane'")).toContain('sidecar window eagerly loads')
+      expect(first(ui + 'sidecar/' + path, "import { Terminal } from '@xterm/xterm'")).toContain('sidecar window eagerly loads')
+    }
+    expect(edited('src/renderer/src/assets/sidecar.css', "@source not '../components/sidecar/SidecarCmd*.tsx';", '')).toContain('lazy CMD tab')
+    expect(edited(ui + 'sidecar/SidecarPanels.tsx', "lazy(() => import('./SidecarCmdPane'))", 'Pane')).toContain('lazy CMD tab')
+  })
+  it.each([
+    [pane, '      mounted = false\n', '      mounted = false\n      void sidecarCmd.close()\n', 'session outlives its tab'],
+    [ui + 'sidecar/SidecarDock.tsx', '  const waiting =', '  void sidecarCmd.close()\n  const waiting =', 'only a button of the CMD tab'],
+    ['src/renderer/src/lib/use-sidecar-cmd.ts', '        known = true\n        setCmdApprovals([', '        void sidecarCmd.approve(request.requestId)\n        known = true\n        setCmdApprovals([', 'only a button of the CMD tab'],
+    [ui + 'chat/ChatPane.tsx', 'await sidecarCmd.paste(line, folder)', 'await sidecarCmd.exec({ command: line })', 'only a button of the CMD tab'],
+    [ui + 'chat/ChatMenu.tsx', 'data-slot="popover-content" role="menu"', 'data-slot="box" role="menu"', 'chat menu over the browser']
+  ])('rejects a change of %s that ends, runs or hides something unasked', (path, from, to, why) => {
+    expect(edited(path, from, to)).toContain(why)
+  })
+})
+
 describe('Impeccable polish', () => {
   const components = 'src/renderer/src/components/'
   const css = 'src/renderer/src/assets/main.css'

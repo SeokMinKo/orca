@@ -22,6 +22,7 @@ export function SidecarDock() {
   const browserWidth = Math.min(useApp((state) => state.browserWidth), maxBrowserWidth())
   const maximized = useApp(browserFills)
   const wanted = useApp((state) => state.settings.sidecarTab)
+  const waiting = useApp((state) => state.cmdApprovals.length > 0)
   const sidecars = useSidecars()
   const floating = useSidecarWindow()
   const all = enabledSidecars(sidecars.data ?? [])
@@ -80,8 +81,12 @@ export function SidecarDock() {
           onScroll={syncFade}
           onWheel={(event) => { event.currentTarget.scrollLeft += event.deltaY }}>
           <SidecarTabs all={all} active={sidecar?.id} onSelect={select} />
-          {PANELS.map(({ tab, label }) => (
-            <PillTab key={tab} active={tab === panel?.tab} onClick={() => select(tab)}>{label}</PillTab>
+          {PANELS.map(({ tab, label, icon: Icon }) => (
+            <PillTab key={tab} active={tab === panel?.tab} onClick={() => select(tab)}>
+              {Icon ? <Icon aria-hidden="true" /> : null}
+              {label}
+              {tab === ':cmd' && waiting && tab !== panel?.tab ? <span className="text-2xs text-status-warning-text">승인 대기</span> : null}
+            </PillTab>
           ))}
         </div>
         <IconButton label={floating?.visible ? 'Close sidecar window' : 'Open sidecar window'} side="bottom"

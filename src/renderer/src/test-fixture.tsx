@@ -19,7 +19,7 @@ const agent = { id: 'claude', name: 'Claude Code', path: '/bin/claude', command:
 export async function mount(node: ReactNode, answer: (command: string, args: unknown) => unknown) {
   ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
   useApp.setState({ settings: { ...DEFAULT_SETTINGS, workspace }, openChat: null, ask: null, picks: {}, skillsSection: 'skills', repos: [repo], agents: [agent],
-    chat: null, usage: {}, limits: {}, statusLine: null, statusLineRun: null, activeBot: null, shownBot: null, showBot: null, interrupted: [], deciding: [],
+    chat: null, usage: {}, perfMetrics: {}, cmdApprovals: [], cmdRun: null, limits: {}, statusLine: null, statusLineRun: null, activeBot: null, shownBot: null, showBot: null, interrupted: [], deciding: [],
     sideChatQuote: null, mainComposerInsert: null, actionResults: {}, browserRail: null, browserMaximized: false, browserWidth: DEFAULT_BROWSER_WIDTH, browserPageContext: true })
   mockIPC((command, args) => answer(command, args) ?? (command.startsWith('plugin:') ? 1 : null), { shouldMockEvents: true })
   const root = createRoot(document.body.appendChild(document.createElement('div')))

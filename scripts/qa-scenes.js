@@ -1665,7 +1665,7 @@ async (scene) => {
       snapBtn().click()
       await wait('snapshot toggled ON', () => snapBtn().getAttribute('aria-pressed') === 'true')
 
-      // Trigger 2: Text drag-selection floating popover ("사이드 챗에 인용")
+      // Trigger 2: Text drag-selection floating popover ("사이드 챗에서 물어보기")
       const replyMsgEl = document.querySelector('[data-message-id="' + turn160Reply.id + '"]')
       const walker = document.createTreeWalker(replyMsgEl, NodeFilter.SHOW_TEXT)
       let targetTextNode = null
@@ -1687,7 +1687,7 @@ async (scene) => {
       const floatMenu = await wait('floating quote menu', () =>
         document.querySelector('[data-slot="popover-content"][role="menu"][aria-label="선택 텍스트 인용"]')
       )
-      floatMenu.querySelector('[role="menuitem"]').click()
+      ;[...floatMenu.querySelectorAll('[role="menuitem"]')].find((item) => item.textContent === '사이드 챗에서 물어보기').click()
       await wait('second quote chip attached', () =>
         side().querySelectorAll('[aria-label="첨부 인용"] li').length === 2 &&
         side().querySelector('[aria-label="첨부 인용"]').textContent.includes('DRAG_SELECT_SNIPPET_GAMMA')

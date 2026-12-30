@@ -9,6 +9,7 @@ import { call, on, report, type TerminalInfo } from '@/lib/ipc'
 import { useActionResults } from '@/lib/action-results'
 import { useInterrupted } from '@/lib/interrupted'
 import { isPrimaryMod, isShortcutKey } from '@/lib/keyboard/shortcut-platform'
+import { useSidecarCmdEvents } from '@/lib/use-sidecar-cmd'
 import { useAgentReports, useStatusLine } from '@/lib/status-line'
 import { receiveHandoff } from '@/lib/chat-handoff'
 import { askInChat, browserClosed, browserShown, goTo, refreshRepos, showFile, toggleRail, updateSettings, useApp } from '@/store/app-store'
@@ -128,6 +129,7 @@ export function App({ onReady }: { onReady?: () => void }) {
   useStatusLine()
   useInterrupted()
   useActionResults()
+  useSidecarCmdEvents()
   useEffect(() => onReady?.(), [onReady])
   useEffect(() => {
     // Capture, so the terminal and the editor do not see these first.

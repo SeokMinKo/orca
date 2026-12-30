@@ -1,4 +1,5 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from 'react'
+import { Terminal, type LucideIcon } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { browser, type BrowserState } from '@/lib/browser'
 import { parsePatch } from '@/lib/diff'
@@ -92,13 +93,15 @@ function Items() {
 }
 
 const SidecarBrowser = lazy(() => import('./SidecarBrowser'))
+const SidecarCmdPane = lazy(() => import('./SidecarCmdPane'))
 
-export const PANELS: readonly { tab: string; label: string }[] = [
+export const PANELS: readonly { tab: string; label: string; icon?: LucideIcon }[] = [
   { tab: ':files', label: 'Files' },
   { tab: ':diff', label: 'Diff' },
   { tab: ':items', label: 'Bot Items' },
   { tab: ':browser', label: 'Browser' },
-  ...RAIL_TABS
+  { tab: ':cmd', label: 'CMD', icon: Terminal },
+  ...RAIL_TABS.map(({ tab, label }) => ({ tab, label }))
 ]
 
 /** What a question about the open panel takes along. */
@@ -151,6 +154,9 @@ export function QuickPanel({ tab }: { tab: string }) {
   const workspace = findWorktree(repos, wanted)?.tree.path
   if (tab === ':browser') {
     return <Suspense fallback={null}><SidecarBrowser /></Suspense>
+  }
+  if (tab === ':cmd') {
+    return <Suspense fallback={null}><SidecarCmdPane /></Suspense>
   }
   if (tab === ':items') {
     return <Items />

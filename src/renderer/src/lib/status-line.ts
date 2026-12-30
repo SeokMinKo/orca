@@ -117,6 +117,24 @@ export function useStatusLine(): void {
   }, [command, seconds, place])
 }
 
+/** Reads what the latest turn of this chat measured, so the numbers are there again after a restart. */
+export function usePerfMetrics(threadId: number | null, workspace: string | null) {
+  useEffect(() => {
+    if (threadId === null) return
+    let active = true
+    local.perfMetrics({ threadId, workspace }).then((snapshot) => {
+      if (!active || !snapshot || snapshot.threadId !== threadId) return
+      // A turn that reported meanwhile knows better.
+      useApp.setState(({ perfMetrics }) => (perfMetrics[threadId] && perfMetrics[threadId].updatedAt >= snapshot.updatedAt
+        ? {} : { perfMetrics: { ...perfMetrics, [threadId]: snapshot } }))
+    }, (error) => log('warn', 'perf_metrics_not_read', { thread: threadId, reason: errorText(error) }))
+    return () => {
+      active = false
+    }
+  }, [threadId, workspace])
+  return useApp((state) => (threadId === null ? null : state.perfMetrics[threadId]?.metrics))
+}
+
 /** Keeps what the agents report in the store, also for chats that are not on screen. */
 export function useAgentReports(): void {
   useEffect(() => {

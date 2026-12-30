@@ -131,7 +131,7 @@ function Command({ saved }: { saved: StatusLineState | null }) {
 }
 
 export function StatusLineSettings() {
-  const { statusBar, statusLinePoll } = useApp((state) => state.settings)
+  const { statusBar, statusLinePoll, showPrefillTps, showDecodeTps, showCacheHit } = useApp((state) => state.settings)
   const saved = useApp((state) => state.statusLine)
   // The command line can change it too.
   useEffect(() => void loadStatusLine(), [])
@@ -140,6 +140,15 @@ export function StatusLineSettings() {
       <Group title="Status bar">
         <Row label="Show the status bar" hint="Agent and model, context, cost, branch or bot, and whether a fallback answered">
           <Switch aria-label="Show the status bar" checked={statusBar} onCheckedChange={(on) => updateSettings({ statusBar: on })} />
+        </Row>
+        <Row label="Prefill TPS" hint="프롬프트 처리 속도 (Pre). ~ 표시는 첫 토큰까지의 시간으로 계산한 추정치입니다.">
+          <Switch aria-label="Prefill TPS" checked={showPrefillTps} onCheckedChange={(on) => updateSettings({ showPrefillTps: on })} />
+        </Row>
+        <Row label="Decode TPS" hint="답변 생성 속도 (Dec)">
+          <Switch aria-label="Decode TPS" checked={showDecodeTps} onCheckedChange={(on) => updateSettings({ showDecodeTps: on })} />
+        </Row>
+        <Row label="Cache Hit" hint="캐시에서 읽은 토큰 수와 비율 (Cache)">
+          <Switch aria-label="Cache Hit" checked={showCacheHit} onCheckedChange={(on) => updateSettings({ showCacheHit: on })} />
         </Row>
       </Group>
       <Group title="Custom status line"

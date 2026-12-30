@@ -744,3 +744,15 @@ it('keeps the context with a question that waits in the composer', async () => {
   expect(sent()).toEqual([{ threadId: 7, message: 'Later', options: { context, includeContext: true } }])
   expect(document.body.textContent).not.toContain('첨부 컨텍스트')
 })
+
+it('brings the CMD tab to the front from any page when an agent runs or asks for a command', async () => {
+  await act(async () => updateSettings({ page: 'settings', sidecarOpen: false, sidecarTab: ':files' }))
+  await act(async () => emit('sidecar_cmd:reveal', { reason: 'exec', command: 'ls', requestId: 'r' }))
+  expect(useApp.getState().settings).toMatchObject({ page: 'settings', sidecarOpen: true, sidecarTab: ':cmd' })
+  await act(async () => updateSettings({ sidecarOpen: false }))
+  await act(async () => emit('sidecar_cmd:approval-needed', { requestId: 'r', command: 'ls', cwd: '/w', shellKind: 'zsh', reason: null, accessMode: 'ask', dangerous: false, dangerReasons: [], outOfWorkspace: false, createdAt: 0 }))
+  expect(useApp.getState().settings).toMatchObject({ sidecarOpen: true, sidecarTab: ':cmd' })
+  expect(useApp.getState().cmdApprovals).toHaveLength(1)
+  await act(async () => emit('sidecar_cmd:approval-resolved', { requestId: 'r', status: 'rejected' }))
+  expect(useApp.getState().cmdApprovals).toEqual([])
+})

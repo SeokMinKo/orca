@@ -1,6 +1,9 @@
-import { Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from 'react'
 import { createPortal } from 'react-dom'
-import { TriangleAlert, ArrowUp, ChevronRight, Copy, Lock, MessageSquarePlus, MessagesSquare, Search, Square, SquareTerminal, Trash2, Wrench } from 'lucide-react'
+import {
+  TriangleAlert, ArrowUp, ChevronRight, Copy, FolderOpen, Globe, Lightbulb, ListCollapse, Lock, MessageSquarePlus, MessagesSquare, Search, Square,
+  SquareTerminal, Terminal, TextQuote, Trash2, Wrench
+} from 'lucide-react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { LoadingSpinner } from '@/components/ui/LoadingSpinner'
@@ -11,13 +14,16 @@ import {
   SelectTrigger,
   SelectValue
 } from '@/components/ui/select'
+import { browser } from '@/lib/browser'
 import { JUMP_EVENT, JUMP_MS } from '@/lib/chat-jump'
 import { useOutline } from '@/lib/chat-outline'
-import { formatShortcut, thisComputer } from '@/lib/keyboard/shortcut-platform'
+import { EDITABLE, looksLikeCommand, quoted, readSelection, webAddress, type ChatSelection } from '@/lib/chat-selection'
+import { FILE_MANAGERS, formatShortcut, thisComputer } from '@/lib/keyboard/shortcut-platform'
 import { ImeTextarea } from '@/lib/text-input/ime/ime-text-field'
 import { compact, dollars, duration, timeAgo } from '@/lib/format'
 import {
   call,
+  log,
   on,
   report,
   type AccessMode,
@@ -36,14 +42,16 @@ import { local, skillContext } from '@/lib/local'
 import { fromMcp } from '@/lib/mcp-support'
 import { limitText, reasonText, shortestWait, waitText } from '@/lib/reasons'
 import { clearSideChatDraft } from '@/lib/sideChat'
+import { sidecarCmd } from '@/lib/sidecar-cmd'
 import type { Highlight } from '@/lib/textHighlight'
 import { useLoad } from '@/lib/use-load'
-import { askInSideChat, goTo, installedAgents, preferredAgent, updateSettings, useApp, type ActiveChat } from '@/store/app-store'
+import { askInSideChat, chatFolder, goTo, installedAgents, preferredAgent, updateSettings, useApp, type ActiveChat } from '@/store/app-store'
 import { ContentHeader, Empty, ErrorNote, FormDialog, IconButton } from '../shell/common'
 import { InterruptedBar } from '../shell/Interrupted'
 import { ContextChip } from '../sidecar/ContextChip'
 import { ActionResults, useResults } from './ActionResults'
 import { AgentPicker, asksItself, FullAccessBadge, ModePicker } from './AgentPicker'
+import { ChatMenu, placeInside, type ChatMenuItem } from './ChatMenu'
 import { RailButtons } from './ChatRail'
 import { DeferredMarkdown as Markdown } from './DeferredMarkdown'
 import { useFind } from './FindBar'
@@ -174,6 +182,13 @@ const ENDED: Partial<Record<Message['status'], string>> = {
 }
 
 type ToolActions = { openTerminal?: () => void; manageMcp: () => void; isMcp: (message: Message, tool: string) => boolean }
+type TextActions = {
+  quote: (text: string) => void
+  find: (text: string) => void
+  startNew: (text: string) => void
+  openFolder: (text: string | null) => void
+  toCommandLine: (text: string) => void
+}
 
 function toolFailure(output = ''): string {
   if (/hook error|pretooluse|posttooluse/i.test(output)) return 'Hook blocked'
@@ -274,12 +289,7 @@ function MessageRow({ message, agent, root, actions, find }: { message: Message;
                 <IconButton
                   label="Copy reply"
                   className="opacity-0 group-focus-within/message:opacity-100 group-hover/message:opacity-100"
-                  onClick={() =>
-                    navigator.clipboard.writeText(message.content).then(
-                      () => toast.success('Reply copied'),
-                      (e) => report('Could not copy', e)
-                    )
-                  }
+                  onClick={() => void copyText(message.content, 'Reply copied')}
                 >
                   <Copy />
                 </IconButton>
@@ -304,21 +314,23 @@ function Transcript({ threadId, messages, agent, root, actions, marks }: {
   messages: Message[]
   agent: (message: Message) => string
   root: string
-  actions: ToolActions
+  actions: ToolActions & TextActions
   marks: (id: number) => Highlight | undefined
 }) {
   const box = useRef<HTMLDivElement>(null)
-  const menuRef = useRef<HTMLDivElement>(null)
+  const barRef = useRef<HTMLDivElement>(null)
   const follow = useRef(true)
   const results = useResults(threadId)
   const jumping = useRef<number | undefined>(undefined)
-  const [selectionMenu, setSelectionMenu] = useState<{
-    messageId: number
-    role: 'user' | 'assistant'
-    text: string
-    top: number
-    left: number
-  } | null>(null)
+  /** The bar over text that was just marked. */
+  const [bar, setBar] = useState<ChatSelection | null>(null)
+  const [menu, setMenu] = useState<{ x: number; y: number; selected: ChatSelection | null; message?: Message } | null>(null)
+  // The menu takes the place of the bar.
+  const menuOpen = useRef(false)
+  menuOpen.current = menu !== null
+  const picking = bar !== null || menu !== null
+  /** Where the list was when they came: the event of an earlier scroll can arrive after them. */
+  const shownAt = useRef(0)
   useEffect(() => useOutline.setState({ threadId, messages, box: box.current }), [threadId, messages])
   useEffect(() => {
     const list = box.current
@@ -340,75 +352,119 @@ function Transcript({ threadId, messages, agent, root, actions, marks }: {
     }
   }, [])
   useEffect(() => {
-    const syncSelection = (): void => {
-      const list = box.current
-      const sel = window.getSelection()
-      if (!list || !sel || sel.isCollapsed || sel.rangeCount === 0) {
-        setSelectionMenu(null)
-        return
-      }
-      const text = sel.toString().trim()
-      if (!text) {
-        setSelectionMenu(null)
-        return
-      }
-      const range = sel.getRangeAt(0)
-      const ancestor = range.commonAncestorContainer
-      const el = ancestor.nodeType === Node.ELEMENT_NODE ? (ancestor as Element) : ancestor.parentElement
-      if (!el || !list.contains(el)) {
-        setSelectionMenu(null)
-        return
-      }
-      const anchorEl = sel.anchorNode?.nodeType === Node.ELEMENT_NODE ? (sel.anchorNode as Element) : sel.anchorNode?.parentElement
-      const msgEl = (el.closest('[data-message-id]') ?? anchorEl?.closest('[data-message-id]')) as HTMLElement | null
-      if (!msgEl || !list.contains(msgEl)) {
-        setSelectionMenu(null)
-        return
-      }
-      const messageId = Number(msgEl.dataset.messageId)
-      const role = msgEl.dataset.role === 'user' ? 'user' : 'assistant'
-      const rawRect = typeof range.getBoundingClientRect === 'function' ? range.getBoundingClientRect() : null
-      const rect = rawRect && (rawRect.width > 0 || rawRect.height > 0) ? rawRect : msgEl.getBoundingClientRect()
-      const left = Math.max(8, Math.min(rect.left + rect.width / 2 - 72, Math.max(8, window.innerWidth - 168)))
-      const top = Math.max(8, rect.top >= 44 ? rect.top - 38 : rect.bottom + 6)
-      setSelectionMenu({ messageId, role, text, top, left })
+    const list = box.current
+    // Between press and release the end of the selection still moves.
+    let held = false
+    let moved = false
+    const sync = (): void => {
+      shownAt.current = list?.scrollTop ?? 0
+      setBar(menuOpen.current ? null : readSelection(list))
+    }
+    const onSelection = (): void => {
+      if (held) moved = true
+      else sync()
     }
     const onPointerDown = (event: PointerEvent): void => {
-      if (menuRef.current?.contains(event.target as Node)) return
-      setSelectionMenu(null)
+      if (barRef.current?.contains(event.target as Node)) return
+      held = event.button === 0
+      moved = false
+      setBar(null)
+    }
+    const onRelease = (): void => {
+      held = false
+      if (moved) sync()
+      moved = false
     }
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') setSelectionMenu(null)
+      if (event.key === 'Escape') setBar(null)
     }
-    const list = box.current
-    list?.addEventListener('mouseup', syncSelection)
-    list?.addEventListener('keyup', syncSelection)
-    document.addEventListener('selectionchange', syncSelection)
+    list?.addEventListener('mouseup', sync)
+    document.addEventListener('selectionchange', onSelection)
     document.addEventListener('pointerdown', onPointerDown, true)
+    document.addEventListener('pointerup', onRelease, true)
+    document.addEventListener('pointercancel', onRelease, true)
     document.addEventListener('keydown', onKeyDown)
     return () => {
-      list?.removeEventListener('mouseup', syncSelection)
-      list?.removeEventListener('keyup', syncSelection)
-      document.removeEventListener('selectionchange', syncSelection)
+      list?.removeEventListener('mouseup', sync)
+      document.removeEventListener('selectionchange', onSelection)
       document.removeEventListener('pointerdown', onPointerDown, true)
+      document.removeEventListener('pointerup', onRelease, true)
+      document.removeEventListener('pointercancel', onRelease, true)
       document.removeEventListener('keydown', onKeyDown)
     }
   }, [])
   useLayoutEffect(() => {
-    if (follow.current && box.current) {
+    const node = barRef.current
+    if (!bar || !node) return
+    const { width, height } = node.getBoundingClientRect()
+    const above = bar.rect.top - height - 6
+    placeInside(node, bar.rect.left + (bar.rect.width - width) / 2, above >= 8 ? above : bar.rect.bottom + 6)
+  }, [bar])
+  useLayoutEffect(() => {
+    // Following a reply would scroll, and so close what the user is choosing from.
+    if (follow.current && !picking && box.current) {
       box.current.scrollTop = box.current.scrollHeight
     }
-  }, [messages, results])
+  }, [messages, results, picking])
+  const quoteOf = ({ messageId, role, text }: ChatSelection) => ({ messageId, role, text })
+  const openMenu = (event: MouseEvent<HTMLElement>): void => {
+    const target = event.target as Element
+    if (target.closest(EDITABLE)) return
+    event.preventDefault()
+    // The bar and the menu are in the body, yet React brings their events here.
+    if (!box.current?.contains(target)) return
+    // The key for menus has no place of its own.
+    const at = event.clientX === 0 && event.clientY === 0 ? target.getBoundingClientRect() : null
+    const id = Number(target.closest<HTMLElement>('[data-message-id]')?.dataset.messageId)
+    shownAt.current = box.current.scrollTop
+    setBar(null)
+    setMenu({ x: at?.left ?? event.clientX, y: at?.bottom ?? event.clientY, selected: readSelection(box.current), message: messages.find((message) => message.id === id) })
+  }
+  const menuGroups = ({ selected, message }: NonNullable<typeof menu>): ChatMenuItem[][] => {
+    const text = selected?.text ?? null
+    const address = text === null ? null : webAddress(text)
+    const search = { label: '현재 대화에서 찾기', icon: Search, run: () => actions.find(text ?? '') }
+    const folder = { label: `폴더 열기 (${FILE_MANAGERS})`, icon: FolderOpen, run: () => actions.openFolder(text) }
+    if (!selected || text === null) {
+      return [[...(message?.content ? [{ label: '메시지 복사', icon: Copy, run: () => copyText(message.content) }] : []), search], [folder]]
+    }
+    const side = (prompt?: string) => () => askInSideChat(threadId, quoteOf(selected), prompt)
+    return [
+      [
+        { label: '인용해서 답장 (Quote)', icon: TextQuote, run: () => actions.quote(text) },
+        { label: '사이드 챗에서 물어보기', icon: MessagesSquare, run: side() },
+        { label: '사이드 챗에 쉽게 설명 요청 (Explain)', icon: Lightbulb, run: side('인용한 내용을 처음 보는 사람도 이해할 수 있게 쉽게 설명해 주세요.') },
+        { label: '사이드 챗에 요약 요청', icon: ListCollapse, run: side('인용한 내용의 핵심만 짧게 요약해 주세요.') }
+      ],
+      [{ label: '복사', icon: Copy, run: () => copyText(text) }, search],
+      [
+        folder,
+        ...(address === null ? [] : [{ label: '내장 브라우저로 열기', icon: Globe, run: () => void openAddress(address) }]),
+        ...(looksLikeCommand(text, selected.inCode) ? [{ label: 'Sidecar CMD 창에 붙여넣기', icon: Terminal, run: () => actions.toCommandLine(text) }] : []),
+        { label: '선택 내용으로 새 대화 시작', icon: MessageSquarePlus, run: () => actions.startNew(text) }
+      ]
+    ]
+  }
+  const fromBar = (run: (selected: ChatSelection) => void) => () => {
+    if (!bar) return
+    window.getSelection()?.removeAllRanges()
+    setBar(null)
+    run(bar)
+  }
   return (
     <div
       ref={box}
       role="log"
       aria-label="Conversation"
       className="scrollbar-sleek min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto"
+      onContextMenu={openMenu}
       onScroll={(event) => {
-        setSelectionMenu(null)
-        if (jumping.current !== undefined) return
         const { scrollHeight, scrollTop, clientHeight } = event.currentTarget
+        if (scrollTop !== shownAt.current) {
+          setBar(null)
+          setMenu(null)
+        }
+        if (jumping.current !== undefined) return
         follow.current = scrollHeight - scrollTop - clientHeight < 40
       }}
     >
@@ -421,34 +477,73 @@ function Transcript({ threadId, messages, agent, root, actions, marks }: {
           </Fragment>
         ))}
       </div>
-      {selectionMenu ? createPortal(
+      {bar ? createPortal(
         <div
-          ref={menuRef}
+          ref={barRef}
           data-slot="popover-content"
           role="menu"
           aria-label="선택 텍스트 인용"
-          style={{ top: selectionMenu.top, left: selectionMenu.left }}
-          className="fixed z-[60] flex items-center gap-1 rounded-md border border-border bg-popover p-1 text-xs text-popover-foreground shadow-floating"
+          onMouseDown={(event) => event.preventDefault()}
+          className="fixed z-[60] flex max-w-[calc(100vw-16px)] items-center gap-0.5 rounded-md border border-border bg-popover p-1 text-xs text-popover-foreground shadow-floating"
         >
-          <button
-            type="button"
-            role="menuitem"
-            onMouseDown={(event) => event.preventDefault()}
-            onClick={() => {
-              askInSideChat(threadId, { messageId: selectionMenu.messageId, role: selectionMenu.role, text: selectionMenu.text })
-              window.getSelection()?.removeAllRanges()
-              setSelectionMenu(null)
-            }}
-            className="inline-flex items-center gap-1.5 rounded-sm px-2 py-1 font-medium whitespace-nowrap outline-none hover:bg-accent hover:text-accent-foreground focus-visible:ring-1 focus-visible:ring-ring"
-          >
-            <MessagesSquare className="size-3.5 shrink-0" aria-hidden="true" />
-            사이드 챗에 인용
-          </button>
+          {[
+            { label: '인용', icon: TextQuote, run: fromBar(({ text }) => actions.quote(text)) },
+            { label: '사이드 챗에서 물어보기', icon: MessagesSquare, run: fromBar((selected) => askInSideChat(threadId, quoteOf(selected))) },
+            { label: '복사', icon: Copy, run: fromBar(({ text }) => copyText(text)) }
+          ].map(({ label, icon: Icon, run }) => (
+            <button key={label} type="button" role="menuitem" onClick={run}
+              className="inline-flex min-w-0 items-center gap-1.5 rounded-sm px-2 py-1 font-medium whitespace-nowrap outline-none hover:bg-accent hover:text-accent-foreground focus-visible:ring-1 focus-visible:ring-ring">
+              <Icon className="size-3.5 shrink-0" aria-hidden="true" />
+              <span className="min-w-0 truncate">{label}</span>
+            </button>
+          ))}
         </div>,
         document.body
       ) : null}
+      {menu ? <ChatMenu x={menu.x} y={menu.y} groups={menuGroups(menu)} onClose={() => setMenu(null)} /> : null}
     </div>
   )
+}
+
+const copyText = (text: string, done = '복사했습니다'): Promise<unknown> =>
+  navigator.clipboard.writeText(text).then(() => toast.success(done), (e) => report('Could not copy', e))
+
+async function openAddress(url: string): Promise<void> {
+  try {
+    await browser.open(url)
+    updateSettings({ sidecarOpen: true, sidecarTab: ':browser' })
+  } catch (error) {
+    report('내장 브라우저로 열지 못했습니다', error)
+  }
+}
+
+/** Shows the marked path, or else the folder of the chat. The core decides what of the text is a path. */
+async function openFolder(text: string | null, folder: string): Promise<void> {
+  try {
+    const { ok, blocked, reason, openedPath } = await local.revealPath(text, folder)
+    if (ok) {
+      toast.success('폴더를 열었습니다', { description: openedPath ?? undefined })
+      return
+    }
+    log('warn', blocked ? 'reveal_blocked' : 'reveal_failed', { reason: reason ?? '' })
+    toast.error(blocked ? '안전하지 않은 경로라 차단했습니다. 아무것도 열지 않았습니다.' : '폴더를 열지 못했습니다', { description: reason ?? undefined })
+  } catch (error) {
+    report('폴더를 열지 못했습니다', error)
+  }
+}
+
+/** Types the text into the terminal beside the chat and leaves Enter to the user. */
+async function toCommandLine(text: string, folder: string): Promise<void> {
+  // The core drops line breaks, so without a space two lines would become one word.
+  const line = text.replace(/\s*\\?\r?\n\s*/g, ' ')
+  try {
+    const { truncated } = await sidecarCmd.paste(line, folder)
+    updateSettings({ sidecarOpen: true, sidecarTab: ':cmd' })
+    if (truncated) toast.warning('내용이 길어 일부만 붙여넣었습니다')
+    else if (line !== text) toast.info('여러 줄을 한 줄로 붙여넣었습니다', { description: '실행하기 전에 확인하세요.' })
+  } catch (error) {
+    report('CMD 창에 붙여넣지 못했습니다', error)
+  }
 }
 
 export function ChatPane({
@@ -695,11 +790,11 @@ export function ChatPane({
   const locked = thread?.fenced ? 'Worker fenced: this chat is read-only' : running ? 'Locked until this reply is done' : undefined
   const field = useRef<HTMLTextAreaElement>(null)
   const composerInsert = useApp((state) => state.mainComposerInsert)
-  useEffect(() => {
-    if (!composerInsert || composerInsert.threadId !== threadId) return
-    useApp.setState({ mainComposerInsert: null })
+  /** Adds this below what is typed already, and never sends it. */
+  const insert = (text: string): void => {
     const current = typed()
-    const next = current.trim() ? `${current}\n\n${composerInsert.text}` : composerInsert.text
+    const gap = /\n\n$/.test(current) ? '' : current.endsWith('\n') ? '\n' : '\n\n'
+    const next = current.trim() ? `${current}${gap}${text}` : text
     type(next)
     queueMicrotask(() => {
       const node = field.current
@@ -707,7 +802,17 @@ export function ChatPane({
       node.focus()
       node.setSelectionRange(next.length, next.length)
     })
+  }
+  useEffect(() => {
+    if (!composerInsert || composerInsert.threadId !== threadId) return
+    useApp.setState({ mainComposerInsert: null })
+    insert(composerInsert.text)
   }, [composerInsert, threadId])
+  const quote = (text: string): void => insert(`${quoted(text)}\n\n`)
+  const startNew = (): void => {
+    setFresh(null)
+    setChosen('new')
+  }
   const skillPicker = useSkills({ context: skillContext(kind, scope), text: draft, onText: type, field, locked: thread?.fenced ? locked : undefined })
   const settingsOf = useAgentSettings()
   const agentSettings = settingsOf.of(agentId)
@@ -773,10 +878,7 @@ export function ChatPane({
           <Search />
         </IconButton>
         <RailButtons />
-        <IconButton label="New chat" side="bottom" disabled={!thread} onClick={() => {
-          setFresh(null)
-          setChosen('new')
-        }}>
+        <IconButton label="New chat" side="bottom" disabled={!thread} onClick={startNew}>
           <MessageSquarePlus />
         </IconButton>
         {thread ? (
@@ -801,7 +903,15 @@ export function ChatPane({
             goTo(kind === 'worktree' ? { page: 'skills', workspace: scope } : { page: 'skills' })
           },
           openTerminal: kind === 'worktree' && native && thread?.sessionRef && !thread.fenced && !running
-            ? () => void openInTerminal(scope, agentId, thread) : undefined
+            ? () => void openInTerminal(scope, agentId, thread) : undefined,
+          quote,
+          find: find.search,
+          startNew: (text) => {
+            startNew()
+            quote(text)
+          },
+          openFolder: (text) => void openFolder(text, chatFolder(kind, scope)),
+          toCommandLine: (text) => void toCommandLine(text, chatFolder(kind, scope))
         }} />
       ) : (
         <Empty title={noAgents ? 'No agent CLI found' : `Ask an agent on ${thisComputer()}`}>

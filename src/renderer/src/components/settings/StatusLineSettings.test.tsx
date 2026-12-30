@@ -117,3 +117,13 @@ it('raises a short interval to the limit and keeps 0 as off', async () => {
     expect([useApp.getState().settings.statusLinePoll, input().value], typed).toEqual([kept, String(kept)])
   }
 })
+
+it.each([['Prefill TPS', 'showPrefillTps'], ['Decode TPS', 'showDecodeTps'], ['Cache Hit', 'showCacheHit']] as const)('turns %s of the status bar off and on', async (label, key) => {
+  await mount(<StatusLineSettings />, core().answer)
+  const toggle = () => document.querySelector<HTMLElement>(`[role=switch][aria-label="${label}"]`)!
+  expect(toggle().getAttribute('aria-checked')).toBe('true')
+  await act(async () => toggle().click())
+  expect([useApp.getState().settings[key], toggle().getAttribute('aria-checked')]).toEqual([false, 'false'])
+  await act(async () => toggle().click())
+  expect(useApp.getState().settings[key]).toBe(true)
+})

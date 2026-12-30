@@ -84,6 +84,7 @@ const BANNED_CODE = [
   [/^src\/renderer\/src\/(?:lib\/(?:textHighlight|chat-outline|chat-jump)\.ts|components\/chat\/(?:FindBar|Marked|ChatNavigator|ChatSearch)\.tsx)$/, /\bRegExp\s*\(|\.(?:search|match|matchAll)\(\s*(?:query|needle|typed)\b/, 'what the user searches for is text and never a pattern; use findMatches'],
   [/^crates\/orca-lite-core\/src\/chat_search\.rs$/, /\bRegex(?:Builder)?::new\s*\(/, 'Wave B chat search uses literal matching only, never regex (ReDoS guard)'],
   [/^crates\/orca-lite-core\/src\/chat_search\.rs$/, /format!\s*\(\s*"[^"]*\b(?:SELECT|FROM|WHERE|MATCH|LIKE)\b/i, 'Wave B SQLite chat search must bind parameters, never interpolate SQL'],
+  [/^src\/renderer\/src\/(?!lib\/sidecar-cmd\.ts$|components\/sidecar\/SidecarCmdPane\.tsx$|.*\.test\.tsx?$)/, /sidecar_cmd_(?:approve|exec|close)\b|\bsidecarCmd\.(?:approve|exec|close)\b/, 'only a button of the CMD tab approves a command or ends its session'],
   [/^src\/renderer\/src\/components\/chat\/SideChatPanel\.tsx$/, /['"](?:chat_send|thread_update|thread_model_set)['"]/, 'Wave B side chat never mutates main chat messages or thread settings'],
   [/^src\/renderer\//, /dangerouslySetInnerHTML|\b(?:inner|outer)HTML\b|\binsertAdjacentHTML\b/, 'text from a command, an agent or a file is never markup; render elements'],
   [/^(?!crates\/orca-lite-(?:daemon|cli)\/|crates\/orca-lite-core\/(?:src\/(?:lib|statusline)|tests\/stale_dirs)\.rs$|src-tauri\/src\/(?:lib|commands)\.rs$)(?:crates|src-tauri|native)\/.*\.rs$/, /status_?line/i, 'a repository must not bring a status line command; it comes only from the settings of the app'],
@@ -180,7 +181,7 @@ function checkSidecarStartup(files, fail) {
     COMPONENTS + 'shell/Floating.tsx', COMPONENTS + 'ui/dialog.tsx',
     COMPONENTS + 'ui/tooltip.tsx', COMPONENTS + 'ui/sonner.tsx'
   ])
-  const blockedPackage = /^(?:radix-ui\/(?:dialog|tooltip|popper)|@radix-ui\/react-(?:dialog|tooltip|popper)|sonner|tailwind-merge)(?:\/|$)|^@floating-ui\//
+  const blockedPackage = /^(?:radix-ui\/(?:dialog|tooltip|popper)|@radix-ui\/react-(?:dialog|tooltip|popper)|sonner|tailwind-merge)(?:\/|$)|^@(?:floating-ui|xterm)\//
   for (const entry of [root + 'main.tsx', sidecar + 'SidecarContent.tsx', sidecar + 'SidecarWindowApp.tsx', sidecar + 'SidecarCards.tsx']) {
     const visited = new Set()
     const scan = (path) => {
@@ -192,7 +193,7 @@ function checkSidecarStartup(files, fail) {
         const base = name.startsWith('@/') ? root + name.slice(2) :
           name.startsWith('.') ? posix.normalize(posix.join(posix.dirname(path), name)) : null
         const local = base && [base, base + '.ts', base + '.tsx', base + '/index.ts', base + '/index.tsx'].find((target) => files.has(target))
-        if (blockedPackage.test(name) || blocked.has(local) || local?.startsWith(sidecar + 'SidecarBrowser')) {
+        if (blockedPackage.test(name) || blocked.has(local) || local?.startsWith(sidecar + 'SidecarBrowser') || local?.startsWith(sidecar + 'SidecarCmd')) {
           fail(entry, 'sidecar window eagerly loads ' + name + ' through ' + path)
         } else if (local) {
           scan(local)
@@ -423,6 +424,10 @@ const REQUIRED_CODE = [
   [COMPONENTS + 'chat/ChatPane.tsx', null, /data-slot="popover-content"\s*role="menu"\s*aria-label="선택 텍스트 인용"/, WAVE_B_SIDE_CHAT],
   [COMPONENTS + 'chat/ChatRail.tsx', null, /^(?![\s\S]*from '\.\/(?:ChatNavigator|SideChatPanel)')[\s\S]*lazy\(\(\) => import\('\.\/ChatNavigator'\)\)[\s\S]*lazy\(\(\) => import\('\.\/SideChatPanel'\)\)/, 'the panels of the rail load when they are opened'],
   ['src/renderer/src/assets/sidecar.css', null, /^(?![\s\S]*@source '\.\.\/components\/chat';)[\s\S]*@source not '\.\.\/components\/sidecar\/SidecarBrowser\*\.tsx'/, 'Phase 10A lazy browser styles'],
+  ['src/renderer/src/assets/sidecar.css', null, /@source not '\.\.\/components\/sidecar\/SidecarCmd\*\.tsx'/, 'Phase 12 lazy CMD tab'],
+  [COMPONENTS + 'sidecar/SidecarPanels.tsx', null, /^(?![\s\S]*from '\.\/SidecarCmdPane')[\s\S]*lazy\(\(\) => import\('\.\/SidecarCmdPane'\)\)/, 'Phase 12 lazy CMD tab'],
+  [COMPONENTS + 'sidecar/SidecarCmdPane.tsx', null, /^(?![\s\S]*sidecarCmd\.(?:exec|close)\b[\s\S]*sidecarCmd\.close\b)[\s\S]*const end = useCallback\(async \(again: boolean\)[\s\S]{0,120}await sidecarCmd\.close\(\)/, 'Phase 12 session outlives its tab'],
+  [COMPONENTS + 'chat/ChatMenu.tsx', null, /data-slot="popover-content" role="menu"/, 'Phase 12 chat menu over the browser'],
   ['src/renderer/src/lib/browser.ts', null, /call<number>\('browser_chat_send', \{ threadId, message, includeContext, maxChars, options \}\)/, 'Phase 10A typed chat endpoint'],
   [COMPONENTS + 'sidecar/SidecarBrowserVault.tsx', null, /^(?![\s\S]*(?:console\.|localStorage|sessionStorage|indexedDB|JSON\.stringify|setPassword\(|(?:log|call|report)\([^\n]*(?:password|field\.value)|browser\.chatSend))[\s\S]*const password = field\.value\s+field\.value = ''[\s\S]*browser\.vaultUpdate\(initial.id, entry, password \|\| undefined\)[\s\S]*browser\.vaultAdd\(entry, password\)[\s\S]*type="password"[^>]*autoComplete="new-password"/, 'Phase 10A private credential input'],
   [COMPONENTS + 'sidecar/SidecarBrowserChat.tsx', null, /^(?![\s\S]*(?:browser\.(?:pageContext\b|snapshot|vault\w+)|document\.|innerHTML|innerText|textContent|chat_send['"]|dangerouslySetInnerHTML))[\s\S]*const question = current\.draft\?\.trim\(\)[\s\S]*await browser\.chatSend\(id, question, includeContext, options\)/, 'Phase 10A page chat boundary'],

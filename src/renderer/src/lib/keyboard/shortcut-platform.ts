@@ -16,6 +16,8 @@ export const isShortcutKey = (event: { key: string; code: string }, letter: stri
   event.key.toLowerCase() === letter || !/^[\x20-\x7e]$/.test(event.key) && event.code === `Key${letter.toUpperCase()}`
 
 export const thisComputer = (): string => (isMac() ? 'this Mac' : 'this computer')
+/** For a menu that says the same on every system. */
+export const FILE_MANAGERS = 'Finder / 탐색기'
 export const fileManager = (): string => (isMac() ? 'Finder' : 'File Explorer')
 
 const MAC_NAMES: Record<string, string> = { cmdorctrl: '⌘', cmd: '⌘', super: '⌘', shift: '⇧', alt: '⌥', ctrl: '⌃' }

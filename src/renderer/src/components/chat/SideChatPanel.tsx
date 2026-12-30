@@ -418,17 +418,13 @@ function SideChatThread({
     }
   }, [mainThreadId, defaultAgentId, reload])
 
-  // Consume incoming quote attached from main chat ("사이드 챗으로 물어보기" / drag "사이드 챗에 인용").
-  useEffect(() => {
-    // While a request waits for a yes, what is on screen is what runs; the quote joins afterwards.
-    if (!incomingQuote || incomingQuote.threadId !== mainThreadId || confirm || sending) return
-    useApp.setState({ sideChatQuote: null })
-    const cleanText = incomingQuote.quote.text.trim()
+  const attachQuote = (quote: SideChatQuote): void => {
+    const cleanText = quote.text.trim()
     if (!cleanText) return
     let capped = false
     updateDraft((prev) => {
       const duplicate = prev.quotes.some(
-        (q) => q.text.trim() === cleanText && (q.messageId ?? null) === (incomingQuote.quote.messageId ?? null)
+        (q) => q.text.trim() === cleanText && (q.messageId ?? null) === (quote.messageId ?? null)
       )
       if (duplicate) {
         return prev.snapshotTouched ? prev : { ...prev, includeMainSnapshot: false }
@@ -439,13 +435,21 @@ function SideChatThread({
       }
       return {
         ...prev,
-        quotes: [...prev.quotes, { ...incomingQuote.quote, text: cleanText }],
+        quotes: [...prev.quotes, { ...quote, text: cleanText }],
         includeMainSnapshot: prev.snapshotTouched ? prev.includeMainSnapshot : false
       }
     })
     if (capped) toast.info(`인용은 최대 ${MAX_QUOTES}개까지 첨부할 수 있습니다`)
     queueMicrotask(() => field.current?.focus())
-  }, [incomingQuote, mainThreadId, updateDraft, confirm, sending])
+  }
+
+  // Consume incoming quote attached from main chat ("사이드 챗으로 물어보기" / drag "사이드 챗에서 물어보기").
+  useEffect(() => {
+    // While a request waits for a yes, what is on screen is what runs; the quote joins afterwards.
+    if (!incomingQuote || incomingQuote.prompt || incomingQuote.threadId !== mainThreadId || confirm || sending) return
+    useApp.setState({ sideChatQuote: null })
+    attachQuote(incomingQuote.quote)
+  }, [incomingQuote, mainThreadId, confirm, sending])
 
   const messages = state?.messages ?? []
   useLayoutEffect(() => {
@@ -486,36 +490,63 @@ function SideChatThread({
   const send = async (): Promise<void> => {
     const text = localDraft.draft.trim()
     if (!text || !agentId || running || sending || confirm) return
-    const skills = skillPicker.idsIn(text)
+    await submit(text, localDraft.quotes, localDraft.includeMainSnapshot, true)
+  }
+
+  /** False when it failed. What was typed goes away only once it is what was sent. */
+  const submit = async (message: string, quotes: SideChatQuote[], includeMainSnapshot: boolean, typed = false): Promise<boolean> => {
+    const skills = skillPicker.idsIn(message)
     const input: SideChatSendInput = {
       mainThreadId,
-      message: text,
+      message,
       agentId,
       mode,
       ...(model !== null && { model }),
       ...(effort !== null && { effort }),
       ...(skills.length > 0 && { skills }),
-      ...(localDraft.quotes.length > 0 && { quotes: localDraft.quotes }),
-      includeMainSnapshot: localDraft.includeMainSnapshot
+      ...(quotes.length > 0 && { quotes }),
+      includeMainSnapshot
     }
     if (mode === 'ask' && !asksItself(agentId)) {
       setConfirm(input)
-      return
+      return true
     }
     setSending(true)
     setActionError(null)
     setLimits([])
     try {
       await sideChat.send(input)
-      updateDraft({ draft: '', quotes: [] })
+      if (typed) updateDraft({ draft: '', quotes: [] })
       await reload()
+      return true
     } catch (error) {
       log('warn', 'side_chat_send_failed', { mainThreadId, reason: errorText(error) })
       setActionError(errorText(error))
+      return false
     } finally {
       setSending(false)
     }
   }
+
+  // "쉽게 설명" and "요약" of the main chat are asked at once, beside whatever is typed here.
+  useEffect(() => {
+    const next = incomingQuote
+    if (!next?.prompt || next.threadId !== mainThreadId || confirm || sending || (!state && !loadError)) return
+    const prompt = next.prompt
+    useApp.setState({ sideChatQuote: null })
+    const keep = (): void => {
+      attachQuote(next.quote)
+      updateDraft((prev) => ({ ...prev, draft: prev.draft.trim() ? `${prev.draft}\n\n${prompt}` : prompt }))
+    }
+    if (loadError || running || pendingApprovalId !== null || !agentId) {
+      keep()
+      toast.info('사이드 챗 입력창에 담아 두었습니다', { description: agentId ? '지금 요청이 끝난 뒤 보내세요.' : '에이전트를 먼저 선택하세요.' })
+    } else {
+      void submit(prompt, [next.quote], localDraft.snapshotTouched && localDraft.includeMainSnapshot).then((sent) => {
+        if (!sent) keep()
+      })
+    }
+  })
 
   const decide = async (accept: boolean): Promise<void> => {
     if (sending) return
@@ -524,7 +555,7 @@ function SideChatThread({
     try {
       if (confirm) {
         await sideChat.decide(mainThreadId, 0, accept, accept ? confirm : undefined)
-        if (accept) updateDraft({ draft: '', quotes: [] })
+        if (accept && confirm.message === localDraft.draft.trim()) updateDraft({ draft: '', quotes: [] })
         setConfirm(null)
       } else if (pendingApprovalId) {
         await sideChat.decide(mainThreadId, pendingApprovalId, accept)
@@ -669,6 +700,7 @@ function SideChatThread({
           <strong className="mr-auto min-w-0 wrap-anywhere">
             {confirm ? '권한 제어가 없는 CLI입니다. 이 사이드 챗 요청을 실행할까요?' : '이 사이드 챗 계획의 실행을 허용할까요?'}
           </strong>
+          {confirm && confirm.message !== localDraft.draft.trim() ? <p className="scrollbar-sleek max-h-24 w-full overflow-y-auto wrap-anywhere whitespace-pre-wrap">{confirm.message}</p> : null}
           <Button type="button" size="xs" variant="ghost" disabled={sending} onClick={() => void decide(false)}>
             Deny
           </Button>

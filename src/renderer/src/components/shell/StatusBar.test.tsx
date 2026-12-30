@@ -53,10 +53,10 @@ it('shows by default what is known, and nothing that is not', async () => {
   await act(async () => useApp.setState({
     chat, usage: { 7: usage({ model: 'opus', contextTokens: 50_000, contextWindow: 200_000, contextPercent: 25 }, { costUsd: 0.5, replies: 2, repliesWithCost: 1 }) }
   }))
-  expect(bar()).toBe('Claude Code · opusContext 25% · 50k / 200k$0.50+Shop / review')
+  expect(bar()).toBe('Claude Code · opusContext 25% · 50k / 200k$0.50+Pre —Dec —Cache —Shop / review')
   // Codex tells tokens but neither its window nor a cost.
   await act(async () => useApp.setState({ usage: { 7: usage({}, { inputTokens: 900, outputTokens: 40 }) } }))
-  expect(bar()).toBe('Claude Code900 in · 40 outShop / review')
+  expect(bar()).toBe('Claude Code900 in · 40 outPre —Dec —Cache —Shop / review')
   await act(async () => useApp.setState({ chat: { ...chat, fallback: { from: 'claude', to: { agentId: 'codex', model: 'gpt' }, category: 'rate_limit' } } }))
   expect(bar()).toContain('Fallback: claude → codex (gpt)')
   await act(() => emit('agent://usage', { threadId: 7, messageId: 1, usage: {} }))
@@ -186,4 +186,49 @@ it('marks full access next to any status line, and only there', async () => {
     await act(async () => useApp.setState({ chat: { ...chat, mode } }))
     expect(bar()).not.toContain('Full access')
   }
+})
+
+const metrics = {
+  inputTokens: 3117, outputTokens: 147, cacheReadTokens: 14_200, cacheCreationTokens: 0, totalPromptTokens: 17_317, cacheHitPct: 82, ttftMs: 692, prefillMs: null,
+  prefillTps: 1800, prefillTpsSource: 'ttft_estimate' as const, decodeMs: 2150, decodeTps: 68.4, totalDurationMs: 2842, streaming: false
+}
+const snapshot = { threadId: 7, messageId: 1, agentId: 'claude', model: null, status: 'done', updatedAt: 100, metrics }
+const speed = () => document.querySelector<HTMLElement>('[data-testid="perf-metrics"]')
+
+it('has the speed of the last turn again after a restart, and what a turn reports now over it', async () => {
+  let give = (_: unknown): void => undefined
+  const asked: unknown[] = []
+  await mount(<Page />, (command, args) => {
+    if (command !== 'get_session_perf_metrics') return undefined
+    asked.push(args)
+    return new Promise((resolve) => { give = resolve })
+  })
+  expect(speed()).toBeNull()
+  await act(async () => useApp.setState({ chat }))
+  expect(asked).toEqual([{ threadId: 7, workspace }])
+  expect(speed()!.textContent).toBe('Pre —Dec —Cache —')
+  await act(async () => give(snapshot))
+  expect(speed()!.textContent).toBe('Pre ~1.8k t/sDec 68.4 t/sCache 14.2k (82%)')
+  expect(speed()!.title).toContain('TTFT 기준 실효 추정치·네트워크 지연 포함')
+  expect(speed()!.className).toMatch(/\bmin-w-0\b.*\btruncate tabular-nums\b/)
+  // Another chat has numbers of its own, and an old answer never replaces a newer report.
+  await act(async () => useApp.setState({ chat: { ...chat, threadId: 8 } }))
+  expect(speed()!.textContent).toBe('Pre —Dec —Cache —')
+  await act(() => emit('turn:perf-metrics', { ...snapshot, threadId: 8, updatedAt: 200, metrics: { ...metrics, prefillTps: 950, prefillTpsSource: 'exact' } }))
+  await act(async () => give({ ...snapshot, threadId: 8 }))
+  expect(speed()!.textContent).toContain('Pre 950.0 t/s')
+  // What JSON or a failed turn leaves behind never becomes a number.
+  await act(() => emit('turn:perf-metrics', { ...snapshot, threadId: 8, updatedAt: 300, status: 'failed', metrics: { ...metrics, prefillTps: NaN, decodeTps: Infinity, cacheHitPct: null } }))
+  expect(speed()!.textContent).toBe('Pre —Dec —Cache —')
+})
+
+it('leaves out each number that is turned off', async () => {
+  await show()
+  await act(async () => useApp.setState({ chat, perfMetrics: { 7: snapshot } }))
+  await act(async () => updateSettings({ showPrefillTps: false }))
+  expect(speed()!.textContent).toBe('Dec 68.4 t/sCache 14.2k (82%)')
+  await act(async () => updateSettings({ showDecodeTps: false }))
+  expect(speed()!.textContent).toBe('Cache 14.2k (82%)')
+  await act(async () => updateSettings({ showCacheHit: false }))
+  expect(speed()).toBeNull()
 })

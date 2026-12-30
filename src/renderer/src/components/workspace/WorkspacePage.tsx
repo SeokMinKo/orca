@@ -8,6 +8,7 @@ import { findWorktree, goTo, updateSettings, useApp } from '@/store/app-store'
 import { ChatPane } from '../chat/ChatPane'
 import { ContentHeader, Empty, IconButton, PillTab } from '../shell/common'
 import { Frame } from '../shell/Frame'
+import { SidecarToggle } from '../shell/SidecarToggle'
 import { WorkspaceSidebar } from '../sidebar/WorkspaceSidebar'
 import { TAB_LABELS } from './tab-labels'
 
@@ -47,11 +48,15 @@ function Workspace({ path, repo, branch, changes }: { path: string; repo: string
         <div className="min-w-0 flex-1 self-stretch" data-tauri-drag-region />
         <IconButton label="Link an issue or pull request" side="bottom" onClick={() => setLinking('reference')}><Link /></IconButton>
         <IconButton label="Ports of this worktree" side="bottom" onClick={() => setLinking('ports')}><Network /></IconButton>
-        <span className="flex max-w-full min-w-0 items-center gap-1.5 px-2 text-xs text-muted-foreground" title={path}>
-          <span className="truncate">{repo}</span>
-          <GitBranch className="size-3.5 shrink-0" />
-          <span className="truncate text-foreground">{branch}</span>
-        </span>
+        {/* One piece, so a narrow header does not put the button on a line of its own. */}
+        <div className="ml-auto flex max-w-full min-w-0 items-center">
+          <span className="flex max-w-full min-w-0 items-center gap-1.5 px-2 text-xs text-muted-foreground" title={path}>
+            <span className="truncate">{repo}</span>
+            <GitBranch className="size-3.5 shrink-0" />
+            <span className="truncate text-foreground">{branch}</span>
+          </span>
+          <SidecarToggle />
+        </div>
       </ContentHeader>
       <HookHistory workspace={path} />
       <Suspense fallback={null}>

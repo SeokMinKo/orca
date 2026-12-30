@@ -1,6 +1,7 @@
 @import './main.css' source(none);
 @source '../components/sidecar';
 @source not '../components/sidecar/SidecarBrowser*.tsx';
+@source not '../components/sidecar/SidecarCmd*.tsx';
 @source '../components/shell/{simple-controls,common,primitives,IconButton}.tsx';
 @source '../components/ui/{button-variants,input-base}.ts';
 @source '../components/ui/{button,native-button,dialog,tooltip}.tsx';

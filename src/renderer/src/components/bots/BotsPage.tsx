@@ -25,6 +25,7 @@ import { FullAccessBadge } from '../chat/AgentPicker'
 import { ChatPane } from '../chat/ChatPane'
 import { ContentHeader, Empty, ErrorNote, FormDialog, IconButton, PillTab, SideHeading, SideRow } from '../shell/common'
 import { Frame } from '../shell/Frame'
+import { SidecarToggle } from '../shell/SidecarToggle'
 import { BotAvatar } from './BotAvatar'
 import { useBotForm } from './BotForm'
 import { BotTools, PolicyFields } from './BotTools'
@@ -307,7 +308,10 @@ function BotView({
         </div>
         <div className="flex-1 self-stretch" data-tauri-drag-region />
         {bot.mode === 'full' ? <FullAccessBadge /> : null}
-        <span className="max-w-full min-w-0 truncate px-2 text-xs text-muted-foreground" title={bot.name}>{bot.name}</span>
+        <div className="ml-auto flex max-w-full min-w-0 items-center">
+          <span className="max-w-full min-w-0 truncate px-2 text-xs text-muted-foreground" title={bot.name}>{bot.name}</span>
+          <SidecarToggle />
+        </div>
       </ContentHeader>
       {view === 'history' && <BotHistory bot={bot.slug} open={(id) => { setThread(id); setView('chat') }} />}
       {view === 'chat' ? (

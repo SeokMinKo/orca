@@ -22,6 +22,16 @@ import { goTo, installedAgents, useApp } from '@/store/app-store'
 import { ContentHeader, Empty, ErrorNote, FormDialog, IconButton, PillTab } from '../shell/common'
 import { SidecarAskBar } from '../sidecar/SidecarAskBar'
 
+/** What every terminal of the app has in common. */
+export const TERMINAL_OPTIONS = {
+  fontFamily: "'SF Mono', Menlo, 'Orca Nerd Font Symbols', monospace",
+  fontWeight: 400,
+  fontWeightBold: 600,
+  cursorBlink: true,
+  scrollback: 5000,
+  macOptionIsMeta: true,
+  minimumContrastRatio: 4.5
+} as const
 const encoder = new TextEncoder()
 const screens = new Map<number, Screen>()
 
@@ -42,17 +52,7 @@ function TerminalView({ id, visible }: { id: number; visible: boolean }) {
   const fontSize = useApp((state) => state.settings.terminalFontSize)
 
   useEffect(() => {
-    const term = new Terminal({
-      theme,
-      fontSize,
-      fontFamily: "'SF Mono', Menlo, 'Orca Nerd Font Symbols', monospace",
-      fontWeight: 400,
-      fontWeightBold: 600,
-      cursorBlink: true,
-      scrollback: 5000,
-      macOptionIsMeta: true,
-      minimumContrastRatio: 4.5
-    })
+    const term = new Terminal({ ...TERMINAL_OPTIONS, theme, fontSize })
     const fitAddon = new FitAddon()
     term.loadAddon(fitAddon)
     term.open(host.current!)

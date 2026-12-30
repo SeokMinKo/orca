@@ -2,7 +2,8 @@ import { Bot as BotIcon, Cpu, GitBranch, TriangleAlert } from 'lucide-react'
 import { AnsiText } from '@/lib/ansi'
 import { baseName, compact, dollars } from '@/lib/format'
 import type { ThreadUsage } from '@/lib/ipc'
-import { activePlace, isUsable } from '@/lib/status-line'
+import { perfDetails, perfLabels } from '@/lib/perf'
+import { activePlace, isUsable, usePerfMetrics } from '@/lib/status-line'
 import { reasonText } from '@/lib/reasons'
 import { goTo, preferredAgent, useApp } from '@/store/app-store'
 import { FullAccessBadge } from '../chat/AgentPicker'
@@ -32,6 +33,21 @@ function Measured({ usage, current }: { usage: ThreadUsage; current: boolean }) 
   )
 }
 
+/** How fast the latest turn was and what it had cached; a dash is a number nobody measured. */
+function Speed({ threadId, workspace }: { threadId: number; workspace: string | null }) {
+  const { showPrefillTps, showDecodeTps, showCacheHit } = useApp((state) => state.settings)
+  const metrics = usePerfMetrics(threadId, workspace)
+  const { prefill, decode, cache } = perfLabels(metrics)
+  const shown = [showPrefillTps && prefill, showDecodeTps && decode, showCacheHit && cache].filter((label) => label !== false)
+  if (shown.length === 0) return null
+  return (
+    // In a small window the names beside it give way first.
+    <span data-testid="perf-metrics" className="min-w-0 shrink-[0.1] truncate tabular-nums" title={perfDetails(metrics)}>
+      {shown.map((label) => <span key={label} className="mr-2.5 last:mr-0">{label}</span>)}
+    </span>
+  )
+}
+
 function DefaultStatus() {
   const state = useApp()
   const { agents, settings } = state
@@ -50,6 +66,7 @@ function DefaultStatus() {
       ) : null}
       {/* After a change of agent the old context says nothing about the next reply. */}
       {usage ? <Measured usage={usage} current={last?.agentId === agentId || last?.agentId === chat?.fallback?.to.agentId} /> : null}
+      {chat?.threadId != null ? <Speed threadId={chat.threadId} workspace={open?.tree.path ?? null} /> : null}
       <span className="flex-1" />
       {slug !== null ? (
         <span className="flex min-w-0 items-center gap-1"><BotIcon aria-hidden="true" /><span className="truncate">{bot?.name ?? slug}</span></span>

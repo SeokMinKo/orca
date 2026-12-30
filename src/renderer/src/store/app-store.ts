@@ -15,6 +15,7 @@ import {
   type ModelTarget,
   type Repo,
   type SessionPerfSnapshot,
+  type SidecarCmdPendingApproval,
   type SidecarViewContext,
   type StatusLineRun,
   type StatusLineState,
@@ -117,8 +118,8 @@ type State = {
   chatJump: { threadId: number; messageId: number; query: string; caseSensitive: boolean; tool: boolean } | null
   /** The search over all chats wants the caret. */
   chatSearchFocus: boolean
-  /** A quote from the main chat asking to open the side chat with it attached. */
-  sideChatQuote: { threadId: number; quote: SideChatQuote; nonce: number } | null
+  /** A quote from the main chat asking to open the side chat with it attached. With a prompt it is asked at once. */
+  sideChatQuote: { threadId: number; quote: SideChatQuote; prompt?: string; nonce: number } | null
   /** Text sent from the side chat to append into the main chat's composer (never auto-sent). */
   mainComposerInsert: { threadId: number; text: string; nonce: number } | null
   /** By chat: how browser actions ended that had stopped on the way. */
@@ -147,6 +148,10 @@ type State = {
   usage: Record<number, ThreadUsage | null>
   /** By chat, latest streaming or finalized throughput and cache-hit metrics. */
   perfMetrics: Record<number, SessionPerfSnapshot | null>
+  /** Commands of agents that wait for a yes, oldest first. */
+  cmdApprovals: SidecarCmdPendingApproval[]
+  /** The command an agent runs in the terminal of the sidecar right now. */
+  cmdRun: { requestId: string; command: string } | null
   /** By chat: what the agents of its latest turn do without. */
   limits: Record<number, Limit[]>
   statusLine: StatusLineState | null
@@ -206,6 +211,8 @@ export const useApp = create<State>(() => ({
   chat: null,
   usage: {},
   perfMetrics: {},
+  cmdApprovals: [],
+  cmdRun: null,
   limits: {},
   statusLine: null,
   statusLineRun: null,
@@ -318,13 +325,19 @@ export function toggleRail(tab: RailTab): void {
   else updateSettings(shown ? { sidecarOpen: false } : { sidecarOpen: true, sidecarTab: tab })
 }
 
-export function askInSideChat(threadId: number, quote: SideChatQuote): void {
-  useApp.setState({ sideChatQuote: { threadId, quote, nonce: Date.now() + Math.random() } })
+export function askInSideChat(threadId: number, quote: SideChatQuote, prompt?: string): void {
+  useApp.setState({ sideChatQuote: { threadId, quote, ...(prompt && { prompt }), nonce: Date.now() + Math.random() } })
   openRail(':side-chat')
 }
 
 export function insertIntoMainComposer(threadId: number, text: string): void {
   useApp.setState({ mainComposerInsert: { threadId, text, nonce: Date.now() + Math.random() } })
+}
+
+/** Where a chat works: its worktree, the workspace of its bot, or the home of a bot without one. */
+export function chatFolder(kind: ThreadKind, scope: string): string {
+  const { dataDir, shownBot } = useApp.getState()
+  return kind === 'worktree' ? scope : (shownBot?.slug === scope && shownBot.workspace) || `${dataDir}/bots/${scope}`
 }
 
 export const openInEditor = (path: string, line?: number): void => {

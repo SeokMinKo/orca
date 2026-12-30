@@ -289,8 +289,7 @@ it('shows Airspace-safe floating quote menu on text drag selection and attaches 
   const menu = await until('floating quote menu', () =>
     document.querySelector<HTMLElement>('[data-slot="popover-content"][role="menu"][aria-label="선택 텍스트 인용"]')
   )
-  expect(menu.textContent).toContain('사이드 챗에 인용')
-  await act(async () => menu.querySelector<HTMLButtonElement>('[role="menuitem"]')!.click())
+  await press('사이드 챗에서 물어보기', menu)
 
   await until('side chat opened with selected quote', () =>
     sidePanel()?.querySelector('[aria-label="첨부 인용"]')?.textContent?.includes('HMAC signatures')

@@ -13,6 +13,8 @@ const DEBOUNCE_MS = 120
 const SETTLE_MS = 1500
 /** With more marks than this, later messages get none and the total ends in a plus. */
 export const MAX_MARKS = 1000
+/** Of a long selection only the start is looked for, for no text across lines is one match. */
+const MAX_QUERY = 200
 
 type Target = { messageId: number; tool: boolean }
 type Request = Highlight & { speaker: ChatSearchSpeaker; target?: Target }
@@ -63,6 +65,8 @@ export function useFind(pane: RefObject<HTMLElement | null>, messages: Searched[
   isOpen: boolean
   toggle: () => void
   jump: (to: Highlight & Target) => void
+  /** Opens the bar with this text in it, or only the bar without any. */
+  search: (text: string) => void
   bar: ReactNode
 } {
   const [open, setOpen] = useState(false)
@@ -112,6 +116,14 @@ export function useFind(pane: RefObject<HTMLElement | null>, messages: Searched[
       setOpen(true)
       setRound(({ n }) => ({ n: n + 1, focus: false }))
     }, []),
+    search: useCallback((text) => {
+      const query = text.split('\n').map((line) => line.trim()).find(Boolean)?.slice(0, MAX_QUERY)
+      if (!query) return show()
+      back.current ??= document.activeElement
+      setRequest({ ...NONE, query })
+      setOpen(true)
+      setRound(({ n }) => ({ n: n + 1, focus: true }))
+    }, [show]),
     bar: open ? <FindBar key={`find-${round.n}`} focus={round.focus} pane={pane} request={request} capped={planned?.capped ?? false} onChange={setRequest} onClose={hide} /> : null
   }
 }
