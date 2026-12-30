@@ -293,6 +293,7 @@ const P12_PERF = 'Phase 12 guards TPS and cache metrics against zero-duration di
 const P12_CMD_SAFETY = 'Phase 12 enforces Sidecar CMD AccessMode, blocks CLI mode spoofing and self-approval, strips stale dirs, and leaves zero orphan processes'
 const P12_TOGGLE_LAYOUT = 'Phase 12 exposes header Sidecar toggle icons in both workspace and bot chats with 0px narrow overflow'
 const P12_COMPAT = 'Phase 12 preserves macOS/Windows shell and file-manager compatibility with lazy Sidecar CMD bundling'
+const P12_BROWSER_CLOSE_RACE = 'Phase 12 browser close clears open state before IPC, suppresses close-race UI errors, and makes closed layout/visibility/annotations idempotent'
 const RESUME_CHOICE = 'Phase 11A resume leaves the skip choice to the core, so a finished login is not asked for again'
 const PAGE_GOES_ALONG = 'Phase 11A a page question takes the page along until the user leaves it out'
 const PAGE_CHAT = COMPONENTS + 'sidecar/SidecarBrowserChat.tsx'
@@ -512,6 +513,17 @@ const REQUIRED_CODE = [
   // Phase 12 Pillar 5: macOS/Windows shell & file-manager compatibility
   [CORE + 'sidecar_cmd.rs', null, /pub const POWERSHELL_UTF8_INIT:[\s\S]*resolve_windows_shell_from[\s\S]*"pwsh\.exe"[\s\S]*"-NoLogo"[\s\S]*"powershell\.exe"/, P12_COMPAT],
   [CORE + 'reveal.rs', null, /Command::new\("\/usr\/bin\/open"\)[\s\S]*child_env::drop_stale_dirs\(&mut cmd\)[\s\S]*Command::new\("explorer\.exe"\)[\s\S]*child_env::drop_stale_dirs\(&mut explorer\)/, P12_COMPAT],
+  // Phase 12 R3: Built-in browser close race guardrails
+  [BROWSER_VIEW, null, /const close = async \(\) => \{\s*setAsking\(false\)\s*closing\.current = true\s*ending\.current = true\s*setState\(\(prev\) => \(prev \? \{ \.\.\.prev, open: false \} : prev\)\)\s*try \{\s*await browser\.close\(\)\s*browserClosed\(\)/, P12_BROWSER_CLOSE_RACE],
+  [BROWSER_VIEW, null, /if \(\(closing\.current \|\| ending\.current\) && text === CLOSED_ERROR\) return\s*log\('warn', 'browser_ui_failed'/, P12_BROWSER_CLOSE_RACE],
+  [BROWSER_VIEW, null, /if \(ending\.current && value\.open\) return\s*closing\.current = !value\.open/, P12_BROWSER_CLOSE_RACE],
+  [BROWSER_VIEW, null, /function Comments\([\s\S]*?if \(!open \|\| closing\.current\) return\s*let active = true/, P12_BROWSER_CLOSE_RACE],
+  [BROWSER_CHILD, 'set_bounds_if_open', /let Some\(browser\) = current\(\) else \{\s*return Ok\(None\);\s*\};/, P12_BROWSER_CLOSE_RACE],
+  [BROWSER_CHILD, 'set_visible_if_open', /let Some\(browser\) = current\(\) else \{\s*return Ok\(false\);\s*\};/, P12_BROWSER_CLOSE_RACE],
+  [BROWSER_CHILD, 'browser_set_bounds', /let Some\(browser\) = set_bounds_if_open\(x, y, width, height, scale_factor\)\? else \{\s*return Ok\(\(\)\);\s*\};/, P12_BROWSER_CLOSE_RACE],
+  [BROWSER_CHILD, 'browser_set_visible', /if !set_visible_if_open\(visible\)\? \{\s*return Ok\(\(\)\);\s*\}/, P12_BROWSER_CLOSE_RACE],
+  [BROWSER_CHILD, 'annotations_or_closed', /if current\(\)\.is_none\(\) \{\s*return Ok\(State::default\(\)\.wrap\(json!\(\{"annotations": \[\]\}\), false\)\);\s*\}/, P12_BROWSER_CLOSE_RACE],
+  [BROWSER_CHILD, 'browser_annotations_list', /annotations_or_closed\(\|\| match start\(handle, Request::Annotations \{ all \}, None\)\?/, P12_BROWSER_CLOSE_RACE],
   ['src/renderer/src/lib/browser.ts', null, /call<number>\('browser_chat_send', \{ threadId, message, includeContext, maxChars, options \}\)/, 'Phase 10A typed chat endpoint'],
   [COMPONENTS + 'sidecar/SidecarBrowserVault.tsx', null, /^(?![\s\S]*(?:console\.|localStorage|sessionStorage|indexedDB|JSON\.stringify|setPassword\(|(?:log|call|report)\([^\n]*(?:password|field\.value)|browser\.chatSend))[\s\S]*const password = field\.value\s+field\.value = ''[\s\S]*browser\.vaultUpdate\(initial.id, entry, password \|\| undefined\)[\s\S]*browser\.vaultAdd\(entry, password\)[\s\S]*type="password"[^>]*autoComplete="new-password"/, 'Phase 10A private credential input'],
   [COMPONENTS + 'sidecar/SidecarBrowserChat.tsx', null, /^(?![\s\S]*(?:browser\.(?:pageContext\b|snapshot|vault\w+)|document\.|innerHTML|innerText|textContent|chat_send['"]|dangerouslySetInnerHTML))[\s\S]*const question = current\.draft\?\.trim\(\)[\s\S]*await browser\.chatSend\(id, question, includeContext, options\)/, 'Phase 10A page chat boundary'],
@@ -938,7 +950,8 @@ const REGRESSIONS = {
     'sidecar_cmd_safe_paste_never_executes_and_close_leaves_zero_orphans',
     'sidecar_cmd_start_rpc_enters_tauri_runtime_from_sync_setup_thread',
     'sidecar_cmd_edit_workspace_none_fails_closed_and_active_turn_clamps_spoofing',
-    'sidecar_cmd_always_syncs_cwd_handles_semicolon_syntax_and_rejects_missing_cwd'
+    'sidecar_cmd_always_syncs_cwd_handles_semicolon_syntax_and_rejects_missing_cwd',
+    'browser_closed_layout_visibility_and_annotations_are_idempotent_noops'
   ],
   'src/renderer/src/': {
     'App.test.tsx': [
@@ -1022,7 +1035,8 @@ const REGRESSIONS = {
       'lets the dock of the browser grow past 560px and keeps its width apart from the other tabs',
       'keeps the browser tab over a restart, so its last page comes back',
       'opens the find bar of the page only for keys that belong to the page',
-      'runs the shortcuts of the page once and leaves handled ones and zoom alone'
+      'runs the shortcuts of the page once and leaves handled ones and zoom alone',
+      'clears open state before closing and ignores close-race errors from in-flight viewport and annotation calls'
     ],
     'components/sidecar/SidecarBrowserTools.test.tsx': [
       'keeps the page attached from one question to the next until the user leaves it out',

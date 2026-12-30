@@ -1,5 +1,5 @@
 import { ArrowLeft, ArrowRight, BookMarked, Check, Copy, CornerDownLeft, Ellipsis, ExternalLink, Maximize2, MessageSquare, Minimize2, Minus, MousePointer2, Plus, RotateCw, Search, Trash2, X } from 'lucide-react'
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
@@ -24,20 +24,22 @@ import { useBrowserRecorder } from './SidecarBrowserRecorder'
 import { siteOrigin, VaultMenu } from './SidecarBrowserVault'
 
 const overlay = ':is([data-slot="dialog-overlay"],[data-slot="dialog-content"],[data-slot="popover-content"],[role="dialog"],[role="alertdialog"],[role="menu"],[role="listbox"],[cmdk-dialog]):not([data-state="closed"]):not([hidden])'
+const CLOSED_ERROR = 'Browser is closed'
 
 /** `children` take the place of the page, which is hidden as long as there are any. */
-function Viewport({ open, fail, children }: { open: boolean; fail: (error: unknown) => void; children?: ReactNode }) {
+function Viewport({ open, closing, fail, children }: { open: boolean; closing: RefObject<boolean>; fail: (error: unknown) => void; children?: ReactNode }) {
   const replaced = !!children
   const slot = useRef<HTMLDivElement>(null)
   const [image, setImage] = useState('')
   useEffect(() => {
     const node = slot.current
-    if (!node || !open) return
+    if (!node || !open || closing.current) return
     let last = ''
     let preview = ''
     let revision = 0
     let visible: boolean | undefined
     const sync = () => {
+      if (closing.current) return
       const { paletteOpen, quitting, dialog } = useApp.getState()
       const { x, y, width, height } = node.getBoundingClientRect()
       const scale = window.devicePixelRatio
@@ -48,7 +50,7 @@ function Viewport({ open, fail, children }: { open: boolean; fail: (error: unkno
       last = key
       const current = ++revision
       const failed = (error: unknown) => {
-        if (current === revision) {
+        if (current === revision && !(closing.current && errorText(error) === CLOSED_ERROR)) {
           last = ''
           fail(error)
         }
@@ -68,11 +70,14 @@ function Viewport({ open, fail, children }: { open: boolean; fail: (error: unkno
                 setImage(preview)
               }
             } catch (e) {
-              log('warn', 'browser_preview_failed', { reason: errorText(e) })
+              if (current === revision && !(closing.current && errorText(e) === CLOSED_ERROR)) {
+                log('warn', 'browser_preview_failed', { reason: errorText(e) })
+              }
             } finally {
               window.clearTimeout(deadline)
             }
           }
+          if (closing.current) return
           if (current !== revision) return
           visible = false
           await browser.setVisible(false)
@@ -82,7 +87,7 @@ function Viewport({ open, fail, children }: { open: boolean; fail: (error: unkno
       }
       setImage('')
       void browser.setBounds({ x, y, width, height }, scale).then(async () => {
-        if (current === revision && !visible) {
+        if (current === revision && !visible && !closing.current) {
           await browser.setVisible(true)
           if (current === revision) visible = true
         }
@@ -111,7 +116,7 @@ function Viewport({ open, fail, children }: { open: boolean; fail: (error: unkno
       window.removeEventListener('resize', sync)
       resolution.removeEventListener('change', scaleChanged)
     }
-  }, [open, replaced, fail])
+  }, [open, replaced, closing, fail])
   return (
     <div ref={slot} aria-label="Browser viewport" className="relative min-h-0 min-w-0 flex-1 overflow-hidden bg-muted/30">
       {image && <img className="absolute inset-0 size-full object-cover object-top" src={image} alt="Last browser preview" />}
@@ -134,12 +139,17 @@ async function share(item: BrowserAnnotation, target: string) {
   })
 }
 
-function Comments({ pin, dismiss, fail }: { pin: BrowserPin | null; dismiss: () => void; fail: (error: unknown) => void }) {
+function Comments({ open, closing, pin, dismiss, fail }: { open: boolean; closing: RefObject<boolean>; pin: BrowserPin | null; dismiss: () => void; fail: (error: unknown) => void }) {
   const [comment, setComment] = useState('')
   const [capture, setCapture] = useState(false)
   const [target, setTarget] = useState('')
   const [busy, setBusy] = useState(false)
   const [items, setItems] = useState<BrowserAnnotation[]>([])
+  const mounted = useRef(true)
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
   const bots = useLoad('browser-bots', () => call<Bot[]>('bots_list'))
   const chat = useApp((s) => !!findWorktree(s.repos, s.settings.workspace))
   const canSend = target ? bots.data?.some((bot) => bot.slug === target) : chat
@@ -147,10 +157,18 @@ function Comments({ pin, dismiss, fail }: { pin: BrowserPin | null; dismiss: () 
   const refresh = useCallback(async () => {
     const { content } = (await browser.annotations()).untrusted_web_content
     if (!content) throw Error('Could not load browser comments')
-    setItems(content.annotations)
+    if (mounted.current) setItems(content.annotations)
     return content.annotations
   }, [])
-  useEffect(() => { void refresh().catch(fail) }, [refresh, fail])
+  useEffect(() => {
+    if (!open || closing.current) return
+    let active = true
+    void refresh().catch((error) => {
+      if (!active || (closing.current && errorText(error) === CLOSED_ERROR)) return
+      fail(error)
+    })
+    return () => { active = false }
+  }, [open, closing, refresh, fail])
   useEffect(() => { setComment('') }, [pin])
   const run = async (action: () => Promise<void>) => {
     setBusy(true)
@@ -281,6 +299,7 @@ export default function SidecarBrowser() {
   const [finished, setFinished] = useState<DownloadFinishedEvent | null>(null)
   const [sessionRead, setSessionRead] = useState(sessionNoticeRead)
   const closing = useRef(false)
+  const ending = useRef(false)
   const root = useRef<HTMLElement>(null)
   const beside = useRef<HTMLDivElement>(null)
   const addressField = useRef<HTMLInputElement>(null)
@@ -304,8 +323,10 @@ export default function SidecarBrowser() {
     return () => { dock.style.removeProperty('--browser-chat-space') }
   }, [docked])
   const fail = useCallback((reason: unknown) => {
-    log('warn', 'browser_ui_failed', { reason: errorText(reason) })
-    setError(errorText(reason))
+    const text = errorText(reason)
+    if ((closing.current || ending.current) && text === CLOSED_ERROR) return
+    log('warn', 'browser_ui_failed', { reason: text })
+    setError(text)
   }, [])
   const merge = useCallback((patch: Partial<BrowserState>) => setState((prev) => prev && { ...prev, ...patch }), [])
   const bookmarks = useBookmarks(state?.url ?? '', state?.title ?? '', fail)
@@ -341,6 +362,7 @@ export default function SidecarBrowser() {
   useEffect(() => {
     let active = true
     const changed = browser.onState((value) => {
+      if (ending.current && value.open) return
       closing.current = !value.open
       setState(value)
     })
@@ -348,7 +370,7 @@ export default function SidecarBrowser() {
     void hiding.then(browser.status).then(async (value) => {
       if (!active || closing.current) return
       const initial = value.open ? value : await browser.open()
-      if (active) setState(initial)
+      if (active && !closing.current) setState(initial)
     }).catch(fail)
     // The page lives on: only the close button ends it.
     return () => {
@@ -382,17 +404,25 @@ export default function SidecarBrowser() {
   }, [copied])
   const navigate = (action: () => Promise<BrowserState>) => {
     setError('')
-    void action().then(setState).catch(fail)
+    void action().then((next) => {
+      if (next.open) closing.current = false
+      setState(next)
+    }).catch(fail)
   }
   const close = async () => {
     setAsking(false)
     closing.current = true
+    ending.current = true
+    setState((prev) => (prev ? { ...prev, open: false } : prev))
     try {
       await browser.close()
       browserClosed()
     } catch (reason) {
       closing.current = false
+      ending.current = false
       fail(reason)
+    } finally {
+      ending.current = false
     }
   }
   const clearNotice = () => {
@@ -501,7 +531,7 @@ export default function SidecarBrowser() {
       {recorder.banners}
       {finding > 0 && state?.open && <PageFind round={finding} loading={state.loading} onClose={() => setFinding(0)} fail={fail} />}
       <div className="flex min-h-0 min-w-0 flex-1">
-        <Viewport open={!!state?.open} fail={fail}>
+        <Viewport open={!!state?.open} closing={closing} fail={fail}>
           {loadError && <LoadError error={loadError} retry={() => navigate(() => browser.navigate(loadError.url))} />}
         </Viewport>
         {(docked || chatted) && <div ref={beside} className="relative ml-1 min-w-0 shrink-0 flex-col border-l border-border"
@@ -517,7 +547,7 @@ export default function SidecarBrowser() {
           {isRailTab(rail) && <RailPanel tab={rail} />}
         </div>}
       </div>
-      {state?.open && <Comments pin={pin} dismiss={() => setPin(null)} fail={fail} />}
+      {state?.open && <Comments open={state.open} closing={closing} pin={pin} dismiss={() => setPin(null)} fail={fail} />}
       {recorder.dialogs}
       {pendingDialog ? <PageDialog key={pendingDialog.id} dialog={pendingDialog} onAnswer={(accepted, text) => {
         merge({ pendingDialog: null })

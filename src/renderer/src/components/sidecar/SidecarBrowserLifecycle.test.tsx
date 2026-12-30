@@ -276,3 +276,85 @@ it('copies the address and opens it in the browser of the system', async () => {
   await press('Open in default browser')
   expect(count('browser_open_external')).toBe(1)
 })
+
+it('clears open state before closing and ignores close-race errors from in-flight viewport and annotation calls', async () => {
+  type Deferred<T> = { promise: Promise<T>; resolve: (value: T) => void; reject: (error: Error) => void }
+  const defer = <T,>(): Deferred<T> => {
+    let resolve!: (value: T) => void
+    let reject!: (error: Error) => void
+    const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej })
+    return { promise, resolve, reject }
+  }
+
+  let boundsReq = defer<void>()
+  let visibleReq = defer<void>()
+  let annotationsReq = defer<unknown>()
+  let closeReq = defer<BrowserState>()
+  let resolveBoundsImmediately = false
+
+  const { ipc, count, push } = await setup({}, {
+    browser_set_bounds: () => (resolveBoundsImmediately ? Promise.resolve() : (boundsReq = defer<void>()).promise),
+    browser_set_visible: () => (visibleReq = defer<void>()).promise,
+    browser_annotations_list: () => (annotationsReq = defer<unknown>()).promise,
+    browser_close: () => (closeReq = defer<BrowserState>()).promise
+  })
+
+  await until('in-flight viewport and comments calls', () => count('browser_set_bounds') === 1 && count('browser_annotations_list') === 1)
+  expect(button('Reload').disabled).toBe(false)
+
+  await press('Close browser')
+  expect(count('browser_close')).toBe(1)
+  // State becomes closed immediately before browser_close resolves so children stop issuing commands.
+  expect(button('Reload').disabled).toBe(true)
+  expect(button('Pick element').disabled).toBe(true)
+
+  const beforeStaleEvent = {
+    bounds: count('browser_set_bounds'),
+    visible: count('browser_set_visible'),
+    annotations: count('browser_annotations_list')
+  }
+  await push({ open: true })
+  expect(button('Reload').disabled).toBe(true)
+  expect({
+    bounds: count('browser_set_bounds'),
+    visible: count('browser_set_visible'),
+    annotations: count('browser_annotations_list')
+  }).toEqual(beforeStaleEvent)
+
+  await act(async () => {
+    boundsReq.reject(Error('Browser is closed'))
+    annotationsReq.reject(Error('Browser is closed'))
+    await Promise.resolve()
+  })
+  expect(document.body.textContent).not.toContain('Browser is closed')
+
+  await act(async () => {
+    closeReq.resolve({ ...live, open: false })
+    await closeReq.promise
+  })
+  await until('closed cleanly', () => !slot())
+
+  // Reopen with setBounds completing so setVisible is in flight when Close browser is clicked.
+  resolveBoundsImmediately = true
+  await act(async () => updateSettings({ sidecarOpen: true, sidecarTab: ':browser' }))
+  await until('in-flight setVisible', () => slot() && count('browser_set_visible') >= 1 && !button('Reload').disabled)
+
+  await press('Close browser')
+  expect(button('Reload').disabled).toBe(true)
+  await act(async () => {
+    visibleReq.reject(Error('Browser is closed'))
+    await Promise.resolve()
+  })
+  expect(document.body.textContent).not.toContain('Browser is closed')
+  await act(async () => {
+    closeReq.resolve({ ...live, open: false })
+    await closeReq.promise
+  })
+  await until('closed second time cleanly', () => !slot())
+
+  const uiFailedLogs = ipc.mock.calls.filter(
+    ([name, args]) => name === 'log_event' && (args as { event?: string })?.event === 'browser_ui_failed'
+  )
+  expect(uiFailedLogs).toEqual([])
+  expect(count('browser_hide')).toBe(0)
+})

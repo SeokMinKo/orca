@@ -1682,11 +1682,29 @@ pub async fn browser_notice_clear(app: AppHandle) -> Res<()> {
     .await
 }
 
+fn set_bounds_if_open(x: f64, y: f64, width: f64, height: f64, scale_factor: f64) -> Res<Option<Rc<Browser>>> {
+    let Some(browser) = current() else {
+        return Ok(None);
+    };
+    browser.view.set_bounds(bounds(x, y, width, height, scale_factor)?).map_err(error)?;
+    Ok(Some(browser))
+}
+
+fn set_visible_if_open(visible: bool) -> Res<bool> {
+    let Some(browser) = current() else {
+        return Ok(false);
+    };
+    browser.view.set_visible(visible).map_err(error)?;
+    browser.session.state.borrow_mut().visible = visible;
+    Ok(true)
+}
+
 #[tauri::command]
 pub async fn browser_set_bounds(app: AppHandle, x: f64, y: f64, width: f64, height: f64, scale_factor: f64) -> Res<()> {
     main_thread(&app, move |handle| {
-        let browser = active()?;
-        browser.view.set_bounds(bounds(x, y, width, height, scale_factor)?).map_err(error)?;
+        let Some(browser) = set_bounds_if_open(x, y, width, height, scale_factor)? else {
+            return Ok(());
+        };
         if matches!(handle.state::<App>().qa_scene, Some(crate::qa::BROWSER_TOOLS | crate::qa::PHASE11A)) {
             let actual = browser.view.bounds().map_err(error)?;
             let pos = actual.position.to_logical::<f64>(scale_factor);
@@ -1700,9 +1718,9 @@ pub async fn browser_set_bounds(app: AppHandle, x: f64, y: f64, width: f64, heig
 #[tauri::command]
 pub async fn browser_set_visible(app: AppHandle, visible: bool) -> Res<()> {
     main_thread(&app, move |handle| {
-        let browser = active()?;
-        browser.view.set_visible(visible).map_err(error)?;
-        browser.session.state.borrow_mut().visible = visible;
+        if !set_visible_if_open(visible)? {
+            return Ok(());
+        }
         if matches!(handle.state::<App>().qa_scene, Some(crate::qa::COMPOSER | crate::qa::PHASE11A | crate::qa::PHASE11B)) {
             log("info", "qa_browser_visible", json!({"visible":visible}));
         }
@@ -1835,15 +1853,22 @@ pub async fn browser_picker_set(app: AppHandle, enabled: bool) -> Res<()> {
     })
     .await
 }
+fn annotations_or_closed(open: impl FnOnce() -> Res<Value>) -> Res<Value> {
+    if current().is_none() {
+        return Ok(State::default().wrap(json!({"annotations": []}), false));
+    }
+    open()
+}
+
 #[tauri::command]
 pub async fn browser_annotations_list(app: AppHandle, all: Option<bool>) -> Res<Value> {
-    dispatch(
-        app,
-        Request::Annotations {
-            all: all.unwrap_or(false),
-        },
-        None,
-    )
+    let all = all.unwrap_or(false);
+    main_thread(&app, move |handle| {
+        annotations_or_closed(|| match start(handle, Request::Annotations { all }, None)? {
+            Response::Ready(value) => Ok(value),
+            _ => Err("Invalid browser annotations response".into()),
+        })
+    })
     .await
 }
 #[tauri::command]
@@ -2517,5 +2542,16 @@ mod tests {
         assert!(complete(&mut pending, &id, json!(1)));
         assert!(!complete(&mut pending, &id, json!(2)));
         assert_eq!(rx.try_recv().unwrap(), json!(1));
+    }
+
+    #[test]
+    fn browser_closed_layout_visibility_and_annotations_are_idempotent_noops() {
+        assert!(current().is_none());
+        assert!(set_bounds_if_open(0., 0., 800., 600., 1.).unwrap().is_none());
+        assert!(!set_visible_if_open(true).unwrap());
+        assert!(!set_visible_if_open(false).unwrap());
+        let empty = annotations_or_closed(|| Err("must not dispatch while closed".into())).unwrap();
+        assert_eq!(empty["untrusted_web_content"]["untrusted"], json!(true));
+        assert_eq!(empty["untrusted_web_content"]["content"]["annotations"], json!([]));
     }
 }

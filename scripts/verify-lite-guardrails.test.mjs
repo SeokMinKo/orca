@@ -1589,7 +1589,17 @@ describe('Phase 12 Post-Task Failure Guardrails (5 Pillars)', () => {
     [cmdTauri, 'fn sidecar_cmd_edit_workspace_none_fails_closed_and_active_turn_clamps_spoofing(', 'fn gone(', 'lost the regression test'],
     [cmdTauri, 'fn sidecar_cmd_always_syncs_cwd_handles_semicolon_syntax_and_rejects_missing_cwd(', 'fn gone(', 'lost the regression test'],
     [reveal, 'fn blocks_shell_injection_schemes_unc_flags_control_chars_and_traversal(', 'fn gone(', 'lost the regression test'],
-    [usage, 'fn perf_metrics_blocks_zero_duration_negative_clock_nan_infinity_and_turn_errors(', 'fn gone(', 'lost the regression test']
+    [usage, 'fn perf_metrics_blocks_zero_duration_negative_clock_nan_infinity_and_turn_errors(', 'fn gone(', 'lost the regression test'],
+    // R3: Built-in browser close race guardrails
+    [ui + 'sidecar/SidecarBrowser.tsx', 'setState((prev) => (prev ? { ...prev, open: false } : prev))', '', 'browser close clears open state before IPC'],
+    [ui + 'sidecar/SidecarBrowser.tsx', 'if ((closing.current || ending.current) && text === CLOSED_ERROR) return', '', 'suppresses close-race UI errors'],
+    [ui + 'sidecar/SidecarBrowser.tsx', 'if (ending.current && value.open) return', '', 'browser close clears open state before IPC'],
+    [ui + 'sidecar/SidecarBrowser.tsx', 'if (!open || closing.current) return', '', 'browser close clears open state before IPC'],
+    ['src-tauri/src/sidecar_browser.rs', 'let Some(browser) = current() else {\n        return Ok(None);\n    };', 'let browser = active()?;', 'closed layout/visibility/annotations idempotent'],
+    ['src-tauri/src/sidecar_browser.rs', 'let Some(browser) = current() else {\n        return Ok(false);\n    };', 'let browser = active()?;', 'closed layout/visibility/annotations idempotent'],
+    ['src-tauri/src/sidecar_browser.rs', 'if current().is_none() {\n        return Ok(State::default().wrap(json!({"annotations": []}), false));\n    }', 'let _ = active()?;', 'closed layout/visibility/annotations idempotent'],
+    ['src-tauri/src/sidecar_browser.rs', 'fn browser_closed_layout_visibility_and_annotations_are_idempotent_noops(', 'fn gone(', 'lost the regression test'],
+    [ui + 'sidecar/SidecarBrowserLifecycle.test.tsx', 'clears open state before closing and ignores close-race errors from in-flight viewport and annotation calls', 'gone', 'lost the regression test']
   ])('enforces %s (%s)', (path, from, to, why) => {
     expect(edited(path, from, to)).toContain(why)
   })
