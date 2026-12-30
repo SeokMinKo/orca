@@ -288,6 +288,11 @@ const P11B_PATCH_GUARD = 'Phase 11B recovery patches block secret leaks, origin 
 const P11B_AUTONOMOUS = 'Phase 11B autonomous AI loop enforces per-step/per-run caps, cycle guard, untrusted_web_content wrapping, password screenshot skip, and sensitive takeover'
 const P11B_OBSERVE_ROLLBACK = 'Phase 11B visible-first observation masks password values (0B) and version backups restore losslessly'
 const P11B_LIGHTWEIGHT = 'Phase 11B keeps bundle <= 30 MB, sidecar RAM <= 135 MB, launch RAM <= 130 MiB, and browser UI lazy'
+const P12_INJECTION = 'Phase 12 blocks reveal path/scheme/traversal injection and strips CMD paste control characters without auto-execution'
+const P12_PERF = 'Phase 12 guards TPS and cache metrics against zero-duration division, NaN/Infinity, and fabricated values'
+const P12_CMD_SAFETY = 'Phase 12 enforces Sidecar CMD AccessMode, blocks CLI mode spoofing and self-approval, strips stale dirs, and leaves zero orphan processes'
+const P12_TOGGLE_LAYOUT = 'Phase 12 exposes header Sidecar toggle icons in both workspace and bot chats with 0px narrow overflow'
+const P12_COMPAT = 'Phase 12 preserves macOS/Windows shell and file-manager compatibility with lazy Sidecar CMD bundling'
 const RESUME_CHOICE = 'Phase 11A resume leaves the skip choice to the core, so a finished login is not asked for again'
 const PAGE_GOES_ALONG = 'Phase 11A a page question takes the page along until the user leaves it out'
 const PAGE_CHAT = COMPONENTS + 'sidecar/SidecarBrowserChat.tsx'
@@ -428,6 +433,38 @@ const REQUIRED_CODE = [
   [COMPONENTS + 'sidecar/SidecarPanels.tsx', null, /^(?![\s\S]*from '\.\/SidecarCmdPane')[\s\S]*lazy\(\(\) => import\('\.\/SidecarCmdPane'\)\)/, 'Phase 12 lazy CMD tab'],
   [COMPONENTS + 'sidecar/SidecarCmdPane.tsx', null, /^(?![\s\S]*sidecarCmd\.(?:exec|close)\b[\s\S]*sidecarCmd\.close\b)[\s\S]*const end = useCallback\(async \(again: boolean\)[\s\S]{0,120}await sidecarCmd\.close\(\)/, 'Phase 12 session outlives its tab'],
   [COMPONENTS + 'chat/ChatMenu.tsx', null, /data-slot="popover-content" role="menu"/, 'Phase 12 chat menu over the browser'],
+  // Phase 12 Pillar 1: Reveal path/command injection blocking & safe CMD paste sanitization
+  [CORE + 'reveal.rs', 'check_malicious_input', /raw\.contains\('\\0'\)[\s\S]*trimmed\.contains\('`'\) \|\| trimmed\.contains\("\$\("\)[\s\S]*matches!\(c, ';' \| '\|' \| '&' \| '>' \| '<'\)[\s\S]*trimmed\.starts_with\('-'\)[\s\S]*trimmed\.starts_with\(r"\\\\"\) \|\| trimmed\.starts_with\("\/\/"\)[\s\S]*"javascript:"[\s\S]*has_parent_traversal\(trimmed\)/, P12_INJECTION],
+  [CORE + 'reveal.rs', 'resolve_reveal_target', /check_malicious_input\(fallback_dir\)[\s\S]*platform::canonicalize\(fallback_raw\)[\s\S]*check_malicious_input\(raw_candidate\)[\s\S]*!real\.starts_with\(&home\)[\s\S]*!real\.starts_with\(&canonical_fallback\)/, P12_INJECTION],
+  [CORE + 'sidecar_cmd.rs', 'sanitize_paste_text', /strip_ansi_sequences\(raw\)[\s\S]*code <= 0x1F \|\| code == 0x7F \|\| \(0x80\.\.=0x9F\)\.contains\(&code\)/, P12_INJECTION],
+  ['src-tauri/src/sidecar_cmd.rs', 'paste', /^(?![\s\S]*(?:\\r|\\n|build_sentinel_command))[\s\S]*let sanitized = sanitize_paste_text\(raw_text\);[\s\S]*active\.session\.write_raw\(sanitized\.text\.as_bytes\(\)\)\?;/, P12_INJECTION],
+  ['src/renderer/src/lib/chat-selection.ts', null, /export function webAddress\(text: string\): string \| null \{\s*const address = text\.trim\(\)\s*return httpAddress\(address\) \? address : null\s*\}/, P12_INJECTION],
+  // Phase 12 Pillar 2: TPS zero-division / NaN / Infinity / error / fake-number blocking
+  [CORE + 'usage.rs', 'safe_tps', /if tokens == 0 \|\| ms == 0 \{\s*return None;\s*\}[\s\S]*if !rate\.is_finite\(\) \|\| rate <= 0\.0 \{\s*return None;\s*\}/, P12_PERF],
+  [CORE + 'usage.rs', 'compute_perf', /if !succeeded && !streaming \{\s*return TurnPerfMetrics \{[\s\S]*\.\.TurnPerfMetrics::default\(\)\s*\};\s*\}[\s\S]*\(Some\(read\), Some\(total\)\) if total > 0 =>[\s\S]*rounded\.is_finite\(\)\.then_some\(rounded\.clamp\(0\.0, 100\.0\)\)/, P12_PERF],
+  ['src/renderer/src/lib/perf.ts', null, /const isCount = \(value: unknown\): value is number => typeof value === 'number' && Number\.isFinite\(value\) && value >= 0[\s\S]*Number\(text\) === 0 \? null : `\$\{text\} t\/s`[\s\S]*isCount\(cached\) && isCount\(percent\) && percent <= 100/, P12_PERF],
+  // Phase 12 Pillar 3: Sidecar CMD AccessMode, CLI anti-spoofing, user-only approval, stale-dir strip, 0 orphans, main-only IPC
+  ['crates/orca-lite-cli/src/cmd.rs', 'parse_cmd_args', /arg == "--mode" \|\| arg\.starts_with\("--mode="\) \|\| arg == "--access-mode" \|\| arg\.starts_with\("--access-mode="\)/, P12_CMD_SAFETY],
+  [CORE + 'sidecar_cmd.rs', null, /#\[serde\(tag = "action", rename_all = "snake_case", deny_unknown_fields\)\]\s*pub enum CmdRpcRequest \{\s*Status,\s*Run \{/, P12_CMD_SAFETY],
+  [CORE + 'sidecar_cmd.rs', 'append_audit_log', /sanitized\.command = redact::redact\(&sanitized\.command, true\);[\s\S]*platform::open_private\(/, P12_CMD_SAFETY],
+  [CORE + 'config.rs', null, /const OWN_ENTRIES: [^=]*= \[[^\]]*"cmd-audit\.jsonl",[^\]]*\];/, P12_CMD_SAFETY],
+  ['src-tauri/src/sidecar_cmd.rs', 'start_rpc', /tauri::async_runtime::handle[\s\S]*\.enter\(\)/, P12_CMD_SAFETY],
+  ['src-tauri/src/sidecar_cmd.rs', 'approve', /orca_lite_core::require_user\(\)\?;/, P12_CMD_SAFETY],
+  ['src-tauri/src/sidecar_cmd.rs', 'reject', /orca_lite_core::require_user\(\)\?;/, P12_CMD_SAFETY],
+  ['src-tauri/src/sidecar_cmd.rs', 'exec', /if access_mode == AccessMode::Read \{[\s\S]*status: "permission_denied"\.into\(\)[\s\S]*return Ok\(result\);[\s\S]*AccessMode::Ask => true,\s*AccessMode::Edit => danger\.dangerous \|\| out_of_workspace,\s*AccessMode::Full => false,/, P12_CMD_SAFETY],
+  ['src-tauri/src/sidecar_cmd.rs', 'clamped_ui_mode', /Some\(mode @ \(AccessMode::Read \| AccessMode::Ask \| AccessMode::Edit\)\) => mode,\s*_ => AccessMode::Read,/, P12_CMD_SAFETY],
+  ['src-tauri/src/sidecar_cmd.rs', 'build_sidecar_pty_env', /vars\.retain\(\|\(k, _\)\| !child_env::is_stale_dir\(k\)\);/, P12_CMD_SAFETY],
+  ['src-tauri/src/sidecar_cmd.rs', 'stop_active_session', /libc::SIGTERM[\s\S]*libc::SIGKILL[\s\S]*drain_pending_dispose_escalations/, P12_CMD_SAFETY],
+  ['src-tauri/src/lib.rs', 'shutdown', /self\.sidecar_cmd\.shutdown\(\);/, P12_CMD_SAFETY],
+  ['src-tauri/src/lib.rs', 'allowed_command', /^(?![\s\S]*(?:sidecar_cmd_|reveal_path_in_file_manager|get_session_perf_metrics))[\s\S]*label == "main" \|\| label == "sidecar"/, P12_CMD_SAFETY],
+  // Phase 12 Pillar 4: Main/bot header Sidecar toggle icon & 900px 0px overflow
+  [COMPONENTS + 'shell/SidecarToggle.tsx', null, /PanelRight, PanelRightClose[\s\S]*data-testid="header-sidecar-toggle"[\s\S]*aria-label=\{label\}[\s\S]*aria-pressed=\{open\}/, P12_TOGGLE_LAYOUT],
+  [COMPONENTS + 'workspace/WorkspacePage.tsx', null, /<SidecarToggle \/>/, P12_TOGGLE_LAYOUT],
+  [COMPONENTS + 'bots/BotsPage.tsx', null, /<SidecarToggle \/>/, P12_TOGGLE_LAYOUT],
+  [COMPONENTS + 'shell/StatusBar.tsx', null, /data-testid="perf-metrics" className="min-w-0 shrink-\[0\.1\] truncate tabular-nums"[\s\S]*flex h-4 items-center gap-4 overflow-hidden whitespace-nowrap/, P12_TOGGLE_LAYOUT],
+  // Phase 12 Pillar 5: macOS/Windows shell & file-manager compatibility
+  [CORE + 'sidecar_cmd.rs', null, /pub const POWERSHELL_UTF8_INIT:[\s\S]*resolve_windows_shell_from[\s\S]*"pwsh\.exe"[\s\S]*"-NoLogo"[\s\S]*"powershell\.exe"/, P12_COMPAT],
+  [CORE + 'reveal.rs', null, /Command::new\("\/usr\/bin\/open"\)[\s\S]*child_env::drop_stale_dirs\(&mut cmd\)[\s\S]*Command::new\("explorer\.exe"\)[\s\S]*child_env::drop_stale_dirs\(&mut explorer\)/, P12_COMPAT],
   ['src/renderer/src/lib/browser.ts', null, /call<number>\('browser_chat_send', \{ threadId, message, includeContext, maxChars, options \}\)/, 'Phase 10A typed chat endpoint'],
   [COMPONENTS + 'sidecar/SidecarBrowserVault.tsx', null, /^(?![\s\S]*(?:console\.|localStorage|sessionStorage|indexedDB|JSON\.stringify|setPassword\(|(?:log|call|report)\([^\n]*(?:password|field\.value)|browser\.chatSend))[\s\S]*const password = field\.value\s+field\.value = ''[\s\S]*browser\.vaultUpdate\(initial.id, entry, password \|\| undefined\)[\s\S]*browser\.vaultAdd\(entry, password\)[\s\S]*type="password"[^>]*autoComplete="new-password"/, 'Phase 10A private credential input'],
   [COMPONENTS + 'sidecar/SidecarBrowserChat.tsx', null, /^(?![\s\S]*(?:browser\.(?:pageContext\b|snapshot|vault\w+)|document\.|innerHTML|innerText|textContent|chat_send['"]|dangerouslySetInnerHTML))[\s\S]*const question = current\.draft\?\.trim\(\)[\s\S]*await browser\.chatSend\(id, question, includeContext, options\)/, 'Phase 10A page chat boundary'],
@@ -837,7 +874,19 @@ const REGRESSIONS = {
     'matches_shared_cross_language_parity_fixtures',
     'browser_replay_deterministic_extracts_wrapped_outputs_and_regex',
     'browser_replay_blocks_cross_origin_redirect_and_pauses_on_2fa_and_captcha',
-    'thread_delete_blocks_running_side_chat_and_cascades_cleanly_when_idle'
+    'thread_delete_blocks_running_side_chat_and_cascades_cleanly_when_idle',
+    'blocks_shell_injection_schemes_unc_flags_control_chars_and_traversal',
+    'blocks_symlink_escaping_workspace_boundary',
+    'perf_metrics_blocks_zero_duration_negative_clock_nan_infinity_and_turn_errors',
+    'perf_metrics_respects_provider_cache_accounting_and_never_exceeds_100_percent',
+    'perf_metrics_prefers_exact_server_prefill_duration_and_handles_ollama_nanoseconds',
+    'windows_shell_prefers_pwsh_then_falls_back_to_powershell_with_utf8',
+    'safe_paste_strips_control_chars_newlines_ansi_and_bracketed_paste',
+    'parses_status_and_run_variants_and_rejects_mode_flag',
+    'sidecar_cmd_enforces_read_deny_ask_approval_edit_danger_gate_and_full_audit',
+    'sidecar_cmd_blocks_rpc_self_approval_and_recovers_after_command_timeout',
+    'sidecar_cmd_safe_paste_never_executes_and_close_leaves_zero_orphans',
+    'sidecar_cmd_start_rpc_enters_tauri_runtime_from_sync_setup_thread'
   ],
   'src/renderer/src/': {
     'App.test.tsx': [
@@ -953,6 +1002,26 @@ const REGRESSIONS = {
     'components/chat/SideChatPanel.test.tsx': [
       'locks every control of the request while it waits for a yes, and keeps a quote made meanwhile for the next one',
       'closes open AgentPicker, ModePicker, and ModelPicker popovers immediately when locked becomes truthy'
+    ],
+    'lib/perf.test.ts': [
+      'marks an estimate and says in the details what is in it',
+      'shows the time of the server without the mark of an estimate',
+      'treats a rate of zero, or one that rounds to it, as not measured'
+    ],
+    'components/shell/StatusBar.test.tsx': [
+      'has the speed of the last turn again after a restart, and what a turn reports now over it',
+      'leaves out each number that is turned off'
+    ],
+    'components/shell/SidecarToggle.test.tsx': [
+      'opens and closes the sidecar from the header of a %s'
+    ],
+    'components/chat/ChatSelection.test.tsx': [
+      'opens the folder of a path and says so when the core blocks one',
+      'opens only a safe address in the browser of the sidecar'
+    ],
+    'components/sidecar/SidecarCmd.test.tsx': [
+      'is a tab with an icon that joins the living session, and leaves it alone when another tab shows',
+      'opens itself for an approval, shows what would run and why it is dangerous, and approves with one press'
     ]
   }
 }

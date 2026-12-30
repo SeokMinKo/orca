@@ -51,6 +51,649 @@ async (scene) => {
     return
   }
   try {
+    if (scene === 29) {
+      // scripts/qa-phase12-e2e.py coordinates Phase 12 live E2E across all 5 features in the real signed app.
+      const record = (event, data) => invoke('log_event', { level: 'info', event, data })
+      const detailsSheet = new CSSStyleSheet()
+      detailsSheet.replaceSync('details::details-content { transition: none !important } [data-slot="dialog-overlay"][data-state="closed"], [data-slot="dialog-content"][data-state="closed"], [data-slot="popover-content"][data-state="closed"], [data-slot="dropdown-menu-content"][data-state="closed"] { animation: none !important; transition: none !important }')
+      document.adoptedStyleSheets = [...document.adoptedStyleSheets, detailsSheet]
+
+      const CHROME_EMOJI_RE = /[\u{1F000}-\u{1FAFF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}\u{2B00}-\u{2BFF}\u{FE0F}✓✔✗✘✕✖★☆●○◆◇▲△▼▽]/gu
+      const name = el => (
+        el.getAttribute('aria-label') ||
+        [...(el.labels ?? [])].map(l => l.querySelector('span')?.textContent?.trim()).find(Boolean) ||
+        el.textContent || ''
+      ).trim()
+      const findEl = (label, within = () => document, prefix = false) =>
+        [...within()?.querySelectorAll('button, [role=tab], [role=menuitem], [role=checkbox], [role=switch], textarea, select, input') ?? []]
+          .find(el => {
+            const n = name(el)
+            return (prefix ? n.startsWith(label) : n === label) && !el.disabled
+          })
+      const get = (label, within = () => document, prefix = false, ms = 20000) =>
+        wait(label, () => findEl(label, within, prefix), ms)
+      const click = async (label, within, prefix = false) => (await get(label, within, prefix)).click()
+      const setTextarea = async (label, value, within = () => document) => {
+        const node = await get(label, within)
+        Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), 'value').set.call(node, value)
+        if (typeof node.setSelectionRange === 'function') {
+          try { node.setSelectionRange(value.length, value.length) } catch {}
+        }
+        node.dispatchEvent(new Event('input', { bubbles: true }))
+        return node
+      }
+      const key = (node, value, extra = {}) =>
+        node.dispatchEvent(new KeyboardEvent('keydown', { key: value, bubbles: true, cancelable: true, ...extra }))
+      const main = () => document.querySelector('main[data-workspace-shell-content]') ?? document.querySelector('main') ?? document
+      const logBox = () => main().querySelector('[role="log"][aria-label="Conversation"]')
+      const dock = () => document.querySelector('aside[aria-label="Sidecar"]')
+      const sideChat = () => dock()?.querySelector('section[aria-label="사이드 챗"]')
+      const cmdPane = () => dock()?.querySelector('section[aria-label="CMD"]')
+      const statusBar = () => document.querySelector('footer[aria-label="Status bar"]')
+      const quoteBar = () => document.querySelector('[data-slot="popover-content"][role="menu"][aria-label="선택 텍스트 인용"]')
+      const chatMenu = () => document.querySelector('[data-slot="popover-content"][role="menu"][aria-label="채팅 메뉴"]')
+
+      const requestResize = async (width, height) => {
+        await record('qa_p12_resize_req', { width, height })
+        await wait('window width ' + width, () => Math.abs(window.innerWidth - width) <= 4, 15000)
+        await delay(180)
+      }
+      const measureOverflow = (label) => {
+        const rootEl = document.documentElement
+        const mainEl = main()
+        const headerEl = mainEl.querySelector('header')
+        const bodyEl = logBox()
+        const barEl = statusBar()
+        const diff = (el) => el ? Math.max(0, el.scrollWidth - el.clientWidth) : 0
+        return {
+          label,
+          innerWidth: window.innerWidth,
+          root: diff(rootEl),
+          main: diff(mainEl),
+          header: diff(headerEl),
+          chatBody: diff(bodyEl),
+          statusBar: diff(barEl)
+        }
+      }
+
+      const selectSnippet = async (needle) => {
+        const box = await wait('conversation log', () => logBox(), 15000)
+        const found = await wait('text node ' + needle, () => {
+          const walker = document.createTreeWalker(box, NodeFilter.SHOW_TEXT)
+          while (walker.nextNode()) {
+            const node = walker.currentNode
+            if (node.parentElement?.closest('[data-message-id]') && node.textContent.includes(needle)) {
+              return node
+            }
+          }
+          return null
+        }, 15000)
+        const parentEl = found.parentElement
+        parentEl.scrollIntoView({ block: 'center' })
+        await delay(40)
+        const idx = found.textContent.indexOf(needle)
+        const range = document.createRange()
+        range.setStart(found, idx)
+        range.setEnd(found, idx + needle.length)
+        box.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }))
+        const sel = window.getSelection()
+        sel.removeAllRanges()
+        sel.addRange(range)
+        document.dispatchEvent(new Event('selectionchange'))
+        box.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, button: 0 }))
+        box.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 0 }))
+        return parentEl
+      }
+
+      const selectCodeBlock = async (needle) => {
+        const box = await wait('conversation log', () => logBox(), 15000)
+        const codeEl = await wait('code block ' + needle, () =>
+          [...box.querySelectorAll('pre code')].find(el => el.textContent.includes(needle)), 15000)
+        codeEl.scrollIntoView({ block: 'center' })
+        await delay(40)
+        const range = document.createRange()
+        range.selectNodeContents(codeEl)
+        box.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }))
+        const sel = window.getSelection()
+        sel.removeAllRanges()
+        sel.addRange(range)
+        document.dispatchEvent(new Event('selectionchange'))
+        box.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, button: 0 }))
+        box.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 0 }))
+        return codeEl
+      }
+
+      const openContextMenu = async (targetEl, clientX = 320, clientY = 260) => {
+        await wait('quote bar before contextmenu', () => !!quoteBar(), 10000)
+        targetEl.dispatchEvent(new MouseEvent('contextmenu', {
+          bubbles: true, cancelable: true, button: 2, clientX, clientY
+        }))
+        const menu = await wait('chat context menu', () => chatMenu(), 10000)
+        await wait('quote bar closed by menu', () => !quoteBar(), 5000)
+        return menu
+      }
+
+      const menuLabels = (menu) =>
+        [...menu.querySelectorAll('[role="menuitem"]')].map(el => el.textContent.trim())
+
+      const clickMenuItem = async (menu, label) => {
+        const item = [...menu.querySelectorAll('[role="menuitem"]')].find(el => el.textContent.trim() === label)
+        if (!item) throw Error('Menu item missing: ' + label + ' in ' + JSON.stringify(menuLabels(menu)))
+        item.click()
+        await wait('chat menu closed after ' + label, () => !chatMenu(), 10000)
+      }
+
+      const repos = await invoke('repos_list')
+      const workspace = repos[0]?.worktrees?.[0]?.path
+      if (!workspace) throw Error('Missing workspace in Scene 29')
+      const allThreads = await invoke('threads_list', { kind: 'worktree', scope: workspace })
+      const byTitle = (t) => allThreads.find(row => row.title === t)
+      const readTid = byTitle('P12_MODE_READ')?.id
+      const askTid = byTitle('P12_MODE_ASK')?.id
+      const editTid = byTitle('P12_MODE_EDIT')?.id
+      const fullTid = byTitle('P12_MODE_FULL')?.id
+      if (!readTid || !askTid || !editTid || !fullTid) {
+        throw Error('Missing seeded mode threads: ' + JSON.stringify({ readTid, askTid, editTid, fullTid }))
+      }
+
+      await wait('P12 Main Chat rendered', () => logBox()?.textContent.includes('P12_QUOTE_MAIN_ALPHA'), 20000)
+      await record('qa_p12_ready', { scene, workspace, readTid, askTid, editTid, fullTid })
+
+      // =========================================================================
+      // SCENARIO 1 & 2 (MAIN CHAT): Drag Quote Floating Bar & Right-Click Menu
+      // =========================================================================
+      const composer = () => main().querySelector('textarea[aria-label="Message"]')
+      await setTextarea('Message', '기존 메인 초안', main)
+      await selectSnippet('P12_QUOTE_MAIN_ALPHA')
+      const mainBar = await wait('main floating quote bar', () => quoteBar(), 10000)
+      const mainBarSlot = mainBar.getAttribute('data-slot')
+      const mainBarRole = mainBar.getAttribute('role')
+      const mainBarItems = menuLabels(mainBar)
+      await clickMenuItem(mainBar, '인용')
+      await wait('main quote inserted', () => {
+        const val = composer()?.value ?? ''
+        return val.includes('기존 메인 초안') && val.includes('> P12_QUOTE_MAIN_ALPHA')
+      }, 10000)
+      const mainQuoteValue = composer().value
+      const mainQuoteFocused = document.activeElement === composer()
+
+      // Negative checks: empty selection & composer selection must NOT show floating bar
+      window.getSelection().removeAllRanges()
+      logBox().dispatchEvent(new MouseEvent('mouseup', { bubbles: true }))
+      await delay(140)
+      const noBarOnEmpty = !quoteBar()
+      await setTextarea('Message', 'composer input selection test', main)
+      composer().focus()
+      composer().setSelectionRange(0, 14)
+      composer().dispatchEvent(new MouseEvent('mouseup', { bubbles: true }))
+      document.dispatchEvent(new Event('selectionchange'))
+      await delay(140)
+      const noBarOnComposer = !quoteBar()
+      await setTextarea('Message', '', main)
+
+      // Context menu: viewport clamping + floating bar closed + keyboard ArrowDown/ArrowUp/Escape + Enter
+      const targetAlpha = await selectSnippet('P12_QUOTE_MAIN_ALPHA')
+      const clampedMenu = await openContextMenu(targetAlpha, window.innerWidth - 10, window.innerHeight - 10)
+      const mRect = clampedMenu.getBoundingClientRect()
+      const menuClamped = mRect.left >= 7 && mRect.top >= 7 && mRect.right <= window.innerWidth - 7 && mRect.bottom <= window.innerHeight - 7
+      const menuSlot = clampedMenu.getAttribute('data-slot')
+      const menuRole = clampedMenu.getAttribute('role')
+      const initialFocusLabel = document.activeElement?.textContent?.trim() ?? ''
+      key(clampedMenu, 'ArrowDown')
+      const afterDownLabel = document.activeElement?.textContent?.trim() ?? ''
+      key(clampedMenu, 'ArrowUp')
+      const afterUpLabel = document.activeElement?.textContent?.trim() ?? ''
+      key(clampedMenu, 'Escape')
+      await wait('menu closed on Escape', () => !chatMenu(), 5000)
+
+      // Action 1: ArrowDown + Enter -> "사이드 챗에서 물어보기"
+      const targetAlpha2 = await selectSnippet('P12_QUOTE_MAIN_ALPHA')
+      const menuForSide = await openContextMenu(targetAlpha2, 360, 260)
+      key(menuForSide, 'ArrowDown')
+      key(menuForSide, 'Enter')
+      await wait('side chat opened via Enter', () =>
+        sideChat()?.querySelector('[aria-label="첨부 인용"]')?.textContent.includes('P12_QUOTE_MAIN_ALPHA'), 15000)
+
+      // Action 2: "사이드 챗에 쉽게 설명 요청 (Explain)"
+      const targetBeta = await selectSnippet('P12_FIND_NEEDLE_BETA')
+      const menuForExplain = await openContextMenu(targetBeta, 360, 260)
+      await clickMenuItem(menuForExplain, '사이드 챗에 쉽게 설명 요청 (Explain)')
+      await wait('side chat explain reply', () =>
+        sideChat()?.querySelector('[aria-label="사이드 챗 대화"]')?.textContent.includes('P12_EXPLAIN_OK'), 25000)
+
+      // Action 3: "현재 대화에서 찾기" -> opens FindBar prefilled with selection
+      const targetBeta2 = await selectSnippet('P12_FIND_NEEDLE_BETA')
+      const menuForFind = await openContextMenu(targetBeta2, 360, 260)
+      await clickMenuItem(menuForFind, '현재 대화에서 찾기')
+      const findInput = await wait('find bar prefilled', () => {
+        const inp = main().querySelector('[data-find-bar] input')
+        return inp && inp.value === 'P12_FIND_NEEDLE_BETA' ? inp : null
+      }, 10000)
+      const findMarks = await wait('find bar highlight marks', () => {
+        const n = main().querySelectorAll('mark[data-match="start"]').length
+        return n >= 1 ? n : null
+      }, 10000)
+      await click('검색 닫기', main)
+      await wait('find bar closed', () => !main().querySelector('[data-find-bar]'), 5000)
+
+      // Action 4: "폴더 열기" — valid local file + malicious injection payloads blocked
+      const targetFile = await selectSnippet('src/hello.txt:3')
+      const menuForValidReveal = await openContextMenu(targetFile, 360, 260)
+      const revealLabel = menuLabels(menuForValidReveal).find(l => l.startsWith('폴더 열기'))
+      await clickMenuItem(menuForValidReveal, revealLabel)
+      await wait('reveal success toast', () => document.body.innerText.includes('폴더를 열었습니다'), 10000)
+      const revealValidRpc = await invoke('reveal_path_in_file_manager', { candidateText: 'src/hello.txt:3', fallbackDir: workspace })
+      const revealProseRpc = await invoke('reveal_path_in_file_manager', { candidateText: 'ordinary prose text', fallbackDir: workspace })
+
+      const targetMal = await selectSnippet('$(whoami)')
+      const menuForMalReveal = await openContextMenu(targetMal, 360, 260)
+      await clickMenuItem(menuForMalReveal, revealLabel)
+      await wait('reveal blocked toast', () => document.body.innerText.includes('안전하지 않은 경로라 차단했습니다'), 10000)
+      const revealBlockedPayloads = []
+      for (const bad of ['$(whoami)', '; rm -rf /', '../escape']) {
+        revealBlockedPayloads.push({
+          payload: bad,
+          result: await invoke('reveal_path_in_file_manager', { candidateText: bad, fallbackDir: workspace })
+        })
+      }
+
+      // Action 5: Conditional URL — javascript:alert(1) NOT offered, https:// offered, http://127.0.0.1 opens :browser!
+      const targetJs = await selectSnippet('javascript:alert(1)')
+      const menuForJs = await openContextMenu(targetJs, 360, 260)
+      const jsHasBrowserOpen = menuLabels(menuForJs).includes('내장 브라우저로 열기')
+      key(menuForJs, 'Escape')
+      await wait('js menu closed', () => !chatMenu(), 5000)
+
+      const targetHttps = await selectSnippet('https://example.com/p12-ref')
+      const menuForHttps = await openContextMenu(targetHttps, 360, 260)
+      const httpsHasBrowserOpen = menuLabels(menuForHttps).includes('내장 브라우저로 열기')
+      key(menuForHttps, 'Escape')
+      await wait('https menu closed', () => !chatMenu(), 5000)
+
+      const localUrlEl = await wait('local url text', () => {
+        const walker = document.createTreeWalker(logBox(), NodeFilter.SHOW_TEXT)
+        while (walker.nextNode()) {
+          if (walker.currentNode.textContent.includes('/p12-link')) return walker.currentNode
+        }
+        return null
+      }, 10000)
+      const localUrlText = localUrlEl.textContent.match(/http:\/\/127\.0\.0\.1:\d+\/p12-link/)?.[0]
+      if (!localUrlText) throw Error('Local fixture URL missing in main chat')
+      const targetLocalUrl = await selectSnippet(localUrlText)
+      const menuForLocalUrl = await openContextMenu(targetLocalUrl, 360, 260)
+      await clickMenuItem(menuForLocalUrl, '내장 브라우저로 열기')
+      await wait('sidecar browser opened local link', async () => {
+        const st = await invoke('browser_status')
+        return !!dock()?.querySelector('section[aria-label="Browser"]') && st.open && !st.loading && st.title === 'P12 Browser Target'
+      }, 25000)
+      await invoke('browser_close')
+
+      // Action 6: Conditional code/command -> "Sidecar CMD 창에 붙여넣기" (strips newline/control chars, NO auto-exec!)
+      const codeTarget = await selectCodeBlock('P12_CMD_PASTE_LINE1')
+      const menuForCmd = await openContextMenu(codeTarget, 360, 260)
+      const codeHasCmdPaste = menuLabels(menuForCmd).includes('Sidecar CMD 창에 붙여넣기')
+      await clickMenuItem(menuForCmd, 'Sidecar CMD 창에 붙여넣기')
+      await wait('sidecar cmd opened and pasted text visible', () => {
+        const rows = cmdPane()?.querySelector('.xterm-rows')?.textContent ?? ''
+        return rows.includes('P12_CMD_PASTE_LINE1') && rows.includes('P12_CMD_PASTE_LINE2')
+      }, 20000)
+      const directPaste = await invoke('sidecar_cmd_paste', {
+        text: '\x1b[200~echo P12_NOEXEC\r\ntouch p12-paste-must-not-exist\n\x1b[201~',
+        cwd: workspace
+      })
+      await delay(350)
+      // Close :cmd cleanly and close sidecar before switching pages so BotsPage does not respawn :cmd
+      await click('세션 닫기', cmdPane)
+      await wait('cmd closed after paste test', async () => !(await invoke('sidecar_cmd_status')).open, 15000)
+      if (dock()) {
+        await click('사이드카 닫기', main)
+        await wait('sidecar closed after paste test', () => !dock(), 10000)
+      }
+
+      // Action 7: "선택 내용으로 새 대화 시작"
+      const targetGamma = await selectSnippet('P12_NEW_THREAD_GAMMA')
+      const menuForNewChat = await openContextMenu(targetGamma, 360, 260)
+      await clickMenuItem(menuForNewChat, '선택 내용으로 새 대화 시작')
+      await wait('new chat started with quoted selection', () =>
+        !logBox() && (composer()?.value ?? '').includes('> P12_NEW_THREAD_GAMMA'), 10000)
+      const newChatQuoteValue = composer().value
+      await setTextarea('Message', '', main)
+
+      await record('qa_p12_s12_main_done', {
+        mainBarSlot,
+        mainBarRole,
+        mainBarItems,
+        mainQuoteValue,
+        mainQuoteFocused,
+        noBarOnEmpty,
+        noBarOnComposer,
+        menuSlot,
+        menuRole,
+        menuClamped,
+        initialFocusLabel,
+        afterDownLabel,
+        afterUpLabel,
+        findPrefilled: findInput.value,
+        findMarks,
+        revealValidRpc,
+        revealProseRpc,
+        revealBlockedPayloads,
+        jsHasBrowserOpen,
+        httpsHasBrowserOpen,
+        codeHasCmdPaste,
+        directPaste,
+        newChatQuoteValue
+      })
+
+      // =========================================================================
+      // SCENARIO 1 & 2 (BOT CHAT): Drag Quote Floating Bar & Right-Click Menu
+      // =========================================================================
+      await click('Local Bots')
+      await wait('bot chat rendered', () => logBox()?.textContent.includes('P12_QUOTE_BOT_DELTA'), 20000)
+      await setTextarea('Message', '기존 봇 초안', main)
+      await selectSnippet('P12_QUOTE_BOT_DELTA')
+      const botBar = await wait('bot floating quote bar', () => quoteBar(), 10000)
+      const botBarSlot = botBar.getAttribute('data-slot')
+      const botBarRole = botBar.getAttribute('role')
+      await clickMenuItem(botBar, '인용')
+      await wait('bot quote inserted', () => {
+        const val = composer()?.value ?? ''
+        return val.includes('기존 봇 초안') && val.includes('> P12_QUOTE_BOT_DELTA')
+      }, 10000)
+      const botQuoteValue = composer().value
+      const botQuoteFocused = document.activeElement === composer()
+
+      window.getSelection().removeAllRanges()
+      logBox().dispatchEvent(new MouseEvent('mouseup', { bubbles: true }))
+      await delay(120)
+      const botNoBarEmpty = !quoteBar()
+      await setTextarea('Message', 'bot composer selection test', main)
+      composer().focus()
+      composer().setSelectionRange(0, 10)
+      composer().dispatchEvent(new MouseEvent('mouseup', { bubbles: true }))
+      document.dispatchEvent(new Event('selectionchange'))
+      await delay(120)
+      const botNoBarComposer = !quoteBar()
+      await setTextarea('Message', '', main)
+
+      const botTargetDelta = await selectSnippet('P12_QUOTE_BOT_DELTA')
+      const botMenu = await openContextMenu(botTargetDelta, 360, 260)
+      await clickMenuItem(botMenu, '사이드 챗에서 물어보기')
+      await wait('bot side chat received quote', () =>
+        sideChat()?.querySelector('[aria-label="첨부 인용"]')?.textContent.includes('P12_QUOTE_BOT_DELTA'), 15000)
+
+      const botTargetReadme = await selectSnippet('README.md')
+      const botMenuReveal = await openContextMenu(botTargetReadme, 360, 260)
+      await clickMenuItem(botMenuReveal, revealLabel)
+      await wait('bot reveal toast', () => document.body.innerText.includes('폴더를 열었습니다'), 10000)
+
+      await record('qa_p12_s12_bot_done', {
+        botBarSlot,
+        botBarRole,
+        botQuoteValue,
+        botQuoteFocused,
+        botNoBarEmpty,
+        botNoBarComposer
+      })
+
+      // =========================================================================
+      // SCENARIO 3: Statusline Prefill TPS · Decode TPS · Cache Hit
+      // =========================================================================
+      await click('Workspaces')
+      await wait('back on workspaces', () => !!composer(), 15000)
+      // Close sidecar if open to start clean, ensure New chat
+      if (dock()) {
+        await click('사이드카 닫기', main)
+        await wait('sidecar closed', () => !dock(), 10000)
+      }
+      const newBtn = findEl('New chat', main)
+      if (newBtn) {
+        newBtn.click()
+        await delay(120)
+      }
+
+      const sendPrompt = async (promptText) => {
+        await setTextarea('Message', promptText, main)
+        await click('Send', main)
+      }
+      const perfEl = () => statusBar()?.querySelector('[data-testid="perf-metrics"]')
+      const noBadNumbers = () => {
+        const text = (statusBar()?.textContent ?? '') + '\n' + (perfEl()?.getAttribute('title') ?? '')
+        return !/\b(?:NaN|Infinity)\b/.test(text)
+      }
+
+      // Turn 1: TTFT estimate + decode TPS + cache hit
+      await sendPrompt('P12_TURN_TTFT')
+      await wait('turn 1 ttft perf displayed', () => {
+        const el = perfEl()
+        const t = el?.textContent ?? ''
+        return t.includes('Pre ~') && /Dec \d/.test(t) && t.includes('Cache 14.2k (84%)')
+      }, 25000)
+      const ttftText = perfEl().textContent.trim()
+      const ttftTitle = perfEl().getAttribute('title') ?? ''
+      const ttftNoBad = noBadNumbers()
+
+      // Turn 2: Exact server prefill_ms (NO `~`)
+      await sendPrompt('P12_TURN_EXACT')
+      await wait('turn 2 exact perf displayed', () => {
+        const t = perfEl()?.textContent ?? ''
+        return t.includes('Pre 9k t/s') && !t.includes('Pre ~') && t.includes('Dec 90.0 t/s') && t.includes('Cache 3k (67%)')
+      }, 25000)
+      const exactText = perfEl().textContent.trim()
+      const exactTitle = perfEl().getAttribute('title') ?? ''
+      const exactNoBad = noBadNumbers()
+
+      // Turn 3: Missing usage -> honest `—`, ZERO NaN/Infinity
+      await sendPrompt('P12_TURN_EMPTY')
+      await wait('turn 3 empty reply done', () => logBox()?.textContent.includes('No usage reply'), 25000)
+      await wait('turn 3 dashes shown', () => {
+        const t = perfEl()?.textContent ?? ''
+        return t.includes('Pre —') && t.includes('Dec —') && t.includes('Cache —')
+      }, 15000)
+      const emptyText = perfEl().textContent.trim()
+      const emptyNoBad = noBadNumbers()
+
+      // Turn 4: Error turn -> honest `—`, ZERO NaN/Infinity
+      await sendPrompt('P12_TURN_ERROR')
+      await wait('turn 4 failed status', () => logBox()?.textContent.includes('Failed'), 25000)
+      await delay(200)
+      const errorText = perfEl()?.textContent?.trim() ?? ''
+      const errorNoBad = noBadNumbers()
+
+      // Re-run Turn 2 so live numbers are visible for 900px overflow & settings toggle verification
+      await sendPrompt('P12_TURN_EXACT')
+      await wait('exact metrics restored', () => (perfEl()?.textContent ?? '').includes('Pre 9k t/s'), 25000)
+
+      // 900px narrow overflow check
+      await requestResize(900, 760)
+      const statusNarrow900 = measureOverflow('statusline_900')
+      await requestResize(1280, 860)
+
+      // Settings toggles (showPrefillTps / showDecodeTps / showCacheHit)
+      await click('Settings & Diagnostics')
+      await click('Status bar')
+      await wait('status bar settings loaded', () => !!findEl('Prefill TPS'), 15000)
+      await click('Prefill TPS')
+      await wait('prefill hidden', () => {
+        const t = perfEl()?.textContent ?? ''
+        return !t.includes('Pre ') && t.includes('Dec ') && t.includes('Cache ')
+      }, 10000)
+      const afterHidePrefill = perfEl().textContent.trim()
+      await click('Decode TPS')
+      await wait('decode hidden', () => {
+        const t = perfEl()?.textContent ?? ''
+        return !t.includes('Pre ') && !t.includes('Dec ') && t.includes('Cache ')
+      }, 10000)
+      const afterHideDecode = perfEl().textContent.trim()
+      await click('Cache Hit')
+      await wait('all perf metrics hidden', () => !perfEl(), 10000)
+      const allHidden = !perfEl()
+      await click('Prefill TPS')
+      await click('Decode TPS')
+      await click('Cache Hit')
+      await wait('all perf metrics restored', () => {
+        const t = perfEl()?.textContent ?? ''
+        return t.includes('Pre 9k t/s') && t.includes('Dec 90.0 t/s') && t.includes('Cache 3k (67%)')
+      }, 10000)
+      const afterRestoreAll = perfEl().textContent.trim()
+      await click('Workspaces')
+      await wait('returned to workspaces after settings', () => !!main().querySelector('[data-testid="header-sidecar-toggle"]'), 15000)
+
+      await record('qa_p12_s3_done', {
+        ttftText,
+        ttftTitle,
+        ttftNoBad,
+        exactText,
+        exactTitle,
+        exactNoBad,
+        emptyText,
+        emptyNoBad,
+        errorText,
+        errorNoBad,
+        statusNarrow900,
+        afterHidePrefill,
+        afterHideDecode,
+        allHidden,
+        afterRestoreAll
+      })
+
+      // =========================================================================
+      // SCENARIO 4: Sidecar :cmd Tab & AI Direct Execution Bridge (Real CLI RPC)
+      // =========================================================================
+      if (dock()) {
+        await click('사이드카 닫기', main)
+        await wait('sidecar closed before stage 4', () => !dock(), 10000)
+      }
+      await invoke('sidecar_cmd_close')
+      await record('qa_p12_stage4_ready', { readTid, askTid, editTid, fullTid })
+
+      // 4a. Wait for Python's `ask` reject request -> approval banner appears in :cmd -> click 거절
+      const rejectBanner = await wait('ask reject approval banner', () => {
+        const sec = cmdPane()?.querySelector('section[aria-label="AI 명령 실행 승인"]')
+        return sec && sec.textContent.includes('P12_ASK_REJECTED') ? sec : null
+      }, 45000)
+      const rejectPreview = rejectBanner.querySelector('pre[aria-label="실행할 명령"]')?.textContent?.trim() ?? ''
+      await click('거절', () => rejectBanner)
+      await wait('ask reject banner cleared', () => !cmdPane()?.querySelector('section[aria-label="AI 명령 실행 승인"]'), 15000)
+      await delay(150)
+      const scrollbackAfterReject = atob((await invoke('sidecar_cmd_scrollback')).data || '')
+      await record('qa_p12_s4_ask_rejected_ui', {
+        rejectPreview,
+        ptyContainsRejectedCmd: scrollbackAfterReject.includes('P12_ASK_REJECTED')
+      })
+
+      // 4b. Wait for Python's `ask` approve request -> click 실행 승인 -> verify visible output + tab-switch persistence
+      const approveBanner = await wait('ask approve approval banner', () => {
+        const sec = cmdPane()?.querySelector('section[aria-label="AI 명령 실행 승인"]')
+        return sec && sec.textContent.includes('P12_ASK_APPROVED_77') ? sec : null
+      }, 45000)
+      await click('실행 승인', () => approveBanner)
+      await wait('ask approved output visible in xterm', () =>
+        (cmdPane()?.querySelector('.xterm-rows')?.textContent ?? '').includes('P12_ASK_APPROVED_77'), 30000)
+      const statusBeforeSwitch = await invoke('sidecar_cmd_status')
+      await click('Files', dock)
+      await wait('cmd unmounted on Files tab', () => !cmdPane(), 10000)
+      const statusWhileAway = await invoke('sidecar_cmd_status')
+      await click('CMD', dock)
+      await wait('cmd remounted with scrollback preserved', () =>
+        (cmdPane()?.querySelector('.xterm-rows')?.textContent ?? '').includes('P12_ASK_APPROVED_77'), 20000)
+      const statusAfterSwitch = await invoke('sidecar_cmd_status')
+      await record('qa_p12_s4_ask_approved_and_persisted', {
+        statusBeforeSwitch,
+        statusWhileAway,
+        statusAfterSwitch
+      })
+
+      // 4c. Wait for Python's dangerous `edit` command -> approval banner with 위험 명령 warning -> click 거절
+      const dangerBanner = await wait('edit danger approval banner', () => {
+        const sec = cmdPane()?.querySelector('section[aria-label="AI 명령 실행 승인"]')
+        return sec && sec.textContent.includes('p12-nonexistent-danger') ? sec : null
+      }, 45000)
+      const dangerWarnings = dangerBanner.querySelector('ul[aria-label="경고"]')?.textContent?.trim() ?? ''
+      await click('거절', () => dangerBanner)
+      await wait('danger banner cleared', () => !cmdPane()?.querySelector('section[aria-label="AI 명령 실행 승인"]'), 15000)
+      await record('qa_p12_s4_edit_danger_rejected_ui', { dangerWarnings })
+
+      // 4d. Wait for Python's safe edit + full + bg-sleep + ready-to-close marker -> verify visible in PTY -> click 세션 닫기
+      await wait('ready to close marker in xterm', () =>
+        (cmdPane()?.querySelector('.xterm-rows')?.textContent ?? '').includes('P12_READY_TO_CLOSE'), 45000)
+      const xtermBeforeClose = cmdPane()?.querySelector('.xterm-rows')?.textContent ?? ''
+      const scrollbackBeforeClose = atob((await invoke('sidecar_cmd_scrollback')).data || '')
+      const statusBeforeClose = await invoke('sidecar_cmd_status')
+      await click('세션 닫기', cmdPane)
+      await wait('cmd session closed cleanly', async () => {
+        const st = await invoke('sidecar_cmd_status')
+        return !st.open && !st.alive
+      }, 15000)
+      await record('qa_p12_s4_closed_ui', {
+        shellPid: statusBeforeClose.pid,
+        sawEditOkInScrollback: scrollbackBeforeClose.includes('P12_EDIT_OK'),
+        sawExit7InScrollback: scrollbackBeforeClose.includes('P12_EXIT7'),
+        sawFullOkInPty: xtermBeforeClose.includes('FULL_OK'),
+        sawReadyToCloseInPty: xtermBeforeClose.includes('P12_READY_TO_CLOSE')
+      })
+
+      // =========================================================================
+      // SCENARIO 5: Main Window & Bot Chat Header Sidecar Toggle Icon Button
+      // =========================================================================
+      if (dock()) {
+        await click('사이드카 닫기', main)
+        await wait('sidecar closed before stage 5', () => !dock(), 10000)
+      }
+      const toggleChecks = []
+      const runToggleSweep = async (surfaceName) => {
+        for (const width of [900, 1280, 1440]) {
+          await requestResize(width, 780)
+          const btn = await wait('header sidecar toggle ' + surfaceName, () =>
+            main().querySelector('[data-testid="header-sidecar-toggle"]'), 10000)
+          const count = main().querySelectorAll('[data-testid="header-sidecar-toggle"]').length
+          const closedLabel = btn.getAttribute('aria-label')
+          const closedPressed = btn.getAttribute('aria-pressed')
+          const closedTitle = btn.getAttribute('title') ?? ''
+          const closedSvg = btn.querySelector('svg')?.className?.baseVal ?? ''
+          const closedEmojis = (btn.textContent ?? '').match(CHROME_EMOJI_RE) ?? []
+          const closedOverflow = measureOverflow(`${surfaceName}_${width}_closed`)
+
+          btn.click()
+          await wait('sidecar opened via header toggle', () => !!dock(), 10000)
+          await delay(140)
+          const openLabel = btn.getAttribute('aria-label')
+          const openPressed = btn.getAttribute('aria-pressed')
+          const openSvg = btn.querySelector('svg')?.className?.baseVal ?? ''
+          const openOverflow = measureOverflow(`${surfaceName}_${width}_open`)
+
+          btn.click()
+          await wait('sidecar closed via header toggle', () => !dock(), 10000)
+          await delay(120)
+          const reopenedClosedPressed = btn.getAttribute('aria-pressed')
+          toggleChecks.push({
+            surface: surfaceName,
+            width,
+            count,
+            closedLabel,
+            closedPressed,
+            closedTitle,
+            closedSvg,
+            closedEmojiCount: closedEmojis.length,
+            closedOverflow,
+            openLabel,
+            openPressed,
+            openSvg,
+            openOverflow,
+            reopenedClosedPressed
+          })
+        }
+      }
+
+      await runToggleSweep('workspace_chat')
+      await click('Local Bots')
+      await wait('bot header rendered for stage 5', () => !!main().querySelector('[data-testid="header-sidecar-toggle"]'), 15000)
+      await runToggleSweep('bot_chat')
+      await requestResize(1280, 860)
+
+      await record('qa_p12_done', { toggleChecks })
+      return
+    }
     if (scene === 28) {
       // scripts/qa-phase11b-e2e.py coordinates Phase 11B live E2E across all 5 axes (mock) & Axis 1 (real provider).
       const record = (event, data) => invoke('log_event', { level: 'info', event, data })

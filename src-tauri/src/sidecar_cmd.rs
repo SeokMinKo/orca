@@ -147,6 +147,10 @@ impl SidecarCmdManager {
     /// Starts the local authenticated RPC server (`run/cmd.sock` / Windows named pipe) so
     /// `orca-lite cmd run` and `orca-lite cmd status` can reach this running app.
     pub fn start_rpc(self: &Arc<Self>) -> Res<()> {
+        let runtime = tokio::runtime::Handle::try_current()
+            .is_err()
+            .then(tauri::async_runtime::handle);
+        let _guard = runtime.as_ref().map(|rt| rt.inner().enter());
         let manager = Arc::clone(self);
         let server = CmdRpcServer::bind(&self.config, move |req| {
             let manager = Arc::clone(&manager);
@@ -389,12 +393,28 @@ impl SidecarCmdManager {
     /// Opens and reveals the Sidecar `:cmd` tab if it is not yet open.
     pub fn paste(&self, raw_text: &str, cwd: Option<&str>) -> Res<PasteResult> {
         let sanitized = sanitize_paste_text(raw_text);
+        let was_open = lock(&self.active)
+            .as_ref()
+            .is_some_and(|s| s.session.is_alive());
         self.open(cwd, None, None)?;
         (self.emit)(
             "sidecar_cmd:reveal",
             json!({ "reason": "paste", "command": Value::Null, "requestId": Value::Null }),
         );
         if !sanitized.text.is_empty() {
+            if !was_open {
+                let deadline = Instant::now() + Duration::from_millis(600);
+                while Instant::now() < deadline {
+                    let ready = lock(&self.active)
+                        .as_ref()
+                        .is_some_and(|s| s.saw_data.load(Ordering::Acquire));
+                    if ready {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
             let guard = lock(&self.active);
             let active = guard
                 .as_ref()
@@ -1650,6 +1670,15 @@ mod tests {
         assert_eq!(res["status"], "completed");
         assert_eq!(res["exitCode"], 0);
         assert!(res["output"].as_str().unwrap().contains("rpc-visible-ok"));
+        f.manager.shutdown();
+    }
+
+    #[test]
+    fn sidecar_cmd_start_rpc_enters_tauri_runtime_from_sync_setup_thread() {
+        let f = fixture();
+        f.manager.start_rpc().unwrap();
+        let status = sidecar_cmd::cmd_rpc_call(&f.config, CmdRpcRequest::Status).unwrap();
+        assert_eq!(status["open"], false);
         f.manager.shutdown();
     }
 }

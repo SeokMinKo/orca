@@ -100,7 +100,7 @@ fn open_window(app: &tauri::App, dark: Option<bool>, background: bool) -> tauri:
             .title_bar_style(tauri::TitleBarStyle::Overlay)
             .hidden_title(true)
             .traffic_light_position(tauri::LogicalPosition::new(13.0, 18.0));
-        if matches!(app.state::<App>().qa_scene, Some(1 | 14 | qa::COMPOSER)) {
+        if matches!(app.state::<App>().qa_scene, Some(1 | 14 | qa::COMPOSER | qa::PHASE12)) {
             // Hidden WebKit suspends animation frames. Let xterm draw its real
             // scrollback using timers only in the scenes that read a terminal.
             window = window.initialization_script(
@@ -146,6 +146,10 @@ pub fn run() {
     // SAFETY: a closed terminal pipe must surface as an error, not end the app.
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
     let background = std::env::var("ORCA_BACKGROUND_LAUNCH").is_ok_and(|v| v == "1");
+    #[cfg(target_os = "macos")]
+    if background {
+        ignore_persistent_state();
+    }
     let scene = std::env::var("ORCA_LITE_QA_SCENE").ok()
         .and_then(|s| qa::scene(background, &config.data_dir, &s));
     let dark = match db.setting("ui").ok().flatten().and_then(|s| s["theme"].as_str().map(str::to_owned)).as_deref() {
@@ -224,7 +228,7 @@ pub fn run() {
                 diagnostics::log("error", "sidecar_watch_failed", json!({ "error": e }));
             }
             sidecar_window::start_shortcut(app.handle());
-            if matches!(scene, Some(0 | qa::LIVE | qa::BROWSER | qa::BROWSER_TOOLS | qa::COMPOSER | qa::WAVE_A | qa::WAVE_B | qa::IMPECCABLE | qa::PHASE11A | qa::PHASE11B)) {
+            if matches!(scene, Some(0 | qa::LIVE | qa::BROWSER | qa::BROWSER_TOOLS | qa::COMPOSER | qa::WAVE_A | qa::WAVE_B | qa::IMPECCABLE | qa::PHASE11A | qa::PHASE11B | qa::PHASE12)) {
                 qa::watch_probe(app.handle().clone());
             }
             Ok(())
@@ -266,6 +270,28 @@ pub fn run() {
             _ => (),
         }
     });
+}
+
+/// Prevents AppKit's crash-history modal alert from blocking hidden/background launches before
+/// Tauri enters `setup`. Modifies only the in-memory `NSArgumentDomain` (never writes to disk).
+#[cfg(target_os = "macos")]
+fn ignore_persistent_state() {
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    use objc2_foundation::{NSDictionary, NSNumber, NSString};
+    // SAFETY: Standard Foundation NSUserDefaults volatile-domain API invoked before AppKit starts.
+    unsafe {
+        let defaults: Retained<AnyObject> = msg_send![class!(NSUserDefaults), standardUserDefaults];
+        let domain = NSString::from_str("NSArgumentDomain");
+        let existing: Retained<NSDictionary<NSString, AnyObject>> =
+            msg_send![&*defaults, volatileDomainForName: &*domain];
+        let mutable: Retained<AnyObject> = msg_send![&*existing, mutableCopy];
+        let key = NSString::from_str("ApplePersistenceIgnoreState");
+        let val = NSNumber::new_bool(true);
+        let _: () = msg_send![&*mutable, setObject: &*val, forKey: &*key];
+        let _: () = msg_send![&*defaults, setVolatileDomain: &*mutable, forName: &*domain];
+    }
 }
 
 /// Without this a terminated app would leave its agents running.
@@ -312,7 +338,8 @@ mod isolated_qa {
         assert_eq!(scene(true, path, "26"), Some(26));
         assert_eq!(scene(true, path, "27"), Some(27));
         assert_eq!(scene(true, path, "28"), Some(28));
-        assert_eq!(scene(true, path, "29"), None);
+        assert_eq!(scene(true, path, "29"), Some(29));
+        assert_eq!(scene(true, path, "30"), None);
         assert_eq!(scene(false, path, "7"), None);
         assert_eq!(scene(true, Path::new("/private/tmp/data"), "7"), None);
         assert_eq!(scene(true, path, "999"), None);

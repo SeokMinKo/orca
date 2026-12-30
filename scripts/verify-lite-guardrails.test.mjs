@@ -1110,8 +1110,9 @@ describe('Phase 10A browser security', () => {
 
 describe('Item 525 composer, skills and context', () => {
   it('finds a scene that waits for a terminal its hidden window never draws', () => {
-    expect(edited('src-tauri/src/lib.rs', 'Some(1 | 14 | qa::COMPOSER)', 'Some(1 | 14)')).toContain('gets timers instead: scene 23')
-    expect(edited('src-tauri/src/lib.rs', 'Some(1 | 14 | qa::COMPOSER)', 'Some(1 | qa::COMPOSER)')).toContain('gets timers instead: scene 14')
+    expect(edited('src-tauri/src/lib.rs', 'Some(1 | 14 | qa::COMPOSER | qa::PHASE12)', 'Some(1 | 14 | qa::PHASE12)')).toContain('gets timers instead: scene 23')
+    expect(edited('src-tauri/src/lib.rs', 'Some(1 | 14 | qa::COMPOSER | qa::PHASE12)', 'Some(1 | qa::COMPOSER | qa::PHASE12)')).toContain('gets timers instead: scene 14')
+    expect(edited('src-tauri/src/lib.rs', 'Some(1 | 14 | qa::COMPOSER | qa::PHASE12)', 'Some(1 | 14 | qa::COMPOSER)')).toContain('gets timers instead: scene 29')
     expect(edited('src-tauri/src/lib.rs', 'window.requestAnimationFrame = cb =>', 'window.other = cb =>')).toContain('gets timers instead: scene 1')
     expect(edited('scripts/qa-scenes.js', "      case 5:\n", "      case 5:\n        document.querySelector('.xterm-rows')\n")).toContain('gets timers instead: scene 5')
   })
@@ -1521,5 +1522,53 @@ describe('Phase 11B Post-Task Failure Guardrails (5 Pillars)', () => {
 
   it('blocks eager SidecarBrowserRun import in lightweight SidecarWindowApp', () => {
     expect(after(sidecar + 'SidecarWindowApp.tsx', "import './SidecarBrowserRun'\n" + repo.get(sidecar + 'SidecarWindowApp.tsx'))).toContain('sidecar window eagerly loads')
+  })
+})
+
+describe('Phase 12 Post-Task Failure Guardrails (5 Pillars)', () => {
+  const reveal = 'crates/orca-lite-core/src/reveal.rs'
+  const cmdCore = 'crates/orca-lite-core/src/sidecar_cmd.rs'
+  const cmdTauri = 'src-tauri/src/sidecar_cmd.rs'
+  const cmdCli = 'crates/orca-lite-cli/src/cmd.rs'
+  const usage = 'crates/orca-lite-core/src/usage.rs'
+  const perf = 'src/renderer/src/lib/perf.ts'
+  const ui = 'src/renderer/src/components/'
+
+  it.each([
+    // Pillar 1: Reveal path/command injection & safe CMD paste
+    [reveal, 'if trimmed.contains(\'`\') || trimmed.contains("$(") {', 'if false {', 'blocks reveal path/scheme/traversal injection'],
+    [reveal, 'if has_parent_traversal(trimmed) {', 'if false {', 'blocks reveal path/scheme/traversal injection'],
+    [reveal, 'if !real.starts_with(&canonical_fallback) {', 'if false {', 'blocks reveal path/scheme/traversal injection'],
+    [cmdCore, 'if code <= 0x1F || code == 0x7F || (0x80..=0x9F).contains(&code)', 'if false', 'strips CMD paste control characters'],
+    [cmdTauri, 'active.session.write_raw(sanitized.text.as_bytes())?;', 'active.session.write_raw(format!("{}\\n", sanitized.text).as_bytes())?;', 'without auto-execution'],
+    ['src/renderer/src/lib/chat-selection.ts', 'return httpAddress(address) ? address : null', 'return address', 'blocks reveal path/scheme/traversal injection'],
+    // Pillar 2: TPS zero-division / NaN / Infinity / fake-number blocking
+    [usage, 'if tokens == 0 || ms == 0 {', 'if false {', 'zero-duration division, NaN/Infinity'],
+    [usage, 'if !succeeded && !streaming {', 'if false {', 'zero-duration division, NaN/Infinity'],
+    [perf, 'Number.isFinite(value) && value >= 0', 'true', 'zero-duration division, NaN/Infinity'],
+    [perf, 'isCount(cached) && isCount(percent) && percent <= 100', 'true', 'zero-duration division, NaN/Infinity'],
+    // Pillar 3: Sidecar CMD AccessMode, CLI anti-spoofing, user-only approval, stale-dir strip, 0 orphans, main-only IPC
+    [cmdCli, 'arg == "--mode" || arg.starts_with("--mode=")', 'false', 'blocks CLI mode spoofing'],
+    [cmdCore, '#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]', '#[serde(tag = "action", rename_all = "snake_case")]', 'blocks CLI mode spoofing'],
+    [cmdTauri, 'pub fn approve(&self, request_id: &str) -> Res<()> {\n        orca_lite_core::require_user()?;', 'pub fn approve(&self, request_id: &str) -> Res<()> {', 'and self-approval'],
+    [cmdTauri, '.then(tauri::async_runtime::handle);', '.then(|| panic!());', 'enforces Sidecar CMD AccessMode'],
+    [cmdTauri, 'if access_mode == AccessMode::Read {', 'if false {', 'enforces Sidecar CMD AccessMode'],
+    [cmdTauri, 'AccessMode::Ask => true,', 'AccessMode::Ask => false,', 'enforces Sidecar CMD AccessMode'],
+    [cmdTauri, 'AccessMode::Edit => danger.dangerous || out_of_workspace,', 'AccessMode::Edit => false,', 'enforces Sidecar CMD AccessMode'],
+    [cmdTauri, 'vars.retain(|(k, _)| !child_env::is_stale_dir(k));', '', 'strips stale dirs'],
+    [cmdTauri, 'drain_pending_dispose_escalations(&[Arc::clone(&active.session)]);', '', 'leaves zero orphan processes'],
+    ['src-tauri/src/lib.rs', '"sidecar_window_set", "sidecar_window_state",', '"sidecar_window_set", "sidecar_window_state", "sidecar_cmd_approve",', 'enforces Sidecar CMD AccessMode'],
+    // Pillar 4: Main/bot header Sidecar toggle icon & 900px 0px overflow
+    [ui + 'workspace/WorkspacePage.tsx', '<SidecarToggle />', '', 'exposes header Sidecar toggle icons'],
+    [ui + 'bots/BotsPage.tsx', '<SidecarToggle />', '', 'exposes header Sidecar toggle icons'],
+    [ui + 'shell/StatusBar.tsx', 'flex h-4 items-center gap-4 overflow-hidden whitespace-nowrap', 'flex h-4 items-center gap-4', '0px narrow overflow'],
+    // Pillar 5: macOS/Windows compatibility & regression test retention
+    [cmdCore, 'pub const POWERSHELL_UTF8_INIT:', 'const REMOVED_INIT:', 'macOS/Windows shell'],
+    [reveal, 'child_env::drop_stale_dirs(&mut explorer);', '', 'file-manager compatibility'],
+    [cmdTauri, 'fn sidecar_cmd_enforces_read_deny_ask_approval_edit_danger_gate_and_full_audit(', 'fn gone(', 'lost the regression test'],
+    [reveal, 'fn blocks_shell_injection_schemes_unc_flags_control_chars_and_traversal(', 'fn gone(', 'lost the regression test'],
+    [usage, 'fn perf_metrics_blocks_zero_duration_negative_clock_nan_infinity_and_turn_errors(', 'fn gone(', 'lost the regression test']
+  ])('enforces %s (%s)', (path, from, to, why) => {
+    expect(edited(path, from, to)).toContain(why)
   })
 })

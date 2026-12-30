@@ -20,6 +20,8 @@ pub const IMPECCABLE: u8 = 26;
 pub const PHASE11A: u8 = 27;
 /// Phase 11B live E2E: autonomous AI resume-from-failure, closed-loop self-hardening & rollback, guardrails, recording/2-step Vault, quick run & chat delivery.
 pub const PHASE11B: u8 = 28;
+/// Phase 12 live E2E: drag quote bar, smart right-click menu, status bar Prefill/Decode TPS & Cache Hit, Sidecar `:cmd` PTY & AI bridge, and header Sidecar toggle.
+pub const PHASE12: u8 = 29;
 
 pub fn scene(hidden: bool, data: &Path, value: &str) -> Option<u8> {
     let folder = data.parent()?;
@@ -29,7 +31,7 @@ pub fn scene(hidden: bool, data: &Path, value: &str) -> Option<u8> {
     {
         return None;
     }
-    value.parse().ok().filter(|n| *n <= PHASE11B)
+    value.parse().ok().filter(|n| *n <= PHASE12)
 }
 
 #[cfg(target_os = "macos")]
