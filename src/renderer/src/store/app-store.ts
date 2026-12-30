@@ -1,4 +1,5 @@
 import { create } from 'zustand'
+import type { ActionResult } from '@/lib/action-results'
 import type { SideChatQuote } from '@/lib/sideChat'
 import {
   call,
@@ -110,6 +111,8 @@ type State = {
   sideChatQuote: { threadId: number; quote: SideChatQuote; nonce: number } | null
   /** Text sent from the side chat to append into the main chat's composer (never auto-sent). */
   mainComposerInsert: { threadId: number; text: string; nonce: number } | null
+  /** By chat: how browser actions ended that had stopped on the way. */
+  actionResults: Record<number, ActionResult[]>
   dataDir: string
   version: string
   repos: Repo[] | null
@@ -173,6 +176,7 @@ export const useApp = create<State>(() => ({
   chatSearchFocus: false,
   sideChatQuote: null,
   mainComposerInsert: null,
+  actionResults: {},
   dataDir: '',
   version: '',
   repos: null,

@@ -1,9 +1,9 @@
 import { emit } from '@tauri-apps/api/event'
 import { act } from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
-import type { BrowserAction, ExtractPickEvent, PlaybackState, RecorderState } from '@/lib/browser'
+import type { ActionRunResult, BrowserAction, ExtractPickEvent, PendingRecoveryPatch, PlaybackState, RecorderState } from '@/lib/browser'
 import type { AgentSettings } from '@/lib/ipc'
-import { button, fill, mount, press } from '@/test-fixture'
+import { button, fill, mount, press, type } from '@/test-fixture'
 import { shows, until } from '@/test-setup'
 import SidecarBrowser from './SidecarBrowser'
 
@@ -314,4 +314,165 @@ it('clears the pending page-chat resize debounce timer on unmount', async () => 
   const savesAfter = ipc.mock.calls.filter(([name]) => name === 'browser_preferences_save').length
   expect(savesAfter).toBe(savesBefore)
   expect(button).toBeTypeOf('function')
+})
+
+const failed: PlaybackState = {
+  ...idlePlay, status: 'failed', runId: 'run-9', actionId: 'act-1', actionName: 'daily-report', stepCount: 5, currentStep: 2,
+  resumable: true, reason: 'not_found', error: 'Step 3 failed (not_found)'
+}
+const finished = (more: Partial<ActionRunResult> = {}): ActionRunResult => ({
+  status: 'completed', runId: 'run-9', actionId: 'act-1', actionName: 'daily-report', mode: 'hybrid', durationMs: 900, stepCount: 5, completedSteps: 5,
+  healedSteps: 0, outputs: { total: '142.50' }, aiCalls: 0,
+  untrusted_web_content: { untrusted: true, source_url: origin, source_title: '', notice: '', truncated: false, outputs: null },
+  meta: { actionId: 'act-1', actionName: 'daily-report', mode: 'hybrid', durationMs: 900, stepCount: 5, completedSteps: 5, healedSteps: 0, sourceUrl: origin, sourceTitle: '' },
+  ...more
+})
+const patch: PendingRecoveryPatch = {
+  id: 'patch-1', createdAt: 1, runId: 'run-9', summary: '공지 모달을 닫습니다', diffSummary: '+1 click, ~1 anchor', stepsAdded: 1, stepsUpdated: 1, aiCalls: 3,
+  proposedSteps: [{ kind: 'click', anchor: { text: '닫기' }, optional: true }]
+}
+type Ipc = Awaited<ReturnType<typeof setup>>['ipc']
+const over = (ipc: Ipc, answers: Record<string, (args: Record<string, unknown>) => unknown>) => {
+  const old = ipc.getMockImplementation()!
+  ipc.mockImplementation((name, raw) => (answers[name] ? answers[name](raw as Record<string, unknown>) : old(name, raw)) as never)
+}
+const sent = (ipc: Ipc, command: string) => ipc.mock.calls.filter(([name]) => name === command).map(([, args]) => args)
+const plays = (state: PlaybackState) => act(async () => emit('browser:playback-state', state))
+const ends = async (result: ActionRunResult) => {
+  await plays({ ...failed, status: 'completed', reason: null, error: null, aiCalls: result.aiCalls, autonomousUsed: result.autonomousUsed })
+  await act(async () => emit('browser:action-run-completed', result))
+}
+const bar = () => document.querySelector<HTMLElement>('[aria-label="액션 재생 상태"]')!
+
+it('offers all four ways on from a failed step, and none from a run that cannot go on', async () => {
+  const { ipc } = await setup()
+  for (const label of ['재시도', 'AI로 여기서부터 이어가기', '이 스텝 건너뛰기', '중단']) {
+    await plays(failed)
+    await press(label, bar())
+  }
+  expect(sent(ipc, 'browser_action_resume')).toStrictEqual(['retry', 'ai_resume', 'skip', 'abort'].map((mode) => ({ runId: 'run-9', mode })))
+  await plays({ ...failed, resumable: false })
+  expect(bar().textContent).not.toContain('이어가기')
+  await plays({ ...failed, status: 'takeover_required', stoppedOnVault: true })
+  await press('AI로 여기서부터 이어가기', bar())
+  expect(sent(ipc, 'browser_action_resume').at(-1)).toStrictEqual({ runId: 'run-9', mode: 'ai_resume' })
+})
+
+it('shows what the AI does while it goes on, and stops it at any time', async () => {
+  const { ipc } = await setup()
+  let end = (_: unknown) => {}
+  over(ipc, { browser_action_resume: () => new Promise((resolve) => { end = resolve }) })
+  await plays(failed)
+  await press('AI로 여기서부터 이어가기', bar())
+  await plays({ ...failed, status: 'running', reason: null, error: null, autonomousUsed: true, aiCalls: 3, aiProvider: 'claude', lastAiAction: 'click: 닫기' })
+  expect(bar().textContent).toMatch(/AI 행동 3회 · claude[\s\S]*click: 닫기/)
+  await press('액션 중단', bar())
+  expect(sent(ipc, 'browser_action_cancel')).toHaveLength(1)
+  await act(async () => end({ status: 'cancelled' }))
+})
+
+it('shows what a hardened recording learned and takes it back with one click', async () => {
+  const { ipc } = await setup()
+  over(ipc, { browser_action_get: () => ({ id: 'act-1', troubleshootingGuide: [
+    { id: 'old', symptom: '다른 증상', cause: 'c', resolution: 'r', guidance: 'g', updatedAt: 1, sourceRunId: 'run-1' },
+    { id: 'new', symptom: '공지 모달이 뜸', cause: '점검 공지', resolution: '닫기 클릭', guidance: '모달을 먼저 닫기', updatedAt: 2, sourceRunId: 'run-9' }
+  ] }) })
+  await ends(finished())
+  expect(bar().textContent).toContain('AI 0회 / $0')
+  expect(bar().textContent).toContain('142.50')
+  await ends(finished({ aiCalls: 3, autonomousUsed: true,
+    aiTrace: [{ stepIndex: 2, turn: 1, action: 'dismiss_popup', targetSummary: '<img src=x>', outcome: 'ok', url: origin, latencyMs: 5 }],
+    recovery: { applied: true, mode: 'auto', newVersion: 2, backupVersionId: 'ver-1', summary: '공지 모달을 닫습니다', diffSummary: '+1 click', stepsAdded: 1, stepsUpdated: 2,
+      pendingReview: false, guideEntryAdded: true } }))
+  expect(bar().textContent).toContain('3회 AI 자율 이어가기')
+  expect(bar().querySelector('img')).toBeNull()
+  await press('회귀 보강 완료 (v2 · 변경 내역/가이드 보기 · 1클릭 되돌리기)')
+  for (const text of ['+1 click', '추가 1 · 갱신 2', '공지 모달이 뜸', '모달을 먼저 닫기']) await shows(text, bar())
+  expect(bar().textContent).not.toContain('다른 증상')
+  await press('1클릭 되돌리기')
+  expect(sent(ipc, 'browser_action_rollback')).toStrictEqual([{ id: 'act-1', versionId: 'ver-1' }])
+  await shows('이전 버전으로 되돌렸습니다', bar())
+})
+
+it('never applies a patch over a hard boundary and asks before a sensitive one', async () => {
+  const { ipc } = await setup()
+  let waiting: PendingRecoveryPatch | null = null
+  over(ipc, { browser_action_get: () => ({ id: 'act-1', pendingRecoveryPatch: waiting }), browser_action_dismiss_patch: () => { waiting = null; return {} } })
+  const review = async (runId: string, blockedReasons: string[]) => {
+    waiting = { ...patch, runId, blockedReasons }
+    await plays({ ...failed, runId, status: 'completed', reason: null, error: null })
+    await act(async () => emit('browser:action-run-completed', finished({ runId, recovery: { applied: false, mode: 'auto', summary: patch.summary, diffSummary: patch.diffSummary,
+      stepsAdded: 1, stepsUpdated: 1, blockedReasons, pendingReview: true, guideEntryAdded: false } })))
+    await until('patch', () => bar().querySelector('[aria-label="보강 제안"]'))
+  }
+  for (const [index, reason] of ['origin_expansion_blocked', 'vault_step_modification_blocked', 'secret_leak_blocked', 'dangerous_scheme_blocked', 'password_field_blocked', 'something_new'].entries()) {
+    await review('run-h' + index, [reason, 'sensitive_action_blocked'])
+    expect(button('변경 적용').disabled).toBe(true)
+    expect(document.querySelector('[aria-label="민감한 동작 확인"]')).toBeNull()
+  }
+  await press('무시/닫기')
+  expect(sent(ipc, 'browser_action_dismiss_patch')).toStrictEqual([{ id: 'act-1' }])
+  await review('run-s', ['sensitive_action_blocked'])
+  expect(button('변경 적용').disabled).toBe(true)
+  await press('민감한 동작 확인')
+  await press('변경 적용')
+  await review('run-m', [])
+  await press('변경 적용')
+  expect(sent(ipc, 'browser_action_apply_patch')).toStrictEqual([
+    { id: 'act-1', patchId: 'patch-1', confirmSensitive: true }, { id: 'act-1', patchId: 'patch-1', confirmSensitive: undefined }
+  ])
+})
+
+it('takes back single recorded steps, shows the viewport and saves a Korean name as it is', async () => {
+  const { ipc } = await setup()
+  const steps: RecorderState['steps'] = [
+    { kind: 'navigate', url: origin }, { kind: 'scroll', dy: 400 }, { kind: 'reload' }, { kind: 'back' }, { kind: 'forward' },
+    { kind: 'file_input', anchor: { css: '#f' }, paths: ['a.txt'] }, { kind: 'key', key: 'Enter', multiline: true }
+  ]
+  const recording: RecorderState = { ...idleRec, status: 'recording', steps, stepCount: 7, allowedOrigins: [origin], recordedViewport: { width: 1280, height: 800 } }
+  over(ipc, {
+    browser_record_delete_step: () => ({ ...recording, steps: steps.slice(1), stepCount: 6 }),
+    browser_record_undo_step: () => ({ ...recording, steps: steps.slice(1, 6), stepCount: 5 })
+  })
+  await act(async () => emit('browser:recorder-state', recording))
+  await shows('1280×800')
+  await press('녹화 스텝 미리보기')
+  const list = document.querySelector('[aria-label="기록된 스텝 목록"]')!
+  for (const label of ['스크롤', '새로고침', '뒤로', '앞으로', '파일 첨부', '키 입력']) expect(list.textContent).toContain(label)
+  expect(list.querySelectorAll('li svg').length).toBeGreaterThanOrEqual(7)
+  await press('스텝 1 삭제')
+  expect(sent(ipc, 'browser_record_delete_step')).toStrictEqual([{ index: 0 }])
+  await shows('6 steps')
+  await press('마지막 스텝 되돌리기')
+  expect(sent(ipc, 'browser_record_undo_step')).toHaveLength(1)
+  await shows('5 steps')
+  await press('중지·저장')
+  expect(button('저장 및 스킬 등록').disabled).toBe(true)
+  const name = '네이버 메일 확인 '.repeat(5).trim()
+  await fill('액션 표시 이름', name)
+  await press('저장 및 스킬 등록')
+  const [{ save }] = sent(ipc, 'browser_record_stop') as [{ save: { name: string; displayName: string } }]
+  expect(save.displayName).toBe(name)
+  // The core takes at most 80 bytes to make a slug from.
+  expect(save.name).not.toBe('')
+  expect(name.startsWith(save.name)).toBe(true)
+  expect(new TextEncoder().encode(save.name).length).toBeLessThanOrEqual(80)
+})
+
+it('runs a saved action from the toolbar, whose menu covers no page and follows the list', async () => {
+  const { ipc } = await setup()
+  let names = ['아침 보고']
+  over(ipc, { browser_actions_list: () => names.map((displayName, id) => ({ id: 'act-' + id, name: 'a' + id, displayName, steps: [{ kind: 'reload' }] })), browser_action_run: () => finished() })
+  await act(async () => emit('browser:actions-changed', {}))
+  names = ['아침 보고', '저녁 보고']
+  await act(async () => emit('browser:actions-changed', {}))
+  await type('Enter', {}, button('저장된 액션 실행'))
+  const menu = await until('menu', () => document.querySelector('[role=menu]'))
+  const items = [...menu.querySelectorAll<HTMLElement>('[role=menuitem]')]
+  expect(items.map((item) => item.textContent)).toEqual(['아침 보고1 steps', '저녁 보고1 steps'])
+  await act(async () => items[1].click())
+  expect(sent(ipc, 'browser_action_run')).toStrictEqual([{ idOrName: 'act-1', overrides: undefined }])
+  await until('closed', () => !document.querySelector('[role=menu]'))
+  await plays({ ...failed, status: 'running' })
+  expect(button('저장된 액션 실행').disabled).toBe(true)
 })

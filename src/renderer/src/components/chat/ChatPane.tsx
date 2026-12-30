@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { TriangleAlert, ArrowUp, ChevronRight, Copy, Lock, MessageSquarePlus, MessagesSquare, Search, Square, SquareTerminal, Trash2, Wrench } from 'lucide-react'
 import { toast } from 'sonner'
@@ -42,6 +42,7 @@ import { askInSideChat, goTo, installedAgents, preferredAgent, updateSettings, u
 import { ContentHeader, Empty, ErrorNote, FormDialog, IconButton } from '../shell/common'
 import { InterruptedBar } from '../shell/Interrupted'
 import { ContextChip } from '../sidecar/ContextChip'
+import { ActionResults, useResults } from './ActionResults'
 import { AgentPicker, asksItself, FullAccessBadge, ModePicker } from './AgentPicker'
 import { RailButtons } from './ChatRail'
 import { DeferredMarkdown as Markdown } from './DeferredMarkdown'
@@ -309,6 +310,7 @@ function Transcript({ threadId, messages, agent, root, actions, marks }: {
   const box = useRef<HTMLDivElement>(null)
   const menuRef = useRef<HTMLDivElement>(null)
   const follow = useRef(true)
+  const results = useResults(threadId)
   const jumping = useRef<number | undefined>(undefined)
   const [selectionMenu, setSelectionMenu] = useState<{
     messageId: number
@@ -396,7 +398,7 @@ function Transcript({ threadId, messages, agent, root, actions, marks }: {
     if (follow.current && box.current) {
       box.current.scrollTop = box.current.scrollHeight
     }
-  }, [messages])
+  }, [messages, results])
   return (
     <div
       ref={box}
@@ -411,8 +413,12 @@ function Transcript({ threadId, messages, agent, root, actions, marks }: {
       }}
     >
       <div className="mx-auto flex min-w-0 max-w-(--chat-content-max-width) flex-col gap-5 px-6 py-6">
-        {messages.map((message) => (
-          <MessageRow key={message.id} message={message} agent={agent(message)} root={root} actions={actions} find={marks(message.id)} />
+        <ActionResults threadId={threadId} messages={messages} index={-1} />
+        {messages.map((message, index) => (
+          <Fragment key={message.id}>
+            <MessageRow message={message} agent={agent(message)} root={root} actions={actions} find={marks(message.id)} />
+            <ActionResults threadId={threadId} messages={messages} index={index} />
+          </Fragment>
         ))}
       </div>
       {selectionMenu ? createPortal(
@@ -503,6 +509,7 @@ export function ChatPane({
 
   const { reload: reloadMessages } = messages
   const threadId = thread?.id
+  const results = useResults(threadId)
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined
     // The core keeps the text so far, so reading it again can neither lose nor repeat a chunk.
@@ -786,7 +793,7 @@ export function ChatPane({
         </p>}
       <LimitNote limits={limits ?? []} className="px-5 py-1" />
       {messages.error ? <ErrorNote retry={messages.reload}>{messages.error}</ErrorNote> : null}
-      {messages.data && messages.data.length > 0 ? (
+      {messages.data && (messages.data.length > 0 || results.length > 0) ? (
         <Transcript key={threadId} threadId={threadId!} marks={find.marks} messages={messages.data} agent={answering} root={scope} actions={{
           isMcp: (message, tool) => fromMcp(tool, answererOf(message), servers.data ?? []),
           manageMcp: () => {

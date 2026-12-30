@@ -5,34 +5,38 @@ import {
   ChevronUp,
   Circle,
   Crosshair,
-  Database,
-  KeyRound,
+  ListVideo,
   Pause,
   Play,
   ShieldAlert,
   SkipForward,
   Square,
+  Trash2,
+  Undo2,
   X
 } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { Input } from '@/components/ui/input'
 import { LoadingSpinner } from '@/components/ui/LoadingSpinner'
 import { Textarea } from '@/components/ui/textarea'
 import {
   browser,
+  type ActionRunResult,
   type ActionStep,
   type ExecutionMode,
   type ExtractColumn,
   type ExtractMode,
   type ExtractPickEvent,
   type PlaybackState,
-  type RecorderState,
-  type StepAnchor
+  type RecorderState
 } from '@/lib/browser'
-import { errorText } from '@/lib/ipc'
+import { errorText, log } from '@/lib/ipc'
+import { useLoad } from '@/lib/use-load'
 import { ModelEffort, useAgentSettings } from '../chat/ModelEffort'
 import { Field, FormDialog, IconButton } from '../shell/common'
+import { AiProgress, AiResumeButton, anchorSummary, ResumeChoices, RunOutcome, StepLine, VAULT_RESUME } from './SidecarBrowserRun'
 
 const IDLE_RECORDER: RecorderState = {
   status: 'idle',
@@ -72,71 +76,6 @@ const TAKEOVER_REASONS: Record<string, string> = {
   password_field: '비밀번호 입력은 Vault 자동 로그인 스텝으로만 실행할 수 있습니다.'
 }
 
-export function anchorSummary(anchor?: StepAnchor): string {
-  if (!anchor) return ''
-  return anchor.labelText || anchor.ariaLabel || anchor.text || anchor.testId || anchor.name || anchor.css || '요소'
-}
-
-export function summarizeStep(step: ActionStep): {
-  kind: string
-  detail: string
-  badge?: { text: string; tone: 'vault' | 'warn' | 'extract' }
-} {
-  switch (step.kind) {
-    case 'navigate':
-      return { kind: 'navigate', detail: step.url }
-    case 'click':
-      return { kind: 'click', detail: anchorSummary(step.anchor) }
-    case 'type':
-      return { kind: 'type', detail: `"${step.text}" → ${anchorSummary(step.anchor)}` }
-    case 'select':
-      return { kind: 'select', detail: `"${step.value}" → ${anchorSummary(step.anchor)}` }
-    case 'check':
-      return { kind: 'check', detail: `${step.checked ? '선택' : '해제'} · ${anchorSummary(step.anchor)}` }
-    case 'key':
-      return {
-        kind: 'key',
-        detail: `${step.key}${step.multiline ? ' (줄바꿈)' : step.submit ? ' (제출)' : ''}${step.anchor ? ' · ' + anchorSummary(step.anchor) : ''}`
-      }
-    case 'scroll':
-      return {
-        kind: 'scroll',
-        detail: `(${Math.round(step.dx ?? 0)}, ${Math.round(step.dy ?? 0)})${step.anchor ? ' · ' + anchorSummary(step.anchor) : ''}`
-      }
-    case 'reload':
-      return { kind: 'reload', detail: '페이지 새로고침' }
-    case 'back':
-      return { kind: 'back', detail: '뒤로 이동' }
-    case 'forward':
-      return { kind: 'forward', detail: '앞으로 이동' }
-    case 'file_input':
-      return { kind: 'file_input', detail: `${step.paths.join(', ')} → ${anchorSummary(step.anchor)}` }
-    case 'wait':
-      return {
-        kind: 'wait',
-        detail: [step.text, step.urlContains, step.anchor ? anchorSummary(step.anchor) : '', step.ms ? `${step.ms}ms` : '']
-          .filter(Boolean)
-          .join(' · ') || '대기'
-      }
-    case 'vault_login':
-    case 'vault_fill':
-      return {
-        kind: 'vault_login',
-        detail: step.expectedOrigin,
-        badge: {
-          text: step.vaultRef,
-          tone: step.vaultRef === 'vault://unassigned' ? 'warn' : 'vault'
-        }
-      }
-    case 'extract':
-      return {
-        kind: 'extract',
-        detail: `${step.mode} · ${anchorSummary(step.anchor)}`,
-        badge: { text: `extract: ${step.key}`, tone: 'extract' }
-      }
-  }
-}
-
 function slugify(text: string): string {
   return text
     .trim()
@@ -145,6 +84,10 @@ function slugify(text: string): string {
     .replace(/^-+|-+$/g, '')
     .slice(0, 64)
 }
+
+/** A name the core makes a slug from: at most 80 bytes, and neither a path nor a flag. */
+const rawName = (text: string): string =>
+  [...text.trim().replace(/\.{2,}/g, '.').replace(/^-+/, '')].slice(0, 20).join('').trim() || 'browser-action'
 
 function ExtractStepDialog({
   picked,
@@ -377,11 +320,7 @@ function SaveRecordingDialog({
   const agentSettings = agentId ? defaults.of(agentId) : undefined
 
   const submit = async () => {
-    const finalName = slug.trim()
-    if (!finalName) {
-      setError('@슬러그 이름을 입력하세요.')
-      return
-    }
+    const finalName = slug.trim() || rawName(displayName)
     setBusy(true)
     setError('')
     try {
@@ -421,7 +360,7 @@ function SaveRecordingDialog({
       description={`총 ${rec.stepCount}개 스텝 · 허용 Origin ${rec.allowedOrigins.join(', ') || '없음'}. 저장 즉시 @브라우저스킬로 등록됩니다.`}
       submit="저장 및 스킬 등록"
       busy={busy}
-      disabled={!slug.trim()}
+      disabled={!slug.trim() && !displayName.trim()}
       error={error}
       onSubmit={() => void submit()}
       onClose={onClose}
@@ -437,14 +376,14 @@ function SaveRecordingDialog({
             const next = e.target.value
             setDisplayName(next)
             if (!slugEdited) {
-              const generated = slugify(next)
-              if (generated) setSlug(generated)
+              // Only the core can make a slug of other scripts.
+              setSlug(/^[\x20-\x7e]*$/.test(next) ? slugify(next) : '')
             }
           }}
         />
       </Field>
 
-      <Field label="@슬러그 이름" hint="채팅에서 @슬러그로 호출합니다 (영문, 숫자, -, _)">
+      <Field label="@슬러그 이름" hint="채팅에서 @슬러그로 호출합니다 (영문, 숫자, -, _). 비워두면 자동으로 만듭니다.">
         <Input
           aria-label="액션 슬러그"
           className="font-mono text-xs"
@@ -526,8 +465,33 @@ function SaveRecordingDialog({
   )
 }
 
-/** What "재개" does once the user has signed in by hand. */
-export const VAULT_RESUME = '로그인을 마쳤다면 재개를 누르세요. 로그인 스텝을 건너뛰고 다음 스텝부터 진행합니다.'
+/** The saved recordings, one click away. */
+function QuickRun({ disabled, onRun }: { disabled: boolean; onRun: (id: string) => void }) {
+  const actions = useLoad('browser-quick-actions', () => browser.actionsList())
+  useEffect(() => browser.onActionsChanged(() => { void actions.reload() }), [actions.reload])
+  const list = Array.isArray(actions.data) ? actions.data : []
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button variant="ghost-muted" size="icon-xs" aria-label="저장된 액션 실행" title="저장된 액션 실행" disabled={disabled}>
+          <ListVideo />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="max-h-[min(18rem,var(--radix-dropdown-menu-content-available-height))] max-w-72">
+        {list.map((action) => (
+          <DropdownMenuItem key={action.id} title={`@${action.name}`} onSelect={() => onRun(action.id)}>
+            <Play className="size-3.5" />
+            <span className="min-w-0 flex-1 truncate">{action.displayName}</span>
+            <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">{action.steps.length} steps</span>
+          </DropdownMenuItem>
+        ))}
+        {list.length === 0 && (
+          <DropdownMenuItem disabled>{actions.error ? '액션 목록을 불러오지 못했습니다' : '저장된 액션이 없습니다. 먼저 녹화하세요.'}</DropdownMenuItem>
+        )}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  )
+}
 
 export function useBrowserRecorder({ open, fail }: { open: boolean; fail: (reason: unknown) => void }) {
   const [rec, setRec] = useState<RecorderState>(IDLE_RECORDER)
@@ -536,6 +500,7 @@ export function useBrowserRecorder({ open, fail }: { open: boolean; fail: (reaso
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [saveOpen, setSaveOpen] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [ended, setEnded] = useState<ActionRunResult | null>(null)
   const [dismissedKey, setDismissedKey] = useState('')
 
   useEffect(() => {
@@ -565,17 +530,21 @@ export function useBrowserRecorder({ open, fail }: { open: boolean; fail: (reaso
         setDismissedKey('')
       }
     })
+    const offEnd = browser.onActionRunCompleted((next) => {
+      if (active && next) setEnded(next)
+    })
     void browser.recordState().then((next) => {
       if (active && next && typeof next.status === 'string') setRec(next)
-    }).catch(() => undefined)
+    }).catch((error) => log('warn', 'browser_record_state_failed', { reason: errorText(error) }))
     void browser.actionStatus().then((next) => {
       if (active && next && typeof next.status === 'string') setPlay(next)
-    }).catch(() => undefined)
+    }).catch((error) => log('warn', 'browser_action_status_failed', { reason: errorText(error) }))
     return () => {
       active = false
       offRec()
       offPick()
       offPlay()
+      offEnd()
     }
   }, [open])
 
@@ -596,11 +565,16 @@ export function useBrowserRecorder({ open, fail }: { open: boolean; fail: (reaso
   const playKey = `${play.runId ?? ''}:${play.status}:${play.reason ?? ''}`
   const showPlayback = play.status !== 'idle' && dismissedKey !== playKey
 
+  const result = ended && ended.runId === play.runId && ended.status === play.status ? ended : null
+
   const toolbar = activeRecording ? null : (
-    <IconButton label="녹화 시작" side="bottom" disabled={!open || busy || play.status === 'running'}
-      onClick={() => void act(() => browser.recordStart(), (next) => next && setRec(next))}>
-      <Circle className="fill-destructive text-destructive" />
-    </IconButton>
+    <>
+      <IconButton label="녹화 시작" side="bottom" disabled={!open || busy || play.status === 'running'}
+        onClick={() => void act(() => browser.recordStart(), (next) => next && setRec(next))}>
+        <Circle className="fill-destructive text-destructive" />
+      </IconButton>
+      <QuickRun disabled={!open || busy || play.status === 'running' || play.status === 'takeover_required'} onRun={(id) => void act(() => browser.actionRun(id))} />
+    </>
   )
 
   const controls = (
@@ -659,6 +633,16 @@ export function useBrowserRecorder({ open, fail }: { open: boolean; fail: (reaso
       </Button>
       <Button
         size="xs"
+        variant="outline"
+        aria-label="마지막 스텝 되돌리기"
+        disabled={busy || rec.stepCount === 0}
+        onClick={() => void act(browser.recordUndoStep, (next) => next && setRec(next))}
+      >
+        <Undo2 className="size-3" />
+        되돌리기
+      </Button>
+      <Button
+        size="xs"
         aria-label="중지·저장"
         disabled={busy || rec.stepCount === 0}
         onClick={() => setSaveOpen(true)}
@@ -689,6 +673,11 @@ export function useBrowserRecorder({ open, fail }: { open: boolean; fail: (reaso
             <Badge variant={recording ? 'destructive' : 'compactMuted'}>
               {rec.pickingExtract ? '값 추출 요소 선택 중' : recording ? '녹화 중' : '일시정지'}
             </Badge>
+            {rec.recordedViewport && (
+              <Badge variant="compactMuted" className="tabular-nums" title="녹화 화면 크기">
+                {`${rec.recordedViewport.width}×${rec.recordedViewport.height}`}
+              </Badge>
+            )}
             <span className="min-w-0 flex-1 truncate text-muted-foreground">
               {rec.pickingExtract
                 ? '최종 화면에서 값을 추출할 요소를 클릭하세요.'
@@ -716,27 +705,16 @@ export function useBrowserRecorder({ open, fail }: { open: boolean; fail: (reaso
               {rec.steps.length === 0 ? (
                 <li className="text-2xs text-muted-foreground">기록된 스텝이 아직 없습니다.</li>
               ) : (
-                rec.steps.map((step, index) => {
-                  const info = summarizeStep(step)
-                  return (
-                    <li key={index} className="flex items-center gap-1.5 text-2xs">
-                      <span className="w-5 shrink-0 text-right text-muted-foreground tabular-nums">{index + 1}.</span>
-                      <Badge variant="compactMuted" className="font-mono">
-                        {info.kind}
-                      </Badge>
-                      {info.badge && (
-                        <Badge
-                          variant={info.badge.tone === 'warn' ? 'destructive' : 'secondary'}
-                          className="font-mono text-2xs"
-                        >
-                          {info.badge.tone === 'extract' ? <Database className="size-2.5" /> : <KeyRound className="size-2.5" />}
-                          {info.badge.text}
-                        </Badge>
-                      )}
-                      <span className="min-w-0 flex-1 truncate text-foreground">{info.detail}</span>
-                    </li>
-                  )
-                })
+                rec.steps.map((step, index) => (
+                  <li key={index} className="flex items-center gap-1.5 text-2xs">
+                    <span className="w-5 shrink-0 text-right text-muted-foreground tabular-nums">{index + 1}.</span>
+                    <StepLine step={step} />
+                    <IconButton label={`스텝 ${index + 1} 삭제`} disabled={busy}
+                      onClick={() => void act(() => browser.recordDeleteStep(index), (next) => next && setRec(next))}>
+                      <Trash2 />
+                    </IconButton>
+                  </li>
+                ))
               )}
             </ol>
           )}
@@ -780,7 +758,10 @@ export function useBrowserRecorder({ open, fail }: { open: boolean; fail: (reaso
                 {play.reason}
               </Badge>
             )}
-            <div className="ml-auto flex items-center gap-1">
+            <div className="ml-auto flex flex-wrap items-center justify-end gap-1">
+              {play.status === 'failed' && play.resumable && play.runId && (
+                <ResumeChoices busy={busy} onResume={(mode) => void act(() => browser.actionResume(play.runId!, { mode }))} />
+              )}
               {play.status === 'takeover_required' && play.runId && (
                 <>
                   <Button
@@ -792,6 +773,7 @@ export function useBrowserRecorder({ open, fail }: { open: boolean; fail: (reaso
                     <Play className="size-3" />
                     재개
                   </Button>
+                  <AiResumeButton busy={busy} onClick={() => void act(() => browser.actionResume(play.runId!, { mode: 'ai_resume' }))} />
                   <Button
                     size="xs"
                     variant="outline"
@@ -821,12 +803,12 @@ export function useBrowserRecorder({ open, fail }: { open: boolean; fail: (reaso
                   </Button>
                 </>
               )}
+              {/* A resume keeps `busy` until the run stops, which must not keep the user from stopping it. */}
               {play.status === 'running' && (
                 <Button
                   size="xs"
                   variant="ghost"
                   aria-label="액션 중단"
-                  disabled={busy}
                   onClick={() => void act(browser.actionCancel, (next) => next && setPlay(next))}
                 >
                   중단
@@ -846,6 +828,13 @@ export function useBrowserRecorder({ open, fail }: { open: boolean; fail: (reaso
             </p>
           )}
           {play.status === 'takeover_required' && play.stoppedOnVault && <p className="break-words">{VAULT_RESUME}</p>}
+          {!result && <AiProgress play={play} />}
+          {result && <RunOutcome result={result} />}
+          {result && Object.keys(result.outputs ?? {}).length > 0 && (
+            <pre aria-label="추출 결과 JSON" className="scrollbar-sleek max-h-32 overflow-y-auto rounded-md bg-muted/50 p-2 font-mono text-2xs break-words whitespace-pre-wrap select-text">
+              {JSON.stringify(result.outputs, null, 2)}
+            </pre>
+          )}
         </section>
       )}
     </>

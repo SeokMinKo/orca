@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import { Search } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -11,6 +11,7 @@ import { local, skillContext } from '@/lib/local'
 import type { Highlight } from '@/lib/textHighlight'
 import { useLoad } from '@/lib/use-load'
 import { useApp } from '@/store/app-store'
+import { ActionResults, useResults } from '../chat/ActionResults'
 import { asksItself, ModePicker } from '../chat/AgentPicker'
 import { useFind } from '../chat/FindBar'
 import { Marked } from '../chat/Marked'
@@ -31,6 +32,7 @@ function Transcript({ id, messages, error, reload, marks, still }: {
 }) {
   const [stream, setStream] = useState({ id: 0, text: '' })
   const list = useRef<HTMLDivElement>(null)
+  const results = useResults(id)
   useEffect(() => {
     const chunk = on('agent://chunk', ({ threadId, messageId, text }) => {
       if (threadId === id && text) setStream(s => ({ id: messageId, text: (s.id === messageId ? s.text : '') + text }))
@@ -42,14 +44,16 @@ function Transcript({ id, messages, error, reload, marks, still }: {
   }, [id, reload])
   useEffect(() => {
     if (list.current && !still) list.current.scrollTop = list.current.scrollHeight
-  }, [messages, stream, still])
+  }, [messages, stream, still, results])
   return <div ref={list} role="log" className="min-h-0 flex-1 space-y-2 overflow-x-hidden overflow-y-auto wrap-anywhere select-text">
     {error && <p role="alert">{error}</p>}
-    {messages?.map(m => <article key={m.id} data-message-id={m.id} data-role={m.role} className="whitespace-pre-wrap">
+    {messages && <ActionResults threadId={id} messages={messages} index={-1} />}
+    {messages?.map((m, index) => <Fragment key={m.id}><article data-message-id={m.id} data-role={m.role} className="whitespace-pre-wrap">
       <strong>{m.role === 'user' ? 'You' : 'Agent'}</strong>
       <p><Marked text={m.content} find={marks(m.id)} /></p>
       {m.error && <p role="alert"><Marked text={m.error} find={marks(m.id)} /></p>}
-    </article>)}
+    </article>
+    <ActionResults threadId={id} messages={messages} index={index} /></Fragment>)}
     {stream.text && <p className="whitespace-pre-wrap">{stream.text}</p>}
   </div>
 }

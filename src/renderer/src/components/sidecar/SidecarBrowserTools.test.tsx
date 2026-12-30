@@ -3,7 +3,8 @@ import { act } from 'react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { button, fill, mount, press } from '@/test-fixture'
 import { shows, until } from '@/test-setup'
-import type { BookmarkInput, BrowserPrefs, PageContextSummary, VaultInput } from '@/lib/browser'
+import type { ActionRunResult, BookmarkInput, BrowserPrefs, PageContextSummary, VaultInput } from '@/lib/browser'
+import { useApp } from '@/store/app-store'
 import SidecarBrowser from './SidecarBrowser'
 import BrowserSettings from '../settings/BrowserSettings'
 
@@ -225,4 +226,15 @@ it('handles rapid consecutive browser:zoom-key events without dropping steps', a
   })
   const zooms = ipc.mock.calls.filter(([name]) => name === 'browser_set_zoom').map(([, args]) => (args as { factor: number }).factor)
   expect(zooms).toEqual([1.1, 1.25, 1.1, 1])
+})
+
+it('shows how a stopped browser action ended in the page chat that started it', async () => {
+  await setup()
+  await press('Page chat')
+  await fill('Page agent', 'bot:review')
+  await fill('Question', '@mail')
+  await press('Send question')
+  const result = { status: 'completed', runId: 'r', actionName: 'mail', completedSteps: 1, stepCount: 1, outputs: { subject: '<b>Hi</b>' } } as unknown as ActionRunResult
+  await act(async () => useApp.setState({ actionResults: { 7: [{ at: 1, result }] } }))
+  expect(field('브라우저 액션 결과 mail').textContent).toContain('<b>Hi</b>')
 })

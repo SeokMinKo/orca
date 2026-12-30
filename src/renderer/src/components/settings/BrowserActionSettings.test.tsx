@@ -305,3 +305,104 @@ it('resumes a stopped test run without forcing the finished login again', async 
     { runId: 'run-5', skip: undefined }, { runId: 'run-5', skip: true }, { runId: 'run-5', skip: false }
   ])
 })
+
+const calls = (ipc: Awaited<ReturnType<typeof setup>>['ipc'], command: string) => ipc.mock.calls.filter(([name]) => name === command).map(([, args]) => args)
+
+it('goes on from a failed test run in every way and tells what the AI cost', async () => {
+  const { ipc } = await setup()
+  const failed = { status: 'failed', resumable: true, runId: 'run-6', mode: 'hybrid', completedSteps: 1, stepCount: 3, durationMs: 1, healedSteps: 0, aiCalls: 0, outputs: {}, reason: 'not_found', error: 'Step 2 failed' }
+  const answer = ipc.getMockImplementation()!
+  ipc.mockImplementation((name, raw) => (name === 'browser_action_run' || name === 'browser_action_resume' ? failed as never : answer(name, raw)))
+  await press('테스트 실행 일일 리포트')
+  for (const label of ['재시도', 'AI로 여기서부터 이어가기', '이 스텝 건너뛰기', '중단']) await press(label)
+  expect(calls(ipc, 'browser_action_resume')).toStrictEqual(['retry', 'ai_resume', 'skip', 'abort'].map((mode) => ({ runId: 'run-6', mode })))
+  await shows('AI 0회 / $0')
+})
+
+it('keeps the ways on when a resume fails and stops a run that is still going', async () => {
+  const { ipc } = await setup()
+  const failed = { status: 'failed', resumable: true, runId: 'run-6', mode: 'hybrid', completedSteps: 1, stepCount: 3, durationMs: 1, healedSteps: 0, outputs: {}, error: 'Step 2 failed' }
+  let end = (_: unknown) => {}
+  const answer = ipc.getMockImplementation()!
+  ipc.mockImplementation((name, raw) => {
+    if (name === 'browser_action_run') return failed as never
+    if (name !== 'browser_action_resume') return answer(name, raw)
+    if ((raw as { mode: string }).mode === 'retry') throw new Error('Another run is active')
+    return new Promise((resolve) => { end = resolve }) as never
+  })
+  await press('테스트 실행 일일 리포트')
+  await press('재시도')
+  await shows('Another run is active')
+  await press('AI로 여기서부터 이어가기')
+  await press('실행 중단 일일 리포트')
+  expect(calls(ipc, 'browser_action_cancel')).toHaveLength(1)
+  await act(async () => end({ ...failed, status: 'cancelled', resumable: false }))
+  await shows('실행 결과: cancelled')
+})
+
+it('keeps the guide of an action by hand, chooses its recovery mode and restores an older version', async () => {
+  const entry = { id: 'tg-1', symptom: '공지 모달', cause: '점검', resolution: '닫기', guidance: '먼저 닫기', updatedAt: 5 }
+  const { ipc, setList } = await setup([makeAction({ version: 3, troubleshootingGuide: [entry] })])
+  const answer = ipc.getMockImplementation()!
+  ipc.mockImplementation((name, raw) => {
+    if (name === 'browser_action_versions') return [{ versionId: 'ver-2', actionId: 'act-1', version: 2, createdAt: 7, reason: 'Before auto-recovery', steps: [{ kind: 'reload' }], allowedOrigins: [], troubleshootingGuide: [] }] as never
+    if (name === 'browser_action_update_guide') setList([makeAction({ version: 3, troubleshootingGuide: (raw as { guide: typeof entry[] }).guide })])
+    return answer(name, raw)
+  })
+  await press('보강·가이드 일일 리포트')
+  await shows('비밀번호')
+  await fill('회귀 보강 모드 일일 리포트', 'manual')
+  expect(calls(ipc, 'browser_action_set_recovery_mode')).toStrictEqual([{ id: 'act-1', mode: 'manual' }])
+
+  await press('가이드 수정 공지 모달')
+  await fill('해결 조치', 'X 버튼 클릭')
+  await press('가이드 저장')
+  await press('가이드 추가')
+  for (const [label, value] of [['증상', '느린 로딩'], ['원인', '서버'], ['해결 조치', '대기'], ['실행 주의', '3초 대기']]) await fill(label, value)
+  await press('가이드 저장')
+  await shows('느린 로딩')
+  await press('가이드 삭제 공지 모달')
+  const saved = calls(ipc, 'browser_action_update_guide') as { id: string; guide: typeof entry[] }[]
+  expect(saved.map(({ guide }) => guide.map((one) => [one.id, one.symptom, one.resolution]))).toEqual([
+    [['tg-1', '공지 모달', 'X 버튼 클릭']], [['tg-1', '공지 모달', 'X 버튼 클릭'], ['', '느린 로딩', '대기']], [['', '느린 로딩', '대기']]
+  ])
+  expect(saved[0].guide[0].updatedAt).toBeGreaterThan(5)
+
+  await press('이 버전으로 되돌리기 v2')
+  expect(calls(ipc, 'browser_action_rollback')).toStrictEqual([{ id: 'act-1', versionId: 'ver-2' }])
+})
+
+it('shows a waiting patch in the list without any run', async () => {
+  const { ipc } = await setup([makeAction({ pendingRecoveryPatch: { id: 'p1', createdAt: 1, runId: 'r', summary: '새 버튼', diffSummary: '~1', proposedSteps: [], stepsAdded: 0, stepsUpdated: 1, aiCalls: 1 } })])
+  await shows('새 버튼')
+  await press('변경 적용')
+  expect(calls(ipc, 'browser_action_apply_patch')).toStrictEqual([{ id: 'act-1', patchId: 'p1', confirmSensitive: undefined }])
+})
+
+it('edits what a step has to lead to and loses nothing of a recorded step', async () => {
+  const { ipc } = await setup([makeAction({ steps: [
+    { kind: 'click', anchor: { text: '닫기' }, optional: true },
+    { kind: 'vault_login', vaultRef: 'vault://unassigned', expectedOrigin: origin, expect: { selector: '#home', timeoutMs: 9000 } },
+    { kind: 'scroll', dx: 0, dy: 400 },
+    { kind: 'file_input', anchor: { css: '#f' }, paths: ['a.txt'] },
+    { kind: 'reload', expect: { textContains: 'Ready' } }
+  ] })])
+  await press('편집 일일 리포트')
+  const kind = (n: number) => document.querySelector<HTMLSelectElement>(`[aria-label="스텝 ${n} 종류"]`)!.value
+  expect([kind(3), kind(4), kind(5)]).toEqual(['scroll', 'file_input', 'reload'])
+  await fill('스텝 1 기대 URL 포함', '/done')
+  await fill('스텝 1 기대 제한 시간', '3000')
+  await fill('스텝 2 Vault 참조', 'vault://work_login')
+  await fill('스텝 2 Expected Origin', 'http://localhost:3000')
+  await fill('스텝 3 세로 이동', '900')
+  await fill('스텝 5 기대 텍스트 포함', '')
+  await press('변경 사항 저장')
+  const [{ input }] = calls(ipc, 'browser_action_save') as [{ input: { steps: unknown[] } }]
+  expect(JSON.parse(JSON.stringify(input.steps))).toEqual([
+    { kind: 'click', anchor: { text: '닫기' }, optional: true, expect: { urlContains: '/done', timeoutMs: 3000 } },
+    { kind: 'vault_login', vaultRef: 'vault://work_login', expectedOrigin: 'http://localhost:3000', expect: { selector: '#home', timeoutMs: 9000 } },
+    { kind: 'scroll', dx: 0, dy: 900 },
+    { kind: 'file_input', anchor: { css: '#f' }, paths: ['a.txt'] },
+    { kind: 'reload' }
+  ])
+})

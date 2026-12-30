@@ -34,13 +34,15 @@ import {
   type ExtractMode,
   type PostActionConfig,
   type StepAnchor,
+  type StepExpectation,
   type VaultEntryMeta
 } from '@/lib/browser'
-import { call, errorText, report } from '@/lib/ipc'
+import { call, errorText, log, report } from '@/lib/ipc'
 import { useLoad } from '@/lib/use-load'
 import { ModelEffort, useAgentSettings } from '../chat/ModelEffort'
 import { ErrorNote, Field, FormDialog, IconButton } from '../shell/common'
-import { summarizeStep, VAULT_RESUME } from '../sidecar/SidecarBrowserRecorder'
+import { AiResumeButton, PendingPatch, ResumeChoices, RunOutcome, summarizeStep, VAULT_RESUME } from '../sidecar/SidecarBrowserRun'
+import { BrowserActionRecovery } from './BrowserActionRecovery'
 import { Group } from './rows'
 
 type AutomationSummary = { id: number; name: string; cron?: string }
@@ -56,6 +58,11 @@ const STEP_KINDS: readonly { value: StepKind; label: string }[] = [
   { value: 'select', label: 'select (옵션 선택)' },
   { value: 'check', label: 'check (체크박스)' },
   { value: 'key', label: 'key (키 입력)' },
+  { value: 'scroll', label: 'scroll (스크롤)' },
+  { value: 'reload', label: 'reload (새로고침)' },
+  { value: 'back', label: 'back (뒤로)' },
+  { value: 'forward', label: 'forward (앞으로)' },
+  { value: 'file_input', label: 'file_input (파일 첨부)' },
   { value: 'wait', label: 'wait (대기)' },
   { value: 'vault_login', label: 'vault_login (Vault 로그인)' },
   { value: 'extract', label: 'extract (값 추출)' }
@@ -381,6 +388,44 @@ function AnchorEditor({
   )
 }
 
+const EXPECT_FIELDS = [
+  { key: 'urlContains', label: 'URL 포함' },
+  { key: 'selector', label: '셀렉터' },
+  { key: 'textContains', label: '텍스트 포함' }
+] as const
+
+/** What has to be true after a step. Without a condition there is nothing to wait for, so the time goes too. */
+function ExpectEditor({ stepIndex, expect, onChange }: {
+  stepIndex: number
+  expect: StepExpectation | undefined
+  onChange: (next: StepExpectation | undefined) => void
+}) {
+  const count = EXPECT_FIELDS.filter(({ key }) => expect?.[key]).length
+  const change = (patch: StepExpectation) => {
+    const next = { ...expect, ...patch }
+    onChange(EXPECT_FIELDS.some(({ key }) => next[key]) ? next : undefined)
+  }
+  return (
+    <details className="border-t border-border/60 pt-2">
+      <summary className="cursor-pointer text-2xs font-medium text-muted-foreground tabular-nums">실행 후 기대 상태 ({count}개 설정)</summary>
+      <div className="mt-2 grid grid-cols-2 gap-1.5">
+        {EXPECT_FIELDS.map(({ key, label }) => (
+          <label key={key} className="grid gap-0.5 text-2xs">
+            <span className="text-muted-foreground">{label}</span>
+            <Input density="compact" aria-label={`스텝 ${stepIndex + 1} 기대 ${label}`} spellCheck={false} value={expect?.[key] ?? ''}
+              onChange={(e) => change({ [key]: e.target.value || undefined })} />
+          </label>
+        ))}
+        <label className="grid gap-0.5 text-2xs">
+          <span className="text-muted-foreground">제한 시간 (ms)</span>
+          <Input density="compact" type="number" min={100} max={60000} aria-label={`스텝 ${stepIndex + 1} 기대 제한 시간`} disabled={count === 0}
+            value={expect?.timeoutMs ?? ''} onChange={(e) => change({ timeoutMs: e.target.value ? Number(e.target.value) : undefined })} />
+        </label>
+      </div>
+    </details>
+  )
+}
+
 function StepRowEditor({
   index,
   total,
@@ -478,6 +523,7 @@ function StepRowEditor({
                 const ref = e.target.value
                 const matched = vaultEntries.find((v) => `vault://${v.id}` === ref)
                 onChange({
+                  ...step,
                   kind: 'vault_login',
                   vaultRef: ref,
                   expectedOrigin: matched?.origin ?? step.expectedOrigin
@@ -502,7 +548,7 @@ function StepRowEditor({
               className="font-mono"
               spellCheck={false}
               value={step.expectedOrigin}
-              onChange={(e) => onChange({ kind: 'vault_login', vaultRef: step.vaultRef, expectedOrigin: e.target.value })}
+              onChange={(e) => onChange({ ...step, kind: 'vault_login', expectedOrigin: e.target.value })}
             />
           </label>
         </div>
@@ -589,6 +635,15 @@ function StepRowEditor({
               />
               제출(Submit)
             </label>
+            <label className="mt-4 flex items-center gap-1.5 text-2xs">
+              <Checkbox
+                size="sm"
+                aria-label={`스텝 ${index + 1} 줄바꿈 입력`}
+                checked={!!step.multiline}
+                onCheckedChange={(checked) => onChange({ ...step, multiline: checked === true })}
+              />
+              줄바꿈
+            </label>
           </div>
           <AnchorEditor
             stepIndex={index}
@@ -597,6 +652,49 @@ function StepRowEditor({
               onChange({ ...step, anchor: Object.keys(anchor).length > 0 ? anchor : undefined })
             }
           />
+        </div>
+      )}
+
+      {step.kind === 'scroll' && (
+        <div className="grid gap-1.5">
+          <div className="grid grid-cols-2 gap-1.5">
+            {([['dx', '가로 이동'], ['dy', '세로 이동']] as const).map(([axis, label]) => (
+              <label key={axis} className="grid gap-1 text-2xs">
+                <span className="text-muted-foreground">{label} (px)</span>
+                <Input
+                  density="compact"
+                  type="number"
+                  aria-label={`스텝 ${index + 1} ${label}`}
+                  value={step[axis] ?? 0}
+                  onChange={(e) => onChange({ ...step, [axis]: Number(e.target.value) || 0 })}
+                />
+              </label>
+            ))}
+          </div>
+          <AnchorEditor
+            stepIndex={index}
+            anchor={step.anchor ?? {}}
+            onChange={(anchor) =>
+              onChange({ ...step, anchor: Object.keys(anchor).length > 0 ? anchor : undefined })
+            }
+          />
+        </div>
+      )}
+
+      {step.kind === 'file_input' && (
+        <div className="grid gap-1.5">
+          <label className="grid gap-1 text-2xs">
+            <span className="text-muted-foreground">파일 (한 줄에 하나)</span>
+            <Textarea
+              rows={2}
+              aria-label={`스텝 ${index + 1} 파일 목록`}
+              className="font-mono text-xs"
+              spellCheck={false}
+              value={step.paths.join('\n')}
+              onChange={(e) => onChange({ ...step, paths: e.target.value.split('\n') })}
+            />
+          </label>
+          <AnchorEditor stepIndex={index} anchor={step.anchor} onChange={(anchor) => onChange({ ...step, anchor })} />
         </div>
       )}
 
@@ -804,6 +902,10 @@ function StepRowEditor({
           <AnchorEditor stepIndex={index} anchor={step.anchor} onChange={(anchor) => onChange({ ...step, anchor })} />
         </div>
       )}
+
+      {step.kind !== 'wait' && (
+        <ExpectEditor stepIndex={index} expect={step.expect} onChange={(expect) => onChange({ ...step, expect })} />
+      )}
     </li>
   )
 }
@@ -916,7 +1018,9 @@ function ActionEditorPanel({
                 }))
                 .filter((c) => c.key)
             }
-          : step
+          : step.kind === 'file_input'
+            ? { ...step, paths: step.paths.map((path) => path.trim()).filter(Boolean) }
+            : step
       ),
       mode,
       agentId: agentId || null,
@@ -1185,6 +1289,7 @@ export function BrowserActionSettings({ vaultEntries }: { vaultEntries: VaultEnt
 
   const [query, setQuery] = useState('')
   const [editingId, setEditingId] = useState<string | null>(null)
+  const [recoveryId, setRecoveryId] = useState<string | null>(null)
   const [renaming, setRenaming] = useState<BrowserAction | null>(null)
   const [deleting, setDeleting] = useState<BrowserAction | null>(null)
   const [exporting, setExporting] = useState<{ action: BrowserAction; json: string } | null>(null)
@@ -1220,32 +1325,32 @@ export function BrowserActionSettings({ vaultEntries }: { vaultEntries: VaultEnt
     return `${label} · ${effectiveModel}${effectiveEffort ? ` / ${effectiveEffort}` : ''} (${overridden ? '오버라이드' : '기본값 상속'})`
   }
 
-  const runTest = async (action: BrowserAction) => {
-    setRuns((prev) => ({ ...prev, [action.id]: { running: true } }))
-    try {
-      const result = await browser.actionRun(action.id)
-      setRuns((prev) => ({ ...prev, [action.id]: { running: false, result } }))
-      await actions.reload()
-    } catch (e) {
-      setRuns((prev) => ({ ...prev, [action.id]: { running: false, error: errorText(e) } }))
-    }
-  }
-
-  const resumeTest = async (actionId: string, runId: string, skip?: boolean) => {
+  /** Follows a run to its next stop. A request that failed leaves the last stop, and so the ways on from it. */
+  const follow = async (actionId: string, work: () => Promise<ActionRunResult>) => {
     setRuns((prev) => ({ ...prev, [actionId]: { ...prev[actionId], running: true, error: undefined } }))
     try {
-      const result = await browser.actionResume(runId, skip)
+      const result = await work()
       setRuns((prev) => ({ ...prev, [actionId]: { running: false, result } }))
       await actions.reload()
     } catch (e) {
-      setRuns((prev) => ({ ...prev, [actionId]: { running: false, error: errorText(e) } }))
+      log('warn', 'browser_action_test_failed', { action: actionId, reason: errorText(e) })
+      setRuns((prev) => ({ ...prev, [actionId]: { ...prev[actionId], running: false, error: errorText(e) } }))
     }
   }
+
+  const runTest = async (action: BrowserAction) => {
+    setRuns(({ [action.id]: _, ...rest }) => rest)
+    await follow(action.id, () => browser.actionRun(action.id))
+  }
+
+  const resumeTest = async (actionId: string, runId: string, skip?: boolean) =>
+    follow(actionId, () => browser.actionResume(runId, skip))
 
   const cancelTest = async (actionId: string) => {
     try {
       await browser.actionCancel()
-      setRuns((prev) => ({
+      // A run that is still going tells its own end.
+      setRuns((prev) => prev[actionId]?.running ? prev : ({
         ...prev,
         [actionId]: {
           running: false,
@@ -1383,9 +1488,23 @@ export function BrowserActionSettings({ vaultEntries }: { vaultEntries: VaultEnt
                     variant={isEditing ? 'secondary' : 'outline'}
                     aria-label={`편집 ${action.displayName}`}
                     aria-expanded={isEditing}
-                    onClick={() => setEditingId(isEditing ? null : action.id)}
+                    onClick={() => {
+                      setEditingId(isEditing ? null : action.id)
+                      setRecoveryId(null)
+                    }}
                   >
                     편집
+                  </Button>
+                  {/* A change to the recording starts the editor over, so not both at once. */}
+                  <Button
+                    size="xs"
+                    variant={recoveryId === action.id ? 'secondary' : 'outline'}
+                    aria-label={`보강·가이드 ${action.displayName}`}
+                    aria-expanded={recoveryId === action.id}
+                    disabled={isEditing}
+                    onClick={() => setRecoveryId(recoveryId === action.id ? null : action.id)}
+                  >
+                    보강·가이드
                   </Button>
                   <IconButton
                     label={`이름 변경 ${action.displayName}`}
@@ -1432,6 +1551,10 @@ export function BrowserActionSettings({ vaultEntries }: { vaultEntries: VaultEnt
                 </div>
               </div>
 
+              {action.pendingRecoveryPatch && !isEditing && action.pendingRecoveryPatch.runId !== run?.result?.runId && (
+                <PendingPatch key={action.pendingRecoveryPatch.id} actionId={action.id} patch={action.pendingRecoveryPatch} onDone={actions.reload} />
+              )}
+
               {run && (
                 <div
                   aria-label={`테스트 실행 결과 ${action.displayName}`}
@@ -1465,8 +1588,19 @@ export function BrowserActionSettings({ vaultEntries }: { vaultEntries: VaultEnt
                         )}
                       </>
                     )}
+                    {run.running && (
+                      <Button size="xs" variant="ghost" className="ml-auto" aria-label={`실행 중단 ${action.displayName}`} onClick={() => void cancelTest(action.id)}>
+                        <Square className="size-3" />
+                        실행 중단
+                      </Button>
+                    )}
+                    {run.result?.status === 'failed' && run.result.resumable && (
+                      <div className="ml-auto flex flex-wrap items-center justify-end gap-1">
+                        <ResumeChoices busy={run.running} onResume={(mode) => void follow(action.id, () => browser.actionResume(run.result!.runId, { mode }))} />
+                      </div>
+                    )}
                     {run.result?.status === 'takeover_required' && run.result.runId && (
-                      <div className="ml-auto flex items-center gap-1">
+                      <div className="ml-auto flex flex-wrap items-center justify-end gap-1">
                         <Button
                           size="xs"
                           disabled={run.running}
@@ -1475,6 +1609,7 @@ export function BrowserActionSettings({ vaultEntries }: { vaultEntries: VaultEnt
                           <Play className="size-3" />
                           재개
                         </Button>
+                        <AiResumeButton busy={run.running} onClick={() => void follow(action.id, () => browser.actionResume(run.result!.runId, { mode: 'ai_resume' }))} />
                         <Button
                           size="xs"
                           variant="outline"
@@ -1510,6 +1645,7 @@ export function BrowserActionSettings({ vaultEntries }: { vaultEntries: VaultEnt
                       {run.error || run.result?.error}
                     </p>
                   )}
+                  {run.result && !run.running && <RunOutcome result={run.result} />}
                   {run.result && (
                     <pre
                       aria-label="추출 결과 JSON"
@@ -1532,6 +1668,8 @@ export function BrowserActionSettings({ vaultEntries }: { vaultEntries: VaultEnt
                 </div>
               )}
             </div>
+
+            {recoveryId === action.id && !isEditing && <BrowserActionRecovery action={action} onChanged={actions.reload} />}
 
             {isEditing && (
               <ActionEditorPanel

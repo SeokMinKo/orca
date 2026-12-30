@@ -984,6 +984,13 @@ describe('Phase 9 browser boundaries', () => {
     [panels + 'SidecarDock.tsx', 'titlebar-traffic-light-pad', 'plain-spacer', 'grows past 560px'],
     [panels + 'SidecarBrowserRecorder.tsx', 'browser.actionResume(play.runId!))', 'browser.actionResume(play.runId!, false))', 'leaves the skip choice to the core'],
     [ui + 'components/settings/BrowserActionSettings.tsx', 'run.result!.runId)}', 'run.result!.runId, false)}', 'leaves the skip choice to the core'],
+    [panels + 'SidecarBrowserRecorder.tsx', "play.status === 'failed' && play.resumable", "play.status === 'failed' && false", 'offers every way on'],
+    ['src/renderer/src/components/settings/BrowserActionSettings.tsx', "=== 'failed' && run.result.resumable", "=== 'failed' && false", 'offers every way on'],
+    [panels + 'SidecarBrowserRun.tsx', 'reason !== SENSITIVE', "reason === 'secret_leak_blocked'", 'cannot be applied'],
+    [panels + 'SidecarBrowserRun.tsx', 'busy || hard || (sensitive && !sure)', 'busy || hard', 'cannot be applied'],
+    [panels + 'SidecarBrowserRun.tsx', 'sensitive ? true : undefined', 'true', 'cannot be applied'],
+    ['src/renderer/src/lib/action-results.ts', 'one.result.runId === runId', 'false', 'how it ended, once'],
+    ['crates/orca-lite-core/src/browser_login.js', '(pwForm, pwSubmit) && (event.defaultPrevented', '(pwForm, pwSubmit) || (event.defaultPrevented', 'safe form submission'],
     [store, 'browserPageContext: true,', 'browserPageContext: false,', 'takes the page along'],
     [panels + 'SidecarBrowserChat.tsx', "patch({ draft: '', revision", "useApp.setState({ browserPageContext: false }); patch({ draft: '', revision", 'takes the page along'],
     [view, 'if (await askBot(target || null, prompt))', '', 'successful handoff'],
@@ -1312,7 +1319,9 @@ describe('Wave A cron parity, UI hygiene, and lazy budget guardrails', () => {
     expect(after('src/renderer/src/App.tsx', "import { BrowserActionSettings } from './components/settings/BrowserActionSettings'\n" + repo.get('src/renderer/src/App.tsx'))).toContain('keep BrowserActionSettings lazy')
     expect(after(sidecar + 'SidecarWindowApp.tsx', "import './SidecarBrowserRecorder'\n" + repo.get(sidecar + 'SidecarWindowApp.tsx'))).toContain('sidecar window eagerly loads')
     expect(after(settings + 'BrowserActionSettings.tsx', repo.get(settings + 'BrowserActionSettings.tsx') + '\nconsole.log(password)')).toContain('credential sink')
-    expect(after(sidecar + 'SidecarBrowserRecorder.tsx', repo.get(sidecar + 'SidecarBrowserRecorder.tsx') + '\nconsole.log(password)')).toContain('credential sink')
+    for (const path of [sidecar + 'SidecarBrowserRecorder.tsx', sidecar + 'SidecarBrowserRun.tsx', settings + 'BrowserActionRecovery.tsx', 'src/renderer/src/components/chat/ActionResults.tsx']) {
+      expect(after(path, repo.get(path) + '\nconsole.log(password)')).toContain('credential sink')
+    }
   })
 
   it.each([

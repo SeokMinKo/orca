@@ -62,7 +62,7 @@ const UNLIMITED = /dangerously|bypassPermissions|yolo|danger-full-access|--mode(
 const BANNED_CODE = [
   [/^src\/renderer\/src\/components\/(?!.*\.test\.tsx$).*\.tsx$/, /[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{2B00}-\u{2BFF}\u{FE0F}]/u, 'Impeccable: draw an icon as SVG, never as an emoji or a glyph'],
   [/^src\/renderer\/src\/components\/(?!.*\.test\.tsx$).*\.tsx$/, /\btext-muted-foreground\/\d/, 'Impeccable: muted text at less than full strength is under 4.5:1'],
-  [/^src\/renderer\/src\/(?:lib\/browser\.ts|components\/(?:sidecar\/SidecarBrowser\w*|settings\/Browser(?:Action)?Settings)\.tsx)$/, /\b(?:console\.\w+|log|report|(?:local|session)Storage\.setItem|browser\.chatSend|JSON\.stringify)\s*\([^)]*\b(?:password|secret|field\.value)\b/i, 'Phase 10A credential sink'],
+  [/^src\/renderer\/src\/(?:lib\/browser\.ts|components\/(?:sidecar\/SidecarBrowser\w*|settings\/Browser\w+|chat\/ActionResults)\.tsx)$/, /\b(?:console\.\w+|log|report|(?:local|session)Storage\.setItem|browser\.chatSend|JSON\.stringify)\s*\([^)]*\b(?:password|secret|field\.value)\b/i, 'Phase 10A credential sink'],
   [/^src-tauri\/src\/.*\.rs$/, /\badd_child\s*\(|\bWebviewBuilder\s*::\s*new\s*\(/, 'Phase 9 direct wry child only'],
   [/^src\/renderer\/src\/(?:.*\.(?:test|spec)|(?:.*\/)?test-[^/]+)\.tsx?$/, /\b(?:settle|sleep|delay)\s*\(\s*\d|\bsetTimeout\s*\([^,]*,\s*\d/, 'wait for a rendered condition with until() instead of sleeping through Suspense'],
   [/^src\/renderer\/src\/(?!components\/skills\/)/, /\blocal\s*\.\s*inspect\s*\(/, 'never invoke the inspector outside the explicit tools view'],
@@ -279,6 +279,9 @@ const PICKER = COMPONENTS + 'chat/SkillPicker.tsx'
 const APP_STORE = 'src/renderer/src/store/app-store.ts'
 const KEEPS_PAGE = 'Phase 11A leaving the browser only hides its page; the close button alone ends it'
 const WIDE_DOCK = 'Phase 11A the browser dock grows past 560px, fills the window when maximized and is kept over a restart'
+const FAILED_GOES_ON = 'Phase 11B a failed step that can go on offers every way on'
+const PATCH_BOUNDARY = 'Phase 11B a patch over a hard boundary cannot be applied and a sensitive one needs a yes'
+const RESULT_ONCE = 'Phase 11B a resumed browser action tells its chat how it ended, once'
 const RESUME_CHOICE = 'Phase 11A resume leaves the skip choice to the core, so a finished login is not asked for again'
 const PAGE_GOES_ALONG = 'Phase 11A a page question takes the page along until the user leaves it out'
 const PAGE_CHAT = COMPONENTS + 'sidecar/SidecarBrowserChat.tsx'
@@ -313,9 +316,11 @@ const REQUIRED_CODE = [
   ['scripts/qa-impeccable-e2e.py', null, /"vertical_overlap_zero": len\(vertical_overlaps\) == 0/, 'Impeccable: Scene 26 enforces zero vertical overlap between markdown blocks and message footers'],
   ['src/renderer/src/assets/main.css', null, /select:focus-visible \{[^}]*border-color: var\(--ring\);\s*box-shadow:/, 'Impeccable: a native select shows a focus ring'],
   [BROWSER_ACTIONS, null, /pub fn check\(&self\) -> Res<\(\)> \{[\s\S]*Self::Type \{ \.\. \} if secret => return Err\([\s\S]*no_secret\(&json!\(self\)\)/, ACTION_NO_SECRET],
+  ...['ChatRunContext', 'StepExpectation', 'ActionStep', 'TroubleshootingEntry'].map((name) =>
+    [BROWSER_ACTIONS, null, new RegExp(`\\nimpl ${name} \\{(?:(?!\\n\\})[\\s\\S])*no_secret\\(&json!\\(self\\)\\)`), ACTION_NO_SECRET]),
   [BROWSER_ACTIONS, 'export_json', /no_secret\(&file\)\?;/, ACTION_NO_SECRET],
   [BROWSER_DOM, null, /if \(hidden\(el\)\) \{\s*typing = null\s*loose = !el\.form\s*return sayOnce\('password_detected'\)\s*\}/, ACTION_NO_SECRET],
-  [BROWSER_DOM, null, /if \(secret\(el\)\) return fail\('password_field'\)/, ACTION_NO_SECRET],
+  [BROWSER_DOM, null, /op\.kind === 'extract'\) \{\s*if \(secret\(el\)\) return fail\('password_field'\)[\s\S]*op\.kind === 'file_input'\) \{\s*if \(secret\(el\)\) return fail\('password_field'\)/, ACTION_NO_SECRET],
   [BROWSER_ACTIONS, null, /pub const MAX_HEAL_RETRIES_PER_STEP: usize = 2;\s*pub const MAX_TOTAL_HEAL_ATTEMPTS: usize = 4;/, ACTION_LOOP_GUARD],
   [BROWSER_ACTIONS, 'attempt', /\*tries >= MAX_HEAL_RETRIES_PER_STEP \|\| self\.total >= MAX_TOTAL_HEAL_ATTEMPTS/, ACTION_LOOP_GUARD],
   [BROWSER_ACTIONS, 'visit', /self\.visited\.insert\(\(step, url\.into\(\), action\.into\(\)\)\)/, ACTION_LOOP_GUARD],
@@ -417,6 +422,7 @@ const REQUIRED_CODE = [
   [COMPONENTS + 'sidecar/SidecarBrowserVault.tsx', null, /^(?![\s\S]*(?:console\.|localStorage|sessionStorage|indexedDB|JSON\.stringify|setPassword\(|(?:log|call|report)\([^\n]*(?:password|field\.value)|browser\.chatSend))[\s\S]*const password = field\.value\s+field\.value = ''[\s\S]*browser\.vaultUpdate\(initial.id, entry, password \|\| undefined\)[\s\S]*browser\.vaultAdd\(entry, password\)[\s\S]*type="password"[^>]*autoComplete="new-password"/, 'Phase 10A private credential input'],
   [COMPONENTS + 'sidecar/SidecarBrowserChat.tsx', null, /^(?![\s\S]*(?:browser\.(?:pageContext\b|snapshot|vault\w+)|document\.|innerHTML|innerText|textContent|chat_send['"]|dangerouslySetInnerHTML))[\s\S]*const question = current\.draft\?\.trim\(\)[\s\S]*await browser\.chatSend\(id, question, includeContext, options\)/, 'Phase 10A page chat boundary'],
   [COMPONENTS + 'sidecar/SidecarBrowserBookmarks.tsx', null, /validate\(url\)\s+await browser\.saveBookmark\([\s\S]*validate\(item.url\)\s+await browser\.openBookmark\(item.id\)[\s\S]*validate\(url\)\s+await browser\.saveBookmark\(/, 'Phase 10A bookmark commands'],
+  [CORE + 'browser_login.js', null, /const destinationSafe = [^\n]*getAttribute\('formaction'\)[^\n]*\.origin === entry\.origin[\s\S]*const submitStep2 = [\s\S]*getAttribute\('formmethod'\)[\s\S]*destinationSafe\(pwForm, pwSubmit\) && \(event\.defaultPrevented \|\| method\.toLowerCase\(\) === 'post'\)\s*if \(!submitted\) event\.preventDefault\(\)\s*\}\s*if \(pwForm\) window\.addEventListener\('submit', guard\)[\s\S]*set\.call\(pwEl, ''\)[\s\S]*const safeDestination = [^\n]*getAttribute\('formaction'\)/, 'Phase 10A safe form submission'],
   [CORE + 'browser_login.js', null, /getAttribute\('formaction'\)[\s\S]*\.origin === entry.origin[\s\S]*if \(!safeDestination\(\)\) return mismatch[\s\S]*getAttribute\('formmethod'\)[\s\S]*method\.toLowerCase\(\) === 'post'[\s\S]*if \(!submitted\) event\.preventDefault\(\)[\s\S]*addEventListener\('submit', guard\)[\s\S]*set\.call\(password, ''\)/, 'Phase 10A safe form submission'],
   [VAULT, 'validate_vault_origin', /browser_policy::validate_navigation_url\(raw\)\?;[\s\S]*authority\.contains[\s\S]*!normalized\.starts_with\("https:\/\/"\)[\s\S]*Some\("localhost" \| "127\.0\.0\.1"\)/, 'Phase 10A vault origin'],
   [VAULT, 'origins_strictly_match', /validate_vault_origin\(a\),\s*validate_vault_origin\(b\)[\s\S]*if left\s*==\s*right/, 'Phase 10A exact origin'],
@@ -497,6 +503,10 @@ const REQUIRED_CODE = [
   [BROWSER_REPLAY, 'serve', /Request::RunAction \{[\s\S]*?super::reveal\(app\);\s*Ok\(run_action_inner\(/, 'Phase 11A CLI browser run reveals a hidden browser tab'],
   [COMPONENTS + 'sidecar/SidecarBrowserRecorder.tsx', null, /aria-label="액션 재개"[\s\S]{0,120}browser\.actionResume\(play\.runId!\)\)\}[\s\S]*browser\.actionResume\(play\.runId!, true\)\)\}[\s\S]*aria-label="스텝 다시 시도"[\s\S]{0,120}browser\.actionResume\(play\.runId!, false\)\)\}/, RESUME_CHOICE],
   [COMPONENTS + 'settings/BrowserActionSettings.tsx', null, /resumeTest = async \(actionId: string, runId: string, skip\?: boolean\)[\s\S]*resumeTest\(action\.id, run\.result!\.runId\)\}\s*>\s*<Play [^>]*\/>\s*재개/, RESUME_CHOICE],
+  [COMPONENTS + 'sidecar/SidecarBrowserRecorder.tsx', null, /play\.status === 'failed' && play\.resumable && play\.runId && \(\s*<ResumeChoices /, FAILED_GOES_ON],
+  [COMPONENTS + 'settings/BrowserActionSettings.tsx', null, /run\.result\?\.status === 'failed' && run\.result\.resumable && \([\s\S]{0,160}<ResumeChoices /, FAILED_GOES_ON],
+  [COMPONENTS + 'sidecar/SidecarBrowserRun.tsx', null, /const hard = reasons\.some\(\(reason\) => reason !== SENSITIVE\)[\s\S]*disabled=\{busy \|\| hard \|\| \(sensitive && !sure\)\}[\s\S]{0,140}actionApplyPatch\(actionId, patch\.id, sensitive \? true : undefined\)/, PATCH_BOUNDARY],
+  ['src/renderer/src/lib/action-results.ts', null, /\(status === 'failed' && resumable\)\) return[\s\S]*known\.some\(\(one\) => one\.result\.runId === runId\)\) return/, RESULT_ONCE],
   [APP_STORE, null, /browserPageContext: true,/, PAGE_GOES_ALONG],
   [PAGE_CHAT, null, /^(?![\s\S]*browserPageContext: false)[\s\S]*const includeContext = useApp\(s => s\.browserPageContext\)[\s\S]*browser\.pageContextSummary\(\)/, PAGE_GOES_ALONG],
   [BROWSER_VIEW, null, /untrusted_web_content: \{\s*untrusted: true[\s\S]*if \(await askBot\(target \|\| null, prompt\)\) await browser.markSent\(id\)/, 'Phase 9 only mark a successful handoff'],
@@ -534,7 +544,7 @@ const REQUIRED_CODE = [
   [`${CORE}config.rs`, null, /\bAGENT_ENV: &str = "ORCA_LITE_AGENT";/, ALONE],
   [`${CORE}agents.rs`, 'attempt', /\.envs\(self\.extra_env\.clone\(\)\)\s*\.env\("ORCA_LITE_ACCESS_MODE", self\.access\.as_str\(\)\)\s*\.env\(AGENT_ENV, "1"\)/, 'Phase 9 ' + ALONE],
   [BROWSER_CHILD, 'build', /^(?![\s\S]*\.add_child\()(?![\s\S]*\.with_download_started_handler\(\|_, _\| true\))[\s\S]*\.with_permission_handler\(\|_\| wry::PermissionResponse::Deny\)[\s\S]*\.with_new_window_req_handler\([\s\S]*wry::NewWindowResponse::Deny[\s\S]*\.with_navigation_handler\(move \|url\| match browser_policy::validate_navigation_url\(&url\)[\s\S]*\.build_as_child\(&parent_window\)[\s\S]*browser_native::install\(&view, callbacks\)/, 'Phase 9 isolated child and navigation policy'],
-  [CORE + 'browser_login.js', null, /if \(!submitted\) event\.preventDefault\(\)[\s\S]*window\.addEventListener\('submit', guard\)/, 'Phase 11A React 17+ bubble submit guard and GET secret leak block'],
+  [CORE + 'browser_login.js', null, /(?:if \(!submitted\) event\.preventDefault\(\)[\s\S]*window\.addEventListener\('submit', guard\)[\s\S]*){2}/, 'Phase 11A React 17+ bubble submit guard and GET secret leak block'],
   [BROWSER_NATIVE, null, /frame\.isMainFrame\(\)[\s\S]*validate_subframe_navigation_url\(&url\)[\s\S]*add_FrameNavigationStarting\(\s*&NavigationStartingEventHandler::create\([\s\S]*validate_subframe_navigation_url\(&uri\)/, 'Phase 11A main-frame-only blocked_reason and subframe protocol filter'],
   [BROWSER_NATIVE, null, /impl Drop for DialogResponder[\s\S]*complete_default_cancel\(\)[\s\S]*impl Drop for DownloadResponder[\s\S]*reply\.complete\(None\)[\s\S]*impl Drop for NativeHooks[\s\S]*NSEvent::removeMonitor/, 'Phase 11A Drop-safe native completion, deferral, and monitor cleanup guards'],
   [BROWSER_NATIVE, null, /validate_download_url\(&url\)[\s\S]*sanitize_download_filename\(&raw_name\)[\s\S]*add_DownloadStarting\([\s\S]*validate_download_url\(&url\)[\s\S]*sanitize_download_filename\(&raw_name\)/, 'Phase 11A confirmed download URL and filename sanitization on macOS and Windows'],
@@ -820,7 +830,18 @@ const REGRESSIONS = {
       'controls recording lifecycle, live step preview with vault:// masking, extract picker dialog, and stop-save',
       'shows explicit takeover controls without auto-bypass on 2FA/CAPTCHA/loop-guard and handles blocked state',
       'resumes after a manual login without asking for the login step again',
-      'clears the pending page-chat resize debounce timer on unmount'
+      'clears the pending page-chat resize debounce timer on unmount',
+      'offers all four ways on from a failed step, and none from a run that cannot go on',
+      'shows what the AI does while it goes on, and stops it at any time',
+      'shows what a hardened recording learned and takes it back with one click',
+      'never applies a patch over a hard boundary and asks before a sensitive one',
+      'takes back single recorded steps, shows the viewport and saves a Korean name as it is',
+      'runs a saved action from the toolbar, whose menu covers no page and follows the list'
+    ],
+    'components/chat/ActionResults.test.tsx': [
+      'brings the result of a browser action that had stopped back to its chat, once and as plain text',
+      'leaves out what the turn has itself, what may still go on and what belongs to no or another chat',
+      'shows the result in a chat whose first message never went out'
     ],
     'components/sidecar/SidecarBrowserLifecycle.test.tsx': [
       'hides the page on a tab, dock or page change and shows the same one again, but never closes it',
@@ -834,13 +855,19 @@ const REGRESSIONS = {
     'components/sidecar/SidecarBrowserTools.test.tsx': [
       'keeps the page attached from one question to the next until the user leaves it out',
       'shows what of the page goes along and warns when that is nothing',
-      'handles rapid consecutive browser:zoom-key events without dropping steps'
+      'handles rapid consecutive browser:zoom-key events without dropping steps',
+      'shows how a stopped browser action ended in the page chat that started it'
     ],
     'components/settings/BrowserActionSettings.test.tsx': [
       'searches actions, shows agent_defaults inheritance vs override, renames, duplicates, deletes, and syncs on actions-changed',
       'edits mode, Agent/Model/Effort, step details, reordering, Vault dropdown, and Post-Action',
       'runs test preview with outputs JSON, copies CLI command, and handles JSON export/import validation',
-      'resumes a stopped test run without forcing the finished login again'
+      'resumes a stopped test run without forcing the finished login again',
+      'goes on from a failed test run in every way and tells what the AI cost',
+      'keeps the ways on when a resume fails and stops a run that is still going',
+      'keeps the guide of an action by hand, chooses its recovery mode and restores an older version',
+      'shows a waiting patch in the list without any run',
+      'edits what a step has to lead to and loses nothing of a recorded step'
     ],
     'components/bots/Schedules.test.tsx': [
       'blocks saving with a friendly inline error for impossible or invalid Cron expressions'
