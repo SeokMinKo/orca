@@ -1144,6 +1144,7 @@ impl App {
         let mut skills = skills_mcp::skills_prompt(&skills);
         skills.push_str(&orca_lite_core::sidecar_cmd::agent_cmd_guidance());
         let history = self.db.messages(thread.id)?;
+        let asked = context::after_stop(&history, &asked);
         let mut context = match &bot {
             Some(bot) => context::for_bot(thread, bot, &self.db.items(Some(&thread.scope))?, &history, &asked),
             None => context::for_workspace(&history, &asked),
