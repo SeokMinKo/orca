@@ -21,13 +21,17 @@ impl Calls {
     fn record(&mut self, id: String, name: &str, target: &Value, status: &str, result: &Value, duration: Option<u64>) {
         let index = self.active.get(&id).map(|p| p.0).unwrap_or_else(|| {
             let i = self.rows.len();
-            self.rows.push(json!({"id":id,"name":name,"target":summary(target)}));
+            self.rows.push(json!({"id":id,"name":name,"target":summary(target),"startedAt":crate::log::now_ms()}));
             self.active.insert(id.clone(), (i, Instant::now()));
             i
         });
         let row = &mut self.rows[index];
         row["status"] = json!(status);
-        if status != "running" {
+        // Its input was still being written when it was first heard of.
+        if row["target"] == "" {
+            row["target"] = json!(summary(target));
+        }
+        if !matches!(status, "running" | "preparing") {
             let elapsed = self.active.remove(&id).unwrap().1.elapsed().as_millis() as u64;
             row["output"] = json!(summary(result));
             row["durationMs"] = json!(duration.unwrap_or(elapsed));
@@ -69,6 +73,11 @@ impl Calls {
             }
         }
         if v["parent_tool_use_id"].is_null() {
+            // Writing a long file into a call takes a while; its name is known from the start.
+            let block = &v["event"]["content_block"];
+            if v["event"]["type"] == "content_block_start" && block["type"] == "tool_use" {
+                self.record(summary(&block["id"]), block["name"].as_str().unwrap_or("Tool"), &Value::Null, "preparing", &Value::Null, None);
+            }
             for b in v["message"]["content"].as_array().into_iter().flatten() {
                 match b["type"].as_str() {
                     Some("tool_use") => {
@@ -175,6 +184,7 @@ mod tests {
     fn completions_match_calls_across_providers() {
         let mut c = Calls::default();
         for v in [
+            json!({"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","id":"a","name":"Read","input":{}}}}),
             json!({"type":"item.started","item":{"type":"command_execution","id":"c","command":"ls"}}),
             json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","id":"a","input":{"file_path":"src/lib.rs"}}]}}),
             json!({"event":"step_update","step_update":{"step_type":"tool","step_index":7,"tool_name":"Edit","state":"ACTIVE"}}),
@@ -195,10 +205,10 @@ mod tests {
         assert_eq!((&rest[1]["target"], &rest[1]["status"]), (&json!("rm x"), &json!("failed")));
         assert_eq!(classify_issues(&rest)[0]["kind"], "permission_blocked");
         assert_eq!(c.rows.len(), 3);
-        assert_eq!(c.rows[0]["durationMs"], 32);
-        assert_eq!(c.rows[0]["output"], "out");
-        assert_eq!(c.rows[1]["target"], "src/lib.rs");
-        assert_eq!(c.rows[1]["status"], "failed");
+        assert_eq!(c.rows[1]["durationMs"], 32);
+        assert_eq!(c.rows[1]["output"], "out");
+        assert_eq!(c.rows[0]["target"], "src/lib.rs");
+        assert_eq!(c.rows[0]["status"], "failed");
         assert_eq!(c.rows[2]["status"], "done");
     }
 }

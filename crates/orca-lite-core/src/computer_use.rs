@@ -2,6 +2,7 @@
 //! to it over a private one-time socket and waits until it is gone, so nothing stays in memory between
 //! commands. Windows has a script instead; see `runtime`.
 
+use crate::browser_actions::DesktopAct;
 use crate::config::{write_atomic, Config};
 use crate::log::now_ms;
 use serde::{Deserialize, Serialize};
@@ -340,6 +341,48 @@ fn refuse_shortcut(params: &Value, windows: bool) -> Res<()> {
     }
 }
 
+// --- one step of a recorded action
+
+/// Clicks, types or presses a key in a program, once the named element is there. `call` is `run` with its settings.
+pub fn step(mut call: impl FnMut(&str, Value) -> Res<Value>, app: &str, act: DesktopAct, target: Option<&str>, text: &str, timeout: Duration) -> Res<()> {
+    let with = |more: Value| {
+        // Indexes of an element count only for the one who saw it.
+        let mut params = json!({ "app": app, "session": "browser-action", "noScreenshot": true });
+        for (key, value) in more.as_object().into_iter().flatten() {
+            params[key] = value.clone();
+        }
+        params
+    };
+    let element = match target {
+        None => None,
+        Some(target) => {
+            let seen = call("wait", with(json!({ "enabled": target, "timeout": timeout.as_millis() as u64 })))?;
+            Some(the_one(&seen["wait"]["matches"], target)?)
+        }
+    };
+    let (command, params) = match (act, element) {
+        (DesktopAct::Click, Some(index)) => ("click", json!({ "elementIndex": index, "restoreWindow": true })),
+        (DesktopAct::Click, None) => return Err(Failure::new("invalid_argument", "say what to click")),
+        (DesktopAct::Type, Some(index)) => ("set-value", json!({ "elementIndex": index, "value": text })),
+        (DesktopAct::Type, None) => ("type-text", json!({ "text": text, "restoreWindow": true })),
+        (DesktopAct::Key, _) => (if text.contains('+') { "hotkey" } else { "press-key" }, json!({ "key": text, "restoreWindow": true })),
+    };
+    call(command, with(params)).map(drop)
+}
+
+/// The only element with this name, or the only one that contains it. Never a guess between two.
+fn the_one(matches: &Value, target: &str) -> Res<i64> {
+    let matches: Vec<(i64, &str)> = matches.as_array().into_iter().flatten().filter_map(|m| Some((m["index"].as_i64()?, m["text"].as_str()?))).collect();
+    let wanted = target.trim().to_lowercase();
+    // A line is the role, the name and then what else there is to say.
+    let named = |text: &str| text.to_lowercase().split(", ").next().is_some_and(|name| name.strip_suffix(&wanted).is_some_and(|role| role.ends_with(' ')));
+    let exact: Vec<_> = matches.iter().filter(|(_, text)| named(text)).collect();
+    match (exact.as_slice(), matches.as_slice()) {
+        ([(index, _)], _) | ([], [(index, _)]) => Ok(*index),
+        _ => Err(Failure::new("ambiguous", format!("{} elements are called {target:?}", exact.len().max(matches.len())))),
+    }
+}
+
 // --- wait
 
 /// Lines of the tree that name an element, with its index, whose text contains `needle`.
@@ -423,6 +466,32 @@ mod tests {
         std::fs::write(&program, format!("#!/bin/sh\necho $$ > {}\n{script}\n", tmp.path().join("pid").display())).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         (tmp, config, program)
+    }
+
+    #[test]
+    fn a_desktop_step_acts_on_the_one_element_it_names() {
+        let run = |tree: &str, act, target, text: &str| {
+            let mut done = Vec::new();
+            let result = step(
+                |command, params| {
+                    if command == "wait" {
+                        let found = check(("enabled", params["enabled"].as_str().unwrap()), &json!({ "snapshot": { "treeText": tree } }));
+                        return Ok(json!({ "wait": { "matches": found.map_err(|e| Failure::new("wait_timeout", e))? } }));
+                    }
+                    done.push(format!("{command} {} {}{}", params["elementIndex"], params["key"], params["value"]));
+                    Ok(json!({}))
+                },
+                "Excel", act, target, text, Duration::ZERO,
+            );
+            result.map(|()| done.concat()).map_err(|e| e.code)
+        };
+        let dialog = "0 window Open\n\t1 button Open, Primary Action: Invoke\n\t2 button Open as copy\n\t3 edit File name:, Value: a\n\t4 button Cancel";
+        assert_eq!(run(dialog, DesktopAct::Type, Some("file name:"), "C:\\a.csv"), Ok("set-value 3 null\"C:\\\\a.csv\"".into()));
+        assert_eq!(run(dialog, DesktopAct::Click, Some("Cancel"), ""), Ok("click 4 nullnull".into()));
+        assert_eq!(run(dialog, DesktopAct::Click, Some("copy"), ""), Ok("click 2 nullnull".into()));
+        assert_eq!(run(dialog, DesktopAct::Click, Some("Open"), ""), Err("ambiguous".into()), "the window has the same name");
+        assert_eq!(run(dialog, DesktopAct::Click, Some("Delete"), ""), Err("wait_timeout".into()));
+        assert_eq!(run(dialog, DesktopAct::Key, None, "ctrl+s"), Ok("hotkey null \"ctrl+s\"null".into()));
     }
 
     #[cfg(unix)]

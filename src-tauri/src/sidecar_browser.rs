@@ -31,6 +31,8 @@ use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::oneshot;
 use wry::{PageLoadEvent, WebContext, WebView, WebViewBuilder};
 
+#[path = "browser_input.rs"]
+mod input;
 #[path = "browser_replay.rs"]
 mod replay;
 pub use replay::*;
@@ -1115,6 +1117,8 @@ enum Response {
     Dom {
         id: String,
         rx: oneshot::Receiver<Value>,
+        /// The request, for a click or typing that goes on outside the page.
+        payload: Value,
         max: Option<usize>,
         context: Option<(String, usize, u64)>,
         browser: String,
@@ -1351,12 +1355,16 @@ fn start(handle: &AppHandle, request: Request, key: Option<String>) -> Res<Respo
                 payload["target"] = json!(target);
             }
             if let (Some(token), "click" | "type" | "scroll") = (replay::token(), operation) {
+                // The recorder takes real input itself, and would have it twice.
                 payload["record"] = json!(token);
+            } else if matches!(operation, "click" | "type") {
+                input::offer(&mut payload);
             }
             let (id, rx) = evaluate(&browser, &payload)?;
             return Ok(Response::Dom {
                 id,
                 rx,
+                payload,
                 max,
                 context,
                 browser: browser.id.clone(),
@@ -1457,17 +1465,27 @@ async fn dispatch(app: AppHandle, request: Request, key: Option<String>) -> Res<
         Response::Dom {
             id,
             rx,
+            payload,
             max,
             context,
             browser,
         } => {
             let received = tokio::time::timeout(TIMEOUT, rx).await;
+            let owner = browser.clone();
+            main_thread(&app, move |_| {
+                checked(Some(&owner))?.session.pending.borrow_mut().remove(&id);
+                Ok(())
+            })
+            .await?;
+            let mut value = received
+                .map_err(|_| "Browser script timed out")?
+                .map_err(|_| "Browser page changed")?;
+            if value.get("native").is_some() {
+                // A click that opens another page has worked.
+                value = input::finish(&app, Some(&browser), payload, Some(value), false).await?.unwrap_or(json!({"ok":true}));
+            }
             main_thread(&app, move |handle| {
                 let browser = checked(Some(&browser))?;
-                browser.session.pending.borrow_mut().remove(&id);
-                let value = received
-                    .map_err(|_| "Browser script timed out")?
-                    .map_err(|_| "Browser page changed")?;
                 let session = &browser.session;
                 let previous = session.state.borrow().url.clone();
                 let result = if let Some((url, limit, document)) = context {

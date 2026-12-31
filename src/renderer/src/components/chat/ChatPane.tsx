@@ -56,6 +56,7 @@ import { InterruptedBar } from '../shell/Interrupted'
 import { ContextChip } from '../sidecar/ContextChip'
 import { ActionResults, useResults } from './ActionResults'
 import { DaySeparator, ReplyTime, Time } from './MessageTime'
+import { Progress } from './Progress'
 import { AgentPicker, asksItself, ModePicker, PastAccess } from './AgentPicker'
 import { ChatMenu, placeInside, type ChatMenuItem } from './ChatMenu'
 import { RailButtons } from './ChatRail'
@@ -300,9 +301,16 @@ function MessageRow({ message, agent, mode, root, actions, last, find }: {
         </aside>
       )}
       {/* Paths inside this workspace read better without its long location. */}
-      {message.toolCalls?.length ? <ToolCalls calls={message.toolCalls} running={running} find={find} />
+      {message.progress?.length ? (
+        <Progress
+          message={message}
+          short={(text) => text.replaceAll(`${root}/`, '').replaceAll(`${root}\\`, '')}
+          text={(text, key) => <Markdown key={key} text={text} find={find} />}
+          mark={(text) => <Marked text={text} find={find} />}
+        />
+      ) : message.toolCalls?.length ? <ToolCalls calls={message.toolCalls} running={running} find={find} />
         : <Tools find={find} tools={message.tools.map((tool) => tool.replaceAll(`${root}/`, '').replaceAll(`${root}\\`, ''))} />}
-      {message.content ? <Markdown text={message.content} find={find} /> : null}
+      {message.content && !message.progress?.length ? <Markdown text={message.content} find={find} /> : null}
       {message.error ? <ErrorNote><Marked text={message.error} find={find} /></ErrorNote> : null}
       {message.fallback?.fellBack && message.fallback.actual ? (
         <FallbackBadge trace={message.fallback} actual={message.fallback.actual} answered={message.status === 'done'} />

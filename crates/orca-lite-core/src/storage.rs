@@ -8,7 +8,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
-const MIGRATIONS: [&str; 15] = ["
+const MIGRATIONS: [&str; 16] = ["
 CREATE TABLE repos (
   id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL, added_at INTEGER NOT NULL
 );
@@ -226,7 +226,8 @@ ALTER TABLE messages_v7 RENAME TO messages;
 CREATE INDEX messages_thread ON messages(thread_id, id);
 ", include_str!("phase7.sql"), include_str!("automation.sql"), include_str!("phase8.sql"), include_str!("phase8_events.sql"),
     "ALTER TABLE threads ADD COLUMN model TEXT; ALTER TABLE threads ADD COLUMN effort TEXT;",
-    include_str!("wave_b.sql"), include_str!("chat_events.sql"), include_str!("group_chat.sql")];
+    include_str!("wave_b.sql"), include_str!("chat_events.sql"), include_str!("group_chat.sql"),
+    "ALTER TABLE messages ADD COLUMN progress_json TEXT NOT NULL DEFAULT '[]';"];
 
 #[path = "automation.rs"]
 mod automation;
@@ -294,6 +295,8 @@ pub struct Message {
     pub content: String,
     pub tools: Vec<String>,
     pub tool_calls: Vec<Value>,
+    /// The order of texts, thoughts and tool calls, see `progress`. Empty for replies from before it was kept.
+    pub progress: Vec<Value>,
     pub session_id: Option<String>,
     pub permission_mode: Option<String>,
     pub decided: bool,
@@ -817,7 +820,7 @@ impl Db {
     pub fn recent_messages(&self, thread_id: i64, limit: i64) -> Res<Vec<Message>> {
         self.list(
             "SELECT id, thread_id, role, content, tools, status, error, duration_ms, created_at,tool_calls_json,session_id,permission_mode,
-             EXISTS(SELECT 1 FROM settings WHERE key='approval:' || messages.id),fallback_json,usage_json
+             EXISTS(SELECT 1 FROM settings WHERE key='approval:' || messages.id),fallback_json,usage_json,progress_json
              FROM (SELECT * FROM messages WHERE thread_id=?1 ORDER BY id DESC LIMIT ?2) AS messages ORDER BY id",
             params![thread_id,limit],
             |r| {
@@ -837,6 +840,7 @@ impl Db {
                     created_at: r.get(8)?,
                     fallback: json_value(r.get(13)?),
                     usage: json_value(r.get(14)?),
+                    progress: serde_json::from_str(&r.get::<_, String>(15)?).unwrap_or_default(),
                 })
             },
         )
@@ -1482,7 +1486,7 @@ mod tests {
             for (table, rows) in PHASE_1_TABLES[..10].iter().zip(&before) {
                 assert_eq!(&read(&conn, table), rows, "{}", table.0);
             }
-            assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(15)"]);
+            assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(16)"]);
             assert_eq!(dump(&conn, "PRAGMA foreign_keys"), ["Integer(1)"]);
             assert!(dump(&conn, "PRAGMA foreign_key_check").is_empty());
             let names = read(&conn, &PHASE_1_TABLES[10]).join(" ");
@@ -1524,7 +1528,7 @@ mod tests {
             ("process_instances", "id,role,pid,started_at"),
         ];
         let read = |conn: &Connection| TABLES.map(|(table, columns)| dump(conn, &format!("SELECT {columns} FROM {table} ORDER BY 1")));
-        let columns = |conn: &Connection| ["threads", "messages"].map(|t| dump(conn, &format!("SELECT name,type,\"notnull\",dflt_value,pk FROM pragma_table_info('{t}') WHERE name NOT IN ('session_profile','model','effort') ORDER BY cid")));
+        let columns = |conn: &Connection| ["threads", "messages"].map(|t| dump(conn, &format!("SELECT name,type,\"notnull\",dflt_value,pk FROM pragma_table_info('{t}') WHERE name NOT IN ('session_profile','model','effort','progress_json') ORDER BY cid")));
         let (before, shape) = {
             let conn = Connection::open(&path).unwrap();
             conn.execute_batch(&MIGRATIONS[..6].concat()).unwrap();
@@ -1553,7 +1557,7 @@ mod tests {
             let conn = db.conn();
             assert_eq!(read(&conn), before);
             assert_eq!(columns(&conn), shape, "the same columns in the same order");
-            assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(15)"]);
+            assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(16)"]);
             assert!(dump(&conn, "PRAGMA foreign_key_check").is_empty());
             let names = dump(&conn, "SELECT name FROM sqlite_master").join(" ");
             for name in ["threads_scope", "messages_thread", "clear_message_owner", "interruptions_thread", "queued_turns_thread"] {

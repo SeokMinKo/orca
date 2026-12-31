@@ -548,3 +548,37 @@ test('the rest of a login form is recorded as part of the login and its button i
   assert.deepEqual(p.events().map((e) => [e.kind, e.login]), [['password_detected', undefined], ['check', true]])
   p.window.close()
 })
+
+test('real input is only asked for where it reaches the element, and a press that misses is stopped', () => {
+  const p = page('<button id="go">Go</button><button id="other">Other</button><input id="q">')
+  const box = { x: 10, y: 20, width: 40, height: 10 }
+  p.window.HTMLElement.prototype.getBoundingClientRect = () => box
+  Object.defineProperty(p.window.document, 'visibilityState', { value: 'visible' })
+  let top = p.$('#go')
+  p.window.document.elementFromPoint = () => top
+  const clicked = []
+  for (const el of p.window.document.querySelectorAll('button')) el.addEventListener('click', () => clicked.push(el.id))
+  const landed = () => { p.sent.length = 0; p.run({ action: 'landed' }, 'id'); return p.sent[0].result.landed }
+  const click = () => p.act({ kind: 'click', anchor: { css: '#go' } }, { native: true })
+
+  const asked = click()
+  assert.deepEqual([asked.native.kind, asked.native.x, asked.native.y, clicked.length], ['click', 30, 25, 0])
+  p.fire(p.$('#other'), 'pointerdown')
+  p.fire(p.$('#other'), 'click')
+  assert.deepEqual([landed(), clicked], [false, []])
+
+  click()
+  p.fire(p.$('#go'), 'pointerdown')
+  p.fire(p.$('#go'), 'click')
+  assert.deepEqual([landed(), clicked], [true, ['go']])
+  p.fire(p.$('#other'), 'click')
+  assert.deepEqual(clicked, ['go', 'other'], 'the user has the page back')
+  assert.equal(landed(), true, 'a new page counts as reached, or the step would run twice')
+
+  // Something lies over it: the step is done in the page, as before.
+  top = p.$('#other')
+  assert.equal(click().native, undefined)
+  assert.deepEqual(clicked, ['go', 'other', 'go'])
+  assert.equal(p.act({ kind: 'type', anchor: { css: '#q' }, text: 'ab', clear: true }, { native: true }).native.text, 'ab')
+  assert.equal(p.$('#q').value, '')
+})

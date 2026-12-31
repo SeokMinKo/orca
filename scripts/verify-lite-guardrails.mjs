@@ -91,7 +91,7 @@ const BANNED_CODE = [
   [/^(?!crates\/orca-lite-(?:daemon|cli)\/|crates\/orca-lite-core\/(?:src\/(?:lib|statusline)|tests\/stale_dirs)\.rs$|src-tauri\/src\/(?:lib|commands)\.rs$)(?:crates|src-tauri|native)\/.*\.rs$/, /status_?line/i, 'a repository must not bring a status line command; it comes only from the settings of the app'],
   [/^src\/renderer\//, /\bMap\.groupBy|Object\.groupBy/, 'missing before Safari 17.4; macOS 13 has 16'],
   [/^src\/renderer\//, /\bfetch\s*\(|XMLHttpRequest|WebSocket\s*\(|sendBeacon|EventSource\s*\(/, 'the page never talks to a network'],
-  [/^(?!crates\/orca-lite-core\/src\/(?:mcp_http|update)\.rs$)(src-tauri|crates\/[^/]+|native\/(?:orca-terminal-host|orca-sidecar))\/src\//, /\breqwest|\bhyper::|\bureq\b|TcpStream|TcpListener|UdpSocket/, 'the core never talks to a network'],
+  [/^(?!crates\/orca-lite-core\/src\/(?:mcp_http|update|opencode)\.rs$)(src-tauri|crates\/[^/]+|native\/(?:orca-terminal-host|orca-sidecar))\/src\//, /\breqwest|\bhyper::|\bureq\b|TcpStream|TcpListener|UdpSocket/, 'the core never talks to a network'],
   [/^crates\/orca-lite-daemon\//, /\bumask\(/, "the mask belongs to the whole process, so two threads changing it leave it wrong; give each file its mode"],
   [/^native\/computer-use-macos\//, /stablyai|github\.electron|isElectronSidecar|isBunSidecar/i, 'the helper trusts only the programs of this app']
 ]
@@ -213,6 +213,7 @@ const ONCE = 'interrupted work is resumed at most once, in the transaction that 
 const GONE = 'dismissed work is never offered again'
 const LIVE = 'only work of a process that ended is interrupted, never that of a live daemon'
 const ALONE = 'whatever runs without the user carries ORCA_LITE_AGENT, set last so nothing overrides it'
+const OWN_SERVER = 'the OpenCode server that the app starts is on this computer, and nothing else hears its password'
 const USER = 'only the user resumes or dismisses work and approves a status line, never an agent'
 const KILL = 'a status line that ends, hangs or is replaced leaves no process behind'
 const STALE = 'PWD and OLDPWD of the shell that started the app reach no child, in any spelling'
@@ -692,6 +693,9 @@ const REQUIRED_CODE = [
   [`${CORE}interrupted.rs`, 'interrupt_stale_messages', /\(Some\(instance\), _\) => self\.instance_alive\(&instance\)[\s\S]*\bif !alive && self\.interrupt_message\([\s\S]*\bif !self\.instance_alive\([^\n]* && self\.interrupt_queued\(/, LIVE],
   [`${CORE}storage.rs`, 'finish_message', / WHERE id = \?1 AND status = 'running'"/, 'a killed agent must not overwrite its interrupted reply'],
   [`${CORE}agents.rs`, 'shutdown', /\bstopping\.store\(true[\s\S]*\.interrupt_message\([\s\S]*\btree\.kill\(\)/, 'a shutdown marks a reply as interrupted before it kills the agent'],
+  [`${CORE}opencode.rs`, 'own_address', /url::Url::parse\(url\)[\s\S]*\(parsed\.host_str\(\) == Some\("127\.0\.0\.1"\) && parsed\.port\(\)\.is_some\(\)\)\.then/, OWN_SERVER],
+  [`${CORE}opencode.rs`, 'start', /\bown_address\(/, OWN_SERVER],
+  [`${CORE}opencode.rs`, 'connect', /^(?!(?:[\s\S]*\bureq::Agent::config_builder\(){2})[\s\S]*\.proxy\(None\)\.max_redirects\(0\)/, OWN_SERVER],
   [`${CORE}config.rs`, null, /\bAGENT_ENV: &str = "ORCA_LITE_AGENT";/, ALONE],
   [`${CORE}agents.rs`, 'attempt', /\.envs\(self\.extra_env\.clone\(\)\)\s*\.env\("ORCA_LITE_ACCESS_MODE", self\.access\.as_str\(\)\)\s*\.env\(AGENT_ENV, "1"\)/, 'Phase 9 ' + ALONE],
   [BROWSER_CHILD, 'build', /^(?![\s\S]*\.add_child\()(?![\s\S]*\.with_download_started_handler\(\|_, _\| true\))[\s\S]*\.with_permission_handler\(\|_\| wry::PermissionResponse::Deny\)[\s\S]*\.with_new_window_req_handler\([\s\S]*wry::NewWindowResponse::Deny[\s\S]*\.with_navigation_handler\(move \|url\| match browser_policy::validate_navigation_url\(&url\)[\s\S]*\.build_as_child\(&parent_window\)[\s\S]*browser_native::install\(&view, callbacks\)/, 'Phase 9 isolated child and navigation policy'],

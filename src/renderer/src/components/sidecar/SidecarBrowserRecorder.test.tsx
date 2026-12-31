@@ -344,6 +344,17 @@ const ends = async (result: ActionRunResult) => {
 }
 const bar = () => document.querySelector<HTMLElement>('[aria-label="액션 재생 상태"]')!
 
+it('names what a run does outside the browser before the user allows it', async () => {
+  const { ipc } = await setup()
+  await plays({ ...failed, status: 'takeover_required', reason: 'desktop_confirmation', error: 'Excel: "저장" 누르기' })
+  expect(bar().textContent).toContain('Excel: "저장" 누르기')
+  expect(sent(ipc, 'browser_action_resume')).toStrictEqual([])
+  expect(bar().textContent).not.toContain('이어가기')
+  await press('허용하고 실행', bar())
+  await press('이 스텝 건너뛰기', bar())
+  expect(sent(ipc, 'browser_action_resume')).toStrictEqual(['retry', 'skip'].map((mode) => ({ runId: 'run-9', mode })))
+})
+
 it('offers all four ways on from a failed step, and none from a run that cannot go on', async () => {
   const { ipc } = await setup()
   for (const label of ['재시도', 'AI로 여기서부터 이어가기', '이 스텝 건너뛰기', '중단']) {
