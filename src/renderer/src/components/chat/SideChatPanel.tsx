@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
   ArrowUp,
   ArrowUpRight,
@@ -20,7 +20,7 @@ import { Button } from '@/components/ui/button'
 import { LoadingSpinner } from '@/components/ui/LoadingSpinner'
 import { cn } from '@/lib/class-names'
 import { useOutline } from '@/lib/chat-outline'
-import { compact, dollars, duration } from '@/lib/format'
+import { compact, dollars } from '@/lib/format'
 import { errorText, log, report, type AccessMode, type Limit, type Thread, type ThreadKind, type Usage } from '@/lib/ipc'
 import { skillContext } from '@/lib/local'
 import { limitText } from '@/lib/reasons'
@@ -38,8 +38,10 @@ import {
 } from '@/lib/sideChat'
 import { ImeTextarea } from '@/lib/text-input/ime/ime-text-field'
 import { goTo, insertIntoMainComposer, preferredAgent, useApp } from '@/store/app-store'
+import { t } from '@/lib/i18n'
 import { Empty, ErrorNote, IconButton } from '../shell/common'
-import { AgentPicker, asksItself, FullAccessBadge, ModePicker } from './AgentPicker'
+import { DaySeparator, ReplyTime, Time } from './MessageTime'
+import { AgentPicker, asksItself, ModePicker, PastAccess } from './AgentPicker'
 import { DeferredMarkdown as Markdown } from './DeferredMarkdown'
 import { checkModel, ModelPicker, useAgentSettings } from './ModelEffort'
 import { useSkills } from './SkillPicker'
@@ -74,9 +76,9 @@ function SideUsage({ usage }: { usage: Usage }) {
 }
 
 const ENDED: Partial<Record<SideChatMessage['status'], string>> = {
-  cancelled: 'Stopped',
-  interrupted: 'Interrupted',
-  failed: 'Failed'
+  cancelled: t('Stopped'),
+  interrupted: t('Interrupted'),
+  failed: t('Failed')
 }
 
 function QuoteChips({
@@ -138,6 +140,7 @@ function QuoteChips({
 function SideMessageItem({
   message,
   agentLabel,
+  mode,
   copied,
   promoting,
   onCopy,
@@ -146,6 +149,7 @@ function SideMessageItem({
 }: {
   message: SideChatMessage
   agentLabel: string
+  mode: AccessMode
   copied: boolean
   promoting: boolean
   onCopy: () => void
@@ -164,6 +168,7 @@ function SideMessageItem({
             {message.includeMainSnapshot && <span className="rounded bg-muted px-1.5 py-0.5">메인 맥락 포함</span>}
           </div>
         )}
+        <span className="text-2xs text-chat-foreground-faint"><Time at={message.createdAt} /></span>
       </div>
     )
   }
@@ -189,7 +194,7 @@ function SideMessageItem({
           <summary className="flex cursor-pointer list-none items-center gap-1 rounded py-0.5 outline-none select-none focus-visible:ring-1 focus-visible:ring-ring">
             <Wrench className="size-3 shrink-0" />
             <span className="min-w-0 wrap-anywhere">
-              {message.tools.length === 1 ? message.tools[0] : `${message.tools.length} steps, last: ${message.tools.at(-1)}`}
+              {message.tools.length === 1 ? message.tools[0] : t`${message.tools.length} steps, last: ${message.tools.at(-1)}`}
             </span>
             <ChevronRight className="size-3 shrink-0 transition-transform group-open/tools:rotate-90" />
           </summary>
@@ -207,7 +212,8 @@ function SideMessageItem({
           <>
             <LoadingSpinner className="size-3" />
             <span className="truncate">{agentLabel} 답변 중…</span>
-            {message.permissionMode === 'full' ? <FullAccessBadge /> : null}
+            <ReplyTime at={message.createdAt} took={null} running />
+            <PastAccess then={message.permissionMode} now={mode} />
           </>
         ) : (
           <>
@@ -215,8 +221,8 @@ function SideMessageItem({
             {message.model ? <span className="truncate text-muted-foreground">· {message.model}</span> : null}
             {message.effort ? <span className="truncate text-muted-foreground">· {message.effort}</span> : null}
             {ENDED[message.status] ? <span className="text-chat-warning">{ENDED[message.status]}</span> : null}
-            {message.permissionMode === 'full' ? <FullAccessBadge /> : null}
-            {message.durationMs !== null ? <span className="tabular-nums">{duration(message.durationMs)}</span> : null}
+            <ReplyTime at={message.createdAt} took={message.durationMs} />
+            <PastAccess then={message.permissionMode} now={mode} />
             {message.usage ? <SideUsage usage={message.usage} /> : null}
           </>
         )}
@@ -464,8 +470,8 @@ function SideChatThread({
 
   const running = (state?.running ?? false) || messages.some((m) => m.status === 'running')
   const pendingApprovalId = !running ? state?.pendingApprovalMessageId ?? null : null
-  const locked = running ? 'Locked until this reply is done' : undefined
-  const skillLocked = confirm ? 'Confirm or deny this request first' : sending ? 'Sending request' : locked
+  const locked = running ? t('Locked until this reply is done') : undefined
+  const skillLocked = confirm ? t('Confirm or deny this request first') : sending ? t('Sending request') : locked
 
   const settingsOf = useAgentSettings()
   const agentSettings = settingsOf.of(agentId)
@@ -691,17 +697,20 @@ function SideChatThread({
           </Empty>
         ) : (
           <div className="flex min-w-0 flex-col gap-3.5">
-            {messages.map((msg) => (
+            {messages.map((msg, index) => (
+              <Fragment key={msg.id}>
+              <DaySeparator at={msg.createdAt} before={messages[index - 1]?.createdAt} />
               <SideMessageItem
-                key={msg.id}
                 message={msg}
                 agentLabel={nameOf(msg.agentId ?? agentId)}
+                mode={mode}
                 copied={copiedId === msg.id}
                 promoting={promoting}
                 onCopy={() => copyMessage(msg)}
                 onSendToMain={() => sendToMain(msg)}
                 onPromote={() => void promote(msg.id)}
               />
+              </Fragment>
             ))}
           </div>
         )}
@@ -714,10 +723,10 @@ function SideChatThread({
           </strong>
           {confirm && confirm.message !== localDraft.draft.trim() ? <p className="scrollbar-sleek max-h-24 w-full overflow-y-auto wrap-anywhere whitespace-pre-wrap">{confirm.message}</p> : null}
           <Button type="button" size="xs" variant="ghost" disabled={sending} onClick={() => void decide(false)}>
-            Deny
+            {t('Deny')}
           </Button>
           <Button type="button" size="xs" disabled={sending} onClick={() => void decide(true)}>
-            Approve &amp; Apply
+            {t('Approve & Apply')}
           </Button>
         </div>
       )}

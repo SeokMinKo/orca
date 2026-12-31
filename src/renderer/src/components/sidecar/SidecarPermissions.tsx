@@ -1,14 +1,15 @@
 import type { SidecarPermissions } from '@/lib/sidecar'
+import { t } from '@/lib/i18n'
 
 export function PermissionDetails({ permissions }: { permissions: SidecarPermissions }) {
-  const state = (enabled: boolean) => enabled ? 'Allowed' : 'Off'
+  const state = (enabled: boolean) => enabled ? t('Allowed') : t('Off')
   const fields = [
-    ['Run commands', state(permissions.exec)],
-    ['Network declared by scripts', state(permissions.network)],
-    ['Environment variables', permissions.envAllow.join(', ') || 'None'],
-    ['Send questions to chat', state(permissions.askBot)],
-    ['Open web links', state(permissions.openUrl)],
-    ['Actions', permissions.actions.join(', ') || 'None']
+    [t('Run commands'), state(permissions.exec)],
+    [t('Network declared by scripts'), state(permissions.network)],
+    [t('Environment variables'), permissions.envAllow.join(', ') || t('None')],
+    [t('Send questions to chat'), state(permissions.askBot)],
+    [t('Open web links'), state(permissions.openUrl)],
+    [t('Actions'), permissions.actions.join(', ') || t('None')]
   ]
   return <dl className="grid gap-1 text-xs">
     {fields.map(([label, value]) => <div key={label} className="grid grid-cols-2 gap-2">

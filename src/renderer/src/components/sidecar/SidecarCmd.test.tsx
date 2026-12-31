@@ -28,6 +28,7 @@ vi.mock('@xterm/xterm', () => ({ Terminal: class implements Fake {
   onResize(handler: (to: { cols: number; rows: number }) => void) { this.size = handler }
   reset() { this.screen = '' }
   loadAddon() {} open() {} onBinary() {} dispose() {} focus() {}
+  attachCustomKeyEventHandler() {}
 } }))
 
 const base64 = (text: string): string => encodeBase64(new TextEncoder().encode(text))

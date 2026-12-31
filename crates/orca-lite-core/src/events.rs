@@ -19,7 +19,9 @@ use std::time::Duration;
 
 type Res<T> = Result<T, String>;
 
-pub const KINDS: [&str; 5] = ["item.needs_you", "gate.created", "worker.done", "worker.failed", "automation.failed"];
+pub const KINDS: [&str; 9] = [
+    "item.needs_you", "gate.created", "worker.done", "worker.failed", "automation.failed", "chat.done", "chat.failed", "chat.approval", "group.done",
+];
 const SETTING: &str = "notifications";
 /// An event that nobody handled for this long is history.
 pub(crate) const EXPIRY_MS: i64 = 10 * 60 * 1000;
@@ -62,6 +64,10 @@ fn text(kind: &str, title: &str, bot: Option<&str>) -> (String, String) {
         "gate.created" => "Decision needed",
         "worker.done" => "Worker finished",
         "worker.failed" => "Worker failed",
+        "chat.done" => "Reply finished",
+        "chat.failed" => "Reply failed",
+        "chat.approval" => "Plan waits for approval",
+        "group.done" => "Discussion finished",
         _ => "Automation failed",
     };
     let head = bot.map_or_else(|| head.to_string(), |bot| format!("{head} · {bot}"));
@@ -286,6 +292,35 @@ mod tests {
         let last = recent(&db, 1).unwrap().remove(0);
         assert_eq!((&last["kind"], &last["title"], &last["subject"]), (&json!("automation.failed"), &json!("nightly"), &json!(run)));
         assert!(id > 0 && !json!(recent(&db, 100).unwrap()).to_string().contains("secret-output"));
+    }
+
+    #[test]
+    fn a_reply_is_told_once_unless_its_chat_is_on_screen() {
+        let (_tmp, db) = fixture();
+        let end = |mode: &str, status: &'static str, session: Option<&str>| {
+            let thread = db.create_thread("worktree", "/w", "claude", mode).unwrap().id;
+            db.conn().execute(
+                "INSERT INTO messages(thread_id,role,content,status,created_at,permission_mode,session_id) VALUES(?1,'assistant','','running',1,?2,?3)",
+                params![thread, mode, session],
+            ).unwrap();
+            let id = db.conn().last_insert_rowid();
+            let finish = move |db: &Db| db.conn().execute("UPDATE messages SET status=?2 WHERE id=?1", params![id, status]).unwrap();
+            (thread, finish)
+        };
+        for (mode, status, session) in [("edit", "done", None), ("read", "failed", None), ("ask", "done", Some("s"))] {
+            let (_, finish) = end(mode, status, session);
+            finish(&db);
+            finish(&db);
+        }
+        assert_eq!(kinds(&db), ["chat.done", "chat.failed", "chat.approval"]);
+        let (thread, finish) = end("edit", "done", None);
+        db.watch_chat(Some(thread)).unwrap();
+        finish(&db);
+        assert_eq!(kinds(&db).len(), 3, "the user saw it");
+        db.watch_chat(None).unwrap();
+        let (_, finish) = end("edit", "cancelled", None);
+        finish(&db);
+        assert_eq!(kinds(&db).len(), 3, "the user stopped it");
     }
 
     #[test]

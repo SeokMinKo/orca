@@ -11,6 +11,11 @@ const form = '<form method="post"><input type="email"><input type="password"><bu
 function page(html) {
   const { window } = new JSDOM(html, { url: origin, runScripts: 'outside-only' })
   window.HTMLElement.prototype.getClientRects = function () { return this.hidden ? [] : [{}] }
+  // What stays for a page that encrypts after the click is gone once these ran.
+  const later = []
+  const { setTimeout } = window
+  window.setTimeout = (run, ms) => ms === 2000 ? later.push(run) : setTimeout(run, ms)
+  window.wiped = (field) => { later.splice(0).forEach((run) => run()); return field.value === '' }
   return window
 }
 
@@ -49,7 +54,7 @@ test('blind submission rechecks origin and form before using the secret and retu
   })
   assert.equal(run(meta, () => 'marker'), 'submitted')
   assert.deepEqual(submitted, ['alice@example.com', 'marker'])
-  assert.equal(password.value, '')
+  assert.ok(w.wiped(password))
   w.close()
 })
 
@@ -95,7 +100,7 @@ test('React 17+ root-delegated form without method succeeds while un-prevented G
   assert.equal(run1({ origin, username: 'react@example.com' }), 'ready')
   assert.equal(run1({ origin, username: 'react@example.com' }, () => 'secret-pass'), 'submitted')
   assert.deepEqual(reactPayload, ['react@example.com', 'secret-pass'])
-  assert.equal(pw1.value, '')
+  assert.ok(w1.wiped(pw1))
   w1.close()
 
   // 2. Plain un-prevented <form> without method (native GET) MUST still be 100% prevented.
@@ -133,7 +138,7 @@ test('disabled submit button is filled first and submitted once enabled (sync an
   assert.equal(run1({ origin, username: 'sync@example.com' }), 'ready')
   assert.equal(run1({ origin, username: 'sync@example.com' }, () => 'sync-pw'), 'submitted')
   assert.deepEqual(captured1, ['sync@example.com', 'sync-pw'])
-  assert.equal(pw1.value, '')
+  assert.ok(w1.wiped(pw1))
   w1.close()
 
   // 2. Button enabled asynchronously (e.g. React batched state tick after 80ms)
@@ -160,7 +165,7 @@ test('disabled submit button is filled first and submitted once enabled (sync an
   assert.equal(replies[0].result.status, 'submitted')
   assert.ok(!JSON.stringify(replies).includes('async-pw'))
   assert.deepEqual(captured2, ['async@example.com', 'async-pw'])
-  assert.equal(pw2.value, '')
+  assert.ok(w2.wiped(pw2))
   w2.close()
 })
 
@@ -255,7 +260,7 @@ test('2-step (multi-step) login fills email, clicks Next, waits for password scr
   assert.equal(replies[0].reqId, token)
   assert.equal(replies[0].result.status, 'submitted')
   assert.deepEqual(capturedCreds, ['alice@example.com', 'two-step-secret-99'])
-  assert.equal(w.document.getElementById('pw').value, '')
+  assert.ok(w.wiped(w.document.getElementById('pw')))
   assert.ok(!JSON.stringify(replies).includes('two-step-secret-99'))
   w.close()
 })
@@ -380,7 +385,7 @@ test('2-step login zeroes password and aborts if password field type mutates to 
   await new Promise(resolve => setTimeout(resolve, 260))
   assert.equal(replies.length, 1)
   assert.equal(replies[0].result.status, 'frame_or_origin_mismatch')
-  assert.equal(w.document.getElementById('pw').value, '')
+  assert.ok(w.wiped(w.document.getElementById('pw')))
   assert.ok(!JSON.stringify(replies).includes('secret-flip-99'))
   w.close()
 })
@@ -394,4 +399,55 @@ test('native GET form with submit button carrying role=button is strictly blocke
   assert.ok(submitEvent && submitEvent.defaultPrevented === true)
   assert.equal(w.document.querySelector('[type=password]').value, '')
   w.close()
+})
+
+test('a sign-in sent to another site works only when that site was learned from the user', () => {
+  const html = form.replace('<form ', '<form action="https://sso.example/in" ')
+  const w = page(html)
+  const run = w.eval(login)
+  const entry = { origin, username: 'alice@example.com' }
+  assert.equal(run(entry), 'frame_or_origin_mismatch')
+  assert.equal(run({ ...entry, action_origin: 'https://sso.example' }), 'ready')
+  assert.equal(run({ ...entry, action_origin: 'https://evil.example' }), 'frame_or_origin_mismatch')
+  w.close()
+})
+
+test('a typed login is offered once, by the user only, and without the token reaching the page', () => {
+  const watch = readFileSync('src-tauri/src/browser_login_watch.js', 'utf8')
+  const start = (html, trusted) => {
+    const w = page(html)
+    const sent = []
+    w.CSS = { escape: (text) => text }
+    w.eval(trusted ? watch.replaceAll('.isTrusted', '.type') : watch)({ postMessage: (body) => sent.push(body) }, 'T'.repeat(32))
+    const press = (css) => w.document.querySelector(css).dispatchEvent(new w.Event('click', { bubbles: true, cancelable: true }))
+    const set = (css, value) => { w.document.querySelector(css).value = value }
+    return { w, press, set, sent: () => sent.map((body) => { assert.ok(body.startsWith('T'.repeat(32))); return JSON.parse(body.slice(32)) }) }
+  }
+  const html = '<form method="post"><input id="dept"><input id="user" name="userId"><input type="password"><span role="button" id="eye">비밀번호 표시</span><a id="find">비밀번호 찾기</a><a id="go">로그인</a></form>'
+  const p = start(html, true)
+  p.set('#dept', 'sales')
+  p.set('#user', 'alice')
+  p.press('#go')
+  p.set('[type=password]', 'marker')
+  p.press('#eye')
+  p.press('#find')
+  p.press('#go')
+  assert.deepEqual(p.sent(), [{ origin, username: 'alice' }, {
+    origin, username: 'alice', password: 'marker', username_selector: '#user', password_selector: null, submit_selector: '#go', action_origin: null
+  }])
+  p.w.close()
+
+  const change = start('<form method="post"><input type="password" id="old"><input type="password" id="new"><input type="password" id="again"><button>변경</button></form>', true)
+  change.set('#old', 'one')
+  change.set('#new', 'two')
+  change.set('#again', 'two')
+  change.press('button')
+  assert.equal(change.sent()[0].password, 'two')
+  change.w.close()
+
+  const script = start(form, false)
+  script.set('[type=password]', 'marker')
+  script.press('button')
+  assert.deepEqual(script.sent(), [])
+  script.w.close()
 })

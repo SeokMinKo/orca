@@ -385,6 +385,14 @@ pub enum ActionStep {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expect: Option<StepExpectation>,
     },
+    /// The answer to a question the step before it makes the page ask.
+    Dialog {
+        accept: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
     /// Until all of what is named is there, for at most `ms`. Only `ms` is a plain pause.
     Wait {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -563,6 +571,7 @@ impl ActionStep {
             | Self::Extract { anchor, .. } => Some(anchor),
             Self::Key { anchor, .. } | Self::Scroll { anchor, .. } | Self::Wait { anchor, .. } => anchor.as_ref(),
             Self::Navigate { .. }
+            | Self::Dialog { .. }
             | Self::Reload { .. }
             | Self::Back { .. }
             | Self::Forward { .. }
@@ -587,7 +596,7 @@ impl ActionStep {
             | Self::VaultFill { timeout_ms, .. }
             | Self::Extract { timeout_ms, .. } => *timeout_ms,
             Self::Wait { ms, .. } => *ms,
-            Self::Navigate { .. } => None,
+            Self::Navigate { .. } | Self::Dialog { .. } => None,
         }
     }
 
@@ -607,7 +616,7 @@ impl ActionStep {
             | Self::VaultLogin { expect, .. }
             | Self::VaultFill { expect, .. }
             | Self::Extract { expect, .. } => expect.as_ref(),
-            Self::Wait { .. } => None,
+            Self::Wait { .. } | Self::Dialog { .. } => None,
         }
     }
 
@@ -644,6 +653,10 @@ impl ActionStep {
             }
             Self::Scroll { anchor, dx, dy, .. } => format!("Scroll ({dx:.0}, {dy:.0}){}", at(anchor)),
             Self::Reload { .. } => "Reload the page".into(),
+            Self::Dialog { accept, message, .. } => {
+                let message = message.as_ref().map_or(String::new(), |m| format!(" {:?}", clip(m, 80)));
+                format!("{} the page's question{message}", if *accept { "Accept" } else { "Dismiss" })
+            }
             Self::Back { .. } => "Go back in page history".into(),
             Self::Forward { .. } => "Go forward in page history".into(),
             Self::FileInput { anchor, paths, .. } => format!("Attach {} file(s) to {}", paths.len(), anchor.title()),
@@ -681,6 +694,13 @@ impl ActionStep {
             Self::Type { .. } if secret => return Err("A password field takes only a login from the vault".into()),
             Self::Type { text, .. } if text.len() > MAX_TYPED || text.contains('\0') => return Err("The text to type is too long".into()),
             Self::Type { .. } => {}
+            Self::Dialog { message, text, .. } => {
+                for text in [message, text].into_iter().flatten() {
+                    if text.len() > 4096 || text.contains('\0') {
+                        return Err("The answer to a page's question is too long".into());
+                    }
+                }
+            }
             Self::Select { value, .. } if value.len() > 1024 => return Err("The value to choose is too long".into()),
             Self::Select { .. } => {}
             Self::Key { key, .. } => {

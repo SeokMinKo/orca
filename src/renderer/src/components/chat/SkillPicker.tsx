@@ -8,6 +8,7 @@ import { errorText, log, type UnifiedSkill } from '@/lib/ipc'
 import { local, type Context } from '@/lib/local'
 import { filterSkills, insertMention, mentionAt, mentions, replaceMention, skillsIn, SOURCES } from '@/lib/skill-mention'
 import { useLoad } from '@/lib/use-load'
+import { t } from '@/lib/i18n'
 import { Floating } from '../shell/Floating'
 
 /** The title and the word after `@` of a recorded skill; its id and what it does stay. */
@@ -35,18 +36,18 @@ export function RenameSkill({ skill, onClose, onSaved }: { skill: UnifiedSkill; 
   }
   // No form element: the composer around it is one already.
   return (
-    <div role="group" aria-label={`Rename ${skill.displayName}`} className="grid gap-2 p-2">
-      <label className="grid gap-1"><span className="text-muted-foreground">Title</span>
-        <Input density="compact" autoFocus aria-label="Skill title" value={title} maxLength={80} onChange={(e) => setTitle(e.target.value)} onKeyDown={onEnter} />
+    <div role="group" aria-label={t`Rename ${skill.displayName}`} className="grid gap-2 p-2">
+      <label className="grid gap-1"><span className="text-muted-foreground">{t('Title')}</span>
+        <Input density="compact" autoFocus aria-label={t('Skill title')} value={title} maxLength={80} onChange={(e) => setTitle(e.target.value)} onKeyDown={onEnter} />
       </label>
-      <label className="grid gap-1"><span className="text-muted-foreground">Name after @</span>
-        <Input density="compact" aria-label="Skill name" value={name} maxLength={64} spellCheck={false} autoCapitalize="off" autoCorrect="off"
+      <label className="grid gap-1"><span className="text-muted-foreground">{t('Name after @')}</span>
+        <Input density="compact" aria-label={t('Skill name')} value={name} maxLength={64} spellCheck={false} autoCapitalize="off" autoCorrect="off"
           onChange={(e) => setName(e.target.value)} onKeyDown={onEnter} />
       </label>
       {error && <p role="alert" className="break-words text-destructive">{error}</p>}
       <div className="flex justify-end gap-1">
-        <Button type="button" size="xs" variant="ghost" onClick={onClose}>Cancel</Button>
-        <Button type="button" size="xs" disabled={busy || !title.trim() || !name.trim()} onClick={() => void save()}>Rename</Button>
+        <Button type="button" size="xs" variant="ghost" onClick={onClose}>{t('Cancel')}</Button>
+        <Button type="button" size="xs" disabled={busy || !title.trim() || !name.trim()} onClick={() => void save()}>{t('Rename')}</Button>
       </div>
     </div>
   )
@@ -166,7 +167,7 @@ export function useSkills({ context, text, onText, field, locked }: {
   }
   const option = (skill: UnifiedSkill): string => `${id}-${skill.id}`
   const panel = mode && !locked && (
-    <Floating anchor={mode === 'word' ? field : trigger} label="Skills" width={360} onClose={close}>
+    <Floating anchor={mode === 'word' ? field : trigger} label={t('Skills')} width={360} onClose={close}>
       {renaming ? (
         <RenameSkill skill={renaming} onClose={() => setRenaming(null)} onSaved={(saved) => {
           setRenaming(null)
@@ -178,12 +179,12 @@ export function useSkills({ context, text, onText, field, locked }: {
         }} />
       ) : <>
         {mode === 'button' && <div className="border-b border-border p-1.5">
-          <Input density="compact" autoFocus aria-label="Search skills" placeholder="Search skills" value={search} spellCheck={false}
+          <Input density="compact" autoFocus aria-label={t('Search skills')} placeholder={t('Search skills')} value={search} spellCheck={false}
             aria-controls={`${id}-list`} aria-activedescendant={current && option(current)}
             onChange={(e) => { setSearch(e.target.value); setActive(0) }} onKeyDown={onKeyDown} />
         </div>}
-        <p className="px-2 pt-1.5 text-2xs font-medium text-muted-foreground">Skills</p>
-        <ul id={`${id}-list`} role="listbox" aria-label="Skill list" aria-multiselectable={mode === 'button'}
+        <p className="px-2 pt-1.5 text-2xs font-medium text-muted-foreground">{t('Skills')}</p>
+        <ul id={`${id}-list`} role="listbox" aria-label={t('Skill list')} aria-multiselectable={mode === 'button'}
           className="scrollbar-sleek min-h-0 flex-1 overflow-y-auto p-1">
           {found.map((skill) => {
             const on = picked.some((s) => s.id === skill.id)
@@ -200,21 +201,21 @@ export function useSkills({ context, text, onText, field, locked }: {
                       <span className="truncate font-medium">{skill.displayName}</span>
                       {skill.displayName !== skill.name && <span className="truncate text-2xs text-muted-foreground">@{skill.name}</span>}
                     </span>
-                    <span className="block truncate text-2xs text-muted-foreground">{skill.enabled ? skill.description : 'Switched off on the Skills page'}</span>
+                    <span className="block truncate text-2xs text-muted-foreground">{skill.enabled ? skill.description : t('Switched off on the Skills page')}</span>
                   </span>
                   <Badge variant="compactMuted">{SOURCES[skill.source]}</Badge>
                   <Check className={on ? 'size-3.5 shrink-0' : 'invisible size-3.5 shrink-0'} aria-hidden="true" />
                 </div>
-                {!skill.readonly && <Button type="button" size="icon-xs" variant="ghost-muted" aria-label={`Rename ${skill.displayName}`} title="Rename"
+                {!skill.readonly && <Button type="button" size="icon-xs" variant="ghost-muted" aria-label={t`Rename ${skill.displayName}`} title={t('Rename')}
                   onClick={() => setRenaming(skill)}><Pencil /></Button>}
               </li>
             )
           })}
         </ul>
         {list.error ? <p role="alert" className="px-3 pb-2 break-words text-destructive">{list.error}</p>
-          : list.data === null ? <p role="status" className="px-3 pb-2 text-muted-foreground">Loading skills…</p>
+          : list.data === null ? <p role="status" className="px-3 pb-2 text-muted-foreground">{t('Loading skills…')}</p>
             : found.length > 0 ? null
-              : <p role="status" className="px-3 pb-2 text-muted-foreground">{all.length > 0 ? 'No matching skill' : 'No skills yet. Add one on the Skills page.'}</p>}
+              : <p role="status" className="px-3 pb-2 text-muted-foreground">{all.length > 0 ? t('No matching skill') : t('No skills yet. Add one on the Skills page.')}</p>}
       </>}
     </Floating>
   )
@@ -225,21 +226,21 @@ export function useSkills({ context, text, onText, field, locked }: {
     aria: mode === 'word' && !renaming ? { 'aria-controls': `${id}-list`, 'aria-activedescendant': current && option(current) } : {},
     button: (
       <span title={locked}>
-        <Button ref={trigger} type="button" size="xs" variant="outline" className="h-7 font-normal" aria-label="Skills" aria-haspopup="dialog" aria-expanded={mode === 'button'}
+        <Button ref={trigger} type="button" size="xs" variant="outline" className="h-7 font-normal" aria-label={t('Skills')} aria-haspopup="dialog" aria-expanded={mode === 'button'}
           disabled={!!locked} onClick={() => (mode === 'button' ? close() : open('button'))}>
           <Sparkles />
-          Skills{picked.length > 0 ? ` · ${picked.length}` : ''}
+          {t`Skills${picked.length > 0 ? ` · ${picked.length}` : ''}`}
         </Button>
         {panel}
       </span>
     ),
     chips: picked.length > 0 && (
-      <ul aria-label="Picked skills" className="flex flex-wrap gap-1">
+      <ul aria-label={t('Picked skills')} className="flex flex-wrap gap-1">
         {picked.map((skill) => (
           <li key={skill.id} title={skill.description} className="inline-flex max-w-full items-center gap-1 rounded-md bg-muted py-0.5 pr-0.5 pl-1.5 text-2xs">
             <span className="truncate font-medium">{skill.displayName}</span>
             <span className="shrink-0 text-muted-foreground">{SOURCES[skill.source]}</span>
-            <button type="button" aria-label={`Remove skill ${skill.displayName}`} disabled={!!locked} onClick={() => drop(skill)}
+            <button type="button" aria-label={t`Remove skill ${skill.displayName}`} disabled={!!locked} onClick={() => drop(skill)}
               className="rounded p-0.5 text-muted-foreground outline-none hover:bg-foreground/10 hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring">
               <X className="size-3" />
             </button>

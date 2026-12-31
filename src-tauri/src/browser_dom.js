@@ -90,10 +90,12 @@
     }
     return isSensitiveActionText(parts.join(' '))
   }
+  // Frameworks number these anew on every load.
+  const generated = (id) => /:r|«|^(?:_r_|radix-|headlessui-|react-|mui-|mat-|cdk-|ember|ext-|yui_|gwt-|__)|\d{4,}|(?=[a-f]*\d)[0-9a-f]{8,}/i.test(id)
   const selector = (el) => {
     const parts = []
     for (let node = el; node && parts.length < 48; node = node.parentElement) {
-      if (node.id && document.getElementById(node.id) === node) {
+      if (node.id && !generated(node.id) && document.getElementById(node.id) === node) {
         parts.unshift('#' + CSS.escape(node.id))
         break
       }
@@ -168,9 +170,14 @@
       console.warn('Recorded selector is not valid')
     }
     const known = Object.keys(weights).some((key) => key !== 'role' && wanted[key])
-    if (exact.length === 1 && (!known || !wanted.css.includes(':nth-child(') || score(exact[0], wanted) > 1)) return { el: exact[0] }
+    const unsure = () => wanted.css.includes(':nth-child(') || (wanted.css.match(/#(?:\\.|[\w-])+/g) ?? []).some((id) => generated(id.slice(1).replace(/\\/g, '')))
+    // "Inbox (3)" is still the inbox when it says "Inbox (12)".
+    const counted = (value) => tidy(value, 256).replace(/\d+/g, '#')
+    const alike = (el) => Boolean(wanted.text && wanted.role) && traits.role(el) === tidy(wanted.role, 64) && counted(traits.text(el)) === counted(wanted.text)
+    if (exact.length === 1 && (!known || !unsure() || score(exact[0], wanted) > 1 || alike(exact[0]))) return { el: exact[0] }
+    const tag = /^[a-z][a-z0-9]*$/.test(wanted.role ?? '') ? ',' + wanted.role : ''
     const pool = exact.length > 1 ? exact
-      : document.querySelectorAll(interactive + ',[data-testid],[data-test-id],[name],[aria-label],table,ul,ol,h1,h2,h3,h4')
+      : document.querySelectorAll(interactive + ',[data-testid],[data-test-id],[name],[aria-label],table,ul,ol,h1,h2,h3,h4' + tag)
     let best = []
     let top = 1
     for (const el of pool) {
@@ -180,14 +187,57 @@
     }
     return best.length === 1 ? { el: best[0] } : { reason: best.length || exact.length > 1 ? 'ambiguous' : 'not_found' }
   }
+  const KEY_CODES = { Enter: 13, Tab: 9, Escape: 27, Space: 32, Backspace: 8, Delete: 46, Home: 36, End: 35, PageUp: 33, PageDown: 34,
+    ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40 }
+  // Older pages only look at keyCode.
+  const strike = (el, type, name) => {
+    const key = name === 'Space' ? ' ' : name
+    const code = KEY_CODES[name] ?? (/^[\x20-\x7e]$/.test(name) ? name.toUpperCase().charCodeAt(0) : 229)
+    return el.dispatchEvent(new KeyboardEvent(type, { key, code: name, keyCode: code, which: code, bubbles: true, cancelable: true, composed: true }))
+  }
+  // Menus and pickers open on the press, not on the click.
+  const press = (el) => {
+    const { x, y, width, height } = rect(el)
+    const at = { bubbles: true, cancelable: true, composed: true, view: window, clientX: x + width / 2, clientY: y + height / 2, button: 0, detail: 1 }
+    const send = (type, buttons = 0, more = {}) => {
+      const pointer = type.startsWith('pointer')
+      const Kind = pointer && window.PointerEvent || MouseEvent
+      return el.dispatchEvent(new Kind(type, { ...at, buttons, ...(pointer ? { pointerId: 1, isPrimary: true, pointerType: 'mouse' } : {}), ...more }))
+    }
+    for (const type of ['pointerover', 'pointerenter', 'mouseover', 'mouseenter', 'pointermove', 'mousemove']) {
+      send(type, 0, type.endsWith('enter') ? { bubbles: false, cancelable: false } : {})
+    }
+    send('pointerdown', 1)
+    if (send('mousedown', 1)) {
+      const focusable = el.closest('button,a[href],input,textarea,select,[tabindex],[contenteditable],summary')
+      if (focusable) focusable.focus({ preventScroll: true })
+      else document.activeElement?.blur?.()
+    }
+    send('pointerup')
+    send('mouseup')
+    if (el.isConnected) el.click()
+  }
   const fill = (el, value, clear) => {
     el.focus()
+    const last = Array.from(value).at(-1) ?? 'Backspace'
     if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+      strike(el, 'keydown', last)
       const prototype = el instanceof HTMLInputElement ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype
       Object.getOwnPropertyDescriptor(prototype, 'value').set.call(el, (clear ? '' : el.value) + value)
-    } else if (el.isContentEditable) el.textContent = (clear ? '' : el.textContent) + value
-    else return false
+    } else if (el.isContentEditable) {
+      // Editors keep a model of their own, which only follows real editing.
+      const wanted = tidy((clear ? '' : shown(el)) + value, 16384)
+      const range = document.createRange()
+      range.selectNodeContents(el)
+      if (!clear) range.collapse(false)
+      const selection = window.getSelection()
+      selection?.removeAllRanges()
+      selection?.addRange(range)
+      if (document.execCommand?.('insertText', false, value) && tidy(shown(el), 16384) === wanted) return true
+      if (tidy(shown(el), 16384) !== wanted) el.textContent = (clear ? '' : el.textContent) + value
+    } else return false
     el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: value }))
+    strike(el, 'keyup', last)
     el.dispatchEvent(new Event('change', { bubbles: true }))
     return true
   }
@@ -491,7 +541,8 @@
     if (el.matches(':disabled')) return fail('not_ready')
     el.scrollIntoView({ block: 'center' })
     if (op.kind === 'click') {
-      if (!el.isConnected || el.matches(':disabled') || !visible(el)) return fail('not_ready')
+      // A menu that opens under the pointer cannot open here, but its entries still work.
+      if (!el.isConnected || el.matches(':disabled') || !(visible(el) || request.force && !request.autonomous)) return fail('not_ready')
       if (request.autonomous) {
         if (secret(el) || isSensitiveField(el)) return fail('password_field')
         const clickable = el.closest?.('button,a[href],[role="button"]') ?? el
@@ -500,7 +551,7 @@
       const resolvedAnchor = isSensitiveField(el) ? undefined : anchor(el)
       const urlBefore = location.href
       try {
-        el.click()
+        press(el)
       } catch (err) {
         return reply({ ok: false, reason: 'click_failed', error: text(err?.message ?? err, 256) })
       }
@@ -550,13 +601,20 @@
     try {
       const wasFocused = document.activeElement === el
       el.focus()
-      const init = { key: op.key, code: op.key, bubbles: true, cancelable: true }
-      const go = el.dispatchEvent(new KeyboardEvent('keydown', init))
+      const button = op.key === 'Enter' && op.submit && !op.multiline && el.form &&
+        Array.from(el.form.elements).find((item) => item.matches('button,input') && /^(?:submit|image)$/.test(item.type))
+      if (button?.disabled) return fail('not_ready')
+      let go = strike(el, 'keydown', op.key)
+      if (go && (op.key === 'Enter' || op.key === 'Space' || op.key.length === 1)) go = strike(el, 'keypress', op.key)
       if (go && op.multiline && op.key === 'Enter' && (el instanceof HTMLTextAreaElement || el.isContentEditable)) {
         insertNewline(el, wasFocused)
       }
-      el.dispatchEvent(new KeyboardEvent('keyup', init))
-      if (go && !op.multiline && op.submit && el.form) el.form.requestSubmit()
+      if (go && !op.multiline && op.submit && el.form) {
+        // As a browser does it: Enter presses the first submit button.
+        if (button) button.click()
+        else el.form.requestSubmit()
+      }
+      strike(el, 'keyup', op.key)
     } catch (err) {
       return reply({ ok: false, reason: 'key_failed', error: text(err?.message ?? err, 256) })
     }
@@ -595,9 +653,24 @@
     const isUser = (el) => el instanceof HTMLInputElement && loginField(el) &&
       fields(el).filter((field) => !hidden(field) && ['text', 'email', 'tel'].includes(field.type) && visible(field)).length === 1
     const picking = () => document.querySelector('[data-orca-lite-picker]')
+    // A login is replayed as one step that also sends the form, so the rest of that form belongs before it.
+    const LOGIN = /log\s*-?in|sign\s*-?in|로그인|접속|확인|입장|submit|continue|next|다음|계속/i
+    const REVEAL = /show|hide|reveal|toggle|표시|보기|숨기/i
     let typing = null
     let entered = null
     let loose = false
+    let login = null
+    const inLogin = (el) => Boolean(login) && (el.form ?? el.closest?.('form') ?? null) === login.form
+    const early = (el) => inLogin(el) ? { login: true } : {}
+    const presses = (el) => el.matches('button,a,input,[role="button"]')
+    let pressed = null
+    const gone = (el) => !el.isConnected || !visible(el)
+    let handledAt = 0
+    const handled = () => { handledAt = Date.now() }
+    for (const type of ['wheel', 'touchmove', 'pointerdown', 'pointermove', 'keydown']) {
+      window.addEventListener(type, (event) => { if (event.isTrusted && (type !== 'pointermove' || event.buttons)) handled() }, { ...options, passive: true })
+    }
+    const scrolled = new WeakMap()
     // Coalesced scroll recording (debounced 250ms, threshold >= 40px).
     let lastScrollX = Math.round(window.scrollX || 0)
     let lastScrollY = Math.round(window.scrollY || 0)
@@ -619,17 +692,20 @@
       flushScroll()
       const el = typing
       typing = null
-      if (el && !hidden(el) && !isUser(el)) say({ kind: 'type', anchor: anchor(el), text: text(el.value ?? shown(el), 16384) })
+      if (el && !hidden(el) && !isUser(el)) say({ kind: 'type', anchor: anchor(el), text: text(el.value ?? shown(el), 16384), ...early(el) })
     }
     const listen = (type, handle) => window.addEventListener(type, (event) => {
       if (event.isTrusted && event.target instanceof Element && !picking()) handle(event.target, event)
     }, options)
     // Track SPA history direction for popstate back/forward detection.
     const histStack = [location.href]
+    let clickedAt = 0
     let histPos = 0
     window.addEventListener('popstate', () => {
       if (picking()) return
       flush()
+      // A click on a link within the page, or on what closes a dialog, brings this along again.
+      if (Date.now() - clickedAt < 800) return
       const nowUrl = location.href
       if (histPos > 0 && histStack[histPos - 1] === nowUrl) {
         histPos--
@@ -651,21 +727,20 @@
         const dy = ny - lastScrollY
         lastScrollX = nx
         lastScrollY = ny
-        if (dx === 0 && dy === 0) return
+        // Pages also scroll by themselves, and will again.
+        if (dx === 0 && dy === 0 || Date.now() - handledAt > 1500) return
         if (pendingScroll && pendingScroll.anchor) flushScroll()
         pendingScroll = pendingScroll && !pendingScroll.anchor
           ? { dx: pendingScroll.dx + dx, dy: pendingScroll.dy + dy }
           : { dx, dy }
       } else if (target instanceof Element && !hidden(target)) {
-        const prevX = Number(target.dataset.__orcaScrollX ?? 0)
-        const prevY = Number(target.dataset.__orcaScrollY ?? 0)
+        const [prevX, prevY] = scrolled.get(target) ?? [0, 0]
         const nx = Math.round(target.scrollLeft || 0)
         const ny = Math.round(target.scrollTop || 0)
-        target.dataset.__orcaScrollX = String(nx)
-        target.dataset.__orcaScrollY = String(ny)
+        scrolled.set(target, [nx, ny])
         const dx = nx - prevX
         const dy = ny - prevY
-        if (dx === 0 && dy === 0) return
+        if (dx === 0 && dy === 0 || Date.now() - handledAt > 1500) return
         if (pendingScroll && pendingScroll.target !== target) flushScroll()
         pendingScroll = pendingScroll && pendingScroll.target === target
           ? { target, dx: pendingScroll.dx + dx, dy: pendingScroll.dy + dy, anchor: pendingScroll.anchor }
@@ -678,6 +753,7 @@
     }, { capture: true, passive: true, signal: controller.signal })
     listen('input', (el) => {
       if (!writes(el)) return
+      if (hidden(el)) login = { form: el.form ?? null }
       if (hidden(el)) {
         typing = null
         loose = !el.form
@@ -688,8 +764,8 @@
       typing = el
     })
     listen('change', (el) => {
-      if (el instanceof HTMLSelectElement) return say({ kind: 'select', anchor: anchor(el), value: text(el.value, 1024) })
-      if (el.matches('input[type="checkbox" i],input[type="radio" i]')) return say({ kind: 'check', anchor: anchor(el), checked: el.checked })
+      if (el instanceof HTMLSelectElement) return say({ kind: 'select', anchor: anchor(el), value: text(el.value, 1024), ...early(el) })
+      if (el.matches('input[type="checkbox" i],input[type="radio" i]')) return say({ kind: 'check', anchor: anchor(el), checked: el.checked, ...early(el) })
       if (el.matches('input[type="file" i]')) {
         const paths = Array.from(el.files || []).map((f) => text(f.name || '', 256)).filter(Boolean).slice(0, 16)
         if (paths.length) return say({ kind: 'file_input', anchor: anchor(el), paths })
@@ -698,7 +774,7 @@
       flush()
     })
     listen('focusout', flush)
-    const specialKeys = new Set(['Tab', 'Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'])
+    const specialKeys = new Set(['Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'])
     listen('keydown', (el, event) => {
       if (event.isComposing) return
       if (event.key === 'Enter') {
@@ -721,17 +797,44 @@
         say({ kind: 'key', anchor: el !== document.body && el !== document.documentElement ? anchor(el) : undefined, key: event.key, submit: false })
       }
     })
+    const owner = (target) => target.closest('button,a[href],input,select,textarea,[role],[contenteditable],summary,label') ?? target
+    // Taken at the press: a list of suggestions is often gone before the click.
+    listen('pointerdown', (target) => {
+      const el = owner(target)
+      pressed = el === document.body || el === document.documentElement ? null : { el, anchor: anchor(el) }
+    })
+    listen('pointerup', () => {
+      const was = pressed
+      if (was) setTimeout(() => {
+        if (pressed !== was) return
+        pressed = null
+        if (gone(was.el) && !writes(was.el)) { flush(); say({ kind: 'click', anchor: was.anchor }) }
+      }, 60)
+    })
+    window.addEventListener('blur', () => setTimeout(() => {
+      if (!controller.signal.aborted && document.activeElement instanceof HTMLIFrameElement) sayOnce('frame_skipped')
+    }), options)
     listen('click', (target, event) => {
       flush()
-      const el = target.closest('button,a[href],input,select,textarea,[role],[contenteditable],summary,label') ?? target
+      clickedAt = Date.now()
+      const was = pressed
+      pressed = null
+      const swapped = was && gone(was.el)
+      const el = swapped ? was.el : owner(target)
+      if (el === document.body || el === document.documentElement) return
       const control = el instanceof HTMLLabelElement ? el.control : el
       if (control && (writes(control) || control.matches('select,option,input[type="checkbox" i],input[type="radio" i],input[type="file" i]'))) return
       const submits = el.form && el.type === 'submit'
       // The browser clicks the button itself when Enter sends the form.
       if (submits && event.detail === 0 && entered?.form === el.form && event.timeStamp - entered.at < 200) return
       if (submits && loginField(el)) return sayOnce('password_detected')
+      if (inLogin(el) && presses(el)) {
+        const name = [shown(el), el.value, el.id, el.className, el.getAttribute('aria-label'), el.title, el.querySelector('img')?.alt].join(' ')
+        if (REVEAL.test(name)) return
+        if (LOGIN.test(name)) return void (login = null, loose = false)
+      }
       if (loose && el.matches('button,input,[role="button"]')) return void (loose = false)
-      say({ kind: 'click', anchor: anchor(el) })
+      say({ kind: 'click', anchor: swapped ? was.anchor : anchor(el) })
       setTimeout(() => {
         if (location.href !== histStack[histPos]) {
           histStack.splice(histPos + 1)
@@ -905,6 +1008,7 @@
     if (request.action === 'recorder') return recorder()
     if (request.action === 'act') return act()
     if (request.action === 'find') return findInPage()
+    if (request.action === 'ready') return reply({ ready: document.readyState !== 'loading', since: performance.timeOrigin })
     if (request.action === 'login_outcome') {
       const hasVisiblePassword = Array.from(document.querySelectorAll('input[type="password" i]')).some(strictVisible)
       const errRe = /invalid (?:password|credentials|email|username|login)|wrong password|incorrect password|authentication failed|login failed|sign[- ]?in failed|비밀번호가\s*(?:틀|일치하지)|아이디\s*또는\s*비밀번호|로그인(?:에)?\s*실패|인증에\s*실패/i

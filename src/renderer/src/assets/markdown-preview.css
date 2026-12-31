@@ -278,3 +278,90 @@
 .markdown-body img[height]:not([width]) {
   max-height: attr(height px, none);
 }
+
+.markdown-body .file-link {
+  color: var(--markdown-link);
+  font: inherit;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.markdown-body .file-link:hover,
+.markdown-body .file-link:focus-visible {
+  text-decoration: underline;
+}
+
+.markdown-body .code-block {
+  position: relative;
+  margin: 1em 0;
+}
+
+.markdown-body .code-block pre {
+  margin: 0;
+}
+
+.markdown-body .code-block > button {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  padding: 5px;
+  border-radius: 6px;
+  color: var(--muted-foreground);
+  background: var(--card);
+  border: 1px solid var(--border);
+  opacity: 0;
+}
+
+.markdown-body .code-block > button svg {
+  width: 13px;
+  height: 13px;
+}
+
+.markdown-body .code-block:hover > button,
+.markdown-body .code-block > button:focus-visible {
+  opacity: 1;
+}
+
+/* The colours of the editor. */
+.markdown-body {
+  --code-keyword: #af00db;
+  --code-string: #a31515;
+  --code-comment: #008000;
+  --code-number: #098658;
+  --code-type: #267f99;
+  --code-property: #0451a5;
+}
+
+.dark .markdown-body {
+  --code-keyword: #c586c0;
+  --code-string: #ce9178;
+  --code-comment: #6a9955;
+  --code-number: #b5cea8;
+  --code-type: #4ec9b0;
+  --code-property: #9cdcfe;
+}
+
+.markdown-body .tok-keyword {
+  color: var(--code-keyword);
+}
+
+.markdown-body :is(.tok-string, .tok-string2) {
+  color: var(--code-string);
+}
+
+.markdown-body :is(.tok-comment, .tok-meta) {
+  color: var(--code-comment);
+}
+
+.markdown-body :is(.tok-number, .tok-bool, .tok-atom) {
+  color: var(--code-number);
+}
+
+.markdown-body :is(.tok-typeName, .tok-className, .tok-namespace) {
+  color: var(--code-type);
+}
+
+.markdown-body .tok-propertyName {
+  color: var(--code-property);
+}

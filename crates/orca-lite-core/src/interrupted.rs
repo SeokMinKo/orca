@@ -77,7 +77,7 @@ pub struct Resumption {
     pub recap: String,
 }
 
-fn tail(text: &str, chars: usize) -> &str {
+pub(crate) fn tail(text: &str, chars: usize) -> &str {
     let text = text.trim();
     let skip = text.chars().count().saturating_sub(chars);
     text.char_indices().nth(skip).map_or("", |(at, _)| &text[at..])
@@ -91,7 +91,7 @@ fn message(request: &str) -> String {
     )
 }
 
-fn recap(content: &str, tools: &[String]) -> String {
+pub(crate) fn recap(content: &str, tools: &[String]) -> String {
     if content.trim().is_empty() && tools.is_empty() {
         return String::new();
     }

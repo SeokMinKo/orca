@@ -1,5 +1,6 @@
 import type { ComponentProps, ReactNode } from 'react'
 import { NativeButton } from '@/components/ui/native-button'
+import { t } from '@/lib/i18n'
 
 export function ErrorNote({ children, retry }: { children: ReactNode; retry?: () => void }) {
   return (
@@ -7,7 +8,7 @@ export function ErrorNote({ children, retry }: { children: ReactNode; retry?: ()
       <span className="min-w-0 flex-1 break-words whitespace-pre-wrap text-destructive select-text">{children}</span>
       {retry ? (
         <NativeButton type="button" size="xs" variant="outline" onClick={retry}>
-          Retry
+          {t('Retry')}
         </NativeButton>
       ) : null}
     </div>

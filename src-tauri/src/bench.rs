@@ -77,7 +77,7 @@ async fn bench() {
         fs::write(root.join(format!("src/part{}/file{n}.ts", n % 40)), "export const changed = true\n").unwrap();
     }
     let status = timed(|_| git::status(&root)).await;
-    let diff = timed(|_| git::diff(&root, "all", None)).await;
+    let diff = timed(|_| git::diff(&root, "all", None, None)).await;
     let remove = timed(|n| {
         let path = orca_lite_core::platform::canonicalize(&target(n)).unwrap().to_string_lossy().into_owned();
         let root = root.clone();

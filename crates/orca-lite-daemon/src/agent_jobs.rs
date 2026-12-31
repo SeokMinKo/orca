@@ -268,9 +268,10 @@ impl Daemon {
         )?;
         let skills = skills::skills_prompt(&list);
         let history = self.db.messages(thread.id)?;
+        let asked = context::after_stop(&history, message);
         let mut context = match &bot {
-            Some(bot) => context::for_bot(&thread, bot, &self.db.items(Some(&bot.slug))?, &history, message),
-            None => context::for_workspace(&history, message),
+            Some(bot) => context::for_bot(&thread, bot, &self.db.items(Some(&bot.slug))?, &history, &asked),
+            None => context::for_workspace(&history, &asked),
         };
         context.full.push_str(p["recap"].as_str().unwrap_or_default());
         let session = skills::session_for_bot(&self.config, &self.db, &cwd, &thread.agent_id, rules.as_deref(), Some(AccessMode::parse(&thread.mode)?))?;

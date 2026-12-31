@@ -8,6 +8,7 @@ import { call, errorText, report, type AccessMode, type Bot, type Message } from
 import { local } from '@/lib/local'
 import { useLoad } from '@/lib/use-load'
 import { installedAgents, preferredAgent, refreshRepos, useApp } from '@/store/app-store'
+import { t } from '@/lib/i18n'
 import { AgentPicker, FullAccessBadge, useModeChoice } from '../chat/AgentPicker'
 import { ContentHeader, ErrorNote, Field, FormDialog, PillTab } from '../shell/common'
 import { Decision } from './Decisions'
@@ -31,7 +32,7 @@ function useLive<T>(key: string, read: () => Promise<T>) {
   return state
 }
 
-const ACCESS: Record<AccessMode, string> = { read: 'Read only', ask: 'Ask', edit: 'Workspace Edit', full: 'Full access' }
+const ACCESS: Record<AccessMode, string> = { read: t('Read only'), ask: t('Ask'), edit: t('Workspace Edit'), full: t('Full access') }
 
 export function ImportBot({ close, imported }: { close: () => void; imported: (slug: string) => void }) {
   const agents = useApp((state) => state.agents)
@@ -41,28 +42,28 @@ export function ImportBot({ close, imported }: { close: () => void; imported: (s
   const [from, setFrom] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
-  return <FormDialog title="Import bot" description="Copy SOUL.md, MEMORY.md, memory and skills from one folder. The source stays read-only."
-    onClose={close} disabled={!/^(\/|[A-Za-z]:[\\/]|\\\\)/.test(from.trim())} submit="Import copy" error={error} busy={busy}
+  return <FormDialog title={t('Import bot')} description={t('Copy SOUL.md, MEMORY.md, memory and skills from one folder. The source stays read-only.')}
+    onClose={close} disabled={!/^(\/|[A-Za-z]:[\\/]|\\\\)/.test(from.trim())} submit={t('Import copy')} error={error} busy={busy}
     onSubmit={() => {
       setBusy(true)
       local.importBot(from.trim(), agent || undefined, mode).then((bot) => {
         // What the core saved, not what was chosen here.
-        toast.success(`Imported ${String(bot.name)}`, { description: `Access: ${ACCESS[bot.mode as AccessMode]}` })
+        toast.success(t`Imported ${String(bot.name)}`, { description: t`Access: ${ACCESS[bot.mode as AccessMode]}` })
         imported(String(bot.slug))
       })
         .catch((e) => setError(errorText(e))).finally(() => setBusy(false))
     }}>
-    <Field label="Source folder"><Input autoFocus placeholder="Absolute folder path" value={from} onChange={(e) => setFrom(e.target.value)} /></Field>
-    <Field label="Agent">
-      <select aria-label="Import agent" className={select} value={agent} onChange={(e) => setAgent(e.target.value)}>
-        <option value="">Automatic</option>
+    <Field label={t('Source folder')}><Input autoFocus placeholder={t('Absolute folder path')} value={from} onChange={(e) => setFrom(e.target.value)} /></Field>
+    <Field label={t('Agent')}>
+      <select aria-label={t('Import agent')} className={select} value={agent} onChange={(e) => setAgent(e.target.value)}>
+        <option value="">{t('Automatic')}</option>
         {installedAgents(agents).map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
       </select>
     </Field>
-    <Field label="Access" action={mode === 'full' ? <FullAccessBadge /> : null}
-      hint={mode === 'full' ? 'You allowed this. Also when a schedule or another bot starts it, without anybody watching.'
-        : 'Access set in its bot.json is ignored. The copy gets only what you choose here.'}>
-      <select aria-label="Import access mode" className={select} value={mode} onChange={(e) => choose(e.target.value as AccessMode)}>
+    <Field label={t('Access')} action={mode === 'full' ? <FullAccessBadge /> : null}
+      hint={mode === 'full' ? t('You allowed this. Also when a schedule or another bot starts it, without anybody watching.')
+        : t('Access set in its bot.json is ignored. The copy gets only what you choose here.')}>
+      <select aria-label={t('Import access mode')} className={select} value={mode} onChange={(e) => choose(e.target.value as AccessMode)}>
         {Object.entries(ACCESS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
       </select>
     </Field>
@@ -86,35 +87,35 @@ function Mailbox({ bots }: { bots: Bot[] }) {
       setBody((now) => (now === body ? '' : now))
       setReply(undefined)
       await reload()
-    } catch (e) { report('Could not deliver message', e) } finally { setBusy(false) }
+    } catch (e) { report(t('Could not deliver message'), e) } finally { setBusy(false) }
   }
   return <>
     <form className={section} onSubmit={(e) => { e.preventDefault(); void send() }}>
-      {reply ? <strong>Reply to {reply.sender} · #{reply.id}</strong> :
+      {reply ? <strong>{t`Reply to ${reply.sender} · #${reply.id}`}</strong> :
         <div className="grid grid-cols-3 gap-3">
-          <Field label="From"><select className={select} value={from} onChange={(e) => setFrom(e.target.value)}>
-            <option value="owner">Me</option>
+          <Field label={t('From')}><select className={select} value={from} onChange={(e) => setFrom(e.target.value)}>
+            <option value="owner">{t('Me')}</option>
             {bots.map((b) => <option key={b.slug} value={'bot:' + b.slug}>{b.name}</option>)}
           </select></Field>
-          <Field label="To"><select className={select} value={to} onChange={(e) => setTo(e.target.value)}>
+          <Field label={t('To')}><select className={select} value={to} onChange={(e) => setTo(e.target.value)}>
             {bots.map((b) => <option key={b.slug} value={b.slug}>{b.name}</option>)}
           </select></Field>
-          <Field label="Message"><select className={select} value={type} onChange={(e) => setType(e.target.value)}>
-            <option value="handoff">Handoff</option><option value="question">Question</option><option value="status">Status only</option>
+          <Field label={t('Message')}><select className={select} value={type} onChange={(e) => setType(e.target.value)}>
+            <option value="handoff">{t('Handoff')}</option><option value="question">{t('Question')}</option><option value="status">{t('Status only')}</option>
           </select></Field>
         </div>}
-      <Textarea aria-label="Message body" value={body} onChange={(e) => setBody(e.target.value)} placeholder="What should the recipient know?" />
+      <Textarea aria-label={t('Message body')} value={body} onChange={(e) => setBody(e.target.value)} placeholder={t('What should the recipient know?')} />
       <div className="flex items-center gap-2">
-        <p className="flex-1 text-xs text-muted-foreground">Handoffs and questions start the recipient’s agent. Results appear in its chat and board.</p>
-        {reply && <Button type="button" variant="ghost" size="sm" onClick={() => setReply(undefined)}>Cancel reply</Button>}
-        <Button type="submit" size="sm" disabled={busy || !body.trim() || (!reply && (!to || from === 'bot:' + to))}>Send</Button>
+        <p className="flex-1 text-xs text-muted-foreground">{t('Handoffs and questions start the recipient’s agent. Results appear in its chat and board.')}</p>
+        {reply && <Button type="button" variant="ghost" size="sm" onClick={() => setReply(undefined)}>{t('Cancel reply')}</Button>}
+        <Button type="submit" size="sm" disabled={busy || !body.trim() || (!reply && (!to || from === 'bot:' + to))}>{t('Send')}</Button>
       </div>
     </form>
     {error && <ErrorNote retry={reload}>{error}</ErrorNote>}
     {data?.slice().reverse().map((m) => <article className={section} key={m.id}>
       <div className="flex items-center gap-2 text-xs text-muted-foreground">
-        <span className="flex-1">#{m.id} · {m.sender} → {m.recipient} · {m.kind} {m.reply_to && 'to #' + m.reply_to}</span>
-        <Button size="xs" variant="outline" disabled={busy} onClick={() => setReply(m)}>Reply</Button>
+        <span className="flex-1">#{m.id} · {m.sender} → {m.recipient} · {m.kind} {m.reply_to && t('to #') + m.reply_to}</span>
+        <Button size="xs" variant="outline" disabled={busy} onClick={() => setReply(m)}>{t('Reply')}</Button>
       </div>
       {m.subject && <strong>{m.subject}</strong>}
       <p className="whitespace-pre-wrap break-words select-text">{m.body}</p>
@@ -172,7 +173,7 @@ function RunDetails({ run, bots }: { run: number; bots: Bot[] }) {
   return <>
     {(error || issue) && <ErrorNote retry={reload}>{error || issue}</ErrorNote>}
     {data?.[0].map((g) => <div key={g.id} className={section}>
-      <span className="text-xs text-muted-foreground">Decision gate #{g.id} · {g.status}</span>
+      <span className="text-xs text-muted-foreground">{t`Decision gate #${g.id} · ${g.status}`}</span>
       {g.status !== 'open' ? <p>{g.question} · {g.resolution}</p> :
         <Decision question={g.question} options={JSON.parse(g.options)} answer={async (answer) => {
           await request('gate-resolve', { run, gate: g.id, answer })
@@ -181,21 +182,21 @@ function RunDetails({ run, bots }: { run: number; bots: Bot[] }) {
     </div>)}
     <div className={section}>
       <div className="flex flex-wrap items-center gap-3">
-        <strong className="mr-auto">Tasks</strong>
-        <select className={select} value={repo} aria-label="Worker repository" onChange={(e) => setRepo(e.target.value)}>
+        <strong className="mr-auto">{t('Tasks')}</strong>
+        <select className={select} value={repo} aria-label={t('Worker repository')} onChange={(e) => setRepo(e.target.value)}>
           {repos?.map((r) => <option key={r.path} value={r.path}>{r.name}</option>)}
         </select>
         <AgentPicker value={agent} onChange={setAgent} />
       </div>
-      <p className="text-xs text-muted-foreground">Workers run with workspace edit access in a separate worktree.</p>
-      {data?.[1].map((t) => <div key={t.id} className="grid gap-2 border-t pt-3">
+      <p className="text-xs text-muted-foreground">{t('Workers run with workspace edit access in a separate worktree.')}</p>
+      {data?.[1].map((task) => <div key={task.id} className="grid gap-2 border-t pt-3">
         <div className="flex items-center gap-2">
-          <span className="min-w-0 flex-1 break-words">#{t.id} {t.title} · {t.status}</span>
-          <Button size="xs" variant="ghost" onClick={() => setTask({ ...t, deps: JSON.parse(t.deps).join(',') })}>Edit</Button>
-          <Button size="xs" variant="outline" disabled={busy || !repo || !agent || !['pending','failed','ready'].includes(t.status)}
-            onClick={() => void act('worker-start', { task: t.id, repo, agent })}>Start worker</Button>
+          <span className="min-w-0 flex-1 break-words">#{task.id} {task.title} · {task.status}</span>
+          <Button size="xs" variant="ghost" onClick={() => setTask({ ...task, deps: JSON.parse(task.deps).join(',') })}>{t('Edit')}</Button>
+          <Button size="xs" variant="outline" disabled={busy || !repo || !agent || !['pending','failed','ready'].includes(task.status)}
+            onClick={() => void act('worker-start', { task: task.id, repo, agent })}>{t('Start worker')}</Button>
         </div>
-        <span className="text-xs text-muted-foreground">{t.note} {t.deps !== '[]' && 'Depends on ' + t.deps}</span>
+        <span className="text-xs text-muted-foreground">{task.note} {task.deps !== '[]' && t('Depends on ') + task.deps}</span>
       </div>)}
       <form className="grid gap-2 border-t pt-3" onSubmit={(e) => {
         e.preventDefault()
@@ -203,51 +204,51 @@ function RunDetails({ run, bots }: { run: number; bots: Bot[] }) {
           task: task.id, title: task.title, spec: task.spec, status: task.status, note: task.note, deps: task.deps
         }, () => setTask({}))
       }}>
-        <Input aria-label="Task title" value={task.title ?? ''} placeholder="Task title" onChange={(e) => setTask({ ...task, title: e.target.value })} />
-        <Textarea aria-label="Worker instructions" placeholder="Worker instructions" value={task.spec ?? ''} onChange={(e) => setTask({ ...task, spec: e.target.value })} />
+        <Input aria-label={t('Task title')} value={task.title ?? ''} placeholder={t('Task title')} onChange={(e) => setTask({ ...task, title: e.target.value })} />
+        <Textarea aria-label={t('Worker instructions')} placeholder={t('Worker instructions')} value={task.spec ?? ''} onChange={(e) => setTask({ ...task, spec: e.target.value })} />
         <div className="flex flex-wrap gap-2">
-          <Input className="min-w-32 flex-1" aria-label="Dependencies" placeholder="Dependency IDs, comma separated" value={task.deps ?? ''}
+          <Input className="min-w-32 flex-1" aria-label={t('Dependencies')} placeholder={t('Dependency IDs, comma separated')} value={task.deps ?? ''}
             onChange={(e) => setTask({ ...task, deps: e.target.value })} />
           {task.id && <>
-            <Input aria-label="Task note" className="min-w-28 flex-1" placeholder="Note" value={task.note ?? ''} onChange={(e) => setTask({ ...task, note: e.target.value })} />
-            <select aria-label="Task status" className={select} value={task.status} onChange={(e) => setTask({ ...task, status: e.target.value })}>
+            <Input aria-label={t('Task note')} className="min-w-28 flex-1" placeholder={t('Note')} value={task.note ?? ''} onChange={(e) => setTask({ ...task, note: e.target.value })} />
+            <select aria-label={t('Task status')} className={select} value={task.status} onChange={(e) => setTask({ ...task, status: e.target.value })}>
               {['pending','ready','dispatched','blocked','completed','failed','cancelled'].map((s) => <option key={s}>{s}</option>)}
             </select>
-            <Button type="button" variant="ghost" size="sm" onClick={() => setTask({})}>Cancel</Button>
+            <Button type="button" variant="ghost" size="sm" onClick={() => setTask({})}>{t('Cancel')}</Button>
           </>}
-          <Button size="sm" type="submit" disabled={busy || !task.title?.trim()}>{task.id ? 'Save task' : 'Add task'}</Button>
+          <Button size="sm" type="submit" disabled={busy || !task.title?.trim()}>{task.id ? t('Save task') : t('Add task')}</Button>
         </div>
       </form>
     </div>
     <section className={section}>
       <div className="flex items-center justify-between">
-        <strong>Workers</strong>
-        <Button size="xs" variant="outline" disabled={busy} onClick={() => { setIssue(''); setReset(true) }}>Reset run</Button>
+        <strong>{t('Workers')}</strong>
+        <Button size="xs" variant="outline" disabled={busy} onClick={() => { setIssue(''); setReset(true) }}>{t('Reset run')}</Button>
       </div>
-      {!data?.[2].length && <p className="text-xs text-muted-foreground">Start a worker from a task to follow its output here.</p>}
+      {!data?.[2].length && <p className="text-xs text-muted-foreground">{t('Start a worker from a task to follow its output here.')}</p>}
       {data?.[2].map((worker) => <div key={worker.id} className="grid gap-2 border-t pt-3">
         <div className="flex flex-wrap items-center gap-2 text-xs">
-          <span className="flex-1">#{worker.id} · Task {worker.task_id} · {worker.agent_id} · <span className="rounded bg-muted px-1.5 py-0.5">{worker.status}</span></span>
-          <Button size="xs" variant="ghost" onClick={() => setOutput(output === worker.id ? undefined : worker.id)}>Output</Button>
+          <span className="flex-1">{t`#${worker.id} · Task ${worker.task_id} · ${worker.agent_id} ·`}{' '} <span className="rounded bg-muted px-1.5 py-0.5">{worker.status}</span></span>
+          <Button size="xs" variant="ghost" onClick={() => setOutput(output === worker.id ? undefined : worker.id)}>{t('Output')}</Button>
           {!['abandoned', 'released'].includes(worker.status) && <>
           <Button size="xs" variant="outline" aria-pressed={!!worker.keep_open} disabled={busy}
             onClick={() => void act('worker-keep-open', { dispatch: worker.id, enabled: !worker.keep_open })}>
             {worker.keep_open ? <Check className="size-3.5" aria-hidden="true" /> : null}
-            Keep open
+            {t('Keep open')}
           </Button>
           {(['deny', 'worker-abandon'] as const).map((action) =>
             <Button size="xs" variant="ghost" key={action} disabled={busy} onClick={() => {
               setIssue(''); setReason(''); setDecision({ action, id: worker.id })
-            }}>{action === 'deny' ? 'Deny' : 'Abandon'}</Button>)}
+            }}>{action === 'deny' ? t('Deny') : t('Abandon')}</Button>)}
           {worker.status === 'running' ? <Button size="xs" disabled={busy} variant="outline"
-            onClick={() => void act('worker-stop', { dispatch: worker.id })}>Stop</Button> :
+            onClick={() => void act('worker-stop', { dispatch: worker.id })}>{t('Stop')}</Button> :
             <Button size="xs" variant="outline" disabled={busy || worker.status === 'starting'}
-              onClick={() => { setIssue(''); setRelease(worker) }}>Release</Button>}
+              onClick={() => { setIssue(''); setRelease(worker) }}>{t('Release')}</Button>}
           </>}
         </div>
         <code className="break-all text-xs text-muted-foreground select-text">{worker.worktree}</code>
         {worker.status === 'abandoned' && <p className="text-xs text-muted-foreground">
-          Delivery fenced · Process exit unconfirmed · {worker.abandon_reason}
+          {t`Delivery fenced · Process exit unconfirmed · ${worker.abandon_reason}`}
         </p>}
         {output === worker.id && <WorkerOutput id={worker.id} />}
       </div>)}
@@ -257,25 +258,25 @@ function RunDetails({ run, bots }: { run: number; bots: Bot[] }) {
       void act('gate-create', { question, bot: bot || undefined, option: options.split('\n').map((v) => v.trim()).filter(Boolean) },
         () => { setQuestion(''); setOptions('') })
     }}>
-      <strong>New decision gate</strong>
-      <Input aria-label="Question" placeholder="Question" value={question} onChange={(e) => setQuestion(e.target.value)} />
-      <Textarea aria-label="Choices" placeholder="One choice per line" value={options} onChange={(e) => setOptions(e.target.value)} />
+      <strong>{t('New decision gate')}</strong>
+      <Input aria-label={t('Question')} placeholder={t('Question')} value={question} onChange={(e) => setQuestion(e.target.value)} />
+      <Textarea aria-label={t('Choices')} placeholder={t('One choice per line')} value={options} onChange={(e) => setOptions(e.target.value)} />
       <div className="flex justify-between">
-        <select aria-label="Resume after decision" className={select} value={bot} onChange={(e) => setBot(e.target.value)}>
-          <option value="">Run coordinator</option>
-          {bots.map((b) => <option key={b.slug} value={b.slug}>Resume {b.name}</option>)}
+        <select aria-label={t('Resume after decision')} className={select} value={bot} onChange={(e) => setBot(e.target.value)}>
+          <option value="">{t('Run coordinator')}</option>
+          {bots.map((b) => <option key={b.slug} value={b.slug}>{t`Resume ${b.name}`}</option>)}
         </select>
-        <Button size="sm" type="submit" disabled={busy || !question.trim()}>Create gate</Button>
+        <Button size="sm" type="submit" disabled={busy || !question.trim()}>{t('Create gate')}</Button>
       </div>
     </form>
     <section className={section}>
-      <strong>Message workers · Run #{run}</strong>
-      <p className="text-xs text-muted-foreground">@all reaches active and retained workers. @idle reaches retained workers. Choose @agent to filter by agent.</p>
+      <strong>{t`Message workers · Run #${run}`}</strong>
+      <p className="text-xs text-muted-foreground">{t('@all reaches active and retained workers. @idle reaches retained workers. Choose @agent to filter by agent.')}</p>
       <div className="flex gap-2">
-        <select className={select} aria-label="Group mention" value={recipient} onChange={(e) => setRecipient(e.target.value)}>
+        <select className={select} aria-label={t('Group mention')} value={recipient} onChange={(e) => setRecipient(e.target.value)}>
           {Array.from(new Set(['@all', '@idle', ...(data?.[2] ?? []).map((w) => '@' + w.agent_id)])).map((to) => <option key={to}>{to}</option>)}
         </select>
-        <Input aria-label="Group message" placeholder="Message" value={message} onChange={(e) => setMessage(e.target.value)} />
+        <Input aria-label={t('Group message')} placeholder={t('Message')} value={message} onChange={(e) => setMessage(e.target.value)} />
         <Button size="sm" disabled={busy || !message.trim() || !data?.[2].some((w) =>
           (w.status === 'running' || (w.status === 'done' && w.keep_open)) &&
           (recipient === '@all' || (recipient === '@idle' && w.status === 'done') || recipient === '@' + w.agent_id))}
@@ -287,26 +288,26 @@ function RunDetails({ run, bots }: { run: number; bots: Bot[] }) {
               setReceipt('Sent · ' + key)
               setRequestId('')
             })
-          }}>Send to group</Button>
+          }}>{t('Send to group')}</Button>
       </div>
       <div className="flex gap-2">
-        <Input aria-label="Request ID" placeholder="Request ID · automatic for new messages" value={requestId}
+        <Input aria-label={t('Request ID')} placeholder={t('Request ID · automatic for new messages')} value={requestId}
           onChange={(e) => { setRequestId(e.target.value); setReceipt('') }} />
-        <Button size="sm" variant="outline" disabled={busy || !requestId.trim()} onClick={() => void act('request-show', {})}>Request status</Button>
+        <Button size="sm" variant="outline" disabled={busy || !requestId.trim()} onClick={() => void act('request-show', {})}>{t('Request status')}</Button>
       </div>
       {receipt && <p role="status" className="text-xs select-text">{receipt}</p>}
     </section>
-    {decision && <FormDialog title={(decision.action === 'deny' ? 'Deny request' : 'Abandon worker') + ' #' + decision.id}
-      description={decision.action === 'deny' ? 'Send the reason to a worker awaiting a decision.' : 'Block delivery and resume. The process may still be running.'}
-      busy={busy} error={issue} destructive disabled={!reason.trim()} submit={decision.action === 'deny' ? 'Send denial' : 'Fence worker'}
+    {decision && <FormDialog title={(decision.action === 'deny' ? t('Deny request') : t('Abandon worker')) + ' #' + decision.id}
+      description={decision.action === 'deny' ? t('Send the reason to a worker awaiting a decision.') : t('Block delivery and resume. The process may still be running.')}
+      busy={busy} error={issue} destructive disabled={!reason.trim()} submit={decision.action === 'deny' ? t('Send denial') : t('Fence worker')}
       onClose={() => setDecision(undefined)} onSubmit={() => void act(decision.action, { dispatch: decision.id, reason: reason.trim() }, () => setDecision(undefined))}>
-      <Field label="Reason"><Textarea aria-label="Reason" value={reason} onChange={(e) => setReason(e.target.value)} /></Field>
+      <Field label={t('Reason')}><Textarea aria-label={t('Reason')} value={reason} onChange={(e) => setReason(e.target.value)} /></Field>
     </FormDialog>}
-    {reset && <FormDialog title={'Reset run #' + run + '?'} description="Fence this run’s workers, reopen its tasks and cancel open gates. Processes may still be running."
-      busy={busy} error={issue} destructive submit="Confirm reset" onClose={() => setReset(false)}
+    {reset && <FormDialog title={t('Reset run #') + run + '?'} description={t('Fence this run’s workers, reopen its tasks and cancel open gates. Processes may still be running.')}
+      busy={busy} error={issue} destructive submit={t('Confirm reset')} onClose={() => setReset(false)}
       onSubmit={() => void act('reset', {}, () => setReset(false))} />}
-    {release && <FormDialog title="Release worker?" description={'Remove this worker’s isolated checkout at ' + release.worktree}
-      busy={busy} error={issue} destructive submit="Release" onClose={() => setRelease(undefined)}
+    {release && <FormDialog title={t('Release worker?')} description={t('Remove this worker’s isolated checkout at ') + release.worktree}
+      busy={busy} error={issue} destructive submit={t('Release')} onClose={() => setRelease(undefined)}
       onSubmit={() => void act('worker-release', { dispatch: release.id }, () => setRelease(undefined))} />}
   </>
 }
@@ -320,9 +321,9 @@ export function Orchestration({ bots }: { bots: Bot[] }) {
   const run = selected ?? data?.[0]?.id
   return <>
     <ContentHeader>
-      <div role="tablist" aria-label="Orchestration">
-        <PillTab active={!mail} onClick={() => setMail(false)}>Runs</PillTab>
-        <PillTab active={mail} onClick={() => setMail(true)}>Messages</PillTab>
+      <div role="tablist" aria-label={t('Orchestration')}>
+        <PillTab active={!mail} onClick={() => setMail(false)}>{t('Runs')}</PillTab>
+        <PillTab active={mail} onClick={() => setMail(true)}>{t('Messages')}</PillTab>
       </div>
     </ContentHeader>
     <div className="scrollbar-sleek min-h-0 flex-1 overflow-y-auto">
@@ -336,19 +337,19 @@ export function Orchestration({ bots }: { bots: Bot[] }) {
               setTitle('')
               await reload()
               setSelected(row.id)
-            } catch (e) { report('Cannot create run', e) }
+            } catch (e) { report(t('Cannot create run'), e) }
           }}>
-            <Input className="min-w-32 flex-1" aria-label="Run title" value={title} placeholder="Run title" onChange={(e) => setTitle(e.target.value)} />
-            <select className={select} aria-label="Coordinator" value={coordinator} onChange={(e) => setCoordinator(e.target.value)}>
-              <option value="owner">Me</option>
+            <Input className="min-w-32 flex-1" aria-label={t('Run title')} value={title} placeholder={t('Run title')} onChange={(e) => setTitle(e.target.value)} />
+            <select className={select} aria-label={t('Coordinator')} value={coordinator} onChange={(e) => setCoordinator(e.target.value)}>
+              <option value="owner">{t('Me')}</option>
               {bots.map((b) => <option key={b.slug} value={'bot:' + b.slug}>{b.name}</option>)}
             </select>
-            <Button type="submit" size="sm" disabled={!title.trim()}>Create run</Button>
+            <Button type="submit" size="sm" disabled={!title.trim()}>{t('Create run')}</Button>
           </form>
           {run && <>
-            <select className={select} aria-label="Active run" value={run} onChange={(e) => {
+            <select className={select} aria-label={t('Active run')} value={run} onChange={(e) => {
               const id = Number(e.target.value)
-              request('run-use', { run: id }).then(() => setSelected(id)).catch((err) => report('Cannot select run', err))
+              request('run-use', { run: id }).then(() => setSelected(id)).catch((err) => report(t('Cannot select run'), err))
             }}>
               {data?.map((r) => <option key={r.id} value={r.id}>#{r.id} · {r.title} · {r.coordinator}</option>)}
             </select>

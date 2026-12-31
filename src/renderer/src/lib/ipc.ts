@@ -36,6 +36,7 @@ export type GitStatus = {
   upstream: string | null
   ahead: number
   behind: number
+  merging?: boolean
   files: FileChange[]
 }
 export type Commit = {
@@ -498,6 +499,8 @@ type Events = {
   'agent://chunk': { threadId: number; messageId: number; text?: string; tool?: string }
   'agent://done': { threadId: number; messageId: number; status: string; error: string | null }
   'agent://fallback': { threadId: number; messageId: number; from: ModelTarget; to: ModelTarget; category: string }
+  'group:changed': { roomId: number }
+  'group:chunk': { roomId: number; messageId: number; text?: string; tool?: string }
   'side-chat:chunk': { mainThreadId: number; messageId: number; text?: string; tool?: string }
   'side-chat:state': {
     mainThreadId: number

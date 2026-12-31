@@ -10,6 +10,7 @@ import {
   Keyboard,
   KeyRound,
   ListChecks,
+  MessageCircleQuestion,
   MousePointerClick,
   Paperclip,
   RotateCw,
@@ -37,6 +38,7 @@ import {
 } from '@/lib/browser'
 import { errorText, log } from '@/lib/ipc'
 import { useLoad } from '@/lib/use-load'
+import { t } from '@/lib/i18n'
 
 /** What "재개" does once the user has signed in by hand. */
 export const VAULT_RESUME = '로그인을 마쳤다면 재개를 누르세요. 로그인 스텝을 건너뛰고 다음 스텝부터 진행합니다.'
@@ -52,6 +54,7 @@ const STEP_LOOK: Record<ActionStep['kind'], [label: string, icon: LucideIcon]> =
   reload: ['새로고침', RotateCw],
   back: ['뒤로', ArrowLeft],
   forward: ['앞으로', ArrowRight],
+  dialog: ['질문에 답', MessageCircleQuestion],
   file_input: ['파일 첨부', Paperclip],
   wait: ['대기', Clock],
   vault_login: ['Vault 로그인', KeyRound],
@@ -89,6 +92,8 @@ export function summarizeStep(step: ActionStep): {
       return { detail: '뒤로 이동' }
     case 'forward':
       return { detail: '앞으로 이동' }
+    case 'dialog':
+      return { detail: `${step.accept ? '확인' : '취소'}${step.text ? ` "${step.text}"` : ''}${step.message ? ' · ' + step.message : ''}` }
     case 'file_input':
       return { detail: `${step.paths.join(', ')} → ${anchorSummary(step.anchor)}` }
     case 'wait':
@@ -348,7 +353,7 @@ export function RunOutcome({ result }: { result: ActionRunResult }) {
           <ol className="scrollbar-sleek mt-1 grid max-h-36 gap-0.5 overflow-y-auto text-2xs">
             {trace.map((entry, index) => (
               <li key={index} className="break-words tabular-nums">
-                {`Step ${entry.stepIndex + 1} · ${entry.action} · ${entry.targetSummary} · ${entry.outcome}`}
+                {t`Step ${entry.stepIndex + 1} · ${entry.action} · ${entry.targetSummary} · ${entry.outcome}`}
               </li>
             ))}
           </ol>

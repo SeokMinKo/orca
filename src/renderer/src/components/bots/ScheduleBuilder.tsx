@@ -13,6 +13,7 @@ import {
   type IntervalUnit,
   type VisualScheduleState
 } from '@/lib/cron'
+import { t } from '@/lib/i18n'
 import { Field } from '../shell/common'
 
 const SELECT_CLS = 'min-w-0 rounded-md border bg-background px-2.5 py-1.5 text-sm'
@@ -424,11 +425,11 @@ export function ScheduleBuilder({
       ) : (
         <div className="grid gap-2">
           <Field
-            label="Cron expression"
+            label={t('Cron expression')}
             hint="분(0-59) 시(0-23) 일(1-31) 월(1-12) 요일(0-7, 0·7=일요일) · 예: 0 9 * * 1-5"
           >
             <Input
-              aria-label="Cron expression"
+              aria-label={t('Cron expression')}
               className="font-mono"
               placeholder="0 9 * * 1-5"
               value={value}

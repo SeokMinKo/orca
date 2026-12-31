@@ -4,12 +4,14 @@
 //! nothing and gets everything.
 
 use crate::bots::{self, Bot};
+use crate::interrupted::{recap, tail};
 use crate::orca_yaml::digest;
 use crate::storage::{BotItem, Message, Thread};
 use std::collections::BTreeMap;
 
 const HISTORY_MESSAGES: usize = 20;
 const HISTORY_CHARS: usize = 4_000;
+const STOPPED_REPLIES: usize = 3;
 
 pub struct Context {
     /// For an agent that knows nothing of this chat.
@@ -38,6 +40,32 @@ pub(crate) fn history(messages: &[Message]) -> String {
     }
     recent.reverse();
     format!("\n<conversation_so_far>\n{}\n</conversation_so_far>\n", recent.join("\n\n"))
+}
+
+/// The message, after the replies the user stopped (by steering, for one) since the last that ended by itself.
+/// The CLI was killed while it wrote them, so its own session may lack that text, and even the question.
+pub fn after_stop(messages: &[Message], message: &str) -> String {
+    let mut turns: Vec<String> = messages
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, m)| m.role == "assistant")
+        .take_while(|(_, m)| m.status == "cancelled")
+        .take(STOPPED_REPLIES)
+        .map(|(at, m)| {
+            let asked = messages[..at].iter().rfind(|m| m.role == "user").map_or("", |m| m.content.as_str());
+            format!("The user had asked:\n{}\n{}", tail(asked, HISTORY_CHARS), recap(&m.content, &m.tools).trim_start())
+        })
+        .collect();
+    if turns.is_empty() {
+        return message.to_owned();
+    }
+    turns.reverse();
+    format!(
+        "<stopped_replies>\nThe user stopped you here to send the message below. What you had written so far counts as said: \
+         build on it, and do not start over unless the message asks for that.\n{}</stopped_replies>\n\n{message}",
+        turns.join("\n")
+    )
 }
 
 /// A chat in a worktree, a worker's included. Its files are its documents.
@@ -97,7 +125,8 @@ mod tests {
         fn turn(&self, message: &str) -> Context {
             let bot = bots::context(&self.config, "ada").unwrap();
             let thread = self.db.thread(self.thread).unwrap();
-            for_bot(&thread, &bot, &self.db.items(Some("ada")).unwrap(), &self.db.messages(self.thread).unwrap(), message)
+            let messages = self.db.messages(self.thread).unwrap();
+            for_bot(&thread, &bot, &self.db.items(Some("ada")).unwrap(), &messages, &after_stop(&messages, message))
         }
 
         /// What `AgentRunner` stores after a reply.
@@ -129,6 +158,28 @@ mod tests {
         f.db.set_item_status(item, "cancelled").unwrap();
         let prompt = f.turn("four").resumed.prompt;
         assert!(prompt.contains("<open_items>\n(none)\n</open_items>") && !prompt.contains("write docs"), "{prompt}");
+    }
+
+    #[test]
+    fn a_steered_chat_knows_what_the_stopped_reply_had_said() {
+        let f = Fixture::new();
+        let reply = |asked: &str, content: &str, status: &str| {
+            let id = f.db.begin_turn(f.thread, asked).unwrap();
+            let done = crate::storage::FinishedMessage { content, tools: &["Read a.rs".into()], status, error: None, duration_ms: 1 };
+            f.db.finish_message(id, &done).unwrap();
+        };
+        f.answered("s1", &f.turn("one"));
+        reply("one", "finished text", "done");
+        reply("two", "half a narwhal", "cancelled");
+        // Steered again before a word came.
+        reply("three", "", "cancelled");
+        for prompt in [f.turn("four").resumed.prompt, f.turn("four").full] {
+            let said = prompt.rsplit("<stopped_replies>").next().unwrap();
+            assert!(["two", "half a narwhal", "- Read a.rs", "three"].iter().all(|text| said.contains(text)) && said.ends_with("four"), "{prompt}");
+            assert!(!said.contains("finished text"), "{prompt}");
+        }
+        reply("four", "all of it", "done");
+        assert_eq!(f.turn("five").resumed.prompt, "five", "told once");
     }
 
     #[test]

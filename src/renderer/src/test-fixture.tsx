@@ -4,7 +4,10 @@ import { createRoot } from 'react-dom/client'
 import { toast } from 'sonner'
 import { afterEach } from 'vitest'
 import { TooltipProvider } from './components/ui/tooltip'
+import { useQueue } from './lib/chat-queue'
+import { useChatStates } from './lib/chat-states'
 import type { Message } from './lib/ipc'
+import { rereadKept } from './lib/kept'
 import { DEFAULT_BROWSER_WIDTH, DEFAULT_SETTINGS, useApp } from './store/app-store'
 
 export const workspace = '/w/review'
@@ -32,6 +35,10 @@ afterEach(() => {
   document.body.replaceChildren()
   // Toasts live outside React; the next page would show those of this one.
   toast.dismiss()
+  localStorage.clear()
+  rereadKept()
+  useQueue.setState({}, true)
+  useChatStates.setState({ chats: [] })
 })
 
 export function button(name: string, within: ParentNode = document): HTMLButtonElement {

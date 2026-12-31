@@ -12,12 +12,13 @@ import { TERMINAL_THEMES, useIsDark } from '@/lib/theme'
 import { setCmdApprovals } from '@/lib/use-sidecar-cmd'
 import { activePlace } from '@/lib/status-line'
 import { chatFolder, useApp } from '@/store/app-store'
+import { t } from '@/lib/i18n'
 import { ErrorNote } from '../shell/common'
 import { IconButton } from '../shell/IconButton'
-import { TERMINAL_OPTIONS } from '../terminal/TerminalPane'
+import { clipboardKeys, TERMINAL_OPTIONS } from '../terminal/TerminalPane'
 
 const SHELLS: Record<ShellKind, string> = { pwsh: 'pwsh', powershell: 'PowerShell', zsh: 'zsh', bash: 'bash', sh: 'sh' }
-const ACCESS: Record<AccessMode, string> = { read: 'Read only', ask: 'Ask', edit: 'Workspace Edit', full: 'Full access' }
+const ACCESS: Record<AccessMode, string> = { read: t('Read only'), ask: t('Ask'), edit: t('Workspace Edit'), full: t('Full access') }
 const encoder = new TextEncoder()
 
 /** Where a new session starts: the folder of the chat on screen. */
@@ -84,6 +85,7 @@ export default function SidecarCmdPane() {
     const fitAddon = new FitAddon()
     term.loadAddon(fitAddon)
     term.open(host.current!)
+    term.attachCustomKeyEventHandler(clipboardKeys(term))
     const fit = (): void => {
       if (host.current?.offsetWidth) fitAddon.fit()
     }

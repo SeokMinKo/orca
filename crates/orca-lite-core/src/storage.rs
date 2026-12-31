@@ -8,7 +8,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
-const MIGRATIONS: [&str; 13] = ["
+const MIGRATIONS: [&str; 15] = ["
 CREATE TABLE repos (
   id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL, added_at INTEGER NOT NULL
 );
@@ -226,7 +226,7 @@ ALTER TABLE messages_v7 RENAME TO messages;
 CREATE INDEX messages_thread ON messages(thread_id, id);
 ", include_str!("phase7.sql"), include_str!("automation.sql"), include_str!("phase8.sql"), include_str!("phase8_events.sql"),
     "ALTER TABLE threads ADD COLUMN model TEXT; ALTER TABLE threads ADD COLUMN effort TEXT;",
-    include_str!("wave_b.sql")];
+    include_str!("wave_b.sql"), include_str!("chat_events.sql"), include_str!("group_chat.sql")];
 
 #[path = "automation.rs"]
 mod automation;
@@ -763,6 +763,31 @@ impl Db {
         tx.commit().map_err(db_err)
     }
 
+    pub fn rename_thread(&self, id: i64, title: &str) -> Res<Thread> {
+        let title = title.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(MAX_TITLE_CHARS).collect::<String>();
+        if title.is_empty() {
+            return Err("Enter a name".into());
+        }
+        self.change_one("UPDATE threads SET title = ?2 WHERE id = ?1", params![id, title], "Chat not found")?;
+        self.thread(id)
+    }
+
+    /// The last reply of every chat: what the list of worktrees says about its agents.
+    pub fn chat_states(&self) -> Res<Vec<Value>> {
+        self.rows(
+            "SELECT t.id AS threadId,t.kind,t.scope,t.title,m.id AS messageId,
+             CASE WHEN m.status='done' AND m.permission_mode='ask' AND m.session_id IS NOT NULL AND m.session_id=t.session_ref
+                  AND NOT EXISTS(SELECT 1 FROM settings WHERE key='approval:'||m.id) THEN 'approval' ELSE m.status END AS status
+             FROM threads t JOIN messages m ON m.id=(SELECT max(id) FROM messages WHERE thread_id=t.id AND role='assistant')",
+            [],
+        )
+    }
+
+    /// The chat the user looks at right now; its end needs no notification.
+    pub fn watch_chat(&self, id: Option<i64>) -> Res<()> {
+        self.set_setting("watchedChat", &id.map_or(Value::Null, Value::from))
+    }
+
     pub fn delete_thread(&self, id: i64) -> Res<()> {
         self.change_one("DELETE FROM threads WHERE id = ?1", [id], "Chat not found")
     }
@@ -1052,6 +1077,7 @@ impl Db {
         tx.execute("DELETE FROM account_choices WHERE bot=?1 AND bot!=''", [slug]).map_err(db_err)?;
         tx.execute("DELETE FROM memory_docs WHERE bot=?1",[slug]).map_err(db_err)?;
         tx.execute("DELETE FROM bot_items WHERE bot = ?1", [slug]).map_err(db_err)?;
+        tx.execute("DELETE FROM group_members WHERE bot = ?1", [slug]).map_err(db_err)?;
         tx.execute("DELETE FROM threads WHERE kind = 'bot' AND scope = ?1", [slug]).map_err(db_err)?;
         tx.execute("DELETE FROM settings WHERE key IN ('botWorkspace:' || ?1, 'skills:bot:' || ?1)", [slug]).map_err(db_err)?;
         Ok(())
@@ -1067,8 +1093,9 @@ impl Db {
         )
     }
 
+    /// Its runs go with it; the daemon ends the work of a run that is gone.
     pub fn delete_automation(&self, id: i64) -> Res<()> {
-        self.change_one("DELETE FROM automations WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM automation_runs WHERE automation_id=?1 AND status IN ('running','cancelling'))", [id], "Automation not found or still running")
+        self.change_one("DELETE FROM automations WHERE id = ?1", [id], "Automation not found")
     }
 
     /// When the next automation is due, and how many are still to come.
@@ -1455,7 +1482,7 @@ mod tests {
             for (table, rows) in PHASE_1_TABLES[..10].iter().zip(&before) {
                 assert_eq!(&read(&conn, table), rows, "{}", table.0);
             }
-            assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(13)"]);
+            assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(15)"]);
             assert_eq!(dump(&conn, "PRAGMA foreign_keys"), ["Integer(1)"]);
             assert!(dump(&conn, "PRAGMA foreign_key_check").is_empty());
             let names = read(&conn, &PHASE_1_TABLES[10]).join(" ");
@@ -1526,7 +1553,7 @@ mod tests {
             let conn = db.conn();
             assert_eq!(read(&conn), before);
             assert_eq!(columns(&conn), shape, "the same columns in the same order");
-            assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(13)"]);
+            assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(15)"]);
             assert!(dump(&conn, "PRAGMA foreign_key_check").is_empty());
             let names = dump(&conn, "SELECT name FROM sqlite_master").join(" ");
             for name in ["threads_scope", "messages_thread", "clear_message_owner", "interruptions_thread", "queued_turns_thread"] {
@@ -1627,10 +1654,10 @@ mod tests {
         assert_eq!(db.interrupt_stale_runs().unwrap(), 1);
         assert_eq!(db.automation_runs(Some(id), 10).unwrap().iter().find(|r| r.id == run).unwrap().status, "interrupted");
         assert_eq!(db.claim_due_automations(later + 120_000).unwrap().len(), 1);
-        assert!(db.delete_automation(id).is_err());
-        db.interrupt_stale_runs().unwrap();
         db.delete_automation(id).unwrap();
-        assert!(db.automation_runs(None, 10).unwrap().is_empty());
+        assert!(db.automation_runs(None, 10).unwrap().is_empty(), "also while it runs");
+        assert_eq!(db.run_status(run).unwrap(), None);
+        assert!(db.claim_due_automations(later + 180_000).unwrap().is_empty());
     }
 
     #[test]

@@ -317,7 +317,7 @@ const REQUIRED_CODE = [
   ['src-tauri/src/commands.rs', 'thread_delete', /delete_thread_checked\(&app, id\)/, 'Impeccable: deleting a chat stops if its side chat is still running'],
   ['src-tauri/src/commands.rs', 'worktree_remove', /app\.agents\.is_running\(t\.id\) \|\| app\.side_chats\.is_running\(t\.id\)/, 'Impeccable: removing a worktree stops if a side chat is still running'],
   [COMPONENTS + 'chat/ChatNavigator.tsx', null, /aria-pressed=\{pinned\} disabled=\{!ready\}[\s\S]*ready=\{pins\.data !== null\}/, 'Impeccable: a star pressed before the saved ones are loaded would be taken away'],
-  [COMPONENTS + 'sidecar/SidecarDock.tsx', null, /const MIN_PAGE = 360\b[\s\S]*<aside aria-label="Sidecar" className="[^"]*\boverflow-x-hidden\b[\s\S]*role="tablist" aria-label="Sidecars"[\s\S]{0,160}\bflex-nowrap\b[^"]*\boverflow-x-auto\b/, NARROW],
+  [COMPONENTS + 'sidecar/SidecarDock.tsx', null, /const MIN_PAGE = 360\b[\s\S]*<aside data-sidecar-dock aria-label="Sidecar" className="[^"]*\boverflow-x-hidden\b[\s\S]*role="tablist" aria-label="Sidecars"[\s\S]{0,160}\bflex-nowrap\b[^"]*\boverflow-x-auto\b/, NARROW],
   [COMPONENTS + 'shell/primitives.tsx', null, /export function ContentHeader[\s\S]*?\bflex-wrap\b[^'"]*\bpy-1\b/, NARROW],
   ['src/renderer/src/assets/main.css', null, /@media \(max-width: 960px\) \{\s*\.app-shell-frame\[data-sidecar-open\] \{[^}]*--effective-sidebar-width: min\(var\(--sidebar-width\), 224px\);\s*--sidecar-max-width: 288px;/, NARROW],
   ['src/renderer/src/assets/main.css', null, /input::placeholder,\s*textarea::placeholder \{\s*color: var\(--muted-foreground\);\s*opacity: 1;\s*\}/, 'Impeccable: placeholders stay at WCAG AA contrast'],
@@ -386,7 +386,7 @@ const REQUIRED_CODE = [
   [COMPONENTS + 'terminal/TerminalPane.tsx', null, /content: screenText\(screen\)[\s\S]*<SidecarAskBar [^\n]*view=\{terminalView\(current\)\}/, SEEN],
   ['src/renderer/src/App.tsx', null, /on\('sidecar:\/\/ask-bot', \(\{ bot, prompt, context, includeContext \}\) =>\s*receiveHandoff\(prompt, \(\) => askInChat\(bot, prompt, \{ context, includeContext \}\)\)\)/, SEEN],
   ['src/renderer/src/store/app-store.ts', null, /export function askInChat\b[\s\S]*?if \(view\.includeContext && !context\) \{\n\s*report\([\s\S]*\breturn\n[\s\S]*ask: \{[^}\n]*\bcontext \}/, SEEN],
-  [COMPONENTS + 'chat/ChatPane.tsx', null, /\.\.\.\(context && \{ context, includeContext: true \}\)[\s\S]*void send\(asked\.prompt, asked\.context\)/, SEEN],
+  [COMPONENTS + 'chat/ChatPane.tsx', null, /\.\.\.\(context && \{ context, includeContext: true \}\)[\s\S]*void send\(asked\.prompt, asked\.context \?\? null\)/, SEEN],
   ['src-tauri/src/commands.rs', 'ask_handoff', /handoff\["context"\] = json!\(context\.normalize\(config\)\?\.0\);\s*handoff\["includeContext"\] = json!\(true\);[\s\S]*include == Some\(true\) => return Err\(/, SEEN],
   [VIEW, 'attach', /if include == Some\(true\) \{ Err\(/, SEEN],
   [VIEW, 'block', /self\.kind == ViewKind::Browser \|\| self\.url\.is_some\(\)[\s\S]*untrusted_web_content\(/, MASKED],
@@ -401,8 +401,8 @@ const REQUIRED_CODE = [
   [`${CORE}platform.rs`, 'check_private', /\[user, SYSTEM, ADMINISTRATORS\]\.contains\(&sid\.as_str\(\)\)[\s\S]*=> return Err\(/, OWN_FILE],
   [`${CORE}platform_windows.rs`, null, /\bcheck_private\(&user_sid\(me\)\?/, OWN_FILE],
   ['scripts/check-windows-types.sh', null, /^set -euo pipefail\n[\s\S]*cargo clippy --locked --target x86_64-pc-windows-gnu --workspace --all-targets -- -D warnings\s*$/m, TYPES],
-  [VAULT, null, /#\[serde\(deny_unknown_fields\)\]\s*pub struct VaultEntryMeta \{(?:\s*pub (?:id|name|username|origin|username_selector|password_selector|submit_selector|created_at|updated_at|last_used_at): (?:String|Option<String>|i64|Option<i64>),)+\s*\}/, 'Phase 10A vault metadata only'],
-  [VAULT, null, /^(?![\s\S]*impl\s+(?:\w+::)?Serialize for VaultSecret)[\s\S]*const MAX_SECRET:[^;]+;\s*pub struct VaultSecret\(Zeroizing<String>\);[\s\S]*f\.write_str\("\[REDACTED\]"\)/, 'Phase 10A opaque secret'],
+  [VAULT, null, /#\[serde\(deny_unknown_fields\)\]\s*pub struct VaultEntryMeta \{(?:\s*(?:(?:\/\/\/[^\n]*\s*)?#\[serde\(default, skip_serializing_if = "Option::is_none"\)\]\s*)?pub (?:id|name|username|origin|action_origin|username_selector|password_selector|submit_selector|created_at|updated_at|last_used_at): (?:String|Option<String>|i64|Option<i64>),)+\s*\}/, 'Phase 10A vault metadata only'],
+  [VAULT, null, /^(?![\s\S]*impl\s+(?:\w+::)?Serialize for VaultSecret)[\s\S]*const MAX_SECRET:[^;]+;\s*#\[derive\(Clone\)\]\s*pub struct VaultSecret\(Zeroizing<String>\);[\s\S]*f\.write_str\("\[REDACTED\]"\)/, 'Phase 10A opaque secret'],
   ['src/renderer/src/assets/main.css', null, /\[data-shell-card\],\s*\[data-shell-card\] \.break-words \{\s*overflow-wrap: anywhere;/, NO_SIDEWAYS],
   ['src/renderer/src/assets/main.css', null, /@layer base \{\s*\[data-shell-card\] \.grid > \* \{\s*min-width: 0;/, NO_SIDEWAYS],
   ['src/renderer/src/assets/markdown-preview.css', null, /\.markdown-body pre \{[^}]*max-width: 100%;\s*overflow-x: auto;/, NO_SIDEWAYS],
@@ -1561,6 +1561,16 @@ export function check(files) {
   return found
 }
 
+/** The UI without its translation calls, so that a check reads the text where it shows. */
+function plainText(path, source) {
+  if (!path.startsWith('src/renderer/src/') || !/\.tsx?$/.test(path)) return source
+  return source
+    .replace(/=\{t\('((?:[^'\\\n]|\\.)*)'\)\}/g, (_, text) => `="${text.replaceAll("\\'", "'")}"`)
+    .replace(/\{t\('((?:[^'\\\n]|\\.)*)'\)\}/g, (_, text) => text.replaceAll("\\'", "'"))
+    .replace(/\bt\(('(?:[^'\\\n]|\\.)*'|"[^"\n]*")\)/g, '$1')
+    .replace(/\bt`/g, '`')
+}
+
 /** What a commit of everything here would hold: a new file counts before it is added, a deleted one no more. */
 export function trackedFiles(root = process.cwd()) {
   const listed = execFileSync('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--deduplicate'], { cwd: root, encoding: 'utf8', maxBuffer: 64 << 20 }).split('\0').filter(Boolean)
@@ -1569,7 +1579,7 @@ export function trackedFiles(root = process.cwd()) {
     paths.map((path) => {
       if (!lstatSync(`${root}/${path}`).isFile()) return [path, null]
       const bytes = readFileSync(`${root}/${path}`)
-      return [path, bytes.subarray(0, 8000).includes(0) ? null : bytes.toString('utf8')]
+      return [path, bytes.subarray(0, 8000).includes(0) ? null : plainText(path, bytes.toString('utf8'))]
     })
   )
 }

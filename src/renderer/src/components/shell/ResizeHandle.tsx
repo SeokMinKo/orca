@@ -27,6 +27,7 @@ export function ResizeHandle({
   return (
     <div
       role="separator"
+      data-side={side}
       aria-orientation="vertical"
       aria-label={label}
       aria-valuenow={width}

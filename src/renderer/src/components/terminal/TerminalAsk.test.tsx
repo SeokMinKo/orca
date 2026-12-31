@@ -10,6 +10,7 @@ vi.mock('@xterm/xterm', () => ({ Terminal: class {
   rows = 24
   buffer = { active: { length: rows.length, viewportY: 0, getLine: (y: number) => rows[y] === undefined ? undefined : { isWrapped: y === 2, translateToString: () => rows[y] } } }
   loadAddon() {} open() {} write() {} onData() {} onBinary() {} onResize() {} dispose() {} focus() {}
+  attachCustomKeyEventHandler() {}
 } }))
 
 it('asks about the terminal on screen with its lines in one piece', async () => {

@@ -1201,7 +1201,7 @@ describe('Item 525 composer, skills and context', () => {
     [src + 'store/app-store.ts', 'if (view.includeContext && !context) {', 'if (false) {'],
     [src + 'store/app-store.ts', 'scope, prompt, context }', 'scope, prompt }'],
     [pane, '...(context && { context, includeContext: true })', ''],
-    [pane, 'void send(asked.prompt, asked.context)', 'void send(asked.prompt)'],
+    [pane, 'void send(asked.prompt, asked.context ?? null)', 'void send(asked.prompt)'],
     [commands, 'handoff["context"] = json!(context.normalize(config)?.0);', ''],
     [commands, 'None if include == Some(true) => return Err("The view in the sidecar did not come with the question".into()),', ''],
     [view, 'if include == Some(true) { Err(', 'if false { Err('],

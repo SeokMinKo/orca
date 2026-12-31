@@ -3,6 +3,7 @@ import { bootstrap, useApp } from './store/app-store'
 import { call, errorText, log } from './lib/ipc'
 import { installBodyOverlayAttributes } from './lib/overlay-interaction/body-overlay-attributes'
 import { applyTheme } from './lib/theme'
+import { t } from '@/lib/i18n'
 
 function installErrorLog(): void {
   window.addEventListener('error', (event) => {
@@ -75,7 +76,7 @@ Promise.all([page, bootstrap(!isSidecar)])
     applyTheme('system')
     root.render(
       <p role="alert" className="p-10 text-sm text-destructive">
-        OrcaLite could not start: {errorText(error)}
+        {t`OrcaLite could not start: ${errorText(error)}`}
       </p>
     )
   })

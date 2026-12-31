@@ -39,6 +39,7 @@ import {
 } from '@/lib/browser'
 import { call, errorText, log, report } from '@/lib/ipc'
 import { useLoad } from '@/lib/use-load'
+import { t } from '@/lib/i18n'
 import { ModelEffort, useAgentSettings } from '../chat/ModelEffort'
 import { ErrorNote, Field, FormDialog, IconButton } from '../shell/common'
 import { AiResumeButton, PendingPatch, ResumeChoices, RunOutcome, summarizeStep, VAULT_RESUME } from '../sidecar/SidecarBrowserRun'
@@ -62,6 +63,7 @@ const STEP_KINDS: readonly { value: StepKind; label: string }[] = [
   { value: 'reload', label: 'reload (새로고침)' },
   { value: 'back', label: 'back (뒤로)' },
   { value: 'forward', label: 'forward (앞으로)' },
+  { value: 'dialog', label: 'dialog (페이지 질문에 답)' },
   { value: 'file_input', label: 'file_input (파일 첨부)' },
   { value: 'wait', label: 'wait (대기)' },
   { value: 'vault_login', label: 'vault_login (Vault 로그인)' },
@@ -70,7 +72,7 @@ const STEP_KINDS: readonly { value: StepKind; label: string }[] = [
 
 const ANCHOR_FIELDS: readonly { key: keyof StepAnchor; label: string; placeholder: string }[] = [
   { key: 'css', label: 'CSS', placeholder: '#submit-btn' },
-  { key: 'ariaLabel', label: 'aria-label', placeholder: 'Submit form' },
+  { key: 'ariaLabel', label: 'aria-label', placeholder: t('Submit form') },
   { key: 'role', label: 'role', placeholder: 'button' },
   { key: 'text', label: 'text', placeholder: '조회' },
   { key: 'labelText', label: 'label', placeholder: '검색어' },
@@ -110,6 +112,8 @@ function defaultStep(kind: StepKind, defaultOrigin: string, firstVault?: VaultEn
       return { kind: 'back' }
     case 'forward':
       return { kind: 'forward' }
+    case 'dialog':
+      return { kind: 'dialog', accept: true }
     case 'file_input':
       return { kind: 'file_input', anchor: { css: 'input[type="file"]' }, paths: ['file.txt'] }
     case 'wait':
@@ -541,7 +545,7 @@ function StepRowEditor({
             </select>
           </label>
           <label className="grid gap-1 text-2xs">
-            <span className="text-muted-foreground">Expected Origin</span>
+            <span className="text-muted-foreground">{t('Expected Origin')}</span>
             <Input
               density="compact"
               aria-label={`스텝 ${index + 1} Expected Origin`}
@@ -652,6 +656,23 @@ function StepRowEditor({
               onChange({ ...step, anchor: Object.keys(anchor).length > 0 ? anchor : undefined })
             }
           />
+        </div>
+      )}
+
+      {step.kind === 'dialog' && (
+        <div className="grid gap-1.5">
+          <label className="flex items-center gap-1.5 text-2xs">
+            <Checkbox size="sm" aria-label={`스텝 ${index + 1} 확인 누르기`} checked={step.accept}
+              onCheckedChange={(checked) => onChange({ ...step, accept: checked === true })} />
+            확인 누르기 (끄면 취소)
+          </label>
+          {([['message', '질문 내용 (비우면 어떤 질문이든)'], ['text', '입력할 답']] as const).map(([key, label]) => (
+            <label key={key} className="grid gap-1 text-2xs">
+              <span className="text-muted-foreground">{label}</span>
+              <Input density="compact" aria-label={`스텝 ${index + 1} ${label}`} value={step[key] ?? ''}
+                onChange={(e) => onChange({ ...step, [key]: e.target.value || undefined })} />
+            </label>
+          ))}
         </div>
       )}
 
@@ -903,7 +924,7 @@ function StepRowEditor({
         </div>
       )}
 
-      {step.kind !== 'wait' && (
+      {step.kind !== 'wait' && step.kind !== 'dialog' && (
         <ExpectEditor stepIndex={index} expect={step.expect} onChange={(expect) => onChange({ ...step, expect })} />
       )}
     </li>
@@ -1358,7 +1379,7 @@ export function BrowserActionSettings({ vaultEntries }: { vaultEntries: VaultEnt
         }
       }))
     } catch (e) {
-      report('Cancel browser action', e)
+      report(t('Cancel browser action'), e)
     }
   }
 
@@ -1425,7 +1446,7 @@ export function BrowserActionSettings({ vaultEntries }: { vaultEntries: VaultEnt
                     </Badge>
                     <Badge variant="secondary">{action.mode}</Badge>
                     <Badge variant="compactMuted" className="tabular-nums">
-                      {action.steps.length} steps
+                      {t`${action.steps.length} steps`}
                     </Badge>
                     {extractCount > 0 && (
                       <Badge variant="compactMuted" className="tabular-nums">
@@ -1446,7 +1467,7 @@ export function BrowserActionSettings({ vaultEntries }: { vaultEntries: VaultEnt
                   )}
                   <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-2xs text-muted-foreground">
                     <span>Origin: {action.allowedOrigins.join(', ')}</span>
-                    <span>Agent: {agentSummary(action)}</span>
+                    <span>{t`Agent: ${agentSummary(action)}`}</span>
                     {action.lastRun && (
                       <span>최근 실행: {new Date(action.lastRun.ranAt).toLocaleString()}</span>
                     )}
@@ -1521,7 +1542,7 @@ export function BrowserActionSettings({ vaultEntries }: { vaultEntries: VaultEnt
                       void browser
                         .actionDuplicate(action.id)
                         .then(actions.reload)
-                        .catch((e) => report('Duplicate browser action', e))
+                        .catch((e) => report(t('Duplicate browser action'), e))
                         .finally(() => setBusyId(null))
                     }}
                   >
@@ -1535,7 +1556,7 @@ export function BrowserActionSettings({ vaultEntries }: { vaultEntries: VaultEnt
                       void browser
                         .actionExport(action.id)
                         .then((json) => setExporting({ action, json }))
-                        .catch((e) => report('Export browser action', e))
+                        .catch((e) => report(t('Export browser action'), e))
                         .finally(() => setBusyId(null))
                     }}
                   >
@@ -1573,7 +1594,7 @@ export function BrowserActionSettings({ vaultEntries }: { vaultEntries: VaultEnt
                       <>
                         <Badge variant="compactMuted">{run.result.mode}</Badge>
                         <Badge variant="compactMuted" className="tabular-nums">
-                          {run.result.completedSteps}/{run.result.stepCount} steps
+                          {t`${run.result.completedSteps}/${run.result.stepCount} steps`}
                         </Badge>
                         <Badge variant="compactMuted" className="tabular-nums">
                           {run.result.durationMs}ms
@@ -1658,10 +1679,10 @@ export function BrowserActionSettings({ vaultEntries }: { vaultEntries: VaultEnt
                     <p className="text-2xs text-muted-foreground">
                       후속 동작:{' '}
                       {run.result.postAction.agent
-                        ? `Agent (${run.result.postAction.agent.status})`
+                        ? t`Agent (${run.result.postAction.agent.status})`
                         : ''}
                       {run.result.postAction.automation
-                        ? ` Automation #${run.result.postAction.automation.automationId} (${run.result.postAction.automation.status})`
+                        ? t` Automation #${run.result.postAction.automation.automationId} (${run.result.postAction.automation.status})`
                         : ''}
                     </p>
                   )}
@@ -1708,7 +1729,7 @@ export function BrowserActionSettings({ vaultEntries }: { vaultEntries: VaultEnt
             void browser
               .actionDelete(target.id)
               .then(actions.reload)
-              .catch((e) => report('Delete browser action', e))
+              .catch((e) => report(t('Delete browser action'), e))
           }}
         />
       )}

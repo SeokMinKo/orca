@@ -8,7 +8,10 @@ import { thisComputer } from '@/lib/keyboard/shortcut-platform'
 import { baseName } from '@/lib/format'
 import { call, errorText, type Repo, type Worktree } from '@/lib/ipc'
 import { useLoad } from '@/lib/use-load'
-import { goTo, refreshRepos, useApp } from '@/store/app-store'
+import { goTo, preferredAgent, refreshRepos, updateSettings, useApp } from '@/store/app-store'
+import { Textarea } from '@/components/ui/textarea'
+import { t } from '@/lib/i18n'
+import { AgentPicker, ModePicker } from '../chat/AgentPicker'
 import { Field, FormDialog } from '../shell/common'
 
 const close = (): void => useApp.setState({ dialog: null })
@@ -39,9 +42,9 @@ function AddRepo() {
   const { busy, error, run } = useSubmit()
   return (
     <FormDialog
-      title="Add repository"
-      description={`Choose a Git repository on ${thisComputer()}. Its files stay where they are.`}
-      submit={busy ? 'Adding' : 'Add'}
+      title={t('Add repository')}
+      description={t`Choose a Git repository on ${thisComputer()}. Its files stay where they are.`}
+      submit={busy ? t('Adding') : t('Add')}
       busy={busy}
       disabled={!path.trim()}
       error={error}
@@ -59,7 +62,7 @@ function AddRepo() {
       }
     >
       <Field
-        label="Folder"
+        label={t('Folder')}
         action={
           <Button
             type="button"
@@ -74,7 +77,7 @@ function AddRepo() {
               })
             }
           >
-            Browse
+            {t('Browse')}
           </Button>
         }
       >
@@ -98,13 +101,16 @@ function AddWorktree({ repo }: { repo: Repo }) {
   const [branch, setBranch] = useState('')
   const [base, setBase] = useState(main?.branch ?? 'HEAD')
   const [path, setPath] = useState('')
+  const [prompt, setPrompt] = useState('')
+  const agentId = useApp((state) => preferredAgent(state.agents, state.settings.agentId)?.id ?? '')
+  const [mode, setMode] = useState(useApp.getState().settings.mode)
   const branches = useLoad(`branches:${repo.id}`, () => call<string[]>('git_branches', { workspace: main.path }))
   const { busy, error, run } = useSubmit()
   return (
     <FormDialog
-      title={`New worktree in ${repo.name}`}
-      description="A separate folder with its own branch, so work here does not touch your other checkouts."
-      submit={busy ? 'Creating' : 'Create'}
+      title={t`New worktree in ${repo.name}`}
+      description={t('A separate folder with its own branch, so work here does not touch your other checkouts.')}
+      submit={busy ? t('Creating') : t('Create')}
       busy={busy}
       disabled={!branch.trim() || !base.trim()}
       error={error}
@@ -113,14 +119,18 @@ function AddWorktree({ repo }: { repo: Repo }) {
         run(async () => {
           const created = await call<string>('worktree_add', { repoId: repo.id, branch, base, path: path || null })
           await refreshRepos()
-          goTo({ page: 'workspaces', workspace: created })
+          if (prompt.trim()) {
+            updateSettings({ mode })
+            useApp.setState({ ask: { kind: 'worktree', scope: created, prompt: prompt.trim() } })
+          }
+          goTo({ page: 'workspaces', workspace: created, ...(prompt.trim() && { tab: 'chat' }) })
           close()
-          toast.success(`Worktree ${branch.trim()} created`)
+          toast.success(t`Worktree ${branch.trim()} created`)
         })
       }
     >
       <HookReview repo={repo} />
-      <Field label="New branch">
+      <Field label={t('New branch')}>
         <Input
           autoFocus
           value={branch}
@@ -131,7 +141,7 @@ function AddWorktree({ repo }: { repo: Repo }) {
           autoCorrect="off"
         />
       </Field>
-      <Field label="Start from" hint="A branch, tag or commit">
+      <Field label={t('Start from')} hint={t('A branch, tag or commit')}>
         <Input
           value={base}
           onChange={(e) => setBase(e.target.value)}
@@ -144,17 +154,26 @@ function AddWorktree({ repo }: { repo: Repo }) {
           {branches.data?.map((name) => <option key={name} value={name} />)}
         </datalist>
       </Field>
-      <Field label="Folder" hint="Left empty, OrcaLite makes one in its own data folder">
+      <Field label={t('Folder')} hint={t('Left empty, OrcaLite makes one in its own data folder')}>
         <Input
           value={path}
           onChange={(e) => setPath(e.target.value)}
-          placeholder="Automatic"
+          placeholder={t('Automatic')}
           spellCheck={false}
           autoCapitalize="off"
           autoCorrect="off"
           className="font-mono text-xs"
         />
       </Field>
+      <Field label={t('First instruction')} hint={t('Optional. The agent starts on it as soon as the worktree is ready.')}>
+        <Textarea rows={3} value={prompt} onChange={(e) => setPrompt(e.target.value)} />
+      </Field>
+      {prompt.trim() ? (
+        <div className="flex flex-wrap gap-2">
+          <AgentPicker value={agentId} onChange={(id) => updateSettings({ agentId: id })} />
+          <ModePicker value={mode} onChange={setMode} />
+        </div>
+      ) : null}
     </FormDialog>
   )
 }
@@ -165,13 +184,13 @@ function RemoveWorktree({ repo, tree }: { repo: Repo; tree: Worktree }) {
   const { busy, error, run } = useSubmit()
   return (
     <FormDialog
-      title={`Remove ${tree.branch ?? baseName(tree.path)}?`}
+      title={t`Remove ${tree.branch ?? baseName(tree.path)}?`}
       description={
         <>
-          Deletes the folder <span className="font-mono text-xs break-all">{tree.path}</span> with its chats and terminals.
+          {t('Deletes the folder')} <span className="font-mono text-xs break-all">{tree.path}</span> {t('with its chats and terminals.')}
         </>
       }
-      submit={busy ? 'Removing' : force ? 'Force remove' : 'Remove'}
+      submit={busy ? t('Removing') : force ? t('Force remove') : t('Remove')}
       destructive
       busy={busy}
       disabled={tree.changes > 0 && !force}
@@ -192,19 +211,19 @@ function RemoveWorktree({ repo, tree }: { repo: Repo; tree: Worktree }) {
       {error && !tree.changes && (
         <label className="flex gap-2 text-sm">
           <Checkbox checked={force} onCheckedChange={(v) => setForce(v === true)} />
-          Force remove even if archive fails. Uncommitted edits will be lost.
+          {t('Force remove even if archive fails. Uncommitted edits will be lost.')}
         </label>
       )}
       {tree.changes > 0 ? (
         <label className="flex items-center gap-2 text-sm">
           <Checkbox checked={force} onCheckedChange={(v) => setForce(v === true)} />
-          Discard {tree.changes} uncommitted {tree.changes === 1 ? 'change' : 'changes'} and force removal even if archive fails
+          {t`Discard ${tree.changes} uncommitted ${tree.changes === 1 ? 'change' : 'changes'} and force removal even if archive fails`}
         </label>
       ) : null}
       {tree.branch ? (
         <label className="flex items-center gap-2 text-sm">
           <Checkbox checked={deleteBranch} onCheckedChange={(v) => setDeleteBranch(v === true)} />
-          Also delete the branch {tree.branch}
+          {t`Also delete the branch ${tree.branch}`}
         </label>
       ) : null}
     </FormDialog>
@@ -215,9 +234,9 @@ function RemoveRepo({ repo }: { repo: Repo }) {
   const { busy, error, run } = useSubmit()
   return (
     <FormDialog
-      title={`Remove ${repo.name} from OrcaLite?`}
-      description="The repository and its worktrees stay on disk. Its open terminals close."
-      submit="Remove"
+      title={t`Remove ${repo.name} from OrcaLite?`}
+      description={t('The repository and its worktrees stay on disk. Its open terminals close.')}
+      submit={t('Remove')}
       busy={busy}
       error={error}
       onClose={close}

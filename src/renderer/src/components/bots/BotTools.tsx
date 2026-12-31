@@ -10,6 +10,7 @@ import { mcpGaps } from '@/lib/mcp-support'
 import { limitText } from '@/lib/reasons'
 import { useLoad } from '@/lib/use-load'
 import { goTo, useApp } from '@/store/app-store'
+import { t } from '@/lib/i18n'
 import { ErrorNote, FormDialog, IconButton } from '../shell/common'
 import { deleteSkill, NewSkill, SkillEditor } from '../skills/SkillsPage'
 
@@ -23,7 +24,7 @@ function Adapters({ agentIds, servers }: { agentIds: string[]; servers: Paramete
   const agents = useApp((state) => state.agents)
   const gaps = mcpGaps(servers, agentIds, agents)
   return (
-    <section aria-label="Agent support" className="grid gap-2 text-xs">
+    <section aria-label={t('Agent support')} className="grid gap-2 text-xs">
       <ul className="grid gap-1.5">
         {[...new Set(agentIds)].map((id) => {
           const agent = agents?.find((a) => a.id === id)
@@ -32,7 +33,7 @@ function Adapters({ agentIds, servers }: { agentIds: string[]; servers: Paramete
             <li key={id} className="flex flex-wrap items-center gap-1.5">
               <span className="font-medium">{agent?.name ?? id}</span>
               {known.map(([key, label]) => <Badge key={key} variant="compactMuted">{label}</Badge>)}
-              {known.length === 0 ? <span className="text-muted-foreground">{agent ? 'takes no MCP servers from OrcaLite' : 'is not known here'}</span> : null}
+              {known.length === 0 ? <span className="text-muted-foreground">{agent ? t('takes no MCP servers from OrcaLite') : t('is not known here')}</span> : null}
             </li>
           )
         })}
@@ -59,19 +60,19 @@ export function PolicyFields({ meta, set }: { meta: BotMeta; set: (patch: Partia
   const used = (servers.data ?? []).filter((server) => (chosen ? own[server.name]?.enabled : server.enabled))
   return (
     <>
-      <section aria-label="Skills" className="grid gap-1.5 text-sm">
-        <h3 className="font-medium">Skills</h3>
-        <select aria-label="Skill policy" className={select} value={meta.skills?.mode ?? 'inherit'}
+      <section aria-label={t('Skills')} className="grid gap-1.5 text-sm">
+        <h3 className="font-medium">{t('Skills')}</h3>
+        <select aria-label={t('Skill policy')} className={select} value={meta.skills?.mode ?? 'inherit'}
           onChange={(e) => set({ skills: e.target.value === 'allowlist' ? { mode: 'allowlist', allow: [] } : undefined })}>
-          <option value="inherit">The skills of the app</option>
-          <option value="allowlist">Only chosen skills</option>
+          <option value="inherit">{t('The skills of the app')}</option>
+          <option value="allowlist">{t('Only chosen skills')}</option>
         </select>
         {skills.error ? <ErrorNote retry={skills.reload}>{skills.error}</ErrorNote> : null}
         {meta.skills?.mode === 'allowlist' ? (
           <ul className="scrollbar-sleek grid max-h-36 gap-1 overflow-y-auto text-xs">
             {skills.data?.map((skill) => (
               <li key={skill.path}><label className="flex items-center gap-2">
-                <Switch aria-label={'Allow ' + skill.name} checked={allow.includes(skill.path)}
+                <Switch aria-label={t('Allow ') + skill.name} checked={allow.includes(skill.path)}
                   onCheckedChange={(on) => set({ skills: { mode: 'allowlist', allow: on ? [...allow, skill.path] : allow.filter((path) => path !== skill.path) } })} />
                 {skill.name} · {skill.source}
               </label></li>
@@ -79,19 +80,19 @@ export function PolicyFields({ meta, set }: { meta: BotMeta; set: (patch: Partia
           </ul>
         ) : null}
       </section>
-      <section aria-label="MCP servers" className="grid gap-1.5 text-sm">
-        <h3 className="font-medium">MCP servers</h3>
-        <select aria-label="MCP policy" className={select} value={chosen ? 'select' : 'inherit'}
+      <section aria-label={t('MCP servers')} className="grid gap-1.5 text-sm">
+        <h3 className="font-medium">{t('MCP servers')}</h3>
+        <select aria-label={t('MCP policy')} className={select} value={chosen ? 'select' : 'inherit'}
           onChange={(e) => set({ mcp: e.target.value === 'select' ? { inherit: false, servers: {} } : undefined })}>
-          <option value="inherit">The servers of the app</option>
-          <option value="select">Only chosen servers</option>
+          <option value="inherit">{t('The servers of the app')}</option>
+          <option value="select">{t('Only chosen servers')}</option>
         </select>
         {servers.error ? <ErrorNote retry={servers.reload}>{servers.error}</ErrorNote> : null}
         {chosen ? (
           <ul className="scrollbar-sleek grid max-h-36 gap-1 overflow-y-auto text-xs">
             {servers.data?.map(({ name, type }) => (
               <li key={name}><label className="flex items-center gap-2">
-                <Switch aria-label={'Use ' + name} checked={own[name]?.enabled === true}
+                <Switch aria-label={t('Use ') + name} checked={own[name]?.enabled === true}
                   onCheckedChange={(on) => {
                     const { [name]: _, ...rest } = own
                     set({ mcp: { inherit: false, servers: on ? { ...rest, [name]: { enabled: true } } : rest } })
@@ -135,7 +136,7 @@ function ChatLimits({ bot, rules }: { bot: Bot; rules: unknown }) {
     return <ErrorNote retry={found.reload}>{found.error}</ErrorNote>
   }
   return limits.length === 0 ? null : (
-    <ul role="status" aria-label="Limits in chats of this bot" className="grid gap-1 rounded-lg border bg-muted p-3 text-xs break-words text-status-warning-text">
+    <ul role="status" aria-label={t('Limits in chats of this bot')} className="grid gap-1 rounded-lg border bg-muted p-3 text-xs break-words text-status-warning-text">
       {[...new Set(limits.map((limit) => limitText(limit, agents?.find((a) => a.id === limit.agentId)?.name)))].map((text) => <li key={text}>{text}</li>)}
     </ul>
   )
@@ -156,98 +157,98 @@ export function BotTools({ bot }: { bot: Bot }) {
     setBusy(false)
   }
   const setSkill = (cmd: 'set' | 'policy', input: Record<string, unknown>) =>
-    void change('Could not change the skills', local.botSkill(cmd, bot.slug, input))
+    void change(t('Could not change the skills'), local.botSkill(cmd, bot.slug, input))
   const setMcp = (cmd: 'set' | 'policy', input: Record<string, unknown>) =>
-    void change('Could not change the MCP servers', local.botMcp(cmd, bot.slug, input))
+    void change(t('Could not change the MCP servers'), local.botMcp(cmd, bot.slug, input))
   const policy = skills.data?.policy
   const allow = policy?.allow ?? []
   const listed = policy?.mode === 'allowlist'
   return (
     <div className="mx-auto grid w-full max-w-3xl gap-8 p-6">
-      <section aria-label="Skills" className="grid min-w-0 gap-3">
+      <section aria-label={t('Skills')} className="grid min-w-0 gap-3">
         <div className="flex flex-wrap items-center gap-2">
-          <h2 className="flex-1 text-settings-heading font-semibold">Skills</h2>
-          <select aria-label="Skill policy" className={select} disabled={busy || !policy} value={policy?.mode ?? 'inherit'}
+          <h2 className="flex-1 text-settings-heading font-semibold">{t('Skills')}</h2>
+          <select aria-label={t('Skill policy')} className={select} disabled={busy || !policy} value={policy?.mode ?? 'inherit'}
             onChange={(e) => setSkill('policy', { mode: e.target.value })}>
-            <option value="inherit">The skills of the app and workspace</option>
-            <option value="allowlist">Only allowed skills</option>
+            <option value="inherit">{t('The skills of the app and workspace')}</option>
+            <option value="allowlist">{t('Only allowed skills')}</option>
           </select>
-          <Button size="xs" onClick={() => setCreating(true)}><Plus /> New skill for this bot</Button>
+          <Button size="xs" onClick={() => setCreating(true)}><Plus /> {t('New skill for this bot')}</Button>
         </div>
         <p className="text-settings-detail text-muted-foreground">
-          {listed ? 'Skills that are not allowed stay off. ' : ''}The skills of the bot itself are always on unless you turn one off.
+          {t`${listed ? 'Skills that are not allowed stay off. ' : ''}The skills of the bot itself are always on unless you turn one off.`}
         </p>
         {skills.error ? <ErrorNote retry={skills.reload}>{skills.error}</ErrorNote> : null}
         <ul className={card}>
           {skills.data?.skills.map((skill) => (
             <li key={skill.path} className="flex flex-wrap items-center gap-3 px-4 py-2.5">
-              <button type="button" aria-label={(skill.source === 'bot' ? 'Edit ' : 'Read ') + skill.name}
+              <button type="button" aria-label={(skill.source === 'bot' ? t('Edit ') : t('Read ')) + skill.name}
                 className="min-w-40 flex-1 rounded text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                onClick={() => local.botSkill<Skill>('show', bot.slug, { name: skill.path }).then(setOpen, (e) => report('Could not open the skill', e))}>
+                onClick={() => local.botSkill<Skill>('show', bot.slug, { name: skill.path }).then(setOpen, (e) => report(t('Could not open the skill'), e))}>
                 <span className="block truncate text-sm font-medium">{skill.name}</span>
-                <span className="line-clamp-2 text-xs break-words text-muted-foreground">{skill.description || 'No description'}</span>
+                <span className="line-clamp-2 text-xs break-words text-muted-foreground">{skill.description || t('No description')}</span>
               </button>
               <Badge variant="compactMuted">{skill.source}</Badge>
-              <span className="w-6 text-xs text-muted-foreground">{skill.enabled ? 'On' : 'Off'}</span>
+              <span className="w-6 text-xs text-muted-foreground">{skill.enabled ? t('On') : t('Off')}</span>
               {listed && skill.source !== 'bot' ? (
                 <label className="flex items-center gap-2 text-xs">
-                  Allowed
-                  <Switch aria-label={'Allow ' + skill.name} disabled={busy} checked={allow.includes(skill.path) || allow.includes(skill.name)}
+                  {t('Allowed')}
+                  <Switch aria-label={t('Allow ') + skill.name} disabled={busy} checked={allow.includes(skill.path) || allow.includes(skill.name)}
                     onCheckedChange={(on) => {
                       const others = allow.filter((key) => key !== skill.path && key !== skill.name)
                       setSkill('policy', { allow: on ? [...others, skill.path] : others })
                     }} />
                 </label>
               ) : null}
-              <Rule label={'Rule for ' + skill.name} words={['By policy', 'Always on', 'Always off']} disabled={busy}
+              <Rule label={t('Rule for ') + skill.name} words={[t('By policy'), t('Always on'), t('Always off')]} disabled={busy}
                 value={policy?.overrides?.[skill.path] ?? policy?.overrides?.[skill.name]}
                 onChange={(state) => setSkill('set', { name: skill.path, state })} />
               {skill.source === 'bot' ? (
-                <IconButton label={'Delete ' + skill.name} onClick={() => setDeleting(skill)}><Trash2 /></IconButton>
+                <IconButton label={t('Delete ') + skill.name} onClick={() => setDeleting(skill)}><Trash2 /></IconButton>
               ) : null}
             </li>
           ))}
         </ul>
       </section>
-      <section aria-label="MCP servers" className="grid min-w-0 gap-3">
+      <section aria-label={t('MCP servers')} className="grid min-w-0 gap-3">
         <div className="flex flex-wrap items-center gap-2">
-          <h2 className="flex-1 text-settings-heading font-semibold">MCP servers</h2>
+          <h2 className="flex-1 text-settings-heading font-semibold">{t('MCP servers')}</h2>
           <label className="flex items-center gap-2 text-xs">
-            Use the servers of the app
-            <Switch aria-label="Use the servers of the app" disabled={busy || !mcp.data} checked={mcp.data?.policy.inherit ?? true}
+            {t('Use the servers of the app')}
+            <Switch aria-label={t('Use the servers of the app')} disabled={busy || !mcp.data} checked={mcp.data?.policy.inherit ?? true}
               onCheckedChange={(on) => setMcp('policy', { mode: on ? 'inherit' : 'select' })} />
           </label>
           <Button size="xs" variant="outline" onClick={() => {
             useApp.setState({ skillsSection: 'mcp' })
             goTo({ page: 'skills' })
-          }}><Plug /> MCP list</Button>
+          }}><Plug /> {t('MCP list')}</Button>
         </div>
         <p className="text-settings-detail text-muted-foreground">
-          A bot only names servers. Commands, addresses and secrets stay in the MCP list of the app or an approved .mcp.json.
+          {t('A bot only names servers. Commands, addresses and secrets stay in the MCP list of the app or an approved .mcp.json.')}
         </p>
         {mcp.error ? <ErrorNote retry={mcp.reload}>{mcp.error}</ErrorNote> : null}
         <Adapters agentIds={agentsOf(bot)} servers={mcp.data?.servers.filter((server) => server.enabled) ?? []} />
         {mcp.data ? <ChatLimits bot={bot} rules={mcp.data.servers} /> : null}
         {mcp.data && mcp.data.servers.length + mcp.data.missing.length === 0 ? (
-          <p className="text-xs text-muted-foreground">No servers yet. Add one in the MCP list.</p>
+          <p className="text-xs text-muted-foreground">{t('No servers yet. Add one in the MCP list.')}</p>
         ) : (
           <ul className={card}>
             {mcp.data?.servers.map((server) => (
               <li key={server.name} className="flex flex-wrap items-center gap-3 px-4 py-2.5 text-xs">
                 <span className="min-w-32 flex-1 truncate text-sm font-medium">{server.name}</span>
                 <Badge variant="compactMuted">{server.transport}</Badge>
-                <span className="w-6 text-muted-foreground">{server.enabled ? 'On' : 'Off'}</span>
-                <Rule label={'Rule for ' + server.name} words={['By policy', 'Always on', 'Always off']} value={server.rule?.enabled} disabled={busy}
+                <span className="w-6 text-muted-foreground">{server.enabled ? t('On') : t('Off')}</span>
+                <Rule label={t('Rule for ') + server.name} words={[t('By policy'), t('Always on'), t('Always off')]} value={server.rule?.enabled} disabled={busy}
                   onChange={(state) => setMcp('set', { name: server.name, state })} />
-                <Rule label={'Tool calls of ' + server.name} words={['Tools: as in the MCP list', 'Tools: allowed', 'Tools: ask']} value={server.rule?.allowTools}
+                <Rule label={t('Tool calls of ') + server.name} words={['Tools: as in the MCP list', 'Tools: allowed', 'Tools: ask']} value={server.rule?.allowTools}
                   disabled={busy} onChange={(state) => setMcp('set', { name: server.name, 'allow-tools': state })} />
               </li>
             ))}
             {mcp.data?.missing.map((name) => (
               <li key={name} className="flex items-center gap-3 px-4 py-2.5 text-xs">
                 <span className="min-w-0 flex-1 truncate text-sm font-medium">{name}</span>
-                <span className="text-status-warning-text">Not in the MCP list</span>
-                <IconButton label={'Forget ' + name} disabled={busy} onClick={() => setMcp('set', { name, state: 'inherit', 'allow-tools': 'inherit' })}>
+                <span className="text-status-warning-text">{t('Not in the MCP list')}</span>
+                <IconButton label={t('Forget ') + name} disabled={busy} onClick={() => setMcp('set', { name, state: 'inherit', 'allow-tools': 'inherit' })}>
                   <Trash2 />
                 </IconButton>
               </li>
@@ -258,11 +259,11 @@ export function BotTools({ bot }: { bot: Bot }) {
       {creating ? <NewSkill bot={bot.slug} onClose={() => setCreating(false)} onSaved={() => void skills.reload()} /> : null}
       {open ? <SkillEditor skill={open} context={skillContext('bot', bot.slug)} onClose={() => setOpen(null)} onSaved={() => void skills.reload()} /> : null}
       {deleting ? (
-        <FormDialog title={`Delete ${deleting.name}?`} description={`Its folder is deleted from ${thisComputer()}.`} submit="Delete" destructive
+        <FormDialog title={t`Delete ${deleting.name}?`} description={t`Its folder is deleted from ${thisComputer()}.`} submit={t('Delete')} destructive
           onClose={() => setDeleting(null)}
           onSubmit={() => {
             setDeleting(null)
-            void change('Could not delete the skill', deleteSkill(deleting, bot.slug))
+            void change(t('Could not delete the skill'), deleteSkill(deleting, bot.slug))
           }} />
       ) : null}
     </div>

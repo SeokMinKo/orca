@@ -1,12 +1,13 @@
 import type { FallbackTrace, Limit } from './ipc'
+import { t } from './i18n'
 
 const REASONS: Record<string, string> = {
-  cooldown: 'cooling down',
-  rate_limit: 'usage limit reached',
-  overloaded: 'provider overloaded',
-  provider_error: 'provider error',
-  auth_error: 'signed out',
-  cli_unavailable: 'not installed'
+  cooldown: t('cooling down'),
+  rate_limit: t('usage limit reached'),
+  overloaded: t('provider overloaded'),
+  provider_error: t('provider error'),
+  auth_error: t('signed out'),
+  cli_unavailable: t('not installed')
 }
 
 /** Why an agent was passed over. A reason of a newer core shows as it is. */
@@ -35,7 +36,7 @@ export function limitText({ code, agentId, server, transport, message }: Limit, 
     case 'transport_unsupported':
       return `${name} cannot use ${server} (${transport}).`
     case 'session_mcp_unsupported':
-      return `${name} takes no MCP servers from OrcaLite. It may load those of its own settings.`
+      return t`${name} takes no MCP servers from OrcaLite. It may load those of its own settings.`
     case 'allow_tools_unsupported':
       return `${name} decides by itself which tools of ${server} may run.`
     case 'server_missing':

@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState } from 'react'
 import { call, log } from '@/lib/ipc'
 import { botPrompt, httpAddress, PANEL_PROTOCOL, runSidecarAction, sidecarBlocked, type Sidecar, type SidecarData } from '@/lib/sidecar'
 import { useLoad } from '@/lib/use-load'
+import { t } from '@/lib/i18n'
 import { ErrorNote } from '../shell/simple-controls'
 import { SidecarBlocked } from './SidecarBlocked'
 
@@ -41,7 +42,7 @@ function requireParams(params: Params, key?: string): void {
 
 async function execute(sidecar: Sidecar, method: string, params: Params): Promise<unknown> {
   if (!sidecar.sha256 || !sidecar.permissions || !sidecar.trusted || sidecarBlocked(sidecar) || !sidecar.enabled) {
-    throw failure('untrusted', 'The package needs approval')
+    throw failure('untrusted', t('The package needs approval'))
   }
   const request = { id: sidecar.id, sha256: sidecar.sha256 }
   const effect = (effect: { kind: 'open_url'; url: string } | { kind: 'ask_bot'; prompt: string }) =>
@@ -62,29 +63,29 @@ async function execute(sidecar: Sidecar, method: string, params: Params): Promis
     }
     case 'refresh':
       requireParams(params)
-      if (!sidecar.permissions.exec) throw failure('permission_denied', 'This package cannot refresh')
+      if (!sidecar.permissions.exec) throw failure('permission_denied', t('This package cannot refresh'))
       return call('sidecar_refresh', request)
     case 'askBot':
       requireParams(params, 'prompt')
-      if (!sidecar.permissions.askBot) throw failure('permission_denied', 'This package cannot send questions')
-      if (!botPrompt(params.prompt)) throw failure('invalid_prompt', 'Enter a question of up to 8 KB')
+      if (!sidecar.permissions.askBot) throw failure('permission_denied', t('This package cannot send questions'))
+      if (!botPrompt(params.prompt)) throw failure('invalid_prompt', t('Enter a question of up to 8 KB'))
       return effect({ kind: 'ask_bot', prompt: params.prompt })
     case 'openExternal':
       requireParams(params, 'url')
-      if (!sidecar.permissions.openUrl) throw failure('permission_denied', 'This package cannot open links')
-      if (!httpAddress(params.url)) throw failure('invalid_url', 'Use an HTTP or HTTPS URL')
+      if (!sidecar.permissions.openUrl) throw failure('permission_denied', t('This package cannot open links'))
+      if (!httpAddress(params.url)) throw failure('invalid_url', t('Use an HTTP or HTTPS URL'))
       return effect({ kind: 'open_url', url: params.url })
     case 'invokeAction': {
       requireParams(params, 'id')
       const { id } = params
-      if (!sidecar.permissions.actions.includes(id)) throw failure('permission_denied', 'The action is not declared')
+      if (!sidecar.permissions.actions.includes(id)) throw failure('permission_denied', t('The action is not declared'))
       const result = await runSidecarAction(sidecar, id)
       if (result.kind === 'open_url') {
-        if (!httpAddress(result.url)) throw failure('invalid_url', 'Use an HTTP or HTTPS URL')
+        if (!httpAddress(result.url)) throw failure('invalid_url', t('Use an HTTP or HTTPS URL'))
         await effect({ kind: 'open_url', url: result.url })
       }
       if (result.kind === 'ask_bot') {
-        if (!botPrompt(result.prompt)) throw failure('invalid_prompt', 'Enter a question of up to 8 KB')
+        if (!botPrompt(result.prompt)) throw failure('invalid_prompt', t('Enter a question of up to 8 KB'))
         await effect({ kind: 'ask_bot', prompt: result.prompt })
       }
       return result
@@ -154,7 +155,7 @@ export function SidecarPanelFrame({ sidecar, onChanged }: { sidecar: Sidecar; on
     try {
       const source = await call<PanelDocument>('sidecar_panel', { id: sidecar.id })
       if (source.id !== sidecar.id || source.sha256 !== sidecar.sha256 || source.protocol !== PANEL_PROTOCOL) {
-        throw failure('changed', 'The package changed while it was loading')
+        throw failure('changed', t('The package changed while it was loading'))
       }
       return source
     } catch (error) {
@@ -173,5 +174,5 @@ export function SidecarPanelFrame({ sidecar, onChanged }: { sidecar: Sidecar; on
     return <ErrorNote>{denied.message}</ErrorNote>
   }
   return panel.data ? <PanelDocumentFrame key={panel.data.sha256} source={panel.data} sidecar={sidecar} onDenied={setDenied} />
-    : <p role="status" className="p-3 text-xs text-muted-foreground">Loading panel…</p>
+    : <p role="status" className="p-3 text-xs text-muted-foreground">{t('Loading panel…')}</p>
 }

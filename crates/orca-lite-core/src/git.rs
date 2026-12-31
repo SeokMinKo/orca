@@ -13,6 +13,8 @@ use tokio::process::Command;
 type Res<T> = Result<T, String>;
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(120);
+/// A push may wait for the sign-in window of the credential manager.
+const NETWORK_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_DIFF_BYTES: usize = 2 * 1024 * 1024;
 const MAX_UNTRACKED_DIFFS: usize = 200;
 
@@ -46,7 +48,8 @@ async fn run_raw(cwd: &Path, args: &[&str], stdin: Option<&[u8]>) -> Res<GitOutp
     if let (Some(bytes), Some(mut pipe)) = (stdin, child.stdin.take()) {
         pipe.write_all(bytes).await.map_err(|e| format!("git stdin: {e}"))?;
     }
-    let output = tokio::time::timeout(GIT_TIMEOUT, child.wait_with_output())
+    let network = matches!(args.first(), Some(&("fetch" | "pull" | "push")));
+    let output = tokio::time::timeout(if network { NETWORK_TIMEOUT } else { GIT_TIMEOUT }, child.wait_with_output())
         .await
         .map_err(|_| format!("git {} timed out", args.first().unwrap_or(&"")))?
         .map_err(|e| format!("git: {e}"))?;
@@ -356,6 +359,8 @@ pub struct Status {
     pub upstream: Option<String>,
     pub ahead: u32,
     pub behind: u32,
+    /// A merge was begun and waits for its conflicts or its commit.
+    pub merging: bool,
     pub files: Vec<FileChange>,
 }
 
@@ -408,7 +413,9 @@ fn parse_status(text: &str) -> Status {
 
 pub async fn status(path: &Path) -> Res<Status> {
     let args = ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"];
-    Ok(parse_status(&run(path, &args).await?))
+    let mut status = parse_status(&run(path, &args).await?);
+    status.merging = run(path, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).await.is_ok();
+    Ok(status)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -420,14 +427,33 @@ pub struct Diff {
 
 const DIFF_FLAGS: [&str; 5] = ["--no-color", "--no-ext-diff", "--no-textconv", "-M", "--patch"];
 
-/// `scope`: `staged`, `unstaged` (tracked and untracked), or `all` against the last commit.
-pub async fn diff(path: &Path, scope: &str, file: Option<&str>) -> Res<Diff> {
-    let empty_tree;
+/// `scope`: `staged`, `unstaged` (tracked and untracked), `all` against the last commit, `base` against where
+/// this branch left `reference`, or `commit` for what the commit `reference` changed.
+pub async fn diff(path: &Path, scope: &str, file: Option<&str>, reference: Option<&str>) -> Res<Diff> {
+    let named = match (scope, reference) {
+        ("base" | "commit", Some(name)) => {
+            resolve_commit(path, name).await.map_err(|_| format!("\"{name}\" was not found"))?
+        }
+        ("base" | "commit", None) => return Err("Choose a branch or commit".into()),
+        _ => String::new(),
+    };
+    if scope == "commit" {
+        let mut args = vec!["show", "--format=", "--diff-merges=first-parent"];
+        args.extend(DIFF_FLAGS);
+        args.extend([named.as_str(), "--"]);
+        args.extend(file);
+        return Ok(cut(run(path, &args).await?));
+    }
+    let (empty_tree, fork);
     let mut args = vec!["diff"];
     args.extend(DIFF_FLAGS);
     match scope {
         "staged" => args.push("--cached"),
         "unstaged" => {}
+        "base" => {
+            fork = run(path, &["merge-base", &named, "HEAD"]).await.map_err(|_| "The two branches have no common commit")?;
+            args.push(fork.trim());
+        }
         "all" if run(path, &["rev-parse", "--verify", "--quiet", "HEAD"]).await.is_ok() => args.push("HEAD"),
         "all" => {
             empty_tree = run_with(path, &["hash-object", "-t", "tree", "--stdin"], Some(b"")).await?;
@@ -464,12 +490,58 @@ pub async fn diff(path: &Path, scope: &str, file: Option<&str>) -> Res<Diff> {
             patch.push_str(&String::from_utf8_lossy(&out.stdout));
         }
     }
+    Ok(cut(patch))
+}
+
+fn cut(mut patch: String) -> Diff {
     let truncated = patch.len() > MAX_DIFF_BYTES;
     if truncated {
         let end = patch.floor_char_boundary(MAX_DIFF_BYTES);
         patch.truncate(end);
     }
-    Ok(Diff { patch, truncated })
+    Diff { patch, truncated }
+}
+
+/// Puts files back to what is staged. New files are not Git's to restore: the caller moves them away.
+pub async fn restore(path: &Path, files: &[String]) -> Res<()> {
+    run(path, &with_paths(&["restore", "--worktree"], files)?).await.map(|_| ())
+}
+
+/// Talks to the remote, or merges `branch` into this one. Never forces and never rewrites a commit.
+pub async fn sync(path: &Path, action: &str, branch: Option<&str>) -> Res<String> {
+    let before = status(path).await?;
+    let own = before.branch.as_deref().ok_or("This worktree is on no branch");
+    let out = match action {
+        "fetch" => run_raw(path, &["fetch", "--prune"], None).await?,
+        "pull" if before.upstream.is_none() => return Err("This branch has no branch on the remote yet. Push it first.".into()),
+        "pull" => run_raw(path, &["pull", "--no-rebase", "--no-edit"], None).await?,
+        "push" if before.upstream.is_some() => run_raw(path, &["push"], None).await?,
+        "push" => {
+            let remotes = run(path, &["remote"]).await?;
+            let remote = remotes.lines().find(|r| *r == "origin").or(remotes.lines().next()).ok_or("This repository has no remote")?;
+            run_raw(path, &["push", "--set-upstream", remote, own?], None).await?
+        }
+        "merge" => {
+            let name = branch.ok_or("Choose a branch")?;
+            let commit = resolve_commit(path, name).await.map_err(|_| format!("\"{name}\" was not found"))?;
+            let message = format!("Merge {name} into {}", own?);
+            run_raw(path, &["merge", "--no-edit", "-m", &message, &commit], None).await?
+        }
+        "abort" => run_raw(path, &["merge", "--abort"], None).await?,
+        _ => return Err(format!("Unknown action: {action}")),
+    };
+    let said = format!("{}\n{}", String::from_utf8_lossy(&out.stdout).trim(), out.stderr).trim().to_string();
+    if out.code == 0 {
+        return Ok(said);
+    }
+    let conflicts = status(path).await?.files.iter().filter(|f| f.index == 'U').count();
+    Err(if conflicts > 0 {
+        format!("{conflicts} files are in conflict. Edit and stage them, then commit, or cancel the merge.")
+    } else if said.is_empty() {
+        format!("git exited with {}", out.code)
+    } else {
+        said
+    })
 }
 
 fn with_paths<'a>(command: &[&'a str], files: &'a [String]) -> Res<Vec<&'a str>> {
@@ -605,15 +677,15 @@ pub(crate) mod tests {
         let (_tmp, root) = repo().await;
         fs::write(root.join("a.txt"), "one\nTWO\n").unwrap();
         fs::write(root.join("new file.txt"), "fresh\n").unwrap();
-        let all = diff(&root, "all", None).await.unwrap().patch;
+        let all = diff(&root, "all", None, None).await.unwrap().patch;
         assert!(all.contains("+TWO") && all.contains("+fresh"), "{all}");
-        let one = diff(&root, "all", Some("new file.txt")).await.unwrap().patch;
+        let one = diff(&root, "all", Some("new file.txt"), None).await.unwrap().patch;
         assert!(one.contains("+fresh") && !one.contains("TWO"), "{one}");
 
         stage(&root, &["a.txt".into()]).await.unwrap();
         assert_eq!(change(&status(&root).await.unwrap(), "a.txt"), ('M', '.'));
-        assert!(diff(&root, "staged", None).await.unwrap().patch.contains("+TWO"));
-        assert!(!diff(&root, "unstaged", None).await.unwrap().patch.contains("TWO"));
+        assert!(diff(&root, "staged", None, None).await.unwrap().patch.contains("+TWO"));
+        assert!(!diff(&root, "unstaged", None, None).await.unwrap().patch.contains("TWO"));
         unstage(&root, &["a.txt".into()]).await.unwrap();
         assert_eq!(change(&status(&root).await.unwrap(), "a.txt"), ('.', 'M'));
 
@@ -625,12 +697,50 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn compares_with_the_base_restores_and_syncs_without_force() {
+        let (tmp, root) = repo().await;
+        let main = status(&root).await.unwrap().branch.unwrap();
+        let remote = tmp.path().join("remote.git");
+        run(&root, &["init", "--quiet", "--bare", remote.to_str().unwrap()]).await.unwrap();
+        run(&root, &["remote", "add", "origin", remote.to_str().unwrap()]).await.unwrap();
+        assert!(sync(&root, "pull", None).await.is_err(), "nothing to pull from yet");
+        sync(&root, "push", None).await.unwrap();
+        assert_eq!(status(&root).await.unwrap().upstream, Some(format!("origin/{main}")));
+
+        run(&root, &["checkout", "--quiet", "-b", "side"]).await.unwrap();
+        fs::write(root.join("side.txt"), "side\n").unwrap();
+        stage(&root, &["side.txt".into()]).await.unwrap();
+        let commit_id = commit(&root, "side").await.unwrap();
+        fs::write(root.join("side.txt"), "side\nmore\n").unwrap();
+        fs::write(root.join("new.txt"), "new\n").unwrap();
+        let base = diff(&root, "base", None, Some(&main)).await.unwrap().patch;
+        assert!(base.contains("+side") && base.contains("+more") && base.contains("new.txt"), "{base}");
+        let one = diff(&root, "commit", None, Some(&commit_id)).await.unwrap().patch;
+        assert!(one.contains("+side") && !one.contains("+more"), "{one}");
+        assert!(diff(&root, "commit", None, Some("--output=x")).await.is_err());
+
+        restore(&root, &["side.txt".into()]).await.unwrap();
+        assert_eq!(fs::read_to_string(root.join("side.txt")).unwrap().replace('\r', ""), "side\n");
+        assert!(root.join("new.txt").exists());
+
+        // Both sides change one line.
+        run(&root, &["checkout", "--quiet", &main]).await.unwrap();
+        fs::write(root.join("side.txt"), "main\n").unwrap();
+        stage(&root, &["side.txt".into()]).await.unwrap();
+        commit(&root, "main").await.unwrap();
+        assert!(sync(&root, "merge", Some("side")).await.unwrap_err().contains("1 files are in conflict"));
+        assert!(status(&root).await.unwrap().merging);
+        sync(&root, "abort", None).await.unwrap();
+        assert!(!status(&root).await.unwrap().merging);
+    }
+
+    #[tokio::test]
     async fn works_before_the_first_commit() {
         let tmp = tempfile::tempdir().unwrap();
         run(tmp.path(), &["init", "--quiet"]).await.unwrap();
         fs::write(tmp.path().join("a"), "x\n").unwrap();
         stage(tmp.path(), &["a".into()]).await.unwrap();
-        assert!(diff(tmp.path(), "all", None).await.unwrap().patch.contains("+x"));
+        assert!(diff(tmp.path(), "all", None, None).await.unwrap().patch.contains("+x"));
         assert!(log(tmp.path(), 5).await.unwrap().is_empty());
         unstage(tmp.path(), &["a".into()]).await.unwrap();
         assert_eq!(change(&status(tmp.path()).await.unwrap(), "a"), ('.', '?'));

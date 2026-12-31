@@ -1,3 +1,4 @@
+import { t } from '@/lib/i18n'
 export function getShortcutPlatform(): NodeJS.Platform {
   if (navigator.userAgent.includes('Mac')) {
     return 'darwin'
@@ -15,10 +16,10 @@ export const isPrimaryMod = (event: { metaKey: boolean; ctrlKey: boolean }): boo
 export const isShortcutKey = (event: { key: string; code: string }, letter: string): boolean =>
   event.key.toLowerCase() === letter || !/^[\x20-\x7e]$/.test(event.key) && event.code === `Key${letter.toUpperCase()}`
 
-export const thisComputer = (): string => (isMac() ? 'this Mac' : 'this computer')
+export const thisComputer = (): string => (isMac() ? t('this Mac') : t('this computer'))
 /** For a menu that says the same on every system. */
 export const FILE_MANAGERS = 'Finder / 탐색기'
-export const fileManager = (): string => (isMac() ? 'Finder' : 'File Explorer')
+export const fileManager = (): string => (isMac() ? 'Finder' : t('File Explorer'))
 
 const MAC_NAMES: Record<string, string> = { cmdorctrl: '⌘', cmd: '⌘', super: '⌘', shift: '⇧', alt: '⌥', ctrl: '⌃' }
 const NAMES: Record<string, string> = { cmdorctrl: 'Ctrl', cmd: 'Win', super: 'Win', shift: 'Shift', alt: 'Alt', ctrl: 'Ctrl' }

@@ -91,7 +91,10 @@ export type BrowserState = {
   permissionNotice?: PermissionNotice | null
   activeRecording?: boolean
   activeReplay?: boolean
+  loginOffer?: LoginOffer | null
 }
+/** A login the user just typed into the page; `update` when the vault has this user with another password. */
+export type LoginOffer = { id: string; origin: string; username: string; update: boolean }
 export type BrowserBounds = { x: number; y: number; width: number; height: number }
 type ElementLocation = { selector: string; ref: string; rect: BrowserBounds }
 export type BrowserPin = ElementLocation & { url: string; title: string; textSnippet: string }
@@ -183,6 +186,7 @@ export type ActionStep =
   | { kind: 'scroll'; anchor?: StepAnchor; dx?: number; dy?: number; timeoutMs?: number; expect?: StepExpectation }
   | { kind: 'reload'; timeoutMs?: number; expect?: StepExpectation }
   | { kind: 'back'; timeoutMs?: number; expect?: StepExpectation }
+  | { kind: 'dialog'; accept: boolean; message?: string; text?: string }
   | { kind: 'forward'; timeoutMs?: number; expect?: StepExpectation }
   | { kind: 'file_input'; anchor: StepAnchor; paths: string[]; timeoutMs?: number; expect?: StepExpectation }
   | { kind: 'wait'; ms?: number; anchor?: StepAnchor; text?: string; urlContains?: string }
@@ -459,6 +463,11 @@ export const browser = {
   vaultAdd: (entry: VaultInput, password: string) => call<VaultEntryMeta>('browser_vault_add', { entry, password }),
   vaultUpdate: (id: string, entry: VaultInput, password?: string) =>
     call<VaultEntryMeta>('browser_vault_update', { id, entry, password }),
+  /** The password stays in the core: the offer only names the site and the user. */
+  answerLoginOffer: (id: string, choice: 'save' | 'later' | 'never', username?: string) =>
+    call('browser_login_offer_respond', { id, choice, username }),
+  vaultNever: (origin: string) => call<boolean>('browser_vault_never', { origin }),
+  setVaultNever: (origin: string, never: boolean) => call('browser_vault_never_set', { origin, never }),
   vaultRemove: (id: string) => call('browser_vault_remove', { id }),
   fillLogin: (reference: string, expectedOrigin: string) => call<LoginResult>('browser_vault_fill_login', {
     ...(reference.startsWith('vault://') ? { credentialRef: reference } : { credentialId: reference }), expectedOrigin

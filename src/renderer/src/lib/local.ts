@@ -88,6 +88,7 @@ export const local = {
   projectMcp: (workspace: string, approve?: string) => call<ProjectMcp | null>('project_mcp', { workspace, approve }),
   mcpProjectAllow: (workspace: string, name: string, allow: boolean) =>
     call<ProjectMcp>('mcp_project_allow', { workspace, name, allow }),
+  workspaceExtraBash: (commands?: string[]) => call<string[]>('workspace_extra_bash', { commands }),
   workspaceVerifyBash: (enabled?: boolean) => call<boolean>('workspace_verify_bash', { enabled }),
   inspect: (name: string, workspace?: string) => call<{ status: string; tools: { name: string; description?: string }[] }>('inspect_mcp_server', { name, workspace }),
   orchestrate: (action: string, input: RecordData = {}) => call<unknown>('orchestration_action', { action, input }),

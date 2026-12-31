@@ -521,10 +521,8 @@ fn automations(config: &Config, command: &str, args: &Args) -> Res<Value> {
         }
         "remove" => {
             let id = id.ok_or_else(|| invalid("which automation? See orca-lite automations list"))?;
-            match Client::connect(config, Role::Cli, |_| {}).map_err(failed)? {
-                Some(client) => client.call("automation_delete", json!({ "id": id })).map_err(failed)?,
-                None => json!(db()?.delete_automation(id).map_err(failed)?),
-            };
+            // The daemon ends the work of a run that is gone, also one of an older version.
+            db()?.delete_automation(id).map_err(failed)?;
             Ok(json!({ "removed": id }))
         }
         _ => Err(invalid(format!("unknown automations command: {command}"))),

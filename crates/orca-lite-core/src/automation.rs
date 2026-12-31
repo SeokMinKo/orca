@@ -1,6 +1,6 @@
 use super::*;
 use crate::{log::log, platform};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{fs, io::Read};
 
 fn get(c: &Connection, id: i64) -> Res<Automation> {
@@ -170,13 +170,17 @@ impl Db {
         Ok(())
     }
 
-    pub fn run_status(&self, run: i64) -> Res<String> {
+    /// None once its automation was removed.
+    pub fn run_status(&self, run: i64) -> Res<Option<String>> {
+        use rusqlite::OptionalExtension;
         self.conn()
             .query_row("SELECT status FROM automation_runs WHERE id=?1", [run], |r| r.get(0))
+            .optional()
             .map_err(db_err)
     }
 
     pub fn poll_automations(&self, now: i64) -> Res<()> {
+        let mut failed = std::collections::BTreeMap::new();
         for a in self.list(
             "SELECT * FROM automation_config WHERE enabled AND (git IS NOT NULL OR watch IS NOT NULL)",
             [],
@@ -188,7 +192,7 @@ impl Db {
             let snapshot = match fingerprint(&a) {
                 Ok(s) => Some(s),
                 Err(error) => {
-                    log("warn", "automation_watch_failed", json!({"id":a.id,"error":error}));
+                    failed.insert(a.id.to_string(), error);
                     None
                 }
             };
@@ -204,9 +208,23 @@ impl Db {
                 )
                 .map_err(db_err)?;
         }
+        // Written on a change only: this runs every second.
+        let failed = json!(failed);
+        if self.setting(WATCH_ERRORS)?.unwrap_or_else(|| json!({})) != failed {
+            log("warn", "automation_watch_state", json!({"failed":failed}));
+            self.set_setting(WATCH_ERRORS, &failed)?;
+        }
         Ok(())
     }
+
+    /// Why an automation cannot see its files or its repository, by its id.
+    pub fn watch_errors(&self) -> Res<Value> {
+        Ok(self.setting(WATCH_ERRORS)?.unwrap_or_else(|| json!({})))
+    }
 }
+
+const WATCH_ERRORS: &str = "automationWatchErrors";
+const WATCH_LIMIT: usize = 30_000;
 
 fn fingerprint(a: &Automation) -> Res<String> {
     let path = Path::new(a.git.as_ref().or(a.watch.as_ref()).ok_or("No path")?);
@@ -226,8 +244,15 @@ fn fingerprint(a: &Automation) -> Res<String> {
 }
 
 fn scan(path: &Path, rows: &mut Vec<(std::path::PathBuf, u64, std::time::SystemTime)>, depth: u32) -> std::io::Result<()> {
-    if rows.len() >= 10000 || depth > 32 {
-        return Err(std::io::Error::other("Watch scope too large"));
+    if rows.len() >= WATCH_LIMIT || depth > 32 {
+        return Err(std::io::Error::other(format!(
+            "The folder holds more than {WATCH_LIMIT} files or is too deep to watch; choose a smaller one"
+        )));
+    }
+    // What tools make for themselves, unless it is the very folder to watch.
+    let made = |name: &str| matches!(name, ".git" | "node_modules" | ".venv" | "__pycache__");
+    if depth > 0 && (path.file_name().and_then(|n| n.to_str()).is_some_and(made) || path.join("CACHEDIR.TAG").is_file()) {
+        return Ok(());
     }
     // What vanishes while it is read is simply not there any more: a change, and no failure.
     let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
@@ -361,7 +386,7 @@ mod phase7 {
         db.poll_automations(now + 1300).unwrap();
         db.request_cancel(run).unwrap();
         db.finish_automation_run(run, &RunOutcome::default()).unwrap();
-        assert_eq!(db.run_status(run).unwrap(), "cancelled");
+        assert_eq!(db.run_status(run).unwrap().as_deref(), Some("cancelled"));
         fs::write(&file, "output").unwrap();
         db.poll_automations(now + 1400).unwrap();
         assert!(db.claim_due_automations(now + 10000).unwrap().is_empty());
@@ -369,6 +394,34 @@ mod phase7 {
         assert!(!changed.approved);
         assert!(db.approve_automation(a.id, &hash).is_err());
         assert!(db.claim_manual(a.id).is_err());
+    }
+
+    #[test]
+    fn a_folder_it_cannot_watch_says_so_and_generated_files_do_not_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("db")).unwrap();
+        let root = platform::canonicalize(dir.path()).unwrap().join("repo");
+        fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        let a = db
+            .create_automation(&NewAutomation {
+                name: "watch".into(),
+                bot: Some("test".into()),
+                prompt: "go".into(),
+                watch: Some(root.display().to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        db.poll_automations(10_000).unwrap();
+        fs::write(root.join("node_modules/pkg/index.js"), "made").unwrap();
+        db.poll_automations(11_000).unwrap();
+        assert_eq!(db.scheduled().unwrap(), (None, 1));
+        let deep = (0..40).fold(root.clone(), |path, _| path.join("d"));
+        fs::create_dir_all(deep).unwrap();
+        db.poll_automations(12_000).unwrap();
+        assert!(db.watch_errors().unwrap()[a.id.to_string()].as_str().unwrap().contains("choose a smaller one"));
+        fs::remove_dir_all(root.join("d")).unwrap();
+        db.poll_automations(13_000).unwrap();
+        assert_eq!(db.watch_errors().unwrap(), json!({}));
     }
 
     #[cfg(unix)]

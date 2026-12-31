@@ -1,10 +1,13 @@
 import { act } from 'react'
+import { clock } from '@/lib/format'
 import { emit } from '@tauri-apps/api/event'
 import { expect, it } from 'vitest'
 import type { Limit } from '@/lib/ipc'
 import { useAgentReports } from '@/lib/status-line'
 import { DEFAULT_SETTINGS, useApp } from '@/store/app-store'
-import { button, fill, mount, pickOption, press, workspace } from '@/test-fixture'
+import { useChatQueue } from '@/lib/chat-queue'
+import { button, fill, mount, pickOption, press, type as pressKey, workspace } from '@/test-fixture'
+import { until } from '@/test-setup'
 import { ChatPane } from './ChatPane'
 
 it('shows tool failures and actions, then opens and approves a linked Ask chat', async () => {
@@ -101,15 +104,15 @@ it('shows only the numbers a reply came with', async () => {
     ]
   })
   expect([...document.querySelectorAll('article footer')].map((node) => node.textContent)).toEqual([
-    'Claude Code1.2s12.3k in · 0 out · 900 cached · 25% context · <$0.01', 'Claude Code1.2s900 in', 'Claude Code1.2s', 'Claude Code1.2s'
-  ])
+    '12.3k in · 0 out · 900 cached · 25% context · <$0.01', '900 in', '', ''
+  ].map((usage) => `Claude Code${clock(0)}· 1 s${usage}`))
   expect(useApp.getState().usage[4]).toEqual(total)
 })
 
-const badges = (within: ParentNode = document): number =>
-  [...within.querySelectorAll('span')].filter((node) => node.textContent === 'Full access' && node.title).length
+/** The access picker beside the message box is the one place that marks full access. */
+const marked = (): boolean => document.querySelector('[aria-label="Access"]')!.className.includes('text-destructive')
 
-it('gives a chat full access only after a warning, marks it, and forgets it for the next chat', async () => {
+it('gives a chat full access only after a warning, marks the picker, and forgets it for the next chat', async () => {
   const calls: [string, unknown][] = []
   let threads: object[] = []
   await mount(<ChatPane kind="worktree" scope={workspace} placeholder="Ask" />, (command, args) => {
@@ -123,28 +126,30 @@ it('gives a chat full access only after a warning, marks it, and forgets it for 
     if (command === 'thread_messages') return threads.length === 0 ? [] : [{ ...row, id: 1, permissionMode: 'full' }, { ...row, id: 2, permissionMode: 'edit' }]
   })
   const created = () => calls.filter(([command]) => command === 'thread_create').map(([, args]) => (args as { mode: string }).mode)
-  expect(badges()).toBe(0)
+  expect(marked()).toBe(false)
 
   await pickOption('Access', 'Full access')
   const dialog = document.querySelector('[role=dialog]')!
   expect(dialog.textContent).toMatch(/without a sandbox and without asking.*any command.*every file/)
   await press('Cancel', dialog)
-  expect(badges()).toBe(0)
+  expect(marked()).toBe(false)
 
   await pickOption('Access', 'Full access')
   await press('Allow full access')
-  expect(badges()).toBe(1)
+  expect(marked()).toBe(true)
   expect(useApp.getState().chat?.mode).toBe('full')
   expect(useApp.getState().settings.mode).not.toBe('full')
   await act(async () => useApp.setState({ ask: { kind: 'worktree', scope: workspace, prompt: 'go' } }))
   expect(created()).toEqual(['full'])
-  // The reply says what it ran with, whatever the chat is set to now.
-  expect([...document.querySelectorAll('article footer')].map((node) => badges(node))).toEqual([1, 0])
+  // A reply says what it ran with only where that is not what the chat is set to now.
+  const ranWith = () => [...document.querySelectorAll('article footer')].map((node) => /Full access|Workspace Edit/.exec(node.textContent!)?.[0])
+  expect(ranWith()).toEqual([undefined, 'Workspace Edit'])
 
   await press('New chat')
-  expect(badges()).toBe(0)
+  expect(marked()).toBe(false)
   await act(async () => useApp.setState({ ask: { kind: 'worktree', scope: workspace, prompt: 'again' } }))
   expect(created()).toEqual(['full', DEFAULT_SETTINGS.mode])
+  expect(ranWith()).toEqual(['Full access', 'Workspace Edit'])
 })
 
 it('gives OpenCode the approval and the terminal of an agent with modes of its own', async () => {
@@ -248,4 +253,77 @@ it('keeps what is typed while a decision is on its way', async () => {
   await fill('Message', 'and then')
   await act(async () => decided!())
   expect(document.querySelector<HTMLTextAreaElement>('[aria-label="Message"]')!.value).toBe('and then')
+})
+
+function Queueing() {
+  useChatQueue()
+  return <ChatPane kind="worktree" scope="/w/queue" placeholder="Ask" />
+}
+
+/** A chat whose reply runs until it is stopped or `end` is called. */
+async function busy(mode = 'edit') {
+  const calls: [string, unknown][] = []
+  let last = { ...row, status: 'running', permissionMode: mode, sessionId: 's' }
+  const end = (status: string) => act(async () => {
+    last = { ...last, status }
+    await emit('agent://done', { threadId: 4, messageId: 9, status, error: null })
+  })
+  await mount(<Queueing />, (command, args) => {
+    calls.push([command, args])
+    if (command === 'threads_list') return [{ ...thread, kind: 'worktree', scope: '/w/queue', mode }]
+    if (command === 'thread_messages') return [last]
+    if (command === 'chat_send') last = { ...last, id: last.id + 2, status: 'running' }
+  })
+  const box = document.querySelector('[aria-label="Message"]')!
+  const say = async (text: string, init: KeyboardEventInit = {}) => {
+    await fill('Message', text)
+    await pressKey('Enter', init, box)
+  }
+  return { end, say, sent: () => calls.filter(([name]) => name === 'chat_send').map(([, args]) => (args as { message: string }).message),
+    stopped: () => calls.some(([name]) => name === 'chat_cancel') }
+}
+const waitingTexts = () => [...document.querySelectorAll('[aria-label="Waiting messages"] li')].map((node) => node.textContent)
+
+it('lets messages wait for the reply and sends them one by one', async () => {
+  const { end, say, sent, stopped } = await busy()
+  await say('first')
+  await say('second')
+  expect(waitingTexts()).toHaveLength(2)
+  expect([sent(), stopped()]).toEqual([[], false])
+  await end('done')
+  await until('the first', () => sent().length === 1)
+  await end('done')
+  await until('the second', () => sent().length === 2)
+  expect(sent()).toEqual(['first', 'second'])
+  expect(waitingTexts()).toEqual([])
+})
+
+it('steers with Ctrl+Enter: stops the reply and sends ahead of what waits', async () => {
+  const { end, say, sent, stopped } = await busy()
+  await say('later')
+  await say('turn left', { ctrlKey: true })
+  await until('the stop', stopped)
+  expect(sent()).toEqual([])
+  await end('cancelled')
+  await until('the steering message', () => sent().length > 0)
+  expect([stopped(), sent()]).toEqual([true, ['turn left']])
+  expect(waitingTexts()).toHaveLength(1)
+})
+
+it('holds what waits after the user stopped the reply', async () => {
+  const stoppedChat = await busy()
+  await stoppedChat.say('later')
+  await stoppedChat.end('cancelled')
+  expect(stoppedChat.sent()).toEqual([])
+  expect(waitingTexts()).toHaveLength(1)
+  await press('Send now')
+  await until('the message', () => stoppedChat.sent().length === 1)
+})
+
+it('does not pass over a plan that waits for approval', async () => {
+  const { say, end, sent } = await busy('ask')
+  await say('later')
+  await end('done')
+  expect(sent()).toEqual([])
+  expect(button('Approve & Apply').disabled).toBe(false)
 })

@@ -4,6 +4,7 @@ import { NO_RESULTS } from '@/lib/action-results'
 import type { ActionRunResult } from '@/lib/browser'
 import type { Message } from '@/lib/ipc'
 import { useApp } from '@/store/app-store'
+import { t } from '@/lib/i18n'
 
 const STATUS: Record<ActionRunResult['status'], string> = {
   completed: '완료', failed: '실패', cancelled: '중단', blocked: '안전 차단', takeover_required: '수동 개입 필요'
@@ -25,7 +26,7 @@ function Card({ result }: { result: ActionRunResult }) {
         <Globe className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
         <strong className="min-w-0 truncate">{name}</strong>
         <Badge variant={result.status === 'completed' ? 'compactMuted' : 'destructive'}>{STATUS[result.status]}</Badge>
-        <Badge variant="compactMuted" className="tabular-nums">{result.completedSteps}/{result.stepCount} steps</Badge>
+        <Badge variant="compactMuted" className="tabular-nums">{t`${result.completedSteps}/${result.stepCount} steps`}</Badge>
         {!!result.aiCalls && <Badge variant="secondary" className="text-2xs tabular-nums">
           {result.autonomousUsed ? `${result.aiCalls}회 AI 자율 이어가기` : `AI ${result.aiCalls}회`}</Badge>}
         {result.recovery?.applied && <Badge variant="secondary" className="text-2xs tabular-nums">{`회귀 보강 v${result.recovery.newVersion ?? '?'}`}</Badge>}

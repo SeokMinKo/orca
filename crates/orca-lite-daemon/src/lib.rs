@@ -591,7 +591,7 @@ impl Daemon {
                 self.db.request_cancel(run)?;
                 let deadline = Instant::now() + Duration::from_secs(10);
                 while Instant::now() < deadline {
-                    if self.db.run_status(run)? == "cancelled" {
+                    if self.db.run_status(run)?.is_none_or(|status| status == "cancelled") {
                         return Ok(json!({"runId":run,"status":"cancelled"}));
                     }
                     std::thread::sleep(Duration::from_millis(20));

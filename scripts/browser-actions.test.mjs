@@ -305,12 +305,14 @@ test('recorder captures scroll coalescing, special keys, multiline textarea Ente
   Object.defineProperty(p.$('#up'), 'files', { value: [{ name: 'monthly.csv' }], configurable: true })
   p.fire(p.$('#up'), 'change')
 
-  // 4. SPA popstate records back
+  // 4. SPA popstate records back, once no click can have caused it
+  const later = p.window.Date.now() + 5000
+  p.window.Date.now = () => later
   p.window.dispatchEvent(new p.window.PopStateEvent('popstate'))
 
   const evs = p.events()
   assert.ok(evs.some((e) => e.kind === 'key' && e.key === 'Enter' && e.multiline === true && e.submit === false))
-  assert.ok(evs.some((e) => e.kind === 'key' && e.key === 'Tab'))
+  assert.ok(!evs.some((e) => e.kind === 'key' && e.key === 'Tab'))
   assert.ok(evs.some((e) => e.kind === 'key' && e.key === 'Escape'))
   assert.ok(evs.some((e) => e.kind === 'key' && e.key === 'ArrowDown'))
   assert.ok(evs.some((e) => e.kind === 'scroll' && e.dy === 320))
@@ -497,6 +499,7 @@ test('recorder accumulates container scroll deltas on the same element', () => {
   const p = page('<div id="scroller"></div><button id="done">Done</button>')
   p.record()
   const scroller = p.$('#scroller')
+  p.fire(scroller, 'wheel')
   scroller.scrollTop = 120
   p.fire(scroller, 'scroll')
   scroller.scrollTop = 280
@@ -506,5 +509,42 @@ test('recorder accumulates container scroll deltas on the same element', () => {
   assert.equal(scrolls.length, 1)
   assert.equal(scrolls[0].dy, 280)
   assert.equal(scrolls[0].anchor?.css, '#scroller')
+  p.window.close()
+})
+
+test('a page that scrolls by itself records nothing, and generated ids are not what an element is found by', () => {
+  const p = page('<div id="scroller"></div><button id=":r1f:" aria-label="Save">Save</button>')
+  p.record()
+  p.$('#scroller').scrollTop = 500
+  p.fire(p.$('#scroller'), 'scroll')
+  p.fire(p.$('button'), 'click', { detail: 1 }, 'MouseEvent')
+  assert.deepEqual(p.events().map((e) => e.kind), ['click'])
+  assert.ok(!p.events()[0].anchor.css.includes('r1f'))
+  p.window.close()
+})
+
+test('what a menu hides on the press is still recorded and replays with a full press', () => {
+  const p = page('<ul><li id="pick" role="option">Seoul</li></ul><button id="menu">Menu</button>')
+  p.record()
+  p.fire(p.$('#pick'), 'pointerdown', {}, 'MouseEvent')
+  p.$('#pick').hidden = true
+  p.fire(p.window.document.body, 'click', { detail: 1 }, 'MouseEvent')
+  assert.deepEqual(p.events().map((e) => [e.kind, e.anchor.text]), [['click', 'Seoul']])
+  const seen = []
+  for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) p.$('#menu').addEventListener(type, () => seen.push(type))
+  assert.equal(p.act({ kind: 'click', anchor: { css: '#menu', role: 'button' } }).ok, true)
+  assert.deepEqual(seen, ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'])
+  p.window.close()
+})
+
+test('the rest of a login form is recorded as part of the login and its button is not recorded twice', () => {
+  const p = page('<form method="post"><input name="user"><input id="pw" type="password"><input type="checkbox" id="keep"><button type="button" id="go">로그인</button></form>')
+  p.record()
+  p.type(p.$('#pw'), 'hunter2')
+  p.fire(p.$('#pw'), 'change')
+  p.$('#keep').checked = true
+  p.fire(p.$('#keep'), 'change')
+  p.fire(p.$('#go'), 'click', { detail: 1 }, 'MouseEvent')
+  assert.deepEqual(p.events().map((e) => [e.kind, e.login]), [['password_detected', undefined], ['check', true]])
   p.window.close()
 })

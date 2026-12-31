@@ -5,6 +5,7 @@ import { Input } from '@/components/ui/input'
 import { errorText, log, type AgentSettings, type BotMeta, type ModelTarget } from '@/lib/ipc'
 import { local } from '@/lib/local'
 import { preferredAgent, useApp } from '@/store/app-store'
+import { t } from '@/lib/i18n'
 import { AgentPicker, FullAccessBadge, ModePicker } from '../chat/AgentPicker'
 import { EffortSelect, useAgentSettings } from '../chat/ModelEffort'
 import { ErrorNote, Field, IconButton } from '../shell/common'
@@ -29,11 +30,11 @@ function ModelInput({ label, agentId, bot, value, inherited, onChange }: {
     asked.current = true
     local.models(agentId, bot).then(({ models, warnings }) => setFound({
       names: models,
-      note: models.length > 0 ? 'Suggestions are not checked with the provider.' : (warnings[0]?.reason ?? 'No suggestions. Type a model name.')
+      note: models.length > 0 ? t('Suggestions are not checked with the provider.') : (warnings[0]?.reason ?? t('No suggestions. Type a model name.'))
     }), (error) => {
       asked.current = false
       log('warn', 'models_not_listed', { agent: agentId, reason: errorText(error) })
-      setFound({ names: [], note: `No suggestions: ${errorText(error)}` })
+      setFound({ names: [], note: t`No suggestions: ${errorText(error)}` })
     })
   }
   return (
@@ -44,7 +45,7 @@ function ModelInput({ label, agentId, bot, value, inherited, onChange }: {
         list={`${id}-names`}
         value={value}
         maxLength={128}
-        placeholder={inherited ? `기본값 (${inherited})` : 'Default model'}
+        placeholder={inherited ? `기본값 (${inherited})` : t('Default model')}
         spellCheck={false}
         autoCapitalize="off"
         autoCorrect="off"
@@ -53,7 +54,7 @@ function ModelInput({ label, agentId, bot, value, inherited, onChange }: {
         onChange={(e) => onChange(e.target.value)}
       />
       <datalist id={`${id}-names`}>
-        {found?.names.map(({ model, source }) => <option key={model} value={model}>{`${source}, not verified`}</option>)}
+        {found?.names.map(({ model, source }) => <option key={model} value={model}>{t`${source}, not verified`}</option>)}
       </datalist>
       {found ? <span id={`${id}-note`} role="status" className="text-2xs text-muted-foreground">{found.note}</span> : null}
     </span>
@@ -65,10 +66,10 @@ function Target({ name, value, bot, settingsOf, onChange }: { name: string; valu
   const settings = settingsOf(value.agentId)
   return (
     <>
-      <AgentPicker size="sm" label={`${name} agent`} value={value.agentId} onChange={(agentId) => onChange({ agentId, model: null, effort: null })} />
-      <ModelInput key={value.agentId} label={`${name} model`} agentId={value.agentId} bot={bot} value={value.model ?? ''} inherited={settings?.model}
+      <AgentPicker size="sm" label={t`${name} agent`} value={value.agentId} onChange={(agentId) => onChange({ agentId, model: null, effort: null })} />
+      <ModelInput key={value.agentId} label={t`${name} model`} agentId={value.agentId} bot={bot} value={value.model ?? ''} inherited={settings?.model}
         onChange={(model) => onChange({ ...value, model: model.trim() || null })} />
-      <EffortSelect label={`${name} effort`} settings={settings} value={value.effort ?? null} inherited={settings?.effort}
+      <EffortSelect label={t`${name} effort`} settings={settings} value={value.effort ?? null} inherited={settings?.effort}
         onChange={(effort) => onChange({ ...value, effort })} />
     </>
   )
@@ -82,28 +83,28 @@ function Fallbacks({ value, bot, settingsOf, onChange }: { value: ModelTarget[];
     onChange([...value, { agentId: preferredAgent(agents, settings.agentId)?.id ?? '', model: null, effort: null }])
   }
   return (
-    <section aria-label="Fallback models" className="grid gap-1.5 text-sm">
-      <h3 className="font-medium">Fallback models</h3>
+    <section aria-label={t('Fallback models')} className="grid gap-1.5 text-sm">
+      <h3 className="font-medium">{t('Fallback models')}</h3>
       <p className="text-xs text-muted-foreground">
-        Tried in this order when the agent above is missing, signed out, out of quota or not answering.
+        {t('Tried in this order when the agent above is missing, signed out, out of quota or not answering.')}
       </p>
       <ol className="grid gap-1.5">
         {value.map((target, index) => (
           <li key={index} className="flex flex-wrap items-center gap-1.5 *:data-[slot=select-trigger]:max-w-36">
             <Target
-              name={`Fallback ${index + 1}`}
+              name={t`Fallback ${index + 1}`}
               bot={bot}
               settingsOf={settingsOf}
               value={target}
               onChange={(next) => onChange(value.map((old, i) => (i === index ? next : old)))}
             />
-            <IconButton label={`Move fallback ${index + 1} up`} disabled={index === 0} onClick={() => swap(index, index - 1)}>
+            <IconButton label={t`Move fallback ${index + 1} up`} disabled={index === 0} onClick={() => swap(index, index - 1)}>
               <ArrowUp />
             </IconButton>
-            <IconButton label={`Move fallback ${index + 1} down`} disabled={index === value.length - 1} onClick={() => swap(index, index + 1)}>
+            <IconButton label={t`Move fallback ${index + 1} down`} disabled={index === value.length - 1} onClick={() => swap(index, index + 1)}>
               <ArrowDown />
             </IconButton>
-            <IconButton label={`Remove fallback ${index + 1}`} onClick={() => onChange(value.filter((_, i) => i !== index))}>
+            <IconButton label={t`Remove fallback ${index + 1}`} onClick={() => onChange(value.filter((_, i) => i !== index))}>
               <Trash2 />
             </IconButton>
           </li>
@@ -111,7 +112,7 @@ function Fallbacks({ value, bot, settingsOf, onChange }: { value: ModelTarget[];
       </ol>
       <Button type="button" size="xs" variant="outline" className="justify-self-start" disabled={value.length >= MAX_FALLBACKS} onClick={add}>
         <Plus />
-        Add fallback
+        {t('Add fallback')}
       </Button>
     </section>
   )
@@ -127,22 +128,22 @@ export function useBotForm(initial: BotMeta, bot: string | null = null): { meta:
     set,
     fields: (
       <>
-        <Field label="Name">
+        <Field label={t('Name')}>
           <Input autoFocus value={meta.name} maxLength={60} onChange={(e) => set({ name: e.target.value })} />
         </Field>
-        <Field label="What it does">
+        <Field label={t('What it does')}>
           <Input value={meta.description} maxLength={200} onChange={(e) => set({ description: e.target.value })} />
         </Field>
-        <section aria-label="Agent" className="grid gap-1.5 text-sm">
-          <h3 className="font-medium">Agent</h3>
+        <section aria-label={t('Agent')} className="grid gap-1.5 text-sm">
+          <h3 className="font-medium">{t('Agent')}</h3>
           <div className="flex flex-wrap items-center gap-1.5 *:data-[slot=select-trigger]:max-w-48">
-            <Target name="Primary" bot={bot} settingsOf={agents.of} value={meta} onChange={({ agentId, model, effort }) => set({ agentId, model, effort })} />
+            <Target name={t('Primary')} bot={bot} settingsOf={agents.of} value={meta} onChange={({ agentId, model, effort }) => set({ agentId, model, effort })} />
           </div>
           {agents.error && <ErrorNote retry={agents.reload}>{agents.error}</ErrorNote>}
         </section>
         <Fallbacks bot={bot} settingsOf={agents.of} value={meta.fallbackModels ?? []} onChange={(fallbackModels) => set({ fallbackModels })} />
-        <Field label="Access" action={meta.mode === 'full' ? <FullAccessBadge /> : null}
-          hint={meta.mode === 'full' ? 'Also when a schedule or another bot starts it, without anybody watching.' : undefined}>
+        <Field label={t('Access')} action={meta.mode === 'full' ? <FullAccessBadge /> : null}
+          hint={meta.mode === 'full' ? t('Also when a schedule or another bot starts it, without anybody watching.') : undefined}>
           <ModePicker size="sm" value={meta.mode} onChange={(mode) => set({ mode })} />
         </Field>
       </>

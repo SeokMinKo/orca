@@ -44,6 +44,7 @@ pub mod cron;
 pub mod daemon_proto;
 pub mod log;
 mod sidecar_html;
+pub mod group_chat;
 pub mod side_chat;
 pub mod sidecar_package;
 pub mod sidecar_panel;

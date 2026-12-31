@@ -11,6 +11,7 @@ import { local, skillContext } from '@/lib/local'
 import type { Highlight } from '@/lib/textHighlight'
 import { useLoad } from '@/lib/use-load'
 import { useApp } from '@/store/app-store'
+import { t } from '@/lib/i18n'
 import { ActionResults, useResults } from '../chat/ActionResults'
 import { asksItself, ModePicker } from '../chat/AgentPicker'
 import { useFind } from '../chat/FindBar'
@@ -49,7 +50,7 @@ function Transcript({ id, messages, error, reload, marks, still }: {
     {error && <p role="alert">{error}</p>}
     {messages && <ActionResults threadId={id} messages={messages} index={-1} />}
     {messages?.map((m, index) => <Fragment key={m.id}><article data-message-id={m.id} data-role={m.role} className="whitespace-pre-wrap">
-      <strong>{m.role === 'user' ? 'You' : 'Agent'}</strong>
+      <strong>{m.role === 'user' ? t('You') : t('Agent')}</strong>
       <p><Marked text={m.content} find={marks(m.id)} /></p>
       {m.error && <p role="alert"><Marked text={m.error} find={marks(m.id)} /></p>}
     </article>
@@ -116,8 +117,8 @@ export function PageChat({ page = null, initial, save }: {
   const find = useFind(pane, shown)
   const last = messages.data?.at(-1)
   const running = messages.data?.some(m => m.status === 'running') ?? false
-  const locked = running ? 'Locked until this reply is done' : undefined
-  const skillLocked = current.confirm ? 'Confirm or deny this request first' : current.pending ? 'Sending request' : locked
+  const locked = running ? t('Locked until this reply is done') : undefined
+  const skillLocked = current.confirm ? t('Confirm or deny this request first') : current.pending ? t('Sending request') : locked
   const waiting = !!thread && mode === 'ask' && last?.role === 'assistant' && last.status === 'done' && last.permissionMode === 'ask' && !last.decided && !!last.sessionId
   const field = useRef<HTMLTextAreaElement>(null)
   const draft = current.draft ?? ''
@@ -182,26 +183,26 @@ export function PageChat({ page = null, initial, save }: {
     <ModelPicker agentId={agentId} bot={bot?.slug ?? null} settings={settings} value={{ model, effort }} locked={locked} save={saveModel}
       inherited={{ model: bot?.model ?? settings?.model, effort: bot?.effort ?? settings?.effort }} />
   </>
-  return <section ref={pane} tabIndex={-1} aria-label="Page chat" className="flex min-h-0 min-w-0 flex-1 flex-col gap-2 overflow-x-hidden overflow-y-auto p-2 text-xs outline-none">
+  return <section ref={pane} tabIndex={-1} aria-label={t('Page chat')} className="flex min-h-0 min-w-0 flex-1 flex-col gap-2 overflow-x-hidden overflow-y-auto p-2 text-xs outline-none">
     <div className="flex items-center gap-2">
       <PageAgentSelect agents={agents} value={choice} select={a => setSelection(agentKey(a))} />
       <Button size="xs" variant="outline" disabled={!selected || choice === agentKey(initial)}
-        onClick={() => selected && save(selected.pref)}>{choice && choice === agentKey(initial) ? 'Default' : 'Set default'}</Button>
+        onClick={() => selected && save(selected.pref)}>{choice && choice === agentKey(initial) ? t('Default') : t('Set default')}</Button>
       <IconButton label={`대화 내 검색  ${formatShortcut('CmdOrCtrl+F')}`} side="bottom" aria-pressed={find.isOpen} disabled={!shown?.length}
         className="ml-auto aria-pressed:bg-accent" onClick={find.toggle}><Search /></IconButton>
     </div>
     {find.bar}
-    {selected && !scope && <p className="text-muted-foreground">Open a workspace to use a CLI agent.</p>}
+    {selected && !scope && <p className="text-muted-foreground">{t('Open a workspace to use a CLI agent.')}</p>}
     {thread ? <Transcript key={thread + '/' + current.revision} id={thread} messages={shown} error={messages.error} reload={messages.reload} marks={find.marks} still={find.isOpen} />
-      : <p className="flex-1 text-muted-foreground">Ask about this page. Include its excerpt and pinned comments when needed.</p>}
+      : <p className="flex-1 text-muted-foreground">{t('Ask about this page. Include its excerpt and pinned comments when needed.')}</p>}
     {(current.error || agents.error) && <p role="alert">{current.error || agents.error}</p>}
-    {(waiting || current.confirm) && <div role="group" aria-label="Approval" className="flex flex-wrap items-center gap-1 rounded-md border border-border p-2">
-      <strong className="mr-auto">{current.confirm ? 'This CLI has no permission controls of its own. Let it run this request?' : 'Allow this plan to edit the workspace?'}</strong>
-      <Button size="xs" variant="ghost" disabled={current.pending} onClick={() => void decide(false)}>Deny</Button>
-      <Button size="xs" disabled={current.pending} onClick={() => void decide(true)}>Approve &amp; Apply</Button>
+    {(waiting || current.confirm) && <div role="group" aria-label={t('Approval')} className="flex flex-wrap items-center gap-1 rounded-md border border-border p-2">
+      <strong className="mr-auto">{current.confirm ? t('This CLI has no permission controls of its own. Let it run this request?') : t('Allow this plan to edit the workspace?')}</strong>
+      <Button size="xs" variant="ghost" disabled={current.pending} onClick={() => void decide(false)}>{t('Deny')}</Button>
+      <Button size="xs" disabled={current.pending} onClick={() => void decide(true)}>{t('Approve & Apply')}</Button>
     </div>}
     {skills.chips}
-    <Textarea ref={field} aria-label="Question" placeholder="Ask a question…" className="shrink-0" disabled={current.pending || !!current.confirm} {...skills.aria}
+    <Textarea ref={field} aria-label={t('Question')} placeholder={t('Ask a question…')} className="shrink-0" disabled={current.pending || !!current.confirm} {...skills.aria}
       value={draft} onChange={e => { patch({ draft: e.target.value }); skills.look(e.target) }}
       onFocus={() => void attached.reload()} onSelect={e => skills.look(e.currentTarget)} onKeyDown={e => { skills.onKeyDown(e) }} />
     <div className="flex flex-wrap items-center gap-1">
@@ -211,10 +212,10 @@ export function PageChat({ page = null, initial, save }: {
     </div>
     {includeContext && page !== null && <Attached page={page} summary={attached.data} error={attached.error} />}
     <div className="flex flex-wrap items-center justify-between gap-1">
-      <label className="flex items-center gap-1"><Checkbox size="sm" aria-label="Include page context"
-        checked={includeContext} onCheckedChange={checked => useApp.setState({ browserPageContext: checked === true })} />Include page context</label>
+      <label className="flex items-center gap-1"><Checkbox size="sm" aria-label={t('Include page context')}
+        checked={includeContext} onCheckedChange={checked => useApp.setState({ browserPageContext: checked === true })} />{t('Include page context')}</label>
       <Button size="xs" disabled={!scope || !selected || selected.disabled || current.pending || running || !!current.confirm || !draft.trim()}
-        onClick={() => void send()}>Send question</Button>
+        onClick={() => void send()}>{t('Send question')}</Button>
     </div>
   </section>
 }

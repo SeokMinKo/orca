@@ -17,7 +17,7 @@ const messages: Message[] = [
   message(10, 'user', 'How are requests signed?'),
   message(11, 'assistant', [
     'HMAC signatures protect every request.', 'Second paragraph of the reply.', URL_TEXT, 'javascript:alert(1)', 'src/auth.ts;rm',
-    '```sh\necho hello\n```'
+    '```\necho hello\n```'
   ].join('\n\n'))
 ]
 const opened: RevealResult = { ok: true, blocked: false, reason: null, openedPath: workspace, revealedFile: false, fallbackUsed: true, dryRun: true }
@@ -271,7 +271,7 @@ it.each(['worktree', 'bot'] as const)('starts a new %s chat with the selection a
   await menuOn('HMAC signatures')
   await press('선택 내용으로 새 대화 시작', menu()!)
   await until('the new chat', () => !document.querySelector('[data-message-id]'))
-  expect(composer().value).toBe('kept\n\n> HMAC signatures\n\n')
+  expect(composer().value).toBe('> HMAC signatures\n\n')
   expect(of('thread_create')).toEqual([])
 })
 
