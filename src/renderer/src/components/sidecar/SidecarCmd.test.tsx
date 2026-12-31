@@ -41,7 +41,7 @@ let status: SidecarCmdStatus
 let output: string
 const of = (name: string) => calls.filter(([command]) => command === name).map(([, args]) => args)
 const settings = () => useApp.getState().settings
-const tab = (name: string) => [...document.querySelectorAll<HTMLElement>('[aria-label="Sidecars"] [role=tab]')].find((node) => node.textContent === name)!
+const tab = (name: string) => [...document.querySelectorAll<HTMLElement>('[aria-label="Built-in sidecars"] [role=tab]')].find((node) => node.textContent === name)!
 const pane = () => document.querySelector<HTMLElement>('section[aria-label="CMD"]')
 const banner = () => document.querySelector<HTMLElement>('[aria-label="AI 명령 실행 승인"]')
 const choose = (name: string) => act(async () => tab(name).click())

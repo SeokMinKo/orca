@@ -4,7 +4,7 @@ import { formatShortcut } from '@/lib/keyboard/shortcut-platform'
 import { changeWindow, SIDECAR_KEYS, enabledSidecars, pickSidecar, sidecarView, useSidecars, useSidecarWindow } from '@/lib/sidecar'
 import { browserFills, isRailTab, maxBrowserWidth, MIN_BROWSER_WIDTH, setBrowserWidth, toggleRail, updateSettings, useApp } from '@/store/app-store'
 import { t } from '@/lib/i18n'
-import { ErrorNote, PillTab } from '../shell/primitives'
+import { ErrorNote } from '../shell/primitives'
 import { IconButton } from '../shell/IconButton'
 import { ResizeHandle } from '../shell/ResizeHandle'
 import { SidecarAskBar } from './SidecarAskBar'
@@ -14,6 +14,8 @@ import { PANELS, QuickPanel, usePanelView } from './SidecarPanels'
 /** What the chat keeps beside the dock, in pixels, so it can be read and nothing in it is cut off. */
 const MIN_PAGE = 360
 const MIN_PAGE_BROWSING = 260
+/** The column of the built-in panels, beside what they show. */
+const RAIL = 60
 /** All the dock may take. The sidebar's width comes from main.css, which narrows it in a small window. */
 const room = (page: number): string => `calc(100% - var(--effective-sidebar-width) - var(--shell-card-inset) - ${page}px)`
 
@@ -66,8 +68,8 @@ export function SidecarDock() {
   return (
     <aside data-sidecar-dock aria-label={t('Sidecar')} className="relative mb-(--shell-card-inset) ml-(--shell-card-inset) flex shrink-0 flex-col overflow-x-hidden rounded-md border border-t-0 border-sidebar-border bg-background"
       style={maximized ? { flex: '1 1 0%', minWidth: 0, margin: 0, borderWidth: 0, borderRadius: 0 }
-        : browsing ? { width: `calc(${browserWidth}px + var(--browser-chat-space, 0px))`, maxWidth: room(MIN_PAGE_BROWSING) }
-        : { width, maxWidth: `min(var(--sidecar-max-width), ${room(MIN_PAGE)})` }}>
+        : browsing ? { width: `calc(${browserWidth}px + ${RAIL}px + var(--browser-chat-space, 0px))`, maxWidth: room(MIN_PAGE_BROWSING) }
+        : { width: width + RAIL, maxWidth: `min(var(--sidecar-max-width), ${room(MIN_PAGE)})` }}>
       {maximized ? null : browsing
         ? <ResizeHandle key="browser" label={t('Resize sidecar')} side="left" width={browserWidth} min={MIN_BROWSER_WIDTH} max={maxBrowserWidth()} onResize={setBrowserWidth} />
         : <ResizeHandle label={t('Resize sidecar')} side="left" width={width} min={260} max={560} onResize={(sidecarWidth) => updateSettings({ sidecarWidth })} />}
@@ -82,13 +84,7 @@ export function SidecarDock() {
           onScroll={syncFade}
           onWheel={(event) => { event.currentTarget.scrollLeft += event.deltaY }}>
           <SidecarTabs all={all} active={sidecar?.id} onSelect={select} />
-          {PANELS.map(({ tab, label, icon: Icon }) => (
-            <PillTab key={tab} active={tab === panel?.tab} onClick={() => select(tab)}>
-              {Icon ? <Icon aria-hidden="true" /> : null}
-              {label}
-              {tab === ':cmd' && waiting && tab !== panel?.tab ? <span className="text-2xs text-status-warning-text">승인 대기</span> : null}
-            </PillTab>
-          ))}
+          {all.length === 0 && panel ? <h2 className="truncate px-1 text-xs font-medium">{panel.label}</h2> : null}
         </div>
         <IconButton label={floating?.visible ? t('Close sidecar window') : t('Open sidecar window')} side="bottom"
           onClick={() => void changeWindow({ visible: !floating?.visible, tab: sidecar?.id })}>
@@ -98,10 +94,29 @@ export function SidecarDock() {
           <PanelRightClose />
         </IconButton>
       </div>
-      {sidecars.error ? <ErrorNote retry={sidecars.reload}>{sidecars.error}</ErrorNote> : null}
-      {panel ? <QuickPanel tab={panel.tab} /> : null}
-      {sidecar ? <SidecarContent key={`${sidecar.id}:${sidecar.sha256}`} sidecar={sidecar} onChanged={() => void sidecars.reload()} /> : null}
-      {(panel && !isRailTab(panel.tab)) || sidecar ? <SidecarAskBar preferred={sidecar?.botSlug ?? null} view={panel ? panelView : sidecarView(sidecar)} /> : null}
+      <div className="flex min-h-0 flex-1">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          {sidecars.error ? <ErrorNote retry={sidecars.reload}>{sidecars.error}</ErrorNote> : null}
+          {panel ? <QuickPanel tab={panel.tab} /> : null}
+          {sidecar ? <SidecarContent key={`${sidecar.id}:${sidecar.sha256}`} sidecar={sidecar} onChanged={() => void sidecars.reload()} /> : null}
+          {(panel && !isRailTab(panel.tab)) || sidecar ? <SidecarAskBar preferred={sidecar?.botSlug ?? null} view={panel ? panelView : sidecarView(sidecar)} /> : null}
+        </div>
+        <div role="tablist" aria-orientation="vertical" aria-label={t('Built-in sidecars')} style={{ width: RAIL }}
+          className="scrollbar-none flex shrink-0 flex-col gap-1 overflow-y-auto border-l border-sidebar-border p-1 select-none">
+          {PANELS.map(({ tab, label, icon: Icon }) => {
+            const active = tab === panel?.tab
+            const asks = tab === ':cmd' && waiting && !active
+            return (
+              <button key={tab} type="button" role="tab" aria-selected={active} title={label} onClick={() => select(tab)}
+                className={`flex w-full shrink-0 flex-col items-center gap-1 rounded-md px-0.5 py-1.5 text-center text-[10px] leading-tight break-keep outline-none focus-visible:ring-1 focus-visible:ring-ring ${active ? 'bg-pill-active-bg text-tab-active-foreground' : 'text-tab-inactive-foreground hover:bg-pill-hover-bg'}`}>
+                <Icon className="size-4" aria-hidden="true" />
+                {label}
+                {asks ? <span className="text-status-warning-text">승인 대기</span> : null}
+              </button>
+            )
+          })}
+        </div>
+      </div>
     </aside>
   )
 }

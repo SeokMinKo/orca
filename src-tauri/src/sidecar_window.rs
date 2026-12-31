@@ -17,7 +17,8 @@ pub const LABEL: &str = "sidecar";
 const SETTING: &str = "sidecarWindow";
 const DEFAULT_SHORTCUT: &str = "CmdOrCtrl+Shift+Space";
 const MIN_WIDTH: f64 = 320.0;
-const MAX_WIDTH: f64 = 560.0;
+/// Only for the stored width. The window itself has no limit: Windows would hold a maximized one to it.
+const MAX_WIDTH: f64 = 1600.0;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -149,6 +150,9 @@ pub fn change(handle: &AppHandle, change: Change) -> Res<Value> {
         (visible, Some(window)) => {
             window.set_always_on_top(prefs.always_on_top).map_err(|e| e.to_string())?;
             if moved {
+                if window.is_maximized().unwrap_or(false) {
+                    window.unmaximize().map_err(|e| e.to_string())?;
+                }
                 place(&monitor(handle)?, &window, &prefs)?;
             }
             if visible == Some(true) && !is_background() {
@@ -173,9 +177,9 @@ fn build(handle: &AppHandle, prefs: &Prefs) -> Res<()> {
         .title("OrcaLite Sidecar")
         .inner_size(prefs.width.min(available.width), available.height)
         .min_inner_size(MIN_WIDTH, 240.0)
-        .max_inner_size(MAX_WIDTH, 100_000.0)
         .decorations(false)
-        .maximizable(false)
+        // A double click on its header does it, as on any title bar.
+        .maximizable(true)
         .skip_taskbar(true)
         .always_on_top(prefs.always_on_top)
         .visible(false)
@@ -232,6 +236,10 @@ fn place(monitor: &Monitor, window: &WebviewWindow, prefs: &Prefs) -> Res<()> {
 
 /// Keeps the width the user dragged the window to.
 pub fn remember_width(window: &WebviewWindow) {
+    // A maximized one has the width of the screen, which is not where it goes back to.
+    if window.is_maximized().unwrap_or(false) {
+        return;
+    }
     let width = window.inner_size().and_then(|size| Ok(f64::from(size.width) / window.scale_factor()?));
     let saved = width.map_err(|e| e.to_string()).and_then(|w| save(&window.state::<App>(), |p| p.width = w));
     if let Err(e) = saved {

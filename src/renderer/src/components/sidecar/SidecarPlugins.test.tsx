@@ -134,6 +134,8 @@ it('unmounts the previous panel on a disable event and removes its listener', as
   const ipc = backend([], (name) => name === 'sidecar_list' ? list : undefined)
   await mount(<SidecarDock />, ipc)
   await panelReady()
+  expect(tabs()).toEqual(['Clock', 'Services'])
+  expect([...document.querySelectorAll('[aria-label="Built-in sidecars"] [role=tab]')].map((tab) => tab.textContent)).toContain('Files')
   list = [{ ...panel, enabled: false }, cards]
   await act(() => emit('sidecar://changed', { ids: [], all: true, disabled: 'clock' }))
   expect(tabs()).not.toContain('Clock')

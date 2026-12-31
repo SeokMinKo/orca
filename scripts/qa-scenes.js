@@ -1016,7 +1016,9 @@ async (scene) => {
       await wait('maximized layout', () => {
         const mainEl = document.querySelector('main[data-workspace-shell-content]')
         const vp = browserSection()?.querySelector('[aria-label="Browser viewport"]')
-        return mainEl?.hidden && vp && vp.getBoundingClientRect().width >= window.innerWidth - 4
+        // All but the column of the built-in panels.
+        const rail = dock().querySelector('[role="tablist"][aria-orientation="vertical"]')
+        return mainEl?.hidden && vp && vp.getBoundingClientRect().width >= window.innerWidth - rail.getBoundingClientRect().width - 4
       })
       await delay(150)
       const maxMetrics = {
@@ -1026,7 +1028,7 @@ async (scene) => {
         browserClientWidth: browserSection().clientWidth,
         viewport: rectOf(browserSection().querySelector('[aria-label="Browser viewport"]')),
         trafficPad: rectOf(dock().querySelector('.titlebar-traffic-light-pad')),
-        firstTab: rectOf(dock().querySelector('[role="tablist"] button')),
+        firstTab: rectOf(dock().querySelector('[role="tablist"][aria-orientation="vertical"] button')),
         toolbar: rectOf(browserSection().querySelector('[role="toolbar"][aria-label="Browser controls"]')),
         sidebarHidden: !!document.querySelector('.app-shell-frame > div')?.hidden,
         mainHidden: !!document.querySelector('main[data-workspace-shell-content]')?.hidden

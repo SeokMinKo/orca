@@ -1254,5 +1254,6 @@ export const KO: Record<string, string> = {
   'succeeded': '성공',
   '{0} actions': '작업 {0}개',
   'Thought for {0}': '생각 {0}',
-  '{0} failed': '{0}개 실패'
+  '{0} failed': '{0}개 실패',
+  'Built-in sidecars': '기본 사이드카'
 }
