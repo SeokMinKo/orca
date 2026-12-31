@@ -60,6 +60,13 @@ pub fn watch_probe(handle: tauri::AppHandle) {
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
             let trimmed = line.trim();
+            if handle.state::<crate::App>().qa_scene == Some(CHAT_STEER) {
+                if trimmed == "snapshot 30" {
+                    capture_framed(&handle, u32::from(CHAT_STEER));
+                    return;
+                }
+                continue;
+            }
             if trimmed == "detach" {
                 match handle.state::<crate::App>().ptys.keep_all() {
                     Ok(()) => handle.exit(0),

@@ -312,3 +312,103 @@ it('picks several skills with the mouse and renames a recorded one without losin
   await send(at)
   expect((of('chat_submit')[0].input as { options: { skills: string[] } }).options.skills).toEqual(['user:login'])
 })
+
+it.each(['idle', 'waiting', 'steer'] as const)('retains each chat’s independent context choice when submitting %s', async (intent) => {
+  const scope = '/synthetic/context-' + intent
+  const chats = [71, 72].map(id => ({ id, kind: 'worktree', scope, title: 'QA ' + id, agentId: 'claude', mode: 'read' }))
+  const sent: Array<{ threadId: number; input: { message: string; steer: boolean; options?: Record<string, unknown> } }> = []
+  let routeActive = true
+  let steerable = true
+  await mount(<ChatPane kind="worktree" scope={scope} placeholder="Ask" />, (command, args) => {
+    if (command === 'threads_list') return chats
+    if (command === 'thread_messages') return routeActive ? [{ id: 7, role: 'assistant', status: 'running', content: '', tools: [] }] : []
+    if (command === 'chat_queue_state') return { entries: [], target: routeActive && steerable ? { replyId: 7, turn: 'qa-turn' } : null }
+    if (command === 'chat_submit') sent.push(args as typeof sent[number])
+  })
+  await act(async () => useApp.setState({ agents }))
+  const attach = async (which: string) => act(async () => useApp.setState({
+    ask: { kind: 'worktree', scope, prompt: 'draft ' + which, context: { kind: 'file', label: 'view ' + which, path: '/synthetic/' + which, content: 'synthetic file body ' + which } }
+  }))
+  const select = async (id: number) => {
+    await act(async () => useApp.setState({ openChat: { id, workspace: scope } }))
+    await until('chat selected', () => box(cases[0]).value === (id === 71 ? 'draft A' : 'draft B') || (id === 72 && !box(cases[0]).value))
+  }
+  await attach('A')
+  await press('컨텍스트 첨부')
+  await select(72)
+  await attach('B')
+  expect(control('컨텍스트 첨부').getAttribute('aria-pressed')).toBe('true')
+  await select(71)
+  expect(document.body.textContent).toContain('view A')
+  expect(document.body.textContent).not.toContain('view B')
+  if (intent === 'idle') {
+    routeActive = false
+    steerable = false
+    await act(() => emit('agent://done', { threadId: 71, messageId: 7, status: 'done', error: null }))
+    await act(() => emit('agent://steering', { threadId: 71, messageId: 7, ready: false }))
+  }
+  await act(async () => {
+    box(cases[0]).dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: intent === 'steer', bubbles: true, cancelable: true }))
+  })
+  expect(sent).toHaveLength(1)
+  expect(sent[0]).toMatchObject({ threadId: 71, input: { steer: intent === 'steer', message: 'draft A' } })
+  expect(sent[0].input.options).toEqual({ includeContext: false })
+  await select(72)
+  expect(control('컨텍스트 첨부').getAttribute('aria-pressed')).toBe('true')
+  await key(box(cases[0]), 'Enter')
+  expect(sent[1]).toMatchObject({ threadId: 72, input: { message: 'draft B', options: { includeContext: true, context: { path: '/synthetic/B', content: 'synthetic file body B' } } } })
+})
+
+it('keeps an excluded attachment excluded after creating the chat and retrying a failed submission', async () => {
+  const scope = '/synthetic/context-new'
+  let thread: object | null = null
+  const attempts: Array<{ input: { options: Record<string, unknown> } }> = []
+  await mount(<ChatPane kind="worktree" scope={scope} placeholder="Ask" />, (command, args) => {
+    if (command === 'threads_list') return thread ? [thread] : []
+    if (command === 'thread_create') {
+      thread = { id: 73, ...(args as object) }
+      return thread
+    }
+    if (command === 'thread_messages') return []
+    if (command === 'chat_submit') {
+      attempts.push(args as typeof attempts[number])
+      if (attempts.length === 1) throw Error('synthetic unavailable')
+    }
+  })
+  await act(async () => useApp.setState({ agents: [] }))
+  await act(async () => useApp.setState({
+    ask: { kind: 'worktree', scope, prompt: 'retained draft', context: { kind: 'file', label: 'private view', path: '/synthetic/private', content: 'private file body' } }
+  }))
+  await until('attached in the new draft', () => !!control('컨텍스트 첨부'))
+  await press('컨텍스트 첨부')
+  await act(async () => useApp.setState({ agents }))
+  await key(box(cases[0]), 'Enter')
+  await until('failed submission remains editable', () => button('Send').disabled === false)
+  expect(box(cases[0]).value).toBe('retained draft')
+  expect(control('컨텍스트 첨부').getAttribute('aria-pressed')).toBe('false')
+  await key(box(cases[0]), 'Enter')
+  expect(attempts.map(attempt => attempt.input.options)).toEqual([{ includeContext: false }, { includeContext: false }])
+})
+
+it('keeps a draft and its waiting row when a running reply has no Steer target', async () => {
+  const scope = '/synthetic/unsupported-steering'
+  const calls: string[] = []
+  await mount(<ChatPane kind="worktree" scope={scope} placeholder="Ask" />, (command) => {
+    calls.push(command)
+    if (command === 'threads_list') return [{ id: 74, agentId: 'claude', mode: 'ask' }]
+    if (command === 'thread_messages') return [{ id: 75, role: 'assistant', status: 'running', content: '', tools: [] }]
+    if (command === 'chat_queue_state') return { target: null, entries: [{ key: 'queued', stage: 'waiting', message: 'waiting request' }] }
+  })
+  await act(async () => useApp.setState({ agents }))
+  await fill('Message', 'draft to retain')
+  await act(async () => {
+    box(cases[0]).dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true }))
+  })
+  expect(box(cases[0]).value).toBe('draft to retain')
+  expect(document.querySelector('[aria-label="Waiting requests"]')?.textContent).toContain('waiting request')
+  expect(button('Steer').disabled).toBe(true)
+  expect(calls).not.toContain('chat_submit')
+  expect(document.body.textContent).toContain('Steer is unavailable during plan execution and resumed replies.')
+  await key(box(cases[0]), 'Enter')
+  expect(calls.filter(call => call === 'chat_submit')).toHaveLength(1)
+})

@@ -12,7 +12,7 @@ use orca_lite_core::agent_defaults::{self, AgentSettings};
 use orca_lite_core::fallback::{self, ModelTarget};
 use orca_lite_core::skill_registry::{self, Place, SkillInput, SkillScope, UnifiedSkill};
 use orca_lite_core::view_context::{self, SidecarViewContext, ViewKind};
-use orca_lite_core::interrupted::{Interruption, Origin};
+use orca_lite_core::interrupted::{Interruption, Origin, QueuedRoute, QUEUE_ROUTE_CHANGED};
 use orca_lite_core::computer_use::Failure;
 use orca_lite_core::reveal::{self, RevealResult};
 use orca_lite_core::sidecar_cmd::{
@@ -1020,12 +1020,17 @@ struct TurnOptions {
     #[serde(skip)]
     action_results: Vec<String>,
     #[serde(skip)]
-    waiting_id: Option<i64>,
+    waiting: Option<(i64, QueuedRoute)>,
     #[serde(skip)]
     skills_prepared: bool,
 }
 
 impl TurnOptions {
+    fn route<'a>(&'a self, thread: &'a Thread, bot: Option<&'a bots::Bot>) -> (&'a str, &'a str) {
+        let (agent, mode) = bot.map_or((&thread.agent_id, &thread.mode), |b| (&b.meta.agent_id, &b.meta.mode));
+        (self.agent_id.as_deref().unwrap_or(agent), self.mode.as_deref().unwrap_or(mode))
+    }
+
     /// Runs any recorded `@browser_action` skills picked for this message before handing off to the agent.
     async fn run_skills(&mut self, app: &App, handle: &tauri::AppHandle, thread: &Thread, message: &str) -> Res<()> {
         let cwd = app.thread_cwd(&thread.kind, &thread.scope).await?;
@@ -1131,9 +1136,15 @@ impl App {
         // A bot answers with the agents and the access it has now, whatever the chat began with, unless the
         // user picked others for this message.
         let bot = (thread.kind == "bot").then(|| bots::context(&self.config, &thread.scope)).transpose()?;
-        let (agent, mode) = bot.as_ref().map_or((&thread.agent_id, &thread.mode), |b| (&b.meta.agent_id, &b.meta.mode));
-        let (agent, mode) = (options.agent_id.as_ref().unwrap_or(agent), options.mode.as_ref().unwrap_or(mode));
-        let thread = &if bot.is_some() || (agent, mode) != (&thread.agent_id, &thread.mode) {
+        let (agent, mode) = options.route(thread, bot.as_ref());
+        let waiting = options.waiting.clone();
+        let thread = &if let Some((_, route)) = &waiting {
+            self.known_agent(agent)?;
+            if QueuedRoute::new(thread, agent, mode) != *route {
+                return Err(QUEUE_ROUTE_CHANGED.into());
+            }
+            route.apply(thread.clone())?
+        } else if bot.is_some() || (agent, mode) != (thread.agent_id.as_str(), thread.mode.as_str()) {
             self.known_agent(agent)?;
             orca_lite_core::access::AccessMode::parse(mode)?;
             if self.agents.is_running(thread.id) {
@@ -1149,7 +1160,6 @@ impl App {
             None => Vec::new(),
         };
         let slug = bot.as_ref().map(|b| b.slug.as_str());
-        let waiting = options.waiting_id;
         let asked = options.ask(self, &Place { root: Some(&cwd), bot: slug, shared: None }, message)?;
         let skills = skills_mcp::discover(&self.config, &self.db, Some(&cwd), slug, None)?;
         let mut skills = skills_mcp::skills_prompt(&skills);
@@ -1191,7 +1201,10 @@ impl App {
             cwd: &cwd,
             mcp: (&session.servers, &session.path),
             approved,
-            origin: waiting.map_or_else(|| resume.map_or(Origin::New, |(id, _)| Origin::Resume(id)), Origin::ChatQueued),
+            origin: waiting.as_ref().map_or_else(
+                || resume.map_or(Origin::New, |(id, _)| Origin::Resume(id)),
+                |(id, route)| Origin::ChatQueued(*id, route),
+            ),
             extra_env,
         };
         self.agents.start_chain(&self.db, &self.env, &self.emit, &turn, (&chain, Some(&self.config), &session.limits), move |v| {
@@ -2765,7 +2778,7 @@ mod tests {
     }
 
     /// An app with a bot whose `claude` and `codex` write down what they are given.
-    fn asking(root: &Path) -> (App, Thread) {
+    pub(super) fn asking(root: &Path) -> (App, Thread) {
         use std::os::unix::fs::PermissionsExt;
         let mut app = app(root);
         for (name, reply) in [

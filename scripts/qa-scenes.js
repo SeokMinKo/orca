@@ -50,13 +50,68 @@ async (scene) => {
     }, 100)
     return
   }
+  let stopChatProbe
   try {
     if (scene === 30) {
       const button = (label, within = document) => [...within.querySelectorAll('button')]
         .find(el => (el.getAttribute('aria-label') || el.textContent).trim() === label && !el.disabled)
       const form = () => document.querySelector('textarea[aria-label="Message"]')
       const rows = () => [...document.querySelectorAll('ol[aria-label="Waiting requests"] > li')]
-      const row = text => rows().find(el => el.textContent.includes(text))
+      const row = text => rows().find(el => el.querySelector('p')?.textContent === text)
+      const fixtureLabels = new Map(['Item577-A', 'Item577-B 한글', 'Item577-C', 'Item577-D', 'Item577-E']
+        .map((prompt, index) => [prompt, 'ABCDE'[index]]))
+      const inputs = []
+      let dispatch
+      const ownUuid = Object.getOwnPropertyDescriptor(crypto, 'randomUUID')
+      const randomUuid = crypto.randomUUID
+      // Read the ID the real composer creates during the observed event.
+      crypto.randomUUID = function () {
+        const id = randomUuid.call(this)
+        dispatch?.generatedIds.push(id)
+        return id
+      }
+      const observe = event => {
+        let label, target, requestId = null
+        if (event.type === 'keydown' && event.target === form()) {
+          label = fixtureLabels.get(event.target.value)
+          target = 'composer'
+        } else if (event.type === 'submit' && event.target === form()?.form &&
+                   event.submitter?.getAttribute('aria-label') === 'Add to waiting requests') {
+          label = fixtureLabels.get(form()?.value)
+          target = 'queue-form'
+        } else if (event.type === 'click') {
+          const clicked = event.target.closest('button')
+          if (clicked?.getAttribute('aria-label') === 'Add to waiting requests' && clicked.form === form()?.form) {
+            label = fixtureLabels.get(form()?.value)
+            target = 'queue-send'
+          } else {
+            const item = clicked?.closest('li[data-waiting-request]')
+            if (item?.parentElement?.getAttribute('aria-label') === 'Waiting requests' && clicked.textContent.trim() === 'Steer') {
+              label = fixtureLabels.get(item.querySelector('p')?.textContent)
+              target = 'waiting-steer'
+              requestId = item.dataset.waitingRequest
+            }
+          }
+        }
+        if (!target) return
+        const input = {
+          sequence: inputs.length + 1, time: event.timeStamp, label: label ?? null, type: event.type, target, requestId,
+          key: event.type === 'keydown' ? (event.key === 'Enter' ? 'Enter' : 'Other') : null,
+          ctrl: event.ctrlKey ?? false, shift: event.shiftKey ?? false, alt: event.altKey ?? false, meta: event.metaKey ?? false,
+          composing: event.isComposing ?? false, repeat: event.repeat ?? false, trusted: event.isTrusted,
+          generatedIds: []
+        }
+        inputs.push(input)
+        dispatch = input
+        queueMicrotask(() => { if (dispatch === input) dispatch = undefined })
+      }
+      const watched = ['keydown', 'click', 'submit']
+      for (const type of watched) document.addEventListener(type, observe, true)
+      stopChatProbe = () => {
+        for (const type of watched) document.removeEventListener(type, observe, true)
+        if (ownUuid) Object.defineProperty(crypto, 'randomUUID', ownUuid)
+        else delete crypto.randomUUID
+      }
       const fill = async text => {
         const node = await wait('chat composer', form)
         Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(node, text)
@@ -92,12 +147,35 @@ async (scene) => {
       if (rows().map(el => el.querySelector('p').textContent).join('|') !== 'Item577-B 한글|Item577-C|Item577-D') {
         throw Error('The visible queue is out of order')
       }
+      const snapshot = await wait('three visible waiting requests with enabled Steer buttons', () => {
+        const entries = rows()
+        const list = entries[0]?.parentElement
+        if (entries.length !== 3 || !list) return null
+        const box = node => {
+          const { x, y, width, height } = node.getBoundingClientRect()
+          return [x, y, width, height]
+        }
+        const inside = ([x, y, w, h], [left, top, width, height]) =>
+          w > 0 && h > 0 && x >= left && y >= top && x + w <= left + width && y + h <= top + height
+        const viewport = [0, 0, innerWidth, innerHeight]
+        const visible = entries.map(item => {
+          const control = button('Steer', item)
+          if (!control || !item.dataset.waitingRequest) return null
+          const bounds = box(item), steerBounds = box(control)
+          return inside(bounds, viewport) && inside(bounds, box(list)) && inside(steerBounds, bounds)
+            ? { label: fixtureLabels.get(item.querySelector('p')?.textContent), requestId: item.dataset.waitingRequest, bounds, steerBounds }
+            : null
+        })
+        return visible.every(Boolean) ? { viewport: [innerWidth, innerHeight], entries: visible } : null
+      })
+      await invoke('log_event', { level: 'info', event: 'qa_chat_waiting_visible', data: snapshot })
+      await wait('native waiting snapshot', () => window.__qaShotDone === 30)
       const steer = await wait('waiting steer action', () => row('Item577-C') && button('Steer', row('Item577-C')))
       steer.click()
-      steer.click()
-      await wait('selected request acknowledged', () => !row('Item577-C') && row('Item577-B') && row('Item577-D'))
+      await wait('selected request acknowledged', () => !row('Item577-C') && row('Item577-B 한글') && row('Item577-D'))
       enter(await compose('Item577-E', 'Add to waiting requests'), { ctrlKey: true })
       await wait('FIFO complete', () => document.body.innerText.includes('Item577 fixture answer D') && rows().length === 0)
+      await invoke('log_event', { level: 'info', event: 'qa_chat_observed_input', data: { inputs } })
       await invoke('log_event', { level: 'info', event: 'qa_chat_steer_done', data: {
         viewport: [innerWidth, innerHeight], firstSubmitReady: true, shiftEnterReleased: true, compositionEnterReleased: true, fifoDrained: true
       } })
@@ -3231,5 +3309,7 @@ async (scene) => {
     await window.__TAURI_INTERNALS__.invoke('log_event', {
       level: 'error', event: 'qa_missing', data: { scene, error: String(error), rows: document.querySelectorAll('.xterm-rows').length }
     })
+  } finally {
+    stopChatProbe?.()
   }
 }

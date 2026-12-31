@@ -74,7 +74,7 @@ const unsent = keptMap<string>('chat-drafts')
 const opened = keptMap<number | 'new'>('chat-open')
 const draftVersions = new Map<string, number>()
 // What the user saw while asking, for a question that waits as such a text.
-const views = new Map<string, SidecarViewContext>()
+const views = new Map<string, { context: SidecarViewContext; included: boolean }>()
 const CHUNK_REFRESH_MS = 120
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024
 /** More calls than this fold into one line. */
@@ -620,7 +620,8 @@ const waitingLabel = {
   starting: 'Starting',
   steering: 'Steering',
   failed: 'Needs attention',
-  review: 'Check delivery'
+  review: 'Check delivery',
+  settingsChanged: 'Settings changed'
 } as const
 
 function WaitingRequests({ threadId, queue }: { threadId: number; queue: ChatQueue }) {
@@ -638,7 +639,7 @@ function WaitingRequests({ threadId, queue }: { threadId: number; queue: ChatQue
   return (
     <ol aria-label="Waiting requests" className="scrollbar-sleek mx-6 mb-2 grid max-h-56 gap-1 overflow-auto @max-xs:mx-2">
       {queue.entries.map((entry) => (
-        <li key={entry.key} className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md border border-border bg-card px-3 py-1.5">
+        <li key={entry.key} data-waiting-request={entry.key} className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md border border-border bg-card px-3 py-1.5">
           <div className="min-w-28 flex-1">
             <p className="line-clamp-2 whitespace-pre-wrap break-words text-xs">{entry.message}</p>
             <p role="status" className="text-2xs text-muted-foreground">
@@ -647,17 +648,17 @@ function WaitingRequests({ threadId, queue }: { threadId: number; queue: ChatQue
           </div>
           {entry.stage === 'waiting' && (
             <Button type="button" size="sm" variant="ghost"
-              title={!queue.target ? 'Needs an active Codex turn' : undefined}
+              title={!queue.target ? 'Needs an active Codex chat turn with Steer support' : undefined}
               disabled={!queue.target}
               onClick={() => steer(entry.key)}>Steer</Button>
           )}
-          {(entry.stage === 'failed' || entry.stage === 'review') && (
+          {(entry.stage === 'failed' || entry.stage === 'review' || entry.stage === 'settingsChanged') && (
             <>
               <Button type="button" size="sm" variant="ghost" onClick={() => void copyText(entry.message)}>Copy</Button>
-              <Button type="button" size="sm" variant="outline"
+              {entry.stage !== 'settingsChanged' && <Button type="button" size="sm" variant="outline"
                 onClick={() => recover(entry.key, true)}>
                 {entry.stage === 'review' ? 'Queue again' : 'Queue'}
-              </Button>
+              </Button>}
               <Button type="button" size="sm" variant="ghost"
                 onClick={() => recover(entry.key, false)}>Remove</Button>
             </>
@@ -846,27 +847,33 @@ export function ChatPane({
   /** The text as it is now; `draft` is the one of the last render, which is old after a wait. */
   const typed = (key = draftKey): string => unsent.get(key) ?? ''
 
-  const view = views.get(draftKey)
-  const [excludedView, setExcludedView] = useState<string>()
-  const withView = excludedView !== draftKey
+  const attached = views.get(draftKey)
+  const view = attached?.context
+  const withView = attached?.included ?? false
   const attach = (next: SidecarViewContext | undefined): void => {
-    if (next) views.set(draftKey, next)
+    if (next) views.set(draftKey, { context: next, included: true })
     else views.delete(draftKey)
-    setExcludedView((previous) => previous === draftKey ? undefined : previous)
-    redrawDraft((revision) => revision + 1)
+    type(typed())
+  }
+  const toggleAttachment = (): void => {
+    if (!attached) return
+    views.set(draftKey, { ...attached, included: !attached.included })
+    type(typed())
   }
   /** Everything picked for this message, or nothing when nothing was. */
-  const optionsFor = (message: string, context?: SidecarViewContext): TurnOptions | undefined => {
+  const optionsFor = (message: string, context?: SidecarViewContext | false | null): TurnOptions | undefined => {
     const skills = skillPicker.idsIn(message)
     const options: TurnOptions = {
       ...(pick && { agentId, mode }),
       ...(skills.length > 0 && { skills }),
-      ...(context && { context, includeContext: true })
+      ...(context && { context, includeContext: true }),
+      ...(context === false && { includeContext: false })
     }
     return Object.keys(options).length > 0 ? options : undefined
   }
 
-  const send = async (text = draft, context: SidecarViewContext | null | undefined = withView ? view : null, steer = false): Promise<void> => {
+  const draftContext = attached?.included === false ? false : view
+  const send = async (text = draft, context: SidecarViewContext | false | null | undefined = draftContext, steer = false): Promise<void> => {
     const message = text.trim()
     if (!ready || thread?.fenced || !message || sending || dispatching.current || !agentId) return
     const targetTurn = steer ? queue.data?.target : undefined
@@ -874,7 +881,7 @@ export function ChatPane({
       toast.info('Steering is unavailable for this reply. Your message is still in the composer.')
       return
     }
-    const own = text === draft
+    const own = text === draft && context === draftContext
     const revision = draftVersions.get(draftKey) ?? 0
     const previous = lastRequest.current
     const requestId = own && previous?.draftKey === draftKey && previous.revision === revision && previous.steer === steer
@@ -912,7 +919,7 @@ export function ChatPane({
       await submit(target.id, requestId, message, options, steer, targetTurn)
       if (own && (draftVersions.get(submittedKey) ?? 0) === revision) {
         unsent.set(submittedKey, undefined)
-        if (views.get(submittedKey) === view) views.delete(submittedKey)
+        if (views.get(submittedKey) === attached) views.delete(submittedKey)
         redrawDraft((version) => version + 1)
       }
       lastRequest.current = null
@@ -923,7 +930,7 @@ export function ChatPane({
       toast.error(errorText(error))
       if (!own) {
         unsent.set(submittedKey, [unsent.get(submittedKey), text].filter(Boolean).join('\n\n'))
-        if (context) views.set(submittedKey, context)
+        if (context) views.set(submittedKey, { context, included: true })
         redrawDraft((version) => version + 1)
       }
       await messages.reload()
@@ -1206,7 +1213,7 @@ export function ChatPane({
           }}>
           {view || skillPicker.chips ? (
             <div className="grid gap-1.5 px-3 pt-2.5">
-              {view && <ContextChip key={view.label ?? view.title ?? view.kind} view={{ label: view.label ?? view.title ?? view.kind, read: () => view }} included={withView} toggle={() => setExcludedView(withView ? draftKey : undefined)} />}
+              {view && <ContextChip key={view.label ?? view.title ?? view.kind} view={{ label: view.label ?? view.title ?? view.kind, read: () => view }} included={withView} toggle={toggleAttachment} />}
               {skillPicker.chips}
             </div>
           ) : null}
@@ -1226,7 +1233,7 @@ export function ChatPane({
               if (!steer && skillPicker.onKeyDown(event)) return
               if (event.key === 'Enter' && !event.shiftKey && !event.metaKey && !event.altKey && !event.nativeEvent.isComposing) {
                 event.preventDefault()
-                if (!event.repeat) void send(draft, withView ? view : undefined, steer)
+                if (!event.repeat) void send(draft, undefined, steer)
               }
             }}
             onPaste={(event) => {
@@ -1260,6 +1267,11 @@ export function ChatPane({
             ) : null}
             {preparing ? <span role="status" className="text-2xs text-muted-foreground">{preparing}</span>
               : locked ? <span role="status" className="inline-flex items-center gap-1 text-2xs text-muted-foreground"><Lock className="size-3" aria-hidden="true" />{locked}</span> : null}
+            {running && queue.data && !queue.data.target && !thread?.fenced && (
+              <span className="text-2xs text-muted-foreground">
+                Steer needs a live Codex chat turn. Steer is unavailable during plan execution and resumed replies.
+              </span>
+            )}
             <div className="flex-1" />
             {running && draft.trim() && !thread?.fenced && !(mode === 'ask' && !native) ? (
               <>

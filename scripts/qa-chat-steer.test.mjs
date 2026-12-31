@@ -18,9 +18,13 @@ it('waits for the Codex choice, committed draft and enabled Send before submitti
   const reply = document.querySelector('#reply')
   const logs = []
   const attempts = []
+  const observed = []
   let renderStep = 0
   let clock = 0
   let draft = ''
+  let request = 0
+  const randomUUID = () => 'caller-request-' + ++request
+  const crypto = { randomUUID }
   Object.defineProperty(document.body, 'innerText', { get: () => document.body.textContent })
   textarea.addEventListener('input', () => {
     draft = textarea.value
@@ -34,10 +38,17 @@ it('waits for the Codex choice, committed draft and enabled Send before submitti
     steer.type = 'button'
     steer.textContent = 'Steer'
     steer.addEventListener('click', () => row.remove())
+    row.dataset.waitingRequest = 'qa-' + text.slice(8, 9)
+    const rect = { x: 1, y: 1, width: 40, height: 20 }
+    row.getBoundingClientRect = steer.getBoundingClientRect = () => rect
     row.append(label, steer)
     queue.append(row)
   }
-  send.addEventListener('click', () => add(textarea.value))
+  send.form.addEventListener('submit', event => {
+    event.preventDefault()
+    crypto.randomUUID()
+    add(textarea.value)
+  })
   textarea.addEventListener('keydown', (event) => {
     if (event.shiftKey || event.isComposing) return
     if (draft === 'Item577-A') {
@@ -45,15 +56,22 @@ it('waits for the Codex choice, committed draft and enabled Send before submitti
       if (agent.textContent !== 'Codex' || textarea.value !== draft || send.disabled) return
       reply.textContent = 'Item577 fixture active'
       send.setAttribute('aria-label', 'Add to waiting requests')
+      send.type = 'submit'
     } else if (textarea.value === 'Item577-E') {
       queue.replaceChildren()
       reply.textContent = 'Item577 fixture answer D'
     } else {
       add(textarea.value)
     }
+    crypto.randomUUID()
     event.preventDefault()
   })
-  window.__TAURI_INTERNALS__ = { invoke: async (name, input) => logs.push([name, input]) }
+  queue.getBoundingClientRect = () => ({ x: 0, y: 0, width: 100, height: 100 })
+  window.__TAURI_INTERNALS__ = { invoke: async (name, input) => {
+    logs.push([name, input])
+    if (input.event === 'qa_chat_waiting_visible') window.__qaShotDone = 30
+    if (input.event === 'qa_chat_observed_input') observed.push(...input.data.inputs)
+  } }
   const step = (resume, ms) => {
     clock += ms
     renderStep++
@@ -64,13 +82,31 @@ it('waits for the Codex choice, committed draft and enabled Send before submitti
   }
   try {
     const run = runInNewContext(scene, {
-      window, document, HTMLTextAreaElement: window.HTMLTextAreaElement, Event: window.Event,
+      window, document, crypto, queueMicrotask, HTMLTextAreaElement: window.HTMLTextAreaElement, Event: window.Event,
       KeyboardEvent: window.KeyboardEvent, CompositionEvent: window.CompositionEvent,
       innerWidth: 1360, innerHeight: 860, Date: { now: () => clock }, setTimeout: step
     })
     await run(30)
+    assert.equal(crypto.randomUUID, randomUUID)
     assert.deepEqual(attempts, [['Codex', 'Item577-A', false]])
-    assert.equal(logs.filter(([, record]) => record.event === 'qa_chat_steer_done').length, 1)
+    assert.equal(logs.filter(([, record]) => record.event === 'qa_chat_steer_done').length, 1,
+      JSON.stringify({ missing: logs.filter(([, record]) => record.event === 'qa_missing'), waiting: queue.textContent }))
+    assert.equal(logs.filter(([, record]) => record.event === 'qa_chat_waiting_visible').length, 1)
+    assert.deepEqual(observed.map(e => [e.label, e.type, e.key, e.ctrl, e.shift, e.composing, e.target]), [
+      ['A', 'keydown', 'Enter', true, false, false, 'composer'],
+      ['B', 'keydown', 'Enter', false, true, false, 'composer'],
+      ['B', 'keydown', 'Enter', true, false, true, 'composer'],
+      ['B', 'click', null, false, false, false, 'queue-send'],
+      ['B', 'submit', null, false, false, false, 'queue-form'],
+      ['C', 'keydown', 'Enter', false, false, false, 'composer'],
+      ['D', 'keydown', 'Enter', false, false, false, 'composer'],
+      ['C', 'click', null, false, false, false, 'waiting-steer'],
+      ['E', 'keydown', 'Enter', true, false, false, 'composer'],
+    ])
+    assert.equal(observed[7].requestId, 'qa-C')
+    assert.deepEqual(JSON.parse(JSON.stringify(observed.map(e => e.generatedIds))), [
+      ['caller-request-1'], [], [], [], ['caller-request-2'], ['caller-request-3'], ['caller-request-4'], [], ['caller-request-5']
+    ])
     assert.equal(logs.filter(([name, record]) => name === 'ui_ready' && record.painted).length, 1)
   } finally {
     window.close()

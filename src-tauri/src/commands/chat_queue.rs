@@ -1,6 +1,8 @@
 use super::{App, Res, TurnOptions};
 use crate::diagnostics;
 use orca_lite_core::agents::SteerResult;
+use orca_lite_core::interrupted::{QueuedRoute, QUEUE_ROUTE_CHANGED};
+use orca_lite_core::storage::Thread;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{HashMap, VecDeque};
@@ -16,6 +18,7 @@ enum Stage {
     Steering,
     Failed,
     Review,
+    SettingsChanged,
 }
 
 #[derive(Clone)]
@@ -24,6 +27,7 @@ struct Entry {
     id: i64,
     message: String,
     options: TurnOptions,
+    route: QueuedRoute,
     approved: bool,
     stage: Stage,
     note: Option<&'static str>,
@@ -52,6 +56,26 @@ impl Queue {
         head.stage = Stage::Starting;
         head.note = None;
         Some(head)
+    }
+
+    fn recover(&mut self, app: &App, thread: i64, key: &str, retry: bool) -> Res<i64> {
+        let index = self.entries.iter().position(|entry| {
+            entry.key == key && matches!(entry.stage, Stage::Failed | Stage::Review | Stage::SettingsChanged)
+        }).ok_or("This request no longer needs recovery")?;
+        let entry = &mut self.entries[index];
+        let id = entry.id;
+        if retry {
+            if entry.stage == Stage::SettingsChanged {
+                return Err(QUEUE_ROUTE_CHANGED.into());
+            }
+            check_route(app, &app.db.thread(thread)?, entry)?;
+            entry.stage = Stage::Waiting;
+            entry.note = None;
+        } else {
+            app.db.forget_queued(id)?;
+            self.entries.remove(index);
+        }
+        Ok(id)
     }
 
     fn remember(&mut self, key: &str) {
@@ -160,7 +184,6 @@ pub(super) async fn submit(app: &App, handle: AppHandle, thread: i64, input: Inp
     {
         return Err("Invalid request ID".into());
     }
-    let chat = app.db.thread(thread)?;
     let mut options = input.options.unwrap_or_default();
     options.look(handle.clone()).await?;
     let slot = app.chat_queues.slot(thread);
@@ -169,10 +192,10 @@ pub(super) async fn submit(app: &App, handle: AppHandle, thread: i64, input: Inp
         if queue.has(&input.request_id) {
             return Ok(());
         }
-        let mode = options.mode.as_deref().unwrap_or(&chat.mode);
-        let agent = options.agent_id.as_deref().unwrap_or(&chat.agent_id);
+        let chat = app.db.thread(thread)?;
+        let route = resolve_route(app, &chat, &options)?;
         if input.approved
-            && (mode != "ask" || orca_lite_core::agents::asks_natively(agent) || input.steer)
+            && (route.mode() != "ask" || orca_lite_core::agents::asks_natively(route.agent()) || input.steer)
         {
             return Err("No pending approval for this request".into());
         }
@@ -194,16 +217,13 @@ pub(super) async fn submit(app: &App, handle: AppHandle, thread: i64, input: Inp
                     .into(),
             );
         }
-        if input.approved {
-            options.agent_id = Some(agent.to_owned());
-            options.mode = Some("ask".into());
-        }
         let id = app.db.enqueue_turn(thread, message)?;
         let entry = Entry {
             key: input.request_id,
             id,
             message: message.to_owned(),
             options,
+            route,
             approved: input.approved,
             stage: if target.is_some() {
                 Stage::Steering
@@ -217,7 +237,7 @@ pub(super) async fn submit(app: &App, handle: AppHandle, thread: i64, input: Inp
         (entry, target)
     };
     let (entry, target) = entry;
-    publish(app, thread, entry.id, entry.stage);
+    publish(app, thread, entry.id, &entry.key, entry.stage);
     if let Some(target) = target {
         steer(handle, thread, slot, entry, target, false);
     } else {
@@ -253,7 +273,7 @@ pub(super) fn steer_waiting(
         entry.note = None;
         entry.clone()
     };
-    publish(app, thread, entry.id, Stage::Steering);
+    publish(app, thread, entry.id, &entry.key, Stage::Steering);
     steer(handle, thread, slot, entry, target, true);
     Ok(())
 }
@@ -306,7 +326,7 @@ fn steer(
                 {
                     queue.entries.remove(index);
                     drop(queue);
-                    publish(app.inner(), thread, entry.id, "steered");
+                    publish(app.inner(), thread, entry.id, &entry.key, "steered");
                     pump(handle.clone(), thread, slot);
                     return;
                 }
@@ -337,7 +357,7 @@ fn steer(
             });
             current.stage
         };
-        publish(app.inner(), thread, entry.id, stage);
+        publish(app.inner(), thread, entry.id, &entry.key, stage);
         pump(handle.clone(), thread, slot);
     });
 }
@@ -350,27 +370,8 @@ pub(super) fn recover(
     retry: bool,
 ) -> Res<()> {
     let slot = app.chat_queues.slot(thread);
-    let id = {
-        let mut queue = lock(&slot);
-        let index = queue
-            .entries
-            .iter()
-            .position(|entry| {
-                entry.key == key && matches!(entry.stage, Stage::Failed | Stage::Review)
-            })
-            .ok_or("This request no longer needs recovery")?;
-        let entry = &mut queue.entries[index];
-        let id = entry.id;
-        if retry {
-            entry.stage = Stage::Waiting;
-            entry.note = None;
-        } else {
-            app.db.forget_queued(id)?;
-            queue.entries.remove(index);
-        }
-        id
-    };
-    publish(app, thread, id, if retry { "waiting" } else { "removed" });
+    let id = lock(&slot).recover(app, thread, key, retry)?;
+    publish(app, thread, id, key, if retry { "waiting" } else { "removed" });
     pump(handle, thread, slot);
     Ok(())
 }
@@ -425,7 +426,7 @@ fn pump(handle: AppHandle, thread: i64, slot: Slot) {
                             entry.stage = Stage::Failed;
                             entry.note =
                                 Some("Could not check if this chat is ready. Retry the request.");
-                            publish(app.inner(), thread, entry.id, entry.stage);
+                            publish(app.inner(), thread, entry.id, &entry.key, entry.stage);
                         }
                         queue.draining = false;
                         return;
@@ -436,8 +437,10 @@ fn pump(handle: AppHandle, thread: i64, slot: Slot) {
                 tokio::time::sleep(Duration::from_millis(150)).await;
                 continue;
             };
-            publish(app.inner(), thread, entry.id, Stage::Starting);
+            publish(app.inner(), thread, entry.id, &entry.key, Stage::Starting);
             let started = start(app.inner(), &handle, thread, &mut entry).await;
+            let blocked = started.as_ref().is_err_and(|error| error == QUEUE_ROUTE_CHANGED);
+            let failure = if blocked { Stage::SettingsChanged } else { Stage::Failed };
             {
                 let mut queue = lock(&slot);
                 if started.is_ok() {
@@ -448,15 +451,19 @@ fn pump(handle: AppHandle, thread: i64, slot: Slot) {
                         return;
                     };
                     head.options = entry.options;
-                    head.stage = Stage::Failed;
-                    head.note = Some("The request could not start. Retry when the chat is ready.");
+                    head.stage = failure;
+                    head.note = Some(if blocked {
+                        QUEUE_ROUTE_CHANGED
+                    } else {
+                        "The request could not start. Retry when the chat is ready."
+                    });
                     queue.draining = false;
                 }
             }
             if started.is_ok() {
-                publish(app.inner(), thread, entry.id, "started");
+                publish(app.inner(), thread, entry.id, &entry.key, "started");
             } else {
-                publish(app.inner(), thread, entry.id, Stage::Failed);
+                publish(app.inner(), thread, entry.id, &entry.key, failure);
             }
             if started.is_err() {
                 return;
@@ -465,8 +472,22 @@ fn pump(handle: AppHandle, thread: i64, slot: Slot) {
     });
 }
 
+fn resolve_route(app: &App, thread: &Thread, options: &TurnOptions) -> Res<QueuedRoute> {
+    let bot = (thread.kind == "bot").then(|| super::bots::context(&app.config, &thread.scope)).transpose()?;
+    let (agent, mode) = options.route(thread, bot.as_ref());
+    Ok(QueuedRoute::new(thread, agent, mode))
+}
+
+fn check_route(app: &App, thread: &Thread, entry: &Entry) -> Res<()> {
+    if resolve_route(app, thread, &entry.options)? != entry.route {
+        return Err(QUEUE_ROUTE_CHANGED.into());
+    }
+    Ok(())
+}
+
 async fn start(app: &App, handle: &AppHandle, id: i64, entry: &mut Entry) -> Res<i64> {
     let thread = app.db.thread(id)?;
+    check_route(app, &thread, entry)?;
     if !entry.options.skills_prepared {
         entry
             .options
@@ -474,7 +495,7 @@ async fn start(app: &App, handle: &AppHandle, id: i64, entry: &mut Entry) -> Res
             .await?;
         entry.options.skills_prepared = true;
     }
-    entry.options.waiting_id = Some(entry.id);
+    entry.options.waiting = Some((entry.id, entry.route.clone()));
     app.send(
         &thread,
         &entry.message,
@@ -486,8 +507,13 @@ async fn start(app: &App, handle: &AppHandle, id: i64, entry: &mut Entry) -> Res
     .await
 }
 
-fn publish(app: &App, thread: i64, id: i64, stage: impl Serialize) {
+fn publish(app: &App, thread: i64, id: i64, key: &str, stage: impl Serialize) {
     let stage = json!(stage);
+    if app.qa_scene == Some(crate::qa::CHAT_STEER) {
+        diagnostics::log("info", "qa_chat_queue", json!({
+            "thread":thread, "queued":id, "requestId":key, "stage":stage,
+        }));
+    }
     diagnostics::log(
         "info",
         "chat_queue_changed",
@@ -504,14 +530,58 @@ mod tests {
     use super::*;
 
     fn entry(id: i64, stage: Stage) -> Entry {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = orca_lite_core::storage::Db::open(&tmp.path().join("chat.db")).unwrap();
+        let thread = db.create_thread("worktree", "/synthetic", "codex", "read").unwrap();
         Entry {
             key: id.to_string(),
             id,
             message: id.to_string(),
             options: TurnOptions::default(),
+            route: QueuedRoute::new(&thread, "codex", "read"),
             approved: false,
             stage,
             note: None,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removing_a_blocked_head_never_rebinds_the_following_request() {
+        use orca_lite_core::interrupted::Reason;
+
+        for stage in [Stage::Review, Stage::Failed] {
+            for (agent, mode, bot_settings) in [("claude", "edit", false), ("codex", "read", false), ("claude", "edit", true)] {
+                let tmp = tempfile::tempdir().unwrap();
+                let (app, thread) = super::super::tests::asking(tmp.path());
+                app.db.claim_instance("app").unwrap();
+                let options = TurnOptions::default();
+                let route = resolve_route(&app, &thread, &options).unwrap();
+                let queued = |text, stage| {
+                    let id = app.db.enqueue_turn(thread.id, text).unwrap();
+                    Entry { key: id.to_string(), id, message: text.into(), options: options.clone(),
+                        route: route.clone(), approved: false, stage, note: None }
+                };
+                let blocked = queued("blocked head", stage);
+                let next = queued("queued under read", Stage::Waiting);
+                let mut queue = Queue::default();
+                queue.entries.extend([blocked.clone(), next.clone()]);
+                assert!(queue.claim().is_none());
+                if bot_settings {
+                    super::super::bots::patch_meta(&app.config, &thread.scope, &json!({"agentId":agent,"mode":mode})).unwrap();
+                } else {
+                    app.db.update_thread(thread.id, agent, mode).unwrap();
+                }
+                assert_eq!(queue.recover(&app, thread.id, &blocked.key, true).unwrap_err(), QUEUE_ROUTE_CHANGED);
+                queue.recover(&app, thread.id, &blocked.key, false).unwrap();
+                let claimed = queue.claim().unwrap();
+                assert_eq!(claimed.id, next.id);
+                let changed = app.db.thread(thread.id).unwrap();
+                assert_eq!(check_route(&app, &changed, claimed).unwrap_err(), QUEUE_ROUTE_CHANGED);
+                assert!(app.db.messages(thread.id).unwrap().is_empty());
+                assert!(app.db.interrupt_queued(next.id, Reason::Crash).unwrap());
+                assert_eq!(app.db.interruptions().unwrap()[0].request, next.message);
+            }
         }
     }
 

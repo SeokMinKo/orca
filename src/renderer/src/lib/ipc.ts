@@ -332,7 +332,7 @@ export type SteerTarget = { replyId: number; turn: string }
 export type WaitingRequest = {
   key: string
   message: string
-  stage: 'waiting' | 'starting' | 'steering' | 'failed' | 'review'
+  stage: 'waiting' | 'starting' | 'steering' | 'failed' | 'review' | 'settingsChanged'
   note: string | null
 }
 export type ChatQueue = { target: SteerTarget | null; entries: WaitingRequest[] }

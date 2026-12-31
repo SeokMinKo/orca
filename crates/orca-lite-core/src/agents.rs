@@ -1073,7 +1073,7 @@ pub struct Turn<'a> {
     pub skills_prompt: &'a str,
     pub cwd: &'a Path,
     pub approved: bool,
-    pub origin: Origin,
+    pub origin: Origin<'a>,
     pub extra_env: Vec<(String, String)>,
     pub mcp: (&'a [McpServer], &'a Path),
 }
@@ -1878,6 +1878,10 @@ impl AgentRunner {
         finished: impl FnOnce(&Outcome) + Send + 'static,
     ) -> Res<i64> {
         let thread = db.thread(turn.thread_id)?;
+        let thread = match turn.origin {
+            Origin::ChatQueued(_, route) => route.apply(thread)?,
+            _ => thread,
+        };
         let targets = crate::agent_defaults::resolve_chain(db, &thread, chain.0)?;
         let first = &targets[0];
         if targets.len() == 1 {
@@ -1908,7 +1912,7 @@ impl AgentRunner {
         }
         let started = Instant::now();
         let job = Job {
-            steering: (matches!(turn.origin, Origin::ChatQueued(_)) && first.agent_id == "codex").then(Arc::default),
+            steering: (matches!(turn.origin, Origin::ChatQueued(..)) && first.agent_id == "codex").then(Arc::default),
             db: Arc::clone(db),
             env: Arc::clone(env),
             emit: Arc::clone(emit),
@@ -1970,8 +1974,10 @@ impl AgentRunner {
                 };
                 let session = attempt.session.as_ref().or(job.session.as_ref().filter(|_| attempts.is_empty()));
                 if let Err(e) = db.conn().execute(
-                    "UPDATE messages SET session_id=?2,permission_mode=?3,tool_calls_json=?4,fallback_json=?5,progress_json=?6 WHERE id=?1",
-                    rusqlite::params![message_id, session, access.as_str(), json!(attempt.calls).to_string(), fallback, json!(partial.progress.steps).to_string()],
+                    "UPDATE messages SET session_id=?2,permission_mode=?3,tool_calls_json=?4,fallback_json=?5,
+                     reply_agent_id=COALESCE(?6,reply_agent_id),progress_json=?7 WHERE id=?1",
+                    rusqlite::params![message_id, session, access.as_str(), json!(attempt.calls).to_string(),
+                        fallback, winner.as_ref().map(|winner| winner.agent_id.as_str()), json!(partial.progress.steps).to_string()],
                 ) {
                     diagnostics::log(
                         "error",
@@ -3249,6 +3255,8 @@ exit 17
         let thread = fixture.thread("codex");
         let other = fixture.thread("codex");
         let (finished, outcome) = tokio::sync::oneshot::channel();
+        let current = fixture.db.thread(thread).unwrap();
+        let route = crate::interrupted::QueuedRoute::new(&current, &current.agent_id, &current.mode);
         let turn = Turn {
             thread_id: thread,
             message: "original",
@@ -3259,7 +3267,7 @@ exit 17
             skills_prompt: "",
             cwd: fixture.tmp.path(),
             approved: false,
-            origin: Origin::ChatQueued(fixture.db.enqueue_turn(thread, "original").unwrap()),
+            origin: Origin::ChatQueued(fixture.db.enqueue_turn(thread, "original").unwrap(), &route),
             extra_env: vec![],
             mcp: (&[], Path::new("/unused")),
         };
@@ -3292,6 +3300,8 @@ exit 17
 {CODEX}"#));
         let thread = fixture.thread("codex");
         let (finished, outcome) = tokio::sync::oneshot::channel();
+        let current = fixture.db.thread(thread).unwrap();
+        let route = crate::interrupted::QueuedRoute::new(&current, &current.agent_id, &current.mode);
         let turn = Turn {
             thread_id: thread,
             message: "ordinary request",
@@ -3302,7 +3312,7 @@ exit 17
             skills_prompt: "",
             cwd: fixture.tmp.path(),
             approved: false,
-            origin: Origin::ChatQueued(fixture.db.enqueue_turn(thread, "ordinary request").unwrap()),
+            origin: Origin::ChatQueued(fixture.db.enqueue_turn(thread, "ordinary request").unwrap(), &route),
             extra_env: vec![],
             mcp: (&[], Path::new("/unused")),
         };

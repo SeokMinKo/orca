@@ -37,15 +37,68 @@ impl Reason {
     }
 }
 
+pub const QUEUE_ROUTE_CHANGED: &str = "Agent or access changed. To send again, copy this request, remove it, and submit it with the current settings.";
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueuedRoute {
+    expected_agent: String,
+    expected_mode: String,
+    agent: String,
+    mode: String,
+}
+
+impl QueuedRoute {
+    pub fn new(thread: &Thread, agent: &str, mode: &str) -> Self {
+        Self {
+            expected_agent: thread.agent_id.clone(),
+            expected_mode: thread.mode.clone(),
+            agent: agent.into(),
+            mode: mode.into(),
+        }
+    }
+
+    pub fn agent(&self) -> &str {
+        &self.agent
+    }
+
+    pub fn mode(&self) -> &str {
+        &self.mode
+    }
+
+    pub(crate) fn expected_agent(&self) -> &str {
+        &self.expected_agent
+    }
+
+    pub(crate) fn expected_mode(&self) -> &str {
+        &self.expected_mode
+    }
+
+    pub fn apply(&self, mut thread: Thread) -> Res<Thread> {
+        if (thread.agent_id.as_str(), thread.mode.as_str()) != (self.expected_agent(), self.expected_mode()) {
+            return Err(QUEUE_ROUTE_CHANGED.into());
+        }
+        if thread.agent_id != self.agent {
+            thread.agent_id.clone_from(&self.agent);
+            thread.session_ref = None;
+            thread.skills_hash = None;
+            thread.skills_session_ref = None;
+            thread.model = None;
+            thread.effort = None;
+        }
+        thread.mode.clone_from(&self.mode);
+        Ok(thread)
+    }
+}
+
 /// Where a turn comes from; decided in the transaction that stores it.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub enum Origin {
+pub enum Origin<'a> {
     #[default]
     New,
     /// It waited in `queued_turns` under this ID.
     Queued(i64),
     /// A request from the desktop composer.
-    ChatQueued(i64),
+    ChatQueued(i64, &'a QueuedRoute),
     /// The user resumed the reply with this ID.
     Resume(i64),
 }
@@ -154,10 +207,10 @@ fn mark(tx: &Transaction<'_>, id: i64, reason: Reason) -> rusqlite::Result<bool>
 }
 
 /// Exactly one caller gets past this for a resumed reply; the rest of the turn is stored with it.
-pub(crate) fn take_origin(tx: &Transaction<'_>, thread: i64, origin: Origin) -> Res<()> {
+pub(crate) fn take_origin(tx: &Transaction<'_>, thread: i64, origin: Origin<'_>) -> Res<()> {
     match origin {
         Origin::New => Ok(()),
-        Origin::Queued(id) | Origin::ChatQueued(id) => {
+        Origin::Queued(id) | Origin::ChatQueued(id, _) => {
             let taken = tx.execute("DELETE FROM queued_turns WHERE id=?1 AND thread_id=?2", params![id, thread])
                 .map_err(db_err)?;
             if taken != 1 {
@@ -178,7 +231,7 @@ pub(crate) fn take_origin(tx: &Transaction<'_>, thread: i64, origin: Origin) -> 
     }
 }
 
-pub(crate) fn link_resumed(tx: &Transaction<'_>, origin: Origin, reply: i64) -> Res<()> {
+pub(crate) fn link_resumed(tx: &Transaction<'_>, origin: Origin<'_>, reply: i64) -> Res<()> {
     let Origin::Resume(id) = origin else { return Ok(()) };
     tx.execute("UPDATE interruptions SET resumed_message_id=?2 WHERE message_id=?1", params![id, reply])
         .map(drop)
@@ -329,8 +382,8 @@ impl Db {
         self.immediate(|tx| {
             let instance = self.instance_id().ok_or("No active app instance")?;
             let changed = tx.execute(
-                "INSERT INTO messages(thread_id,role,content,status,created_at)
-                 SELECT q.thread_id,'user',q.request,'done',?5 FROM queued_turns q
+                "INSERT INTO messages(thread_id,role,content,status,created_at,steered_reply_id)
+                 SELECT q.thread_id,'user',q.request,'done',?5,m.id FROM queued_turns q
                  JOIN messages m ON m.id=?2 AND m.thread_id=q.thread_id AND m.role='assistant' AND m.instance=q.instance
                  WHERE q.thread_id=?1 AND q.id=?3 AND q.instance=?4",
                 params![thread, reply, queued, instance, now_ms()],
@@ -570,6 +623,73 @@ mod tests {
         assert!(db.record_steered(chat, reply, queued).is_err());
         assert_eq!(db.messages(chat).unwrap().iter().map(|m| m.content.as_str()).collect::<Vec<_>>(),
             ["first", "", "second"]);
+    }
+
+    #[test]
+    fn ask_decisions_distinguish_accepted_steers_from_new_requests() {
+        let (_tmp, db) = open();
+        db.claim_instance("app").unwrap();
+        let plan = |count| {
+            let thread = db.create_thread("worktree", "/synthetic", "codex", "ask").unwrap().id;
+            db.set_session_ref(thread, Some("qa-session")).unwrap();
+            let reply = db.begin_owned_turn(thread, "plan", Some(std::process::id()), Origin::New).unwrap();
+            db.conn().execute(
+                "UPDATE messages SET status='done', permission_mode='ask', session_id='qa-session' WHERE id=?1",
+                [reply],
+            ).unwrap();
+            for _ in 0..count {
+                let queued = db.enqueue_turn(thread, "same-turn input").unwrap();
+                db.record_steered(thread, reply, queued).unwrap();
+            }
+            (db.thread(thread).unwrap(), reply)
+        };
+        for accept in [false, true] {
+            for count in 0..=2 {
+                let (thread, reply) = plan(count);
+                db.decide(&thread, reply, accept).unwrap();
+                assert!(db.decide(&thread, reply, !accept).is_err());
+            }
+            let (thread, reply) = plan(2);
+            let (other, _) = plan(0);
+            assert!(db.decide(&other, reply, accept).is_err());
+            assert!(db.decide(&thread, reply + 1, accept).is_err());
+            db.set_session_ref(thread.id, Some("different-session")).unwrap();
+            assert!(db.decide(&thread, reply, accept).is_err());
+            let changed = db.update_thread(thread.id, "claude", "ask").unwrap();
+            db.set_session_ref(thread.id, Some("qa-session")).unwrap();
+            let changed = db.thread(changed.id).unwrap();
+            assert!(db.decide(&changed, reply, accept).is_err());
+
+            let (thread, reply) = plan(1);
+            db.conn().execute("UPDATE messages SET reply_agent_id='claude' WHERE id=?1", [reply]).unwrap();
+            assert!(db.decide(&thread, reply, accept).is_err(), "a fallback agent cannot approve under the same session text");
+
+            let (thread, reply) = plan(1);
+            db.begin_turn(thread.id, "genuine follow-up").unwrap();
+            let queued = db.enqueue_turn(thread.id, "late acknowledgement").unwrap();
+            db.record_steered(thread.id, reply, queued).unwrap();
+            assert!(db.decide(&thread, reply, accept).is_err());
+        }
+    }
+
+    #[test]
+    fn a_waiting_reply_cannot_start_after_its_route_changes() {
+        let (_tmp, db) = open();
+        db.claim_instance("app").unwrap();
+        for (agent, mode) in [("codex", "edit"), ("claude", "read")] {
+            let chat = db.create_thread("worktree", "/synthetic", "codex", "read").unwrap();
+            let route = QueuedRoute::new(&chat, "codex", "read");
+            let blocked = db.enqueue_turn(chat.id, "blocked preceding request").unwrap();
+            let waiting = db.enqueue_turn(chat.id, "waiting in read").unwrap();
+            db.update_thread(chat.id, agent, mode).unwrap();
+            db.forget_queued(blocked).unwrap();
+            assert!(db.begin_owned_turn(chat.id, "waiting in read", None, Origin::ChatQueued(waiting, &route)).is_err());
+            assert!(db.messages(chat.id).unwrap().is_empty());
+            assert_eq!(db.rows("SELECT id FROM queued_turns WHERE thread_id=?1", [chat.id]).unwrap().len(), 1);
+            let current = db.thread(chat.id).unwrap();
+            let confirmed = QueuedRoute::new(&current, &current.agent_id, &current.mode);
+            assert!(db.begin_owned_turn(chat.id, "waiting in read", None, Origin::ChatQueued(waiting, &confirmed)).is_ok());
+        }
     }
 
     #[test]

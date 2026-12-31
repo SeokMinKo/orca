@@ -8,7 +8,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
-const MIGRATIONS: [&str; 16] = ["
+const MIGRATIONS: [&str; 17] = ["
 CREATE TABLE repos (
   id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL, added_at INTEGER NOT NULL
 );
@@ -227,7 +227,17 @@ CREATE INDEX messages_thread ON messages(thread_id, id);
 ", include_str!("phase7.sql"), include_str!("automation.sql"), include_str!("phase8.sql"), include_str!("phase8_events.sql"),
     "ALTER TABLE threads ADD COLUMN model TEXT; ALTER TABLE threads ADD COLUMN effort TEXT;",
     include_str!("wave_b.sql"), include_str!("chat_events.sql"), include_str!("group_chat.sql"),
-    "ALTER TABLE messages ADD COLUMN progress_json TEXT NOT NULL DEFAULT '[]';"];
+    "ALTER TABLE messages ADD COLUMN progress_json TEXT NOT NULL DEFAULT '[]';",
+    "ALTER TABLE messages ADD COLUMN steered_reply_id INTEGER REFERENCES messages(id) ON DELETE CASCADE;
+     ALTER TABLE messages ADD COLUMN reply_agent_id TEXT;"];
+
+const UPDATE_THREAD_ROUTE: &str =
+    "UPDATE threads SET session_ref = CASE WHEN agent_id = ?2 THEN session_ref END,
+     skills_hash = CASE WHEN agent_id = ?2 THEN skills_hash END,
+     skills_session_ref = CASE WHEN agent_id = ?2 THEN skills_session_ref END,
+     model = CASE WHEN agent_id = ?2 THEN model END,
+     effort = CASE WHEN agent_id = ?2 THEN effort END,
+     agent_id = ?2, mode = ?3 WHERE id = ?1";
 
 #[path = "automation.rs"]
 mod automation;
@@ -495,8 +505,29 @@ fn migrate(conn: &mut Connection, path: &Path) -> Res<()> {
     if from > MIGRATIONS.len() {
         return Err(format!("{} was written by a newer Orca Lite", path.display()));
     }
-    for sql in &MIGRATIONS[from..] {
-        tx.execute_batch(sql).map_err(db_err)?;
+    let mut start = from;
+    let mut steer_installed = false;
+    if (14..=16).contains(&from) {
+        let steering_columns: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name IN ('steered_reply_id','reply_agent_id')",
+            [], |row| row.get(0),
+        ).map_err(db_err)?;
+        let chat_events: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='event_chat')",
+            [], |row| row.get(0),
+        ).map_err(db_err)?;
+        if steering_columns == 1 || (!chat_events && (from > 15 || steering_columns == 0)) {
+            return Err(format!("{} has an incomplete chat schema at v{from}", path.display()));
+        }
+        steer_installed = steering_columns == 2;
+        if !chat_events {
+            start = 13;
+        }
+    }
+    for (index, sql) in MIGRATIONS.iter().enumerate().skip(start) {
+        if index != 16 || !steer_installed {
+            tx.execute_batch(sql).map_err(db_err)?;
+        }
     }
     let broken: i64 =
         tx.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0)).map_err(db_err)?;
@@ -691,12 +722,7 @@ impl Db {
     /// A provider session belongs to one agent, so switching agents starts a new one.
     pub fn update_thread(&self, id: i64, agent_id: &str, mode: &str) -> Res<Thread> {
         self.change_one(
-            "UPDATE threads SET session_ref = CASE WHEN agent_id = ?2 THEN session_ref END,
-             skills_hash = CASE WHEN agent_id = ?2 THEN skills_hash END,
-             skills_session_ref = CASE WHEN agent_id = ?2 THEN skills_session_ref END,
-             model = CASE WHEN agent_id = ?2 THEN model END,
-             effort = CASE WHEN agent_id = ?2 THEN effort END,
-             agent_id = ?2, mode = ?3 WHERE id = ?1",
+            UPDATE_THREAD_ROUTE,
             params![id, agent_id, mode],
             "Chat not found",
         )?;
@@ -859,7 +885,7 @@ impl Db {
     pub fn begin_turn(&self, thread_id: i64, prompt: &str) -> Res<i64> {
         self.begin_owned_turn(thread_id, prompt, None, Origin::New)
     }
-    pub(crate) fn begin_owned_turn(&self, thread_id: i64, prompt: &str, owner: Option<u32>, origin: Origin) -> Res<i64> {
+    pub(crate) fn begin_owned_turn(&self, thread_id: i64, prompt: &str, owner: Option<u32>, origin: Origin<'_>) -> Res<i64> {
         let mut conn = self.conn();
         let now = now_ms();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(db_err)?;
@@ -885,6 +911,15 @@ impl Db {
         {
             return Err("Chat closed or worker fenced".into());
         }
+        if let Origin::ChatQueued(_, route) = origin {
+            let changed = tx.execute(
+                &format!("{UPDATE_THREAD_ROUTE} AND agent_id=?4 AND mode=?5"),
+                params![thread_id, route.agent(), route.mode(), route.expected_agent(), route.expected_mode()],
+            ).map_err(db_err)?;
+            if changed != 1 {
+                return Err(crate::interrupted::QUEUE_ROUTE_CHANGED.into());
+            }
+        }
         take_origin(&tx, thread_id, origin)?;
         let title = sanitize_thread_title(prompt);
         tx.execute(
@@ -899,7 +934,8 @@ impl Db {
         )
         .map_err(db_err)?;
         tx.execute(
-            "INSERT INTO messages (thread_id, role, content, status, created_at, instance) VALUES (?1, 'assistant', '', 'running', ?2, ?3)",
+            "INSERT INTO messages (thread_id, role, content, status, created_at, instance, reply_agent_id)
+             SELECT id, 'assistant', '', 'running', ?2, ?3, agent_id FROM threads WHERE id=?1",
             params![thread_id, now, owner.and(self.instance_id())],
         )
         .map_err(db_err)?;
@@ -1252,7 +1288,9 @@ impl Db {
              WHERE m.id=?2 AND t.id=?3 AND t.mode='ask' AND t.agent_id=?4
                AND m.permission_mode='ask' AND m.status='done' AND m.role='assistant'
                AND m.session_id=t.session_ref AND t.session_ref=?5
-               AND NOT EXISTS (SELECT 1 FROM messages WHERE thread_id=t.id AND id>m.id)",
+               AND (m.reply_agent_id IS NULL OR m.reply_agent_id=t.agent_id)
+               AND NOT EXISTS (SELECT 1 FROM messages later WHERE later.thread_id=t.id AND later.id>m.id
+                               AND NOT (later.role='user' AND later.steered_reply_id IS m.id))",
             params![accept.to_string(), id, thread.id, thread.agent_id, thread.session_ref],
             "This plan is stale, already decided or cannot resume",
         )
@@ -1486,7 +1524,7 @@ mod tests {
             for (table, rows) in PHASE_1_TABLES[..10].iter().zip(&before) {
                 assert_eq!(&read(&conn, table), rows, "{}", table.0);
             }
-            assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(16)"]);
+            assert_eq!(dump(&conn, "PRAGMA user_version"), [format!("Integer({})", MIGRATIONS.len())]);
             assert_eq!(dump(&conn, "PRAGMA foreign_keys"), ["Integer(1)"]);
             assert!(dump(&conn, "PRAGMA foreign_key_check").is_empty());
             let names = read(&conn, &PHASE_1_TABLES[10]).join(" ");
@@ -1528,7 +1566,7 @@ mod tests {
             ("process_instances", "id,role,pid,started_at"),
         ];
         let read = |conn: &Connection| TABLES.map(|(table, columns)| dump(conn, &format!("SELECT {columns} FROM {table} ORDER BY 1")));
-        let columns = |conn: &Connection| ["threads", "messages"].map(|t| dump(conn, &format!("SELECT name,type,\"notnull\",dflt_value,pk FROM pragma_table_info('{t}') WHERE name NOT IN ('session_profile','model','effort','progress_json') ORDER BY cid")));
+        let columns = |conn: &Connection| ["threads", "messages"].map(|t| dump(conn, &format!("SELECT name,type,\"notnull\",dflt_value,pk FROM pragma_table_info('{t}') WHERE name NOT IN ('session_profile','model','effort','steered_reply_id','reply_agent_id','progress_json') ORDER BY cid")));
         let (before, shape) = {
             let conn = Connection::open(&path).unwrap();
             conn.execute_batch(&MIGRATIONS[..6].concat()).unwrap();
@@ -1556,8 +1594,10 @@ mod tests {
             let db = Db::open(&path).unwrap();
             let conn = db.conn();
             assert_eq!(read(&conn), before);
-            assert_eq!(columns(&conn), shape, "the same columns in the same order");
-            assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(16)"]);
+            assert_eq!(columns(&conn), shape, "the original columns in the same order");
+            assert_eq!(dump(&conn, "SELECT steered_reply_id,reply_agent_id FROM messages ORDER BY id"),
+                ["Null|Null"; 4], "no historical message has inferred steering or agent provenance");
+            assert_eq!(dump(&conn, "PRAGMA user_version"), [format!("Integer({})", MIGRATIONS.len())]);
             assert!(dump(&conn, "PRAGMA foreign_key_check").is_empty());
             let names = dump(&conn, "SELECT name FROM sqlite_master").join(" ");
             for name in ["threads_scope", "messages_thread", "clear_message_owner", "interruptions_thread", "queued_turns_thread"] {
@@ -1579,6 +1619,7 @@ mod tests {
             assert!(dump(&db.conn(), &format!("SELECT 1 FROM {table}")).is_empty(), "{table}");
         }
         assert_eq!(db.messages(3).unwrap().len(), 2);
+        db.decide(&db.thread(3).unwrap(), 6, false).unwrap();
     }
 
     #[test]
