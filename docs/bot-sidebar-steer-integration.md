@@ -25,6 +25,8 @@ python3 scripts/qa-chat-steer.py --with-sidebar --bundle-bin "$BUNDLE_BIN"
 
 숨은 Scene 30이 전용 `/private/tmp/orca-lite-qa-*` 프로필에 합성 Codex와 봇 두 개, 봇당 동명 채팅 두 개와 미응답 채팅 한 개를 만든다. 두 목록을 열고 초안을 서로 다른 ID에 입력한 뒤 채팅 하나의 대기 목록과 행 Steer, Ctrl+Enter를 확인한다. 대기 중과 완료 후에 두 다른 채팅에서 초안을 읽는다. 새 답변이 저장되면 해당 봇의 순서가 바뀌고 선택과 포커스가 유지돼야 한다.
 
+Scene 30은 합성 봇별로 정확한 이름의 채팅 그룹 또는 접힌 펼침 버튼이 나타날 때까지 기존 제한 시간 안에서 기다린다. 자동으로 펼쳐진 그룹은 그대로 사용하고, 실제로 접혀 있을 때만 한 번 펼친다. 두 그룹에 각각 세 행이 준비된 뒤에만 채팅을 전환한다. 끝내 준비되지 않으면 해당 봇을 표시한 `qa_missing`으로 실패한다.
+
 종료 코드 0과 출력의 `ok`, `sidebar`, `sameTurn`, `inputEvidence.requestIds`를 확인한다. `evidence` 경로의 `waiting.png`, `viewport.png`, `calls.jsonl` 및 전용 SQLite에서 채팅 ID, 대기 순서와 두 Steer의 답변 연결을 대조한다. 옵션을 생략하면 작업 트리 채팅의 기존 Scene 30 회귀를 실행한다. Ask 승인, 설정 변경 보류, 재시작과 좁은 폭은 별도 승인된 합성 프로필에서 [봇 사이드바 UI 절차](bot-sidebar-chats.md)를 이어 실행한다.
 
 계획에 기록된 DesignBookmark의 **Sidebar collapse**와 **Segmented control** 참고를 따른다. 사이드바는 기존 펼침, 선택 및 모션 줄이기 규칙을 사용한다.

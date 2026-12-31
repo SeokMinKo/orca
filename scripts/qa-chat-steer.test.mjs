@@ -7,7 +7,8 @@ import { JSDOM } from 'jsdom'
 const { it } = process.env.VITEST ? await import('vitest') : createRequire(import.meta.url)('node:test')
 const scene = readFileSync('scripts/qa-scenes.js', 'utf8')
 
-for (const withSidebar of [false, true]) it('waits for the Codex composer and binds it to the selected ' + (withSidebar ? 'sidebar chat' : 'worktree chat'), async () => {
+for (const scenario of ['worktree', 'open sidebar', 'late sidebar', 'missing sidebar']) it('waits for the Codex composer and the exact chat in ' + scenario, async () => {
+  const withSidebar = scenario !== 'worktree'
   const dom = new JSDOM('<form><button type="button" aria-label="Agent">Choose an agent</button><textarea aria-label="Message"></textarea><button type="button" aria-label="Send" disabled></button><ol aria-label="Waiting requests"></ol></form><p id="reply"></p>')
   const { window } = dom
   const { document } = window
@@ -19,18 +20,22 @@ for (const withSidebar of [false, true]) it('waits for the Codex composer and bi
   const logs = []
   const attempts = []
   const observed = []
-  let renderStep = 0
+  let composerStep = null
   let clock = 0
   let draft = ''
   let request = 0
   let chatGroups
+  let mountAutoExpanded
+  const disclosures = []
   if (withSidebar) {
     chatGroups = document.createElement('aside')
     let active = 2
     const drafts = new Map()
     for (const [suffix, ids] of [['A', [2, 1, 3]], ['B', [4, 5, 6]]]) {
       const list = document.createElement('section')
-      list.setAttribute('aria-label', 'Steer QA ' + suffix + ' chats')
+      list.setAttribute('role', 'group')
+      const name = 'Steer QA ' + suffix + ' chats'
+      list.setAttribute('aria-label', name)
       for (const id of ids) {
         const button = document.createElement('button')
         button.dataset.botChatId = id
@@ -47,7 +52,28 @@ for (const withSidebar of [false, true]) it('waits for the Codex composer and bi
         })
         list.append(button)
       }
-      chatGroups.append(list)
+      if (scenario === 'open sidebar') {
+        chatGroups.append(list)
+      } else if (suffix === 'A') {
+        if (scenario === 'late sidebar') {
+          mountAutoExpanded = () => chatGroups.prepend(list)
+        } else {
+          const other = document.createElement('button')
+          other.setAttribute('aria-label', 'Show ' + name + ' archive')
+          other.setAttribute('aria-expanded', 'false')
+          other.addEventListener('click', () => disclosures.push('unrelated archive'))
+          chatGroups.append(other)
+        }
+      } else {
+        const show = document.createElement('button')
+        show.setAttribute('aria-label', 'Show ' + name)
+        show.setAttribute('aria-expanded', 'false')
+        show.addEventListener('click', () => {
+          disclosures.push(name)
+          queueMicrotask(() => show.replaceWith(list))
+        })
+        chatGroups.append(show)
+      }
     }
     document.body.append(chatGroups)
   }
@@ -56,7 +82,10 @@ for (const withSidebar of [false, true]) it('waits for the Codex composer and bi
   Object.defineProperty(document.body, 'innerText', { get: () => document.body.textContent })
   textarea.addEventListener('input', () => {
     draft = textarea.value
-    if (draft === 'Item577-A' && renderStep < 3) textarea.value = ''
+    if (draft === 'Item577-A' && composerStep === null) {
+      composerStep = 0
+      textarea.value = ''
+    }
   })
   const add = (text) => {
     const row = document.createElement('li')
@@ -109,10 +138,13 @@ for (const withSidebar of [false, true]) it('waits for the Codex composer and bi
   } }
   const step = (resume, ms) => {
     clock += ms
-    renderStep++
-    if (renderStep === 1) agent.textContent = 'Codex'
-    if (renderStep === 2) textarea.value = draft
-    if (renderStep === 3) send.disabled = false
+    if (clock === 120) mountAutoExpanded?.()
+    if (composerStep !== null) {
+      composerStep++
+      if (composerStep === 1) agent.textContent = 'Codex'
+      if (composerStep === 2) textarea.value = draft
+      if (composerStep === 3) send.disabled = false
+    }
     resume()
   }
   try {
@@ -123,9 +155,21 @@ for (const withSidebar of [false, true]) it('waits for the Codex composer and bi
     })
     await run(30)
     assert.equal(crypto.randomUUID, randomUUID)
+    const errors = logs.filter(([, record]) => record.event === 'qa_missing').map(([, record]) => record.data.error)
+    if (scenario === 'missing sidebar') {
+      assert.equal(errors.length, 1)
+      assert.match(errors[0], /^Error: Missing .*Steer QA A chats/)
+      assert.ok(clock >= 12000 && clock <= 12060, 'missing group exceeded the readiness deadline')
+      assert.deepEqual(disclosures, [])
+      assert.deepEqual(attempts, [])
+      assert.equal(logs.some(([name]) => name === 'ui_ready'), false)
+      return
+    }
+    assert.deepEqual(errors, [])
     assert.deepEqual(attempts, [['Codex', 'Item577-A', false]])
     assert.equal(logs.filter(([, record]) => record.event === 'qa_chat_steer_done').length, 1,
       JSON.stringify({ missing: logs.filter(([, record]) => record.event === 'qa_missing'), waiting: queue.textContent }))
+    assert.deepEqual(disclosures, scenario === 'late sidebar' ? ['Steer QA B chats'] : [])
     assert.equal(logs.filter(([, record]) => record.event === 'qa_chat_waiting_visible').length, 1)
     assert.deepEqual(observed.map(e => [e.label, e.type, e.key, e.ctrl, e.shift, e.composing, e.target]), [
       ['A', 'keydown', 'Enter', true, false, false, 'composer'],

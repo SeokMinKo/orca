@@ -136,13 +136,21 @@ async (scene) => {
       let finishSidebar
       const bots = await invoke('bots_list', {})
       if (['steer-qa-a', 'steer-qa-b'].every(slug => bots?.some(bot => bot.slug === slug))) {
-        const group = suffix => document.querySelector('[aria-label="Steer QA ' + suffix + ' chats"]')
+        const chatGroupName = suffix => 'Steer QA ' + suffix + ' chats'
+        const group = suffix => document.querySelector('[role="group"][aria-label="' + chatGroupName(suffix) + '"]')
         for (const suffix of ['A', 'B']) {
-          if (!group(suffix)) await press('Show Steer QA ' + suffix + ' chats')
+          const name = chatGroupName(suffix)
+          await wait('group or collapsed disclosure for ' + name, () => {
+            if (group(suffix)) return true
+            const show = button('Show ' + name)
+            if (show?.getAttribute('aria-expanded') !== 'false') return false
+            show.click()
+            return true
+          })
         }
         const cards = suffix => [...(group(suffix)?.querySelectorAll('button[data-bot-chat-id]') ?? [])]
         const ids = suffix => cards(suffix).map(el => Number(el.dataset.botChatId))
-        await wait('three chats under each synthetic bot', () => cards('A').length === 3 && cards('B').length === 3)
+        await wait('three chats in each of Steer QA A chats and Steer QA B chats', () => cards('A').length === 3 && cards('B').length === 3)
         const [sameBotRow, activeRow] = cards('A')
         const [otherBotRow] = cards('B')
         const [sameBot, active] = ids('A')
