@@ -1981,8 +1981,9 @@ impl AgentRunner {
                 });
             let outcome = {
                 let partial = lock(&job.partial);
+                let normalized = partial.content.trim();
                 let done = FinishedMessage {
-                    content: partial.content.trim(),
+                    content: if attempt.status == "done" { partial.content.as_str() } else { normalized },
                     tools: &partial.tools,
                     status: attempt.status,
                     error: attempt.error.as_deref(),
@@ -2007,12 +2008,12 @@ impl AgentRunner {
                 }
                 match saved {
                     // `shutdown` was first and has stored everything a resume needs.
-                    Err(_) if db.interruption(message_id).is_ok() => Outcome { status: "interrupted", content: done.content.to_string(), error: None },
+                    Err(_) if db.interruption(message_id).is_ok() => Outcome { status: "interrupted", content: normalized.to_owned(), error: None },
                     saved => {
                         if let Err(e) = saved {
                             diagnostics::log("error", "agent_result_not_saved", json!({ "message": message_id, "error": e }));
                         }
-                        Outcome { status: attempt.status, content: done.content.to_string(), error: attempt.error.clone() }
+                        Outcome { status: attempt.status, content: normalized.to_owned(), error: attempt.error.clone() }
                     }
                 }
             };

@@ -92,7 +92,11 @@ const linkedFile = (href: string | undefined): FileLink | null => {
 /** Called and not mounted, so a search marks the finished tree and nothing is parsed again. */
 const parse = (text: string, blocks: CodeSources, copyCodeBlocks: boolean) => ReactMarkdown({
   remarkPlugins: copyCodeBlocks
-    ? [remarkGfm, () => (tree) => collectCodeSources(tree, text, blocks), fileNames]
+    ? [remarkGfm, () => (tree) => {
+        // Micromark drops one leading BOM before assigning offsets.
+        const source = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text
+        collectCodeSources(tree, source, blocks)
+      }, fileNames]
     : [remarkGfm, fileNames],
   urlTransform: (url) => (linkedFile(url) ? url : defaultUrlTransform(url)),
   components: {

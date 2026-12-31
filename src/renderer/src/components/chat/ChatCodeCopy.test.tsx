@@ -99,6 +99,60 @@ it('copies empty blocks and literal fence-like endings without creating a line b
   compare(writes[2], mention)
 })
 
+it.each([
+  ['CR', '\r', 1],
+  ['LF', '\n', 1],
+  ['CRLF', '\r\n', 1],
+  ['consecutive', '\r\n', 2]
+] as const)('copies code offsets after an initial BOM with %s', async (_label, ending, prefixCount) => {
+  const writes: string[] = []
+  setClipboard(async (text) => { writes.push(text) })
+  const bom = String.fromCharCode(0xfeff)
+  const first = '\t  ' + bom + unicode + ' \t' + ending.repeat(2) + literal
+  const second = bom.repeat(2) + literal + ending
+  const last = '\t' + unicode + ' \t' + (prefixCount === 1 ? ending : '')
+  const intro = bom.repeat(prefixCount) + (prefixCount === 2 ? unicode + ending.repeat(2) : '')
+  // The separating paragraph has another BOM at the start of a non-initial line.
+  const source = intro + [fence(first, 'sh', ending), bom + unicode, fence(second, '', ending), delimiter + ending + last].join(ending.repeat(2))
+  await open('worktree', source)
+  expect(copyButtons().length).toBe(3)
+  expect([...transcript().querySelectorAll('p')].some((part) => part.textContent?.startsWith(bom + unicode))).toBe(true)
+  if (prefixCount === 2) expect(transcript().querySelector('p')?.textContent === bom + unicode).toBe(true)
+  for (const control of copyButtons()) await click(control)
+  compare(writes[0], first)
+  compare(writes[1], second)
+  compare(writes[2], last)
+})
+
+if (process.env.ORCA_LITE_COPY_QA_DB) {
+  it.each(['worktree', 'bot'] as const)('copies code from the reopened product database for %s', async (kind) => {
+    const sqlite = process.getBuiltinModule('node:sqlite') as typeof import('node:sqlite') | undefined
+    if (!sqlite) throw new Error('The fixture requires Node SQLite')
+    const { DatabaseSync } = sqlite
+    const db = new DatabaseSync(process.env.ORCA_LITE_COPY_QA_DB!, { readOnly: true })
+    let stored: unknown
+    try {
+      const scope = kind === 'bot' ? 'copy-fixture' : '/worktree-copy-fixture'
+      stored = db.prepare(`
+        SELECT messages.content FROM messages JOIN threads ON threads.id = messages.thread_id
+        WHERE threads.kind = ? AND threads.scope = ? AND messages.role = 'assistant' AND messages.status = 'done'
+      `).get(kind, scope)?.content
+    } finally {
+      db.close()
+    }
+    if (typeof stored !== 'string') throw new Error('Expected reopened synthetic reply')
+    const glyph = String.fromCodePoint(0x1f984)
+    const special = String.fromCharCode(38, 60, 62, 92)
+    const writes: string[] = []
+    setClipboard(async (text) => { writes.push(text) })
+    await open(kind, stored)
+    for (const control of copyButtons()) await click(control)
+    const hasIndent = writes.length === 2 && writes[0] === glyph + special + '\n'
+    const hasTail = writes.at(-1) === '\t' + glyph + '  \n\n  \t'
+    expect([hasIndent, hasTail]).toEqual([true, true])
+  })
+}
+
 it('keeps raw errors private and lets the failed block retry', async () => {
   const records: unknown[] = []
   vi.mocked(log).mockImplementation((level, event, data) => { records.push({ level, event, data }) })
