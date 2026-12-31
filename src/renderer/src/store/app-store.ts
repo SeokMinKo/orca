@@ -25,6 +25,7 @@ import {
   type TurnOptions,
   type Worktree
 } from '@/lib/ipc'
+import { t } from '@/lib/i18n'
 
 export const PAGES = ['workspaces', 'bots', 'skills', 'settings'] as const
 export const TABS = ['chat', 'terminal', 'files', 'changes'] as const
@@ -136,6 +137,10 @@ type State = {
   openDiff: { workspace: string; path: string; staged: boolean } | null
   /** A terminal another panel started and wants shown. */
   openTerminal: number | null
+  /** The worktree or bot that shall begin a new chat, and the worktree that shall open a terminal. */
+  wantChat: string | null
+  wantTerminal: string | null
+  shortcutsOpen: boolean
   skillsSection: 'skills' | 'mcp'
   openChat: { workspace: string; id: number } | null
   showBot: { slug: string; view: 'chat' | 'items' | 'memory'; item?: number; document?: string } | null
@@ -162,6 +167,8 @@ type State = {
   ask: { kind: ThreadKind; scope: string; prompt: string; context?: SidecarViewContext } | null
   /** By chat of a bot: the agent and access picked there instead of the bot's own, until the app closes. */
   picks: Record<number, { agentId: string; mode: AccessMode }>
+  /** Goes up with every turn begun here, for lists that show who is working. */
+  chatRevision: number
   /** What was open in each worktree, so coming back shows it again. */
   shownFiles: Record<string, string>
   reconnected: { id: number; cwd: string; pid: number }[]
@@ -203,6 +210,9 @@ export const useApp = create<State>(() => ({
   openFile: null,
   openDiff: null,
   openTerminal: null,
+  wantChat: null,
+  wantTerminal: null,
+  shortcutsOpen: false,
   skillsSection: 'skills',
   openChat: null,
   showBot: null,
@@ -219,6 +229,7 @@ export const useApp = create<State>(() => ({
   settingsSection: 'appearance',
   ask: null,
   picks: {},
+  chatRevision: 0,
   shownFiles: {},
   reconnected: [],
   quitting: false,
@@ -269,10 +280,12 @@ export function updateSettings(patch: Partial<Settings>): void {
   clearTimeout(saveTimer)
   saveTimer = setTimeout(() => {
     call('settings_save', { settings: useApp.getState().settings }).catch((error) =>
-      report('Could not save settings', error)
+      report(t('Could not save settings'), error)
     )
   }, 150)
 }
+
+export const turnBegan = (): void => useApp.setState(({ chatRevision }) => ({ chatRevision: chatRevision + 1 }))
 
 export const goTo = (patch: Partial<Pick<Settings, 'page' | 'tab' | 'workspace'>>): void => {
   // Whoever goes to a page wants to see it.
@@ -352,7 +365,7 @@ export async function showFile({ kind, workspace, path, line, column, staged }: 
     await refreshRepos()
   }
   if (!findWorktree(useApp.getState().repos, workspace)) {
-    report('Could not show the file', `${workspace} is not in the list of worktrees`)
+    report(t('Could not show the file'), `${workspace} is not in the list of worktrees`)
     return
   }
   useApp.setState(kind === 'diff'
@@ -376,12 +389,12 @@ export function askInChat(wanted: string | null, prompt: string, view: Pick<Turn
   const bot = wanted ?? (worktree ? null : activeBot)
   const scope = bot ?? worktree
   if (!scope) {
-    report('Could not send this to a chat', 'Open a worktree or choose a bot first')
+    report(t('Could not send this to a chat'), t('Open a worktree or choose a bot first'))
     return
   }
   const context = view.includeContext === false ? undefined : view.context
   if (view.includeContext && !context) {
-    report('Could not send this to a chat', 'What you saw in the sidecar did not come with the question')
+    report(t('Could not send this to a chat'), t('What you saw in the sidecar did not come with the question'))
     return
   }
   useApp.setState({ ask: { kind: bot ? 'bot' : 'worktree', scope, prompt, context } })
@@ -416,7 +429,7 @@ export function refreshRepos(): Promise<void> {
       try {
         useApp.setState({ repos: await call<Repo[]>('repos_list') })
       } catch (error) {
-        report('Could not read your repositories', error)
+        report(t('Could not read your repositories'), error)
         useApp.setState(({ repos }) => ({ repos: repos ?? [] }))
       }
     } while (refreshAgain)
@@ -435,7 +448,7 @@ export async function refreshAgents(): Promise<void> {
     if (run === agentRun) useApp.setState({ agents })
   } catch (error) {
     if (run !== agentRun) return
-    report('Could not look for agent CLIs', error)
+    report(t('Could not look for agent CLIs'), error)
     useApp.setState(({ agents }) => ({ agents: agents ?? [] }))
   }
 }

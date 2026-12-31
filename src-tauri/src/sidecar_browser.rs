@@ -25,7 +25,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     rc::{Rc, Weak},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::oneshot;
@@ -38,6 +38,9 @@ pub use replay::*;
 type Res<T> = Result<T, String>;
 type Pending = HashMap<String, oneshot::Sender<Value>>;
 const SCRIPT: &str = include_str!("browser_dom.js");
+const LOGIN_WATCH: &str = include_str!("browser_login_watch.js");
+/// How long a typed login is kept for the user to answer.
+const LOGIN_KEPT: Duration = Duration::from_secs(180);
 const TIMEOUT: Duration = Duration::from_secs(5);
 const CLOSED: &str = "Browser is closed";
 
@@ -68,6 +71,34 @@ struct State {
     permission_notice: Option<PermissionNotice>,
     active_recording: bool,
     active_replay: bool,
+    login_offer: Option<LoginOffer>,
+}
+
+/// Asks whether to keep a login the user just typed. The password never leaves this process.
+#[derive(Clone, Serialize)]
+struct LoginOffer {
+    id: String,
+    origin: String,
+    username: String,
+    /// Another password for a login the vault has already.
+    update: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TypedLogin {
+    origin: String,
+    username: String,
+    password: Option<VaultSecret>,
+    username_selector: Option<String>,
+    password_selector: Option<String>,
+    submit_selector: Option<String>,
+    action_origin: Option<String>,
+}
+
+struct HeldLogin {
+    typed: TypedLogin,
+    known: Option<VaultEntryMeta>,
 }
 impl State {
     fn wrap(&self, value: Value, truncated: bool) -> Value {
@@ -184,6 +215,8 @@ struct Session {
     config: Option<Config>,
     zoom_origin: RefCell<Option<String>>,
     document: Cell<u64>,
+    /// Asked for a page that has not answered yet; until then the old one is still there.
+    navigating: Cell<bool>,
     view: RefCell<Weak<WebView>>,
     pending: RefCell<Pending>,
     pending_dialogs: RefCell<HashMap<String, DialogResponder>>,
@@ -193,6 +226,9 @@ struct Session {
     selection: Cell<u64>,
     annotations: RefCell<Vec<Annotation>>,
     closed: Cell<bool>,
+    login: RefCell<Option<HeldLogin>>,
+    /// The name typed on the first page of a sign-in that asks for the password on the next.
+    login_name: RefCell<Option<(String, String, Instant)>>,
 }
 struct Browser {
     id: String,
@@ -493,6 +529,89 @@ impl Session {
             }
         }
     }
+    fn login_typed(&self, handle: &AppHandle, body: &str) {
+        if self.closed.get() || !self.is_current() || body.len() > 16384 {
+            return;
+        }
+        let Ok(mut typed) = serde_json::from_str::<TypedLogin>(body) else {
+            log("warn", "browser_login_offer_invalid", json!({"bytes":body.len()}));
+            return;
+        };
+        if let Some(view) = self.view.borrow().upgrade() {
+            self.sync_url(&view);
+        }
+        let here = store::origin(&self.state.borrow().url).and_then(|o| vault::validate_vault_origin(&o));
+        if here.as_ref() != Ok(&typed.origin) {
+            return;
+        }
+        let Some(password) = typed.password.clone().filter(|p| !p.is_empty()) else {
+            self.login_name.replace(Some((typed.origin, typed.username, Instant::now())));
+            return;
+        };
+        if typed.username.is_empty() {
+            if let Some((origin, name, at)) = &*self.login_name.borrow() {
+                if *origin == typed.origin && at.elapsed() < LOGIN_KEPT {
+                    typed.username.clone_from(name);
+                }
+            }
+        }
+        let (app, config) = (handle.clone(), handle.state::<App>().config.clone());
+        tauri::async_runtime::spawn(async move {
+            let (origin, username) = (typed.origin.clone(), typed.username.clone());
+            let looked = tauri::async_runtime::spawn_blocking(move || {
+                vault::offer(&config, &origin, &username, &password)
+            })
+            .await;
+            let known = match looked {
+                Ok(Ok(vault::Offer::Unwanted)) => return,
+                Ok(Ok(vault::Offer::Known(entry))) => {
+                    let _ = main_thread(&app, move |handle| {
+                        replay::login_saved(handle, &entry);
+                        Ok(())
+                    })
+                    .await;
+                    return;
+                }
+                Ok(Ok(vault::Offer::Update(entry))) => Some(entry),
+                Ok(Ok(vault::Offer::Add)) => None,
+                _ => return log("warn", "browser_login_offer_failed", json!({})),
+            };
+            let id = random_hex(16);
+            let offer = LoginOffer {
+                id: id.clone(),
+                origin: typed.origin.clone(),
+                username: typed.username.clone(),
+                update: known.is_some(),
+            };
+            let shown = main_thread(&app, move |handle| {
+                let session = &active()?.session;
+                session.login.replace(Some(HeldLogin { typed, known }));
+                session.state.borrow_mut().login_offer = Some(offer);
+                session.publish(handle);
+                Ok(())
+            })
+            .await;
+            if shown.is_ok() {
+                tokio::time::sleep(LOGIN_KEPT).await;
+                let _ = main_thread(&app, move |handle| {
+                    active()?.session.drop_login(handle, &id);
+                    Ok(())
+                })
+                .await;
+            }
+        });
+    }
+
+    fn drop_login(&self, handle: &AppHandle, id: &str) -> Option<HeldLogin> {
+        if self.state.borrow().login_offer.as_ref().is_none_or(|o| o.id != id) {
+            return None;
+        }
+        self.state.borrow_mut().login_offer = None;
+        let held = self.login.take();
+        self.publish(handle);
+        held
+    }
+
     fn receive(&self, handle: &AppHandle, body: &str) {
         if self.closed.get() {
             return;
@@ -557,6 +676,7 @@ struct ZoomKeys {
     reset: String,
     perm_geo: String,
     perm_notif: String,
+    login: String,
 }
 
 impl ZoomKeys {
@@ -567,6 +687,7 @@ impl ZoomKeys {
             reset: random_hex(16),
             perm_geo: random_hex(16),
             perm_notif: random_hex(16),
+            login: random_hex(16),
         }
     }
 
@@ -590,6 +711,15 @@ impl ZoomKeys {
         } else {
             None
         }
+    }
+
+    fn login_script(&self) -> String {
+        let bridge = if cfg!(target_os = "macos") {
+            "window.webkit.messageHandlers.ipc"
+        } else {
+            "window.chrome.webview"
+        };
+        format!("{LOGIN_WATCH}({bridge},'{}')", self.login)
     }
 
     fn script(&self) -> String {
@@ -667,6 +797,7 @@ fn build(handle: &AppHandle) -> Res<Rc<Browser>> {
     let macos_perm_script = keys.macos_permission_script();
     let builder = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_initialization_script_for_main_only(keys.script(), true)
+        .with_initialization_script_for_main_only(keys.login_script(), true)
         .with_visible(false)
         .with_focused(false)
         .with_devtools(false)
@@ -704,6 +835,7 @@ fn build(handle: &AppHandle) -> Res<Rc<Browser>> {
             if browser_policy::validate_navigation_url(&url).is_err() {
                 return;
             }
+            page.navigating.set(false);
             let mut state = page.state.borrow_mut();
             state.url.clone_from(&url);
             state.loading = matches!(event, PageLoadEvent::Started);
@@ -741,6 +873,8 @@ fn build(handle: &AppHandle) -> Res<Rc<Browser>> {
                 if !ipc.closed.get() {
                     emit(&ih, "browser:zoom-key", json!(direction));
                 }
+            } else if let Some(typed) = message.body().strip_prefix(keys.login.as_str()) {
+                ipc.login_typed(&ih, typed);
             } else if let Some(kind) = keys.denied_permission(message.body()) {
                 ipc.notify_permission_denied(&ih, kind, "");
             } else {
@@ -768,6 +902,7 @@ fn build(handle: &AppHandle) -> Res<Rc<Browser>> {
         let (s_dl_done, h_dl_done) = (session.clone(), handle.clone());
         NativeCallbacks {
             on_main_frame_will_navigate: Rc::new(move |url| {
+                s_will.navigating.set(true);
                 s_will.apply_zoom_for_url(url);
                 let mut state = s_will.state.borrow_mut();
                 state.http_status = None;
@@ -787,6 +922,7 @@ fn build(handle: &AppHandle) -> Res<Rc<Browser>> {
                     json!({"code":err.code,"domain":err.domain,"message":err.message}),
                 );
                 {
+                    s_fail.navigating.set(false);
                     let mut state = s_fail.state.borrow_mut();
                     if err.url.is_empty() && !state.url.is_empty() && state.url != "about:blank" {
                         err.url = state.url.clone();
@@ -799,6 +935,7 @@ fn build(handle: &AppHandle) -> Res<Rc<Browser>> {
                 s_fail.publish(&h_fail);
             }),
             on_loading_stopped: Rc::new(move || {
+                s_stop.navigating.set(false);
                 let was_loading = {
                     let mut state = s_stop.state.borrow_mut();
                     let prev = state.loading;
@@ -890,6 +1027,7 @@ fn build(handle: &AppHandle) -> Res<Rc<Browser>> {
                 s_dl_done.publish(&h_dl_done);
             }),
             is_replaying: Rc::new(replay::is_replaying),
+            replay_answer: Rc::new(replay::answer),
         }
     };
     let hooks = browser_native::install(&view, callbacks)?;
@@ -1576,6 +1714,7 @@ pub async fn browser_dialog_respond(
             .borrow_mut()
             .remove(&id)
             .ok_or("Unknown or expired browser dialog")?;
+        let asked = browser.session.state.borrow().pending_dialog.as_ref().map(|d| (d.kind, d.message.clone()));
         if browser
             .session
             .state
@@ -1585,6 +1724,9 @@ pub async fn browser_dialog_respond(
             .is_some_and(|d| d.id == id)
         {
             browser.session.state.borrow_mut().pending_dialog = None;
+        }
+        if let Some((kind, message)) = asked {
+            replay::answered(handle, kind, &message, accepted, prompt.clone());
         }
         browser.session.publish(handle);
         responder.respond(accepted, prompt.as_deref());
@@ -2379,10 +2521,9 @@ async fn save_login(
     app: AppHandle,
     id: Option<String>,
     entry: VaultInput,
-    password: Option<String>,
+    value: Option<VaultSecret>,
 ) -> Res<VaultEntryMeta> {
     let config = app.state::<App>().config.clone();
-    let value = password.map(VaultSecret::new);
     tauri::async_runtime::spawn_blocking(move || vault::save(&config, id.as_deref(), entry, value))
         .await
         .map_err(|_| "Vault unavailable")?
@@ -2390,7 +2531,7 @@ async fn save_login(
 
 #[tauri::command(root = "crate")]
 pub async fn browser_vault_add(app: AppHandle, entry: VaultInput, password: String) -> Res<VaultEntryMeta> {
-    save_login(app, None, entry, Some(password)).await
+    save_login(app, None, entry, Some(VaultSecret::new(password))).await
 }
 #[tauri::command(root = "crate")]
 pub async fn browser_vault_update(
@@ -2399,8 +2540,76 @@ pub async fn browser_vault_update(
     entry: VaultInput,
     password: Option<String>,
 ) -> Res<VaultEntryMeta> {
-    save_login(app, Some(id), entry, password).await
+    save_login(app, Some(id), entry, password.map(VaultSecret::new)).await
 }
+#[derive(Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoginChoice {
+    Save,
+    Later,
+    Never,
+}
+
+/// The user's answer to "save this login?". What was typed is gone after any answer but a failed save.
+#[tauri::command(root = "crate")]
+pub async fn browser_login_offer_respond(
+    app: AppHandle,
+    id: String,
+    choice: LoginChoice,
+    username: Option<String>,
+) -> Res<()> {
+    let config = app.state::<App>().config.clone();
+    if choice != LoginChoice::Save {
+        let held = main_thread(&app, move |handle| Ok(active()?.session.drop_login(handle, &id))).await?;
+        if let (LoginChoice::Never, Some(held)) = (choice, held) {
+            vault::set_never(&config, &held.typed.origin, true)?;
+        }
+        return Ok(());
+    }
+    let wanted = id.clone();
+    let (known, input, password) = main_thread(&app, move |_| {
+        let session = &active()?.session;
+        let held = session.login.borrow();
+        let held = held
+            .as_ref()
+            .filter(|_| session.state.borrow().login_offer.as_ref().is_some_and(|o| o.id == wanted))
+            .ok_or("This login is no longer kept; sign in again")?;
+        let typed = &held.typed;
+        let username = username.filter(|u| !u.trim().is_empty()).unwrap_or_else(|| typed.username.clone());
+        let known = held.known.as_ref();
+        let input = VaultInput {
+            name: known.map_or_else(
+                || typed.origin.split_once("://").map_or(typed.origin.as_str(), |(_, host)| host).to_owned(),
+                |e| e.name.clone(),
+            ),
+            origin: typed.origin.clone(),
+            username,
+            username_selector: typed.username_selector.clone(),
+            password_selector: typed.password_selector.clone(),
+            submit_selector: typed.submit_selector.clone(),
+            action_origin: typed.action_origin.clone(),
+        };
+        Ok((known.map(|e| e.id.clone()), input, typed.password.clone()))
+    })
+    .await?;
+    let entry = save_login(app.clone(), known, input, password).await?;
+    main_thread(&app, move |handle| {
+        active()?.session.drop_login(handle, &id);
+        replay::login_saved(handle, &entry);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command(root = "crate")]
+pub async fn browser_vault_never(app: AppHandle, origin: String) -> Res<bool> {
+    Ok(vault::never(&app.state::<App>().config)?.contains(&origin))
+}
+#[tauri::command(root = "crate")]
+pub async fn browser_vault_never_set(app: AppHandle, origin: String, never: bool) -> Res<()> {
+    vault::set_never(&app.state::<App>().config, &origin, never)
+}
+
 #[tauri::command(root = "crate")]
 pub async fn browser_vault_remove(app: AppHandle, id: String) -> Res<()> {
     let config = app.state::<App>().config.clone();

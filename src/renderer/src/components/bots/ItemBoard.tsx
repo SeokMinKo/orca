@@ -15,16 +15,17 @@ import {
 import { Textarea } from '@/components/ui/textarea'
 import { timeAgo } from '@/lib/format'
 import { call, errorText, report, type Bot, type BotItem, type ItemStatus } from '@/lib/ipc'
+import { t } from '@/lib/i18n'
 import { DeferredMarkdown as Markdown } from '../chat/DeferredMarkdown'
 import { ErrorNote, Field, FormDialog, IconButton } from '../shell/common'
 
 export const STATUSES: { status: ItemStatus; label: string }[] = [
-  { status: 'planned', label: 'Planned' },
-  { status: 'in_progress', label: 'In progress' },
-  { status: 'needs_you', label: 'Needs you' },
-  { status: 'waiting', label: 'Waiting' },
-  { status: 'cancelled', label: 'Cancelled' },
-  { status: 'done', label: 'Done' }
+  { status: 'planned', label: t('Planned') },
+  { status: 'in_progress', label: t('In progress') },
+  { status: 'needs_you', label: t('Needs you') },
+  { status: 'waiting', label: t('Waiting') },
+  { status: 'cancelled', label: t('Cancelled') },
+  { status: 'done', label: t('Done') }
 ]
 
 type Work = (title: string, action: () => Promise<unknown>) => Promise<boolean>
@@ -35,8 +36,8 @@ function NewItem({ bot, onClose, onSaved }: { bot: string; onClose: () => void; 
   const [error, setError] = useState<string | null>(null)
   return (
     <FormDialog
-      title="New item"
-      submit="Add item"
+      title={t('New item')}
+      submit={t('Add item')}
       disabled={!title.trim()}
       error={error}
       onClose={onClose}
@@ -50,10 +51,10 @@ function NewItem({ bot, onClose, onSaved }: { bot: string; onClose: () => void; 
         )
       }}
     >
-      <Field label="Title">
+      <Field label={t('Title')}>
         <Input autoFocus value={title} maxLength={200} onChange={(e) => setTitle(e.target.value)} />
       </Field>
-      <Field label="Details">
+      <Field label={t('Details')}>
         <Textarea rows={5} value={detail} onChange={(e) => setDetail(e.target.value)} />
       </Field>
     </FormDialog>
@@ -82,16 +83,16 @@ export function HandoffDialog({
   const [error, setError] = useState<string | null>(null)
   return (
     <FormDialog
-      title={`Hand off from ${from.name}`}
-      description="Adds an item to the other bot's board and records the handoff."
-      submit="Hand off"
+      title={t`Hand off from ${from.name}`}
+      description={t("Adds an item to the other bot's board and records the handoff.")}
+      submit={t('Hand off')}
       disabled={!to || !title.trim()}
       error={error}
       onClose={onClose}
       onSubmit={() => {
         call('handoff_create', { from: from.slug, to, title, body }).then(
           () => {
-            toast.success(`Handed off to ${others.find((bot) => bot.slug === to)?.name}`)
+            toast.success(t`Handed off to ${others.find((bot) => bot.slug === to)?.name}`)
             onSaved()
             onClose()
           },
@@ -99,9 +100,9 @@ export function HandoffDialog({
         )
       }}
     >
-      <Field label="To">
+      <Field label={t('To')}>
         <Select value={to} onValueChange={setTo}>
-          <SelectTrigger size="sm" aria-label="To">
+          <SelectTrigger size="sm" aria-label={t('To')}>
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -113,10 +114,10 @@ export function HandoffDialog({
           </SelectContent>
         </Select>
       </Field>
-      <Field label="Title">
+      <Field label={t('Title')}>
         <Input value={title} maxLength={200} onChange={(e) => setTitle(e.target.value)} />
       </Field>
-      <Field label="Context">
+      <Field label={t('Context')}>
         <Textarea rows={5} value={body} onChange={(e) => setBody(e.target.value)} />
       </Field>
     </FormDialog>
@@ -139,58 +140,55 @@ function ItemDialog({
   const [title, setTitle] = useState(item.title)
   const [detail, setDetail] = useState(item.detail)
   const [comment, setComment] = useState('')
+  const [deleting, setDeleting] = useState(false)
   const [status, setStatus] = useState(item.status)
   const addComment = async (): Promise<void> => {
-    if (await work('Could not add the comment', () => call('item_comment', { id: item.id, body: comment }))) {
+    if (await work(t('Could not add the comment'), () => call('item_comment', { id: item.id, body: comment }))) {
       setComment((now) => (now === comment ? '' : now))
     }
   }
   return (
     <FormDialog
       wide
-      title="Item"
-      submit="Save"
+      title={t('Item')}
+      submit={t('Save')}
       disabled={!title.trim()}
       onClose={onClose}
       onSubmit={async () => {
-        if (await work('Could not save the item', () => call('item_update', { id: item.id, title, detail, status }))) {
+        if (await work(t('Could not save the item'), () => call('item_update', { id: item.id, title, detail, status }))) {
           onClose()
         }
       }}
       extra={
         <div className="mr-auto flex gap-1">
           <IconButton
-            label="Delete item"
+            label={t('Delete item')}
             size="icon-sm"
-            onClick={async () => {
-              if (await work('Could not delete the item', () => call('item_delete', { id: item.id }))) {
-                onClose()
-              }
-            }}
+            onClick={() => setDeleting(true)}
           >
             <Trash2 />
           </IconButton>
           {onHandoff ? (
             <Button type="button" variant="outline" onClick={onHandoff}>
               <ArrowRightLeft />
-              Hand off
+              {t('Hand off')}
             </Button>
           ) : null}
           <Button type="button" variant="outline" disabled={item.status === 'in_progress'} onClick={onRun}>
             <Play />
-            Run
+            {t('Run')}
           </Button>
         </div>
       }
     >
       <div className="flex items-end gap-3">
         <div className="flex-1">
-          <Field label="Title">
+          <Field label={t('Title')}>
             <Input value={title} maxLength={200} onChange={(e) => setTitle(e.target.value)} />
           </Field>
         </div>
         <Select value={status} onValueChange={(next) => setStatus(next as ItemStatus)}>
-          <SelectTrigger aria-label="Status">
+          <SelectTrigger aria-label={t('Status')}>
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -202,11 +200,11 @@ function ItemDialog({
           </SelectContent>
         </Select>
       </div>
-      <Field label="Details">
+      <Field label={t('Details')}>
         <Textarea rows={4} value={detail} onChange={(e) => setDetail(e.target.value)} />
       </Field>
-      <section aria-label="Comments" className="grid gap-2">
-        <h3 className="text-sm font-medium">Comments</h3>
+      <section aria-label={t('Comments')} className="grid gap-2">
+        <h3 className="text-sm font-medium">{t('Comments')}</h3>
         <ol className="scrollbar-sleek grid max-h-56 gap-2 overflow-y-auto">
           {item.comments.map((c) => (
             <li key={c.id} className="rounded-md bg-muted/60 p-2.5 text-xs select-text">
@@ -221,8 +219,8 @@ function ItemDialog({
           <Input
             value={comment}
             onChange={(e) => setComment(e.target.value)}
-            aria-label="New comment"
-            placeholder="Add a comment"
+            aria-label={t('New comment')}
+            placeholder={t('Add a comment')}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
                 // Enter would otherwise save and close the whole item.
@@ -234,10 +232,18 @@ function ItemDialog({
             }}
           />
           <Button type="button" variant="secondary" disabled={!comment.trim()} onClick={() => void addComment()}>
-            Comment
+            {t('Comment')}
           </Button>
         </div>
       </section>
+      {deleting ? (
+        <FormDialog title={t('Delete this item?')} submit={t('Delete')} destructive onClose={() => setDeleting(false)}
+          description={t`“${item.title}” and its comments are removed for good.`}
+          onSubmit={async () => {
+            setDeleting(false)
+            if (await work(t('Could not delete the item'), () => call('item_delete', { id: item.id }))) onClose()
+          }} />
+      ) : null}
     </FormDialog>
   )
 }
@@ -278,7 +284,7 @@ export function ItemBoard({
     }
   }
   const run = (target: BotItem): void => {
-    void work('Could not start the item', async () => {
+    void work(t('Could not start the item'), async () => {
       const { threadId } = await call<{ threadId: number }>('item_run', { id: target.id })
       onRan(threadId)
     })
@@ -289,11 +295,11 @@ export function ItemBoard({
       {error ? <ErrorNote retry={() => void reload()}>{error}</ErrorNote> : null}
       <div className="flex flex-wrap items-center gap-3 px-4 pt-3">
         <p className="min-w-40 flex-1 text-xs text-muted-foreground">
-          Run gives an item to {bot.name}. The answer comes back as a comment and waits for you.
+          {t`Run gives an item to ${bot.name}. The answer comes back as a comment and waits for you.`}
         </p>
         <Button size="sm" onClick={() => setOpen('new')}>
           <Plus />
-          New item
+          {t('New item')}
         </Button>
       </div>
       <div className="scrollbar-sleek grid min-h-0 flex-1 auto-rows-[minmax(max-content,1fr)] grid-cols-[repeat(auto-fit,minmax(min(100%,12rem),1fr))] gap-3 overflow-x-hidden overflow-y-auto p-4 pb-6">
@@ -327,7 +333,7 @@ export function ItemBoard({
                     {status === 'needs_you' && <Decision question={i.ask || i.title} options={i.askOptions}
                       answer={async (value) => { await local.answer(i.id, value); await reload() }} />}
                     {status === 'planned' ? (
-                      <IconButton label={`Run ${i.title}`} className="absolute top-1.5 right-1.5" onClick={() => run(i)}>
+                      <IconButton label={t`Run ${i.title}`} className="absolute top-1.5 right-1.5" onClick={() => run(i)}>
                         <Play />
                       </IconButton>
                     ) : null}

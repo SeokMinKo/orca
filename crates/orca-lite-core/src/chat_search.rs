@@ -823,6 +823,7 @@ mod tests {
                 username_selector: None,
                 password_selector: None,
                 submit_selector: None,
+                action_origin: None,
             },
             Some(VaultSecret::new(secret_val.clone())),
         )

@@ -718,8 +718,24 @@ fn phase7_cancel_collects_stubborn_descendants() {
     let status = f.call("automation_cancel", json!({"runId":run})).unwrap();
     assert_eq!(status["status"], "cancelled");
     f.until("cancelled", || {
-        db.run_status(run).unwrap() == "cancelled" && !orca_lite_core::platform::is_process_alive(child)
+        db.run_status(run).unwrap().as_deref() == Some("cancelled") && !orca_lite_core::platform::is_process_alive(child)
     });
+}
+
+#[test]
+fn removing_an_automation_ends_what_it_still_runs() {
+    let f = fixture();
+    let db = &f.daemon.db;
+    let file = f.daemon.config.data_dir.join("removed.pid");
+    let new = json!({"name":"stuck","cron":"* * * * *","command":["/bin/sh","-c","echo $$ >removed.pid; exec sleep 60"]});
+    let a = db.create_automation(&serde_json::from_value(new).unwrap()).unwrap();
+    db.approve_automation(a.id, a.sha256.as_ref().unwrap()).unwrap();
+    f.call("automation_run", json!({"id":a.id})).unwrap();
+    let pid = || std::fs::read_to_string(&file).ok()?.trim().parse::<u32>().ok();
+    f.until("process", || pid().is_some());
+    f.call("automation_delete", json!({"id":a.id})).unwrap();
+    assert!(db.automations().unwrap().is_empty() && db.automation_runs(None, 10).unwrap().is_empty());
+    f.until("ended", || !orca_lite_core::platform::is_process_alive(pid().unwrap()));
 }
 
 #[test]

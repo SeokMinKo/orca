@@ -151,6 +151,118 @@ pub fn write_file(root: &Path, relative: &str, content: &str, expected: Option<&
     Ok(version(&meta))
 }
 
+/// A path the user may move or remove: not the workspace itself, nor what is Git's.
+fn movable(root: &Path, relative: &str) -> Res<PathBuf> {
+    resolve(root, relative)?;
+    // The entry itself, not what a link points to.
+    let path = root.join(relative);
+    if relative.is_empty() || path == root || is_git_internal(root, &path) {
+        return Err(format!("{relative} cannot be changed here"));
+    }
+    Ok(path)
+}
+
+pub fn create(root: &Path, relative: &str, is_dir: bool) -> Res<()> {
+    if !is_dir {
+        return write_file(root, relative, "", None, false).map(|_| ());
+    }
+    let path = movable(root, relative)?;
+    if fs::symlink_metadata(&path).is_ok() {
+        return Err(format!("{relative} already exists"));
+    }
+    fs::create_dir_all(&path).map_err(|e| format!("{relative}: {e}"))
+}
+
+pub fn rename(root: &Path, from: &str, to: &str) -> Res<()> {
+    let (source, target) = (movable(root, from)?, movable(root, to)?);
+    let there = fs::symlink_metadata(&target).is_ok();
+    // On Windows `A.ts` and `a.ts` are one file, and changing the case is a rename all the same.
+    let same = there && orca_lite_core::platform::canonicalize(&source).ok() == orca_lite_core::platform::canonicalize(&target).ok();
+    if there && !same {
+        return Err(format!("{to} already exists"));
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("{to}: {e}"))?;
+    }
+    fs::rename(&source, &target).map_err(|e| format!("{from}: {e}"))
+}
+
+/// Moves files to the recycle bin, so a mistake can be taken back.
+pub fn trash(root: &Path, files: &[String]) -> Res<()> {
+    let paths = files.iter().map(|file| movable(root, file)).collect::<Res<Vec<_>>>()?;
+    for (path, name) in paths.iter().zip(files) {
+        fs::symlink_metadata(path).map_err(|e| format!("{name}: {e}"))?;
+    }
+    recycle(&paths)
+}
+
+#[cfg(windows)]
+fn recycle(paths: &[PathBuf]) -> Res<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::{
+        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING, FO_DELETE, SHFILEOPSTRUCTW,
+    };
+    // The list ends with an empty name. The shell knows no `\\?\` paths.
+    let mut from: Vec<u16> = Vec::new();
+    for path in paths {
+        let text: Vec<u16> = path.as_os_str().encode_wide().collect();
+        let verbatim: Vec<u16> = r"\\?\".encode_utf16().collect();
+        from.extend(text.strip_prefix(verbatim.as_slice()).unwrap_or(&text).iter().map(|c| if *c == u16::from(b'/') { u16::from(b'\\') } else { *c }));
+        from.push(0);
+    }
+    from.push(0);
+    // SAFETY: the structure is plain data, for which zero is valid.
+    let mut operation: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
+    operation.wFunc = FO_DELETE;
+    operation.pFrom = from.as_ptr();
+    operation.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | FOF_WANTNUKEWARNING) as u16;
+    // SAFETY: `from` is a list of names that ends with two zeros and outlives the call.
+    let code = unsafe { SHFileOperationW(&mut operation) };
+    if code != 0 || operation.fAnyOperationsAborted != 0 {
+        return Err(format!("The recycle bin did not take it (code {code}). Another program may be using it."));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn recycle(paths: &[PathBuf]) -> Res<()> {
+    let bin = std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".Trash")).filter(|bin| bin.is_dir());
+    let bin = bin.ok_or("There is no trash folder here")?;
+    for path in paths {
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let target = (0..).map(|n| bin.join(if n == 0 { name.clone() } else { format!("{name} {n}") })).find(|p| fs::symlink_metadata(p).is_err());
+        fs::rename(path, target.unwrap_or_else(|| bin.join(&name))).map_err(|e| format!("{name}: {e}"))?;
+    }
+    Ok(())
+}
+
+const ATTACHMENTS: &str = ".orca-lite/attachments";
+const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+
+/// Keeps an image where every agent CLI may read it: in the folder of the chat, ignored by Git.
+pub fn attach_image(root: &Path, bytes: &[u8]) -> Res<String> {
+    let kind = match bytes {
+        [0x89, b'P', b'N', b'G', ..] => "png",
+        [0xff, 0xd8, 0xff, ..] => "jpg",
+        [b'G', b'I', b'F', b'8', ..] => "gif",
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => "webp",
+        _ => return Err("Use a PNG, JPEG, GIF or WebP image".into()),
+    };
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err("This image is larger than 10 MB".into());
+    }
+    let dir = resolve(root, ATTACHMENTS)?;
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let ignore = dir.join(".gitignore");
+    if !ignore.exists() {
+        fs::write(&ignore, "*\n").map_err(|e| e.to_string())?;
+    }
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() / 1000);
+    let name = format!("image-{stamp}.{kind}");
+    write_atomic(&dir.join(&name), bytes).map_err(|e| e.to_string())?;
+    Ok(format!("{ATTACHMENTS}/{name}"))
+}
+
 pub async fn files(root: &Path) -> Vec<String> {
     let mut files = match git::visible_files(root).await {
         Some(files) => files,
@@ -418,6 +530,28 @@ mod tests {
         fs::write(root.join("src/a.txt"), "Alpha\nbeta alpha\n").unwrap();
         fs::write(base.join("secret.txt"), "alpha secret").unwrap();
         (tmp, root)
+    }
+
+    #[test]
+    fn moves_and_attaches_only_inside_the_workspace() {
+        let (_tmp, root) = workspace();
+        symlink(root.parent().unwrap(), root.join("up")).unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join(".git/config"), "").unwrap();
+        for (from, to) in [("src/a.txt", "../a.txt"), ("src/a.txt", "up/a.txt"), ("src/a.txt", ".git/a"), (".git/config", "c"), ("../secret.txt", "s")] {
+            assert!(rename(&root, from, to).is_err(), "{from} -> {to}");
+        }
+        assert!(create(&root, "../x", true).is_err() && create(&root, "src", true).is_err() && create(&root, "src/a.txt", false).is_err());
+        fs::write(root.join("b.txt"), "b").unwrap();
+        assert!(rename(&root, "src/a.txt", "b.txt").is_err(), "nothing is replaced");
+        rename(&root, "src/a.txt", "lib/deep/a.txt").unwrap();
+        assert!(root.join("lib/deep/a.txt").exists());
+        for path in ["", ".", ".git", "../secret.txt", "gone"] {
+            assert!(trash(&root, &[path.into()]).is_err(), "{path}");
+        }
+        assert!(attach_image(&root, b"<svg onload=x>").is_err());
+        let image = attach_image(&root, b"\x89PNG\r\n\x1a\n").unwrap();
+        assert!(root.join(&image).exists() && root.join(".orca-lite/attachments/.gitignore").exists());
     }
 
     #[test]

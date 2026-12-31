@@ -67,9 +67,13 @@ Use the typed methods in `src/renderer/src/lib/browser.ts`. Command arguments us
 | `browser_vault_list`, `browser_vault_match` | `{origin?}` for list, `{origin}` for match | metadata array |
 | `browser_vault_add`, `browser_vault_update` | `{entry,password}` or `{id,entry,password?}` | metadata only |
 | `browser_vault_remove` | `{id}` | void |
+| `browser_login_offer_respond` | see `src/renderer/src/lib/browser.ts` | the answer to "save this login?" |
+| `browser_vault_never`, `browser_vault_never_set` | `{origin}`, `{origin,never}` | whether this site is never asked about |
 | `browser_vault_fill_login` | `{credentialRef,expectedOrigin}` or `{credentialId,expectedOrigin}` | login result below |
 
 Choose from `agents_list` (installed providers have a path) and `bots_list` (saved bot slugs). The persisted choice is `{kind:"cli"|"bot",id,model?}`. For CLI agents use a registered workspace path with `thread_create({kind:"worktree",scope,agentId,mode})`. For bots use `kind:"bot"`, the slug as scope and the bot's agent and mode. Keep the thread ID per choice. Use `thread_messages({id})` and the existing agent events. Sending with context acquires the wrapped excerpt in Rust and passes it to the regular chat service without granting approval. Bot configuration and the thread's AccessMode still govern the turn. Model preferences do not override a provider's active account or a bot's model chain.
+
+After a sign-in with a login the vault does not have, or with another password for one it has, the browser asks whether to save it. The page script only tells the host, over a channel whose token the page cannot read. The password stays in the Rust process for at most three minutes and never reaches the main window, a log or a recording. "Never for this site" is kept in `data_dir/browser-vault-never.json`. A login form that sends to another site of the same service keeps that site as `action_origin`.
 
 Vault input contains `name`, `origin`, `username` and optional `username_selector`, `password_selector`, `submit_selector`. Keep the password separate and clear the input after submission. Omitted or empty update passwords retain the current secret. Use a pipe with `vault add --password-stdin` (one terminal newline removed, 2400 UTF-8 bytes maximum). CLI vault administration uses the same private index and OS store even while the browser is closed. Never record the value, the management command payload or an injection script.
 
@@ -125,6 +129,10 @@ Use `녹화 시작` in the `:browser` toolbar (under More browser tools in a nar
 - **Zero-byte password masking**: Typing into `input[type="password"]` (including fields converted after focus or injected dynamically) or invoking Vault auto-login never writes plaintext passwords to recordings, logs, memory, or exports. The recorder replaces password entries with a `vault_login` step referencing only `vault://<credential_id>` (or `vault://unassigned` until bound) and `expectedOrigin`. Sensitive OTP and payment fields are skipped.
 - **Shadow DOM extract picker**: During recording, toggling `값 추출` activates the Phase 9 Shadow DOM picker to emit `browser:extract-picked` and add structured `extract` steps (`single_text`, `single_attr`, `list`, `table`, `regex`, `agent_json`).
 
+- **Page questions**: A `confirm` or `prompt` answered while recording becomes a `dialog` step. A replay gives that answer only to the same question; numbers in it may differ. Any other question is declined, as before.
+- **Typed logins**: A login saved during a recording replaces `vault://unassigned` in its `vault_login` step. A login that stays unassigned stops the replay with `vault_unassigned`.
+- **What cannot be recorded**: frames of another origin and closed shadow roots.
+
 ### Playback modes, loop guards, and manual takeover
 
 Actions persist privately (`0600`) in `data_dir/browser-actions.json` and run via `browser_action_run`, `browser_action_resume`, `browser_action_cancel`, and `browser_action_status` (events: `browser:recorder-state`, `browser:extract-picked`, `browser:playback-state`, `browser:actions-changed`).
@@ -132,6 +140,7 @@ Actions persist privately (`0600`) in `data_dir/browser-actions.json` and run vi
 - **`hybrid` (default)**: Runs deterministically at $0 LLM cost first, using multi-anchor matching and Rust Vault Blind Auto-Fill (`fill_login`). Only when a step fails due to UI drift does the configured Agent (inheriting `agent_defaults` or using per-action Model/Effort overrides) inspect a sanitized `untrusted_web_content` snapshot to propose a single repair selector/ref.
 - **`deterministic`**: Pure local replay with zero LLM calls (`agent_json` extraction is disallowed).
 - **`agent`**: The configured Agent guides each DOM step using the recorded sequence as a procedure while Vault logins remain exclusively in Rust Blind Auto-Fill (zero credential bytes ever reach an Agent).
+- **Usable pages**: A page that never stops loading, as with adverts or long polls, counts as ready once its document is usable for two seconds. A sign-in may pass through other sites; nothing is done there until it is back on an allowed origin. When an earlier session is still signed in, the login steps are skipped.
 - **Loop guards**: Self-healing enforces strict caps (`MAX_HEAL_RETRIES_PER_STEP = 2`, `MAX_TOTAL_HEAL_ATTEMPTS = 4`) plus `(step, url, selector)` visited-state deduplication. Exceeding the guard pauses immediately with `takeover_required` (`loop_guard_exceeded`).
 - **Safety stops**: `two_factor_detected`, `captcha_detected`, `login_form_ambiguous_or_missing`, and `loop_guard_exceeded` pause execution with `takeover_required` and offer explicit `재개` (Resume), `건너뛰고 계속` (Skip), `다시 시도` (Retry) or `중단` (Cancel) controls without auto-bypass. `재개` omits `skip`, so the core goes on after a login the user finished and repeats any other step. Origin violations (`origin_mismatch`, `cross_origin_redirect`, `frame_or_origin_mismatch`, `navigation_blocked`) and `password_field` targets stop immediately as `blocked`.
 

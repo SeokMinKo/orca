@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { call, on, report, type SidecarViewContext, type TurnOptions } from './ipc'
 import { useLoad } from './use-load'
+import { t } from './i18n'
 
 export type SidecarMode = 'cards' | 'markdown' | 'html' | 'panel'
 export type SidecarPermissions = {
@@ -117,9 +118,9 @@ export function allowedAction(sidecar: Sidecar, id: string): SidecarAction | und
 
 export async function runSidecarAction(sidecar: Sidecar, id: string): Promise<ActionResult> {
   const allowed = allowedAction(sidecar, id)
-  if (!allowed || !sidecar.sha256) throw new Error('The package has no permission for this action')
+  if (!allowed || !sidecar.sha256) throw new Error(t('The package has no permission for this action'))
   const result = await call<ActionResult>('sidecar_run_action', { id: sidecar.id, actionId: id, sha256: sidecar.sha256 })
-  if (result.kind !== allowed.kind) throw new Error('The action changed. Review the package again.')
+  if (result.kind !== allowed.kind) throw new Error(t('The action changed. Review the package again.'))
   return result
 }
 
@@ -184,7 +185,7 @@ export function useSidecarWindow() {
 }
 
 export const changeWindow = (change: WindowChange): Promise<void> =>
-  call('sidecar_window_set', { change }).catch((e) => report('Could not change the sidecar window', e))
+  call('sidecar_window_set', { change }).catch((e) => report(t('Could not change the sidecar window'), e))
 
 /** Something on screen that a question can take along. `read` runs when it is sent or previewed, so it is what shows then. */
 export type View = { label: string; read: () => SidecarViewContext | Promise<SidecarViewContext> }
@@ -205,7 +206,7 @@ export async function askBot(bot: string | null, prompt: string, view?: Pick<Tur
     await call('sidecar_ask_bot', { bot, prompt, ...view })
     return true
   } catch (error) {
-    report('Could not send this to a chat', error)
+    report(t('Could not send this to a chat'), error)
     return false
   }
 }

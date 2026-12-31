@@ -1,18 +1,10 @@
 import { useEffect, useRef, type RefObject } from 'react'
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands'
-import { css } from '@codemirror/lang-css'
-import { html } from '@codemirror/lang-html'
-import { javascript } from '@codemirror/lang-javascript'
-import { json } from '@codemirror/lang-json'
-import { markdown } from '@codemirror/lang-markdown'
-import { python } from '@codemirror/lang-python'
-import { rust } from '@codemirror/lang-rust'
 import {
   bracketMatching,
   HighlightStyle,
   indentOnInput,
-  syntaxHighlighting,
-  type LanguageSupport
+  syntaxHighlighting
 } from '@codemirror/language'
 import { highlightSelectionMatches, search, searchKeymap } from '@codemirror/search'
 import { Compartment, EditorState, type Extension } from '@codemirror/state'
@@ -25,28 +17,9 @@ import {
   lineNumbers
 } from '@codemirror/view'
 import { tags as t } from '@lezer/highlight'
+import { languageOf } from '@/lib/code-language'
 import { useIsDark } from '@/lib/theme'
-
-const LANGUAGES: Record<string, () => LanguageSupport> = {
-  ts: () => javascript({ typescript: true }),
-  tsx: () => javascript({ typescript: true, jsx: true }),
-  js: () => javascript({ jsx: true }),
-  json,
-  css,
-  html,
-  md: () => markdown(),
-  py: python,
-  rs: rust
-}
-const ALIASES: Record<string, string> = {
-  mts: 'ts', cts: 'ts', jsx: 'js', mjs: 'js', cjs: 'js', scss: 'css', htm: 'html', svg: 'html',
-  xml: 'html', markdown: 'md', mdx: 'md', jsonc: 'json', webmanifest: 'json', pyi: 'py'
-}
-
-function languageFor(path: string): Extension {
-  const extension = path.split('.').pop()?.toLowerCase() ?? ''
-  return LANGUAGES[ALIASES[extension] ?? extension]?.() ?? []
-}
+import { t as say } from '@/lib/i18n'
 
 const colors = (dark: boolean): Extension =>
   syntaxHighlighting(
@@ -152,13 +125,13 @@ export default function CodeEditor({
             ...historyKeymap,
             ...searchKeymap
           ]),
-          EditorView.contentAttributes.of({ 'aria-label': `Editor for ${path}` }),
+          EditorView.contentAttributes.of({ 'aria-label': say`Editor for ${path}` }),
           EditorView.updateListener.of((update) => {
             if (update.docChanged) {
               handlers.current.onChange(update.state.sliceDoc())
             }
           }),
-          languageFor(path),
+          languageOf(path) ?? [],
           layout,
           palette.current.of([])
         ]

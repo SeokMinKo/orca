@@ -65,7 +65,7 @@ it('routes a literal Ctrl+K result to its bot item and unmounts search', async (
     if (cmd === 'items_list') return [{ bot: 'rev', title: 'Check report', id: 4, status: 'planned', detail: 'Specific details', comments: [] }]
   })
   await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'K', ctrlKey: true })) })
-  await shows('FTS5')
+  await until('the palette', () => document.querySelector('[aria-label="Search scope"]'))
   await fill('Search scope', 'items')
   await fill('Search worktrees, files and actions', query)
   const result = await until('matching item', () => document.querySelector<HTMLElement>('[cmdk-item][data-value="items:4"]'))
@@ -75,7 +75,7 @@ it('routes a literal Ctrl+K result to its bot item and unmounts search', async (
   expect(useApp.getState().paletteOpen).toBe(false)
   await press('Cancel', document.querySelector('[role=dialog]')!)
   await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'K', ctrlKey: true })) })
-  await shows('FTS5')
+  await until('the palette', () => document.querySelector('[aria-label="Search scope"]'))
   await fill('Search worktrees, files and actions', query)
   const again = await until('same result', () => document.querySelector<HTMLElement>('[data-value="items:4"]'))
   await act(async () => again.click())

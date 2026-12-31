@@ -110,9 +110,9 @@ async function press(name: string, selector = 'button, [role=menuitem], [role=ch
 }
 
 async function type(label: string, text: string): Promise<void> {
-  const input = document.querySelector<HTMLInputElement>(`input[aria-label="${label}"], input[placeholder="${label}"]`)!
+  const input = document.querySelector<HTMLInputElement>(`:is(input, textarea)[aria-label="${label}"], input[placeholder="${label}"]`)!
   await act(async () => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, text)
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), 'value')!.set!.call(input, text)
     input.dispatchEvent(new Event('input', { bubbles: true }))
   })
 }
@@ -482,18 +482,14 @@ it('sends a question to the bot on screen when no worktree is open', async () =>
   expect(useApp.getState().ask).toBeNull()
 })
 
-it('keeps a question as the draft while the chat is busy', async () => {
+it('lets a question wait while the chat is busy', async () => {
   ANSWERS.thread_messages = [{ ...message, role: 'assistant', status: 'running' }]
   await reopenChat()
   await act(() => emit('sidecar://ask-bot', { bot: null, prompt: 'Later' }))
-  await until('busy chat draft', () => document.querySelector<HTMLTextAreaElement>('textarea[aria-label=Message]')?.value === 'Later')
+  await until('the waiting question', () => document.querySelector('[aria-label="Waiting messages"]')?.textContent?.includes('Later'))
   expect(calls.some(([name]) => name === 'chat_send')).toBe(false)
-  expect(document.querySelector<HTMLTextAreaElement>('textarea[aria-label=Message]')!.value).toBe('Later')
-  await act(async () => {
-    const box = document.querySelector('textarea[aria-label=Message]')!
-    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(box, '')
-    box.dispatchEvent(new Event('input', { bubbles: true }))
-  })
+  await press('Remove waiting message')
+  expect(document.querySelector('[aria-label="Waiting messages"]')).toBeNull()
 })
 
 it('gives the sidecar window its own controls and never saves settings from it', async () => {
@@ -731,18 +727,17 @@ it('sends nothing when what shows cannot be read, or when a question lost it on 
   expect(sent()).toEqual([])
 })
 
-it('keeps the context with a question that waits in the composer', async () => {
+it('keeps the context with a question that waits', async () => {
   ANSWERS.thread_messages = [{ ...message, id: 2, role: 'assistant', status: 'running' }]
   await reopenChat()
   const context = { kind: 'file', path: 'a.ts', label: 'a.ts', content: 'x' } as const
   await act(() => emit('sidecar://ask-bot', { bot: null, prompt: 'Later', context, includeContext: true }))
   expect(sent()).toEqual([])
-  await shows('첨부 컨텍스트: a.ts')
+  await shows('Later')
   ANSWERS.thread_messages = [message]
   await act(() => emit('agent://done', { threadId: 7, messageId: 2, status: 'done', error: null }))
-  await press('Send')
+  await until('the question to be sent', () => sent().length > 0)
   expect(sent()).toEqual([{ threadId: 7, message: 'Later', options: { context, includeContext: true } }])
-  expect(document.body.textContent).not.toContain('첨부 컨텍스트')
 })
 
 it('brings the CMD tab to the front from any page when an agent runs or asks for a command', async () => {

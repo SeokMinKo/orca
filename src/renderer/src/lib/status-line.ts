@@ -2,6 +2,7 @@ import { useEffect } from 'react'
 import { errorText, log, on, report, type StatusLineRun, type StatusLineState } from './ipc'
 import { parseAnsi } from './ansi'
 import { local } from './local'
+import { t } from './i18n'
 import { findWorktree, useApp } from '@/store/app-store'
 
 const SETTLE_MS = 300
@@ -37,7 +38,7 @@ export const setStatusLine = (statusLine: StatusLineState): void =>
   }))
 
 export const loadStatusLine = (): Promise<void> =>
-  local.statusLine.get().then((state) => state && setStatusLine(state), (error) => report('Could not read the status line', error))
+  local.statusLine.get().then((state) => state && setStatusLine(state), (error) => report(t('Could not read the status line'), error))
 
 let latest = 0
 let pending = 0

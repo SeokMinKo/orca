@@ -3,6 +3,7 @@ import { ExternalLink, PanelRightClose } from 'lucide-react'
 import { formatShortcut } from '@/lib/keyboard/shortcut-platform'
 import { changeWindow, SIDECAR_KEYS, enabledSidecars, pickSidecar, sidecarView, useSidecars, useSidecarWindow } from '@/lib/sidecar'
 import { browserFills, isRailTab, maxBrowserWidth, MIN_BROWSER_WIDTH, setBrowserWidth, toggleRail, updateSettings, useApp } from '@/store/app-store'
+import { t } from '@/lib/i18n'
 import { ErrorNote, PillTab } from '../shell/primitives'
 import { IconButton } from '../shell/IconButton'
 import { ResizeHandle } from '../shell/ResizeHandle'
@@ -63,18 +64,18 @@ export function SidecarDock() {
   // Beside the page and not in its place, or the page would close.
   const select = (sidecarTab: string): void => (browsing && isRailTab(sidecarTab) ? toggleRail(sidecarTab) : updateSettings({ sidecarTab }))
   return (
-    <aside aria-label="Sidecar" className="relative mb-(--shell-card-inset) ml-(--shell-card-inset) flex shrink-0 flex-col overflow-x-hidden rounded-md border border-t-0 border-sidebar-border bg-background"
+    <aside data-sidecar-dock aria-label={t('Sidecar')} className="relative mb-(--shell-card-inset) ml-(--shell-card-inset) flex shrink-0 flex-col overflow-x-hidden rounded-md border border-t-0 border-sidebar-border bg-background"
       style={maximized ? { flex: '1 1 0%', minWidth: 0, margin: 0, borderWidth: 0, borderRadius: 0 }
         : browsing ? { width: `calc(${browserWidth}px + var(--browser-chat-space, 0px))`, maxWidth: room(MIN_PAGE_BROWSING) }
         : { width, maxWidth: `min(var(--sidecar-max-width), ${room(MIN_PAGE)})` }}>
       {maximized ? null : browsing
-        ? <ResizeHandle key="browser" label="Resize sidecar" side="left" width={browserWidth} min={MIN_BROWSER_WIDTH} max={maxBrowserWidth()} onResize={setBrowserWidth} />
-        : <ResizeHandle label="Resize sidecar" side="left" width={width} min={260} max={560} onResize={(sidecarWidth) => updateSettings({ sidecarWidth })} />}
+        ? <ResizeHandle key="browser" label={t('Resize sidecar')} side="left" width={browserWidth} min={MIN_BROWSER_WIDTH} max={maxBrowserWidth()} onResize={setBrowserWidth} />
+        : <ResizeHandle label={t('Resize sidecar')} side="left" width={width} min={260} max={560} onResize={(sidecarWidth) => updateSettings({ sidecarWidth })} />}
       <div className="flex h-9 shrink-0 items-center gap-1 border-b border-sidebar-border px-1.5 select-none"
         data-tauri-drag-region={maximized ? '' : undefined}>
         {maximized && <div className="titlebar-traffic-light-pad h-full" data-tauri-drag-region />}
         {/* A plain mouse wheel only scrolls down, and the bar shows no scrollbar to drag. */}
-        <div ref={tabs} role="tablist" aria-label="Sidecars"
+        <div ref={tabs} role="tablist" aria-label={t('Sidecars')}
           data-tauri-drag-region={maximized ? '' : undefined}
           className="scrollbar-none flex h-full min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto px-px"
           style={tabMask ? { maskImage: tabMask, WebkitMaskImage: tabMask } : undefined}
@@ -89,11 +90,11 @@ export function SidecarDock() {
             </PillTab>
           ))}
         </div>
-        <IconButton label={floating?.visible ? 'Close sidecar window' : 'Open sidecar window'} side="bottom"
+        <IconButton label={floating?.visible ? t('Close sidecar window') : t('Open sidecar window')} side="bottom"
           onClick={() => void changeWindow({ visible: !floating?.visible, tab: sidecar?.id })}>
           <ExternalLink />
         </IconButton>
-        <IconButton label={`Hide sidecar  ${formatShortcut(SIDECAR_KEYS)}`} side="bottom" onClick={() => updateSettings({ sidecarOpen: false })}>
+        <IconButton label={t`Hide sidecar  ${formatShortcut(SIDECAR_KEYS)}`} side="bottom" onClick={() => updateSettings({ sidecarOpen: false })}>
           <PanelRightClose />
         </IconButton>
       </div>

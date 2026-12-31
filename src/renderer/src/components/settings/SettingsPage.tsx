@@ -1,23 +1,26 @@
 import { lazy, Suspense, useEffect, useState } from 'react'
-import { Activity, Bell, Bot, Globe, KeyRound, Monitor, Moon, Palette, PanelBottom, Plus, RefreshCw, Sun, Trash2 } from 'lucide-react'
+import { Monitor, Moon, Plus, RefreshCw, Sun, Trash2 } from 'lucide-react'
 import mark from '@/assets/app-icons/orca-blue-preview.webp'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { Textarea } from '@/components/ui/textarea'
 import { joinArgs, megabytes, splitArgs } from '@/lib/format'
 import { call, errorText, report, type Diagnostics, type Theme } from '@/lib/ipc'
 import { formatShortcut, isMac, shortcutOf } from '@/lib/keyboard/shortcut-platform'
 import { changeWindow, useSidecarWindow } from '@/lib/sidecar'
 import { local } from '@/lib/local'
 import { useLoad } from '@/lib/use-load'
-import { preferredAgent, refreshAgents, updateSettings, useApp, type SettingsSection } from '@/store/app-store'
+import { preferredAgent, refreshAgents, updateSettings, useApp } from '@/store/app-store'
+import { t } from '@/lib/i18n'
 import { AgentPicker, ModePicker } from '../chat/AgentPicker'
 import { ModelEffort, saveAgentDefaults, useAgentSettings } from '../chat/ModelEffort'
 import { ContentHeader, ErrorNote, Field, FormDialog, IconButton, SideHeading, SideRow } from '../shell/common'
 import { Frame } from '../shell/Frame'
 import { Group, Row } from './rows'
+import { SETTINGS_SECTIONS } from './sections'
 import { StatusLineSettings } from './StatusLineSettings'
 import { SidecarPluginSettings } from './SidecarPluginSettings'
 
@@ -25,39 +28,29 @@ const BrowserSettings = lazy(() => import('./BrowserSettings'))
 const AccountSettings = lazy(() => import('./AccountSettings').then(({ AccountSettings }) => ({ default: AccountSettings })))
 const EventSettings = lazy(() => import('./EventSettings').then(({ EventSettings }) => ({ default: EventSettings })))
 
-const SECTIONS: { section: SettingsSection; label: string; icon: typeof Bot }[] = [
-  { section: 'appearance', label: 'Appearance', icon: Palette },
-  { section: 'status', label: 'Status bar', icon: PanelBottom },
-  { section: 'agents', label: 'Agents', icon: Bot },
-  { section: 'accounts', label: 'Accounts', icon: KeyRound },
-  { section: 'browser', label: 'Browser & Vault', icon: Globe },
-  { section: 'events', label: 'Notifications', icon: Bell },
-  { section: 'computer', label: 'Computer Use', icon: Monitor },
-  { section: 'diagnostics', label: 'Diagnostics', icon: Activity }
-]
 
 function ComputerSettings() {
   const enabled = useLoad('computer-enabled', () => call<boolean>('computer_preferences'))
   const permissions = useLoad('computer-access', () =>
     call<{ accessibility: string; screenshots: string; sessionLocked: boolean }>('computer_permissions'))
   return <>
-    <Group title="Computer Use" hint="A local helper runs only for the requested command. Turning this off blocks control commands and leaves permission checks available.">
-      <Row label="Allow Computer Use" hint={`This does not change ${isMac() ? 'macOS' : 'system'} permissions.`}>
-        <Switch aria-label="Allow Computer Use" checked={enabled.data === true} disabled={enabled.data == null}
+    <Group title={t('Computer Use')} hint={t('A local helper runs only for the requested command. Turning this off blocks control commands and leaves permission checks available.')}>
+      <Row label={t('Allow Computer Use')} hint={t`This does not change ${isMac() ? 'macOS' : 'system'} permissions.`}>
+        <Switch aria-label={t('Allow Computer Use')} checked={enabled.data === true} disabled={enabled.data == null}
           onCheckedChange={(value) => call('computer_preferences', { enabled: value }).then(enabled.reload)
-            .catch((e) => report('Could not change Computer Use', e))} />
+            .catch((e) => report(t('Could not change Computer Use'), e))} />
       </Row>
       {enabled.error && <ErrorNote retry={enabled.reload}>{enabled.error}</ErrorNote>}
     </Group>
-    <Group title={isMac() ? 'macOS permissions' : 'System permissions'} hint="Check access for this app in Privacy & Security."
-      action={<Button size="sm" variant="outline" onClick={() => void permissions.reload()}><RefreshCw /> Refresh</Button>}>
+    <Group title={isMac() ? t('macOS permissions') : t('System permissions')} hint={t('Check access for this app in Privacy & Security.')}
+      action={<Button size="sm" variant="outline" onClick={() => void permissions.reload()}><RefreshCw /> {t('Refresh')}</Button>}>
       {permissions.error && <ErrorNote retry={permissions.reload}>{permissions.error}</ErrorNote>}
       {(['accessibility', 'screenshots'] as const).map((section) => (
-        <Row key={section} label={section === 'accessibility' ? 'Accessibility' : 'Screen Recording'}>
-          <Badge variant="compactMuted">{permissions.error ? 'Unknown' : !permissions.data ? 'Checking…' :
-            permissions.data[section] === 'granted' ? 'Granted' : 'Not granted'}</Badge>
+        <Row key={section} label={section === 'accessibility' ? t('Accessibility') : t('Screen Recording')}>
+          <Badge variant="compactMuted">{permissions.error ? t('Unknown') : !permissions.data ? t('Checking…') :
+            permissions.data[section] === 'granted' ? t('Granted') : t('Not granted')}</Badge>
           <Button size="sm" variant="ghost" onClick={() => call('open_privacy_settings', { section })
-            .catch((e) => report('Could not open System Settings', e))}>Open System Settings</Button>
+            .catch((e) => report(t('Could not open System Settings'), e))}>{t('Open System Settings')}</Button>
         </Row>
       ))}
     </Group>
@@ -69,23 +62,23 @@ const DEFAULT_SHORTCUT = 'CmdOrCtrl+Shift+Space'
 function SidecarSettings() {
   const state = useSidecarWindow()
   const [recording, setRecording] = useState(false)
-  const current = state?.shortcut ? formatShortcut(state.shortcut) : 'Off'
+  const current = state?.shortcut ? formatShortcut(state.shortcut) : t('Off')
   const save = (shortcut: string): void => {
     setRecording(false)
-    call('sidecar_shortcut_set', { shortcut }).catch((e) => report('Could not change the shortcut', e))
+    call('sidecar_shortcut_set', { shortcut }).catch((e) => report(t('Could not change the shortcut'), e))
   }
   return (
-    <Group title="Sidecar window" hint="A narrow window at the edge of the screen, for your sidecars.">
-      <Row label="Window">
+    <Group title={t('Sidecar window')} hint={t('A narrow window at the edge of the screen, for your sidecars.')}>
+      <Row label={t('Window')}>
         <Button size="sm" variant="outline" onClick={() => void changeWindow({ visible: !state?.visible })}>
-          {state?.visible ? 'Close' : 'Open'}
+          {state?.visible ? t('Close') : t('Open')}
         </Button>
       </Row>
-      <Row label="Shortcut in any app" hint={state?.shortcutError ? `Not active: ${state.shortcutError}` : 'Shows and hides the window'}>
+      <Row label={t('Shortcut in any app')} hint={state?.shortcutError ? t`Not active: ${state.shortcutError}` : t('Shows and hides the window')}>
         <Button
           size="sm"
           variant="outline"
-          aria-label={`Change shortcut (${current})`}
+          aria-label={t`Change shortcut (${current})`}
           aria-pressed={recording}
           onClick={() => setRecording(!recording)}
           onBlur={() => setRecording(false)}
@@ -102,13 +95,13 @@ function SidecarSettings() {
             }
           }}
         >
-          {recording ? 'Press the new keys' : current}
+          {recording ? t('Press the new keys') : current}
         </Button>
         <Button size="sm" variant="ghost" disabled={!state || state.shortcut === DEFAULT_SHORTCUT} onClick={() => save(DEFAULT_SHORTCUT)}>
-          Use default
+          {t('Use default')}
         </Button>
         <Button size="sm" variant="ghost" disabled={!state?.shortcut} onClick={() => save('')}>
-          Turn off
+          {t('Turn off')}
         </Button>
       </Row>
     </Group>
@@ -137,31 +130,31 @@ function StartupSettings() {
     try {
       await call('daemon_autostart_set', { enabled })
       await login.reload()
-    } catch (error) { report('Could not change login settings', error) } finally { setSaving(false) }
+    } catch (error) { report(t('Could not change login settings'), error) } finally { setSaving(false) }
   }
-  return <Group title="Startup and updates">
+  return <Group title={t('Startup and updates')}>
     <Row label={label} hint={login.error ?? (moved
-      ? <span role="status" className="text-status-warning-text">이전 위치 · {login.data?.program} starts after signing in, not the daemon of this app. Replace the entry, or turn it off.</span>
-      : 'Keep the local daemon available after signing in.')}>
-      {moved ? <Button size="sm" variant="outline" disabled={saving} onClick={() => void setLogin(true)}>Use this app</Button> : null}
+      ? <span role="status" className="text-status-warning-text">이전 위치 · {login.data?.program} {t('starts after signing in, not the daemon of this app. Replace the entry, or turn it off.')}</span>
+      : t('Keep the local daemon available after signing in.'))}>
+      {moved ? <Button size="sm" variant="outline" disabled={saving} onClick={() => void setLogin(true)}>{t('Use this app')}</Button> : null}
       <Switch aria-label={label} disabled={saving || !login.data} checked={login.data?.enabled ?? false}
         onCheckedChange={(enabled) => void setLogin(enabled)} />
     </Row>
     <Row label="OrcaLite" hint={release ? <>
-      Current {release.currentVersion} · Latest {release.latestVersion} · {release.updateAvailable ? 'Update available' : 'Up to date'}
-      <br />Build · {release.signing.status}
-    </> : 'Checks GitHub Releases only when you request it.'}>
+      {t`Current ${release.currentVersion} · Latest ${release.latestVersion} · ${release.updateAvailable ? t('Update available') : t('Up to date')}`}
+      <br />{t`Build · ${release.signing.status}`}
+    </> : t('Checks GitHub Releases only when you request it.')}>
       {url?.startsWith('https://github.com/') && <Button size="sm" variant="outline"
-        onClick={() => call('open_external', { url }).catch((e) => report('Could not open release', e))}>
-        {release?.downloadUrl ? 'Download' : 'Release notes'}
+        onClick={() => call('open_external', { url }).catch((e) => report(t('Could not open release'), e))}>
+        {release?.downloadUrl ? t('Download') : t('Release notes')}
       </Button>}
       <Button size="sm" disabled={checking} onClick={async () => {
         setChecking(true)
         setRelease(undefined)
         try {
           setRelease(await call<Release>('update_check'))
-        } catch (error) { report('Update check failed', error) } finally { setChecking(false) }
-      }}>{checking ? 'Checking…' : '업데이트 확인'}</Button>
+        } catch (error) { report(t('Update check failed'), error) } finally { setChecking(false) }
+      }}>{checking ? t('Checking…') : '업데이트 확인'}</Button>
     </Row>
   </Group>
 }
@@ -170,33 +163,33 @@ function Appearance() {
   const { theme, terminalFontSize } = useApp((state) => state.settings)
   return (
     <>
-      <Group title="Theme">
-        <Row label="Colors">
+      <Group title={t('Theme')}>
+        <Row label={t('Colors')}>
           <Tabs value={theme} onValueChange={(next) => updateSettings({ theme: next as Theme })}>
-            <TabsList size="sm" aria-label="Theme">
+            <TabsList size="sm" aria-label={t('Theme')}>
               <TabsTrigger value="light">
                 <Sun className="size-3.5" />
-                Light
+                {t('Light')}
               </TabsTrigger>
               <TabsTrigger value="dark">
                 <Moon className="size-3.5" />
-                Dark
+                {t('Dark')}
               </TabsTrigger>
               <TabsTrigger value="system">
                 <Monitor className="size-3.5" />
-                System
+                {t('System')}
               </TabsTrigger>
             </TabsList>
           </Tabs>
         </Row>
       </Group>
-      <Group title="Terminal">
-        <Row label="Font size" hint="9 to 24 points">
+      <Group title={t('Terminal')}>
+        <Row label={t('Font size')} hint={t('9 to 24 points')}>
           <Input
             type="number"
             min={9}
             max={24}
-            aria-label="Terminal font size"
+            aria-label={t('Terminal font size')}
             defaultValue={terminalFontSize}
             className="h-7 w-20"
             onChange={(event) => {
@@ -232,24 +225,49 @@ function NewAgent({ onClose, onSaved }: { onClose: () => void; onSaved: () => Pr
   }
   return (
     <FormDialog
-      title="Add your own agent"
-      description="Any command that reads a prompt and prints an answer."
-      submit="Add"
+      title={t('Add your own agent')}
+      description={t('Any command that reads a prompt and prints an answer.')}
+      submit={t('Add')}
       disabled={!name.trim() || !command.trim()}
       error={error}
       onClose={onClose}
       onSubmit={() => void save()}
     >
-      <Field label="Name">
+      <Field label={t('Name')}>
         <Input autoFocus value={name} onChange={(e) => setName(e.target.value)} />
       </Field>
-      <Field label="Command">
+      <Field label={t('Command')}>
         <Input value={command} onChange={(e) => setCommand(e.target.value)} className="font-mono text-xs" {...plain} />
       </Field>
-      <Field label="Arguments" hint="{prompt} is replaced by the message. Without it, the message goes to standard input.">
+      <Field label={t('Arguments')} hint={t('{prompt} is replaced by the message. Without it, the message goes to standard input.')}>
         <Input value={args} onChange={(e) => setArgs(e.target.value)} placeholder="--print {prompt}" className="font-mono text-xs" {...plain} />
       </Field>
     </FormDialog>
+  )
+}
+
+function ExtraCommands({ disabled }: { disabled: boolean }) {
+  const saved = useLoad('workspace-extra-bash', () => local.workspaceExtraBash())
+  const [draft, setDraft] = useState<string>()
+  const [error, setError] = useState('')
+  const text = draft ?? saved.data?.join('\n') ?? ''
+  const save = () => {
+    const commands = [...new Set(text.split('\n').map((line) => line.trim()).filter(Boolean))]
+    void local.workspaceExtraBash(commands).then(async () => {
+      setError('')
+      await saved.reload()
+      setDraft(undefined)
+    }).catch((reason) => setError(errorText(reason)))
+  }
+  return (
+    <div className="grid gap-1.5 px-3 py-2">
+      <Field label={t('More commands to allow')} hint={t('One per line, such as “dotnet format”. Each may also run with arguments.')}>
+        <Textarea rows={3} className="font-mono text-xs" spellCheck={false} disabled={disabled || !saved.data} value={text}
+          onChange={(event) => setDraft(event.target.value)} />
+      </Field>
+      {(error || saved.error) && <ErrorNote>{error || saved.error}</ErrorNote>}
+      {draft !== undefined && <Button size="sm" className="justify-self-end" onClick={save}>{t('Save commands')}</Button>}
+    </div>
   )
 }
 
@@ -262,15 +280,15 @@ function Agents() {
   const [savingVerify, setSavingVerify] = useState(false)
   return (
     <>
-      <Group title="New chats">
-        <Row label="Agent">
+      <Group title={t('New chats')}>
+        <Row label={t('Agent')}>
           <AgentPicker value={preferredAgent(agents, agentId)?.id ?? ''} onChange={(id) => updateSettings({ agentId: id })} />
         </Row>
-        <Row label="Access" hint="Each chat can change this. Full access is chosen in the chat itself.">
+        <Row label={t('Access')} hint={t('Each chat can change this. Full access is chosen in the chat itself.')}>
           <ModePicker offerFull={false} value={mode} onChange={(next) => updateSettings({ mode: next })} />
         </Row>
       </Group>
-      <Group title="Model and effort" hint="What each agent starts with. A bot or a chat can choose something else.">
+      <Group title={t('Model and effort')} hint={t('What each agent starts with. A bot or a chat can choose something else.')}>
         {defaults.all.map((agent) => (
           <Row key={agent.agentId} label={agent.name}>
             <ModelEffort name={agent.name} agentId={agent.agentId} bot={null} settings={agent} value={agent}
@@ -279,50 +297,51 @@ function Agents() {
         ))}
         {defaults.error && <ErrorNote retry={defaults.reload}>{defaults.error}</ErrorNote>}
       </Group>
-      <Group title="Workspace Edit permissions">
-        <Row label="Allow workspace verification commands in Workspace Edit"
-          hint="Claude and OpenCode can run common tests, builds, lint checks, and read-only Git commands without another prompt.">
-          <Switch aria-label="Allow workspace verification commands in Workspace Edit"
+      <Group title={t('Workspace Edit permissions')}>
+        <Row label={t('Allow workspace verification commands in Workspace Edit')}
+          hint={t('Claude and OpenCode can run common tests, builds, lint checks, and read-only Git commands without another prompt.')}>
+          <Switch aria-label={t('Allow workspace verification commands in Workspace Edit')}
             checked={verify.data ?? true} disabled={verify.data == null || savingVerify}
             onCheckedChange={(enabled) => {
               setSavingVerify(true)
               void local.workspaceVerifyBash(enabled)
-                .catch((error) => report('Could not change verification permissions', error))
+                .catch((error) => report(t('Could not change verification permissions'), error))
                 .finally(async () => { await verify.reload(); setSavingVerify(false) })
             }} />
         </Row>
         {verify.error && <ErrorNote retry={verify.reload}>{verify.error}</ErrorNote>}
+        <ExtraCommands disabled={verify.data === false} />
       </Group>
       <Group
-        title="Agent CLIs"
-        hint="OrcaLite starts these with your own login and never reads their credentials."
+        title={t('Agent CLIs')}
+        hint={t('OrcaLite starts these with your own login and never reads their credentials.')}
         action={
           <div className="flex gap-1">
             <Button size="sm" variant="ghost" onClick={() => void refreshAgents()}>
               <RefreshCw />
-              Look again
+              {t('Look again')}
             </Button>
             <Button size="sm" variant="outline" onClick={() => setAdding(true)}>
               <Plus />
-              Add your own
+              {t('Add your own')}
             </Button>
           </div>
         }
       >
         {agents?.map((agent) => (
           <Row key={agent.id} label={agent.name} hint={agent.error
-            ? <>{agent.path}<span role="alert" className="block text-status-warning-text">Cannot start: {agent.error}</span></>
-            : agent.path ?? `${agent.command} was not found on your PATH`}>
+            ? <>{agent.path}<span role="alert" className="block text-status-warning-text">{t`Cannot start: ${agent.error}`}</span></>
+            : agent.path ?? t`${agent.command} was not found on your PATH`}>
             {agent.custom ? (
               <span className="max-w-48 truncate font-mono text-xs text-muted-foreground">{joinArgs(agent.args)}</span>
             ) : null}
-            <Badge variant="compactMuted" className="tabular-nums">{agent.path ? (agent.version ?? 'Installed') : 'Not installed'}</Badge>
+            <Badge variant="compactMuted" className="tabular-nums">{agent.path ? (agent.version ?? t('Installed')) : t('Not installed')}</Badge>
             {agent.custom ? (
               <IconButton
-                label={`Remove ${agent.name}`}
+                label={t`Remove ${agent.name}`}
                 onClick={() =>
                   call('custom_agent_delete', { id: agent.id })
-                    .catch((e) => report('Could not remove the agent', e))
+                    .catch((e) => report(t('Could not remove the agent'), e))
                     .finally(() => {
                       void refreshAgents()
                       void defaults.reload()
@@ -354,24 +373,24 @@ function DiagnosticsSection() {
   return (
     <>
       {report.error ? <ErrorNote retry={reload}>{report.error}</ErrorNote> : null}
-      <Group title="This app">
+      <Group title={t('This app')}>
         <Row label={`OrcaLite ${version}`} hint={dataDir}>
           <img src={mark} alt="" className="size-8 rounded-lg" />
         </Row>
-        <Row label="Cold start">
+        <Row label={t('Cold start')}>
           <span className="text-sm tabular-nums">
-            {report.data && report.data.coldStartMs >= 0 ? `${report.data.coldStartMs} ms` : 'Not measured'}
+            {report.data && report.data.coldStartMs >= 0 ? `${report.data.coldStartMs} ms` : t('Not measured')}
           </span>
         </Row>
       </Group>
-      <Group title="Memory" hint={`OrcaLite and the web view processes ${isMac() ? 'macOS' : 'the system'} runs for it`}>
+      <Group title={t('Memory')} hint={t`OrcaLite and the web view processes ${isMac() ? 'macOS' : t('the system')} runs for it`}>
         <table className="w-full text-sm">
           <thead className="text-xs text-muted-foreground">
             <tr>
-              <th className="py-2 text-left font-medium">Process</th>
+              <th className="py-2 text-left font-medium">{t('Process')}</th>
               <th className="text-right font-medium">PID</th>
-              <th className="text-right font-medium">Resident</th>
-              <th className="text-right font-medium">Footprint</th>
+              <th className="text-right font-medium">{t('Resident')}</th>
+              <th className="text-right font-medium">{t('Footprint')}</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-border tabular-nums">
@@ -384,7 +403,7 @@ function DiagnosticsSection() {
               </tr>
             ))}
             <tr className="font-medium">
-              <td className="py-2">Total</td>
+              <td className="py-2">{t('Total')}</td>
               <td />
               <td className="text-right">{total('rssBytes')}</td>
               <td className="text-right">{total('footprintBytes')}</td>
@@ -392,7 +411,7 @@ function DiagnosticsSection() {
           </tbody>
         </table>
       </Group>
-      <Group title="Runtime log" hint={report.data?.logPath}>
+      <Group title={t('Runtime log')} hint={report.data?.logPath}>
         <ol className="scrollbar-sleek max-h-80 overflow-y-auto py-2 font-mono text-2xs leading-relaxed select-text">
           {report.data?.log.toReversed().map((line, index) => (
             <li key={index} className="flex gap-2">
@@ -415,8 +434,8 @@ export function SettingsPage() {
     <Frame
       sidebar={
         <>
-          <SideHeading>Settings</SideHeading>
-          {SECTIONS.map(({ section: id, label, icon: Icon }) => (
+          <SideHeading>{t('Settings')}</SideHeading>
+          {SETTINGS_SECTIONS.map(({ section: id, label, icon: Icon }) => (
             <SideRow
               key={id}
               active={section === id}
@@ -431,7 +450,7 @@ export function SettingsPage() {
     >
       <ContentHeader className="px-3">
         <span className="flex-1 text-xs font-medium" data-tauri-drag-region>
-          {SECTIONS.find((s) => s.section === section)?.label}
+          {SETTINGS_SECTIONS.find((s) => s.section === section)?.label}
         </span>
       </ContentHeader>
       <div className="scrollbar-sleek min-h-0 flex-1 overflow-y-auto">
@@ -439,7 +458,7 @@ export function SettingsPage() {
           {section === 'appearance' ? <><Appearance /><StartupSettings /></> : null}
           {section === 'status' ? <StatusLineSettings /> : null}
           {section === 'agents' ? <Agents /> : null}
-          <Suspense fallback={<p role="status" className="text-sm text-muted-foreground">Loading settings…</p>}>
+          <Suspense fallback={<p role="status" className="text-sm text-muted-foreground">{t('Loading settings…')}</p>}>
             {section === 'browser' ? <BrowserSettings /> : null}
             {section === 'accounts' ? <AccountSettings /> : null}
             {section === 'events' ? <EventSettings /> : null}

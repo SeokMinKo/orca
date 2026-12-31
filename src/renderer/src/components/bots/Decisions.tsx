@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { errorText } from '@/lib/ipc'
+import { t } from '@/lib/i18n'
 import { ErrorNote } from '../shell/common'
 
 export function Decision({ question, options, answer }: {
@@ -26,8 +27,8 @@ export function Decision({ question, options, answer }: {
         disabled={busy} onClick={() => void choose(option)}>{option}</Button>)}
     </div>
     <form className="flex flex-wrap gap-1" onSubmit={(e) => { e.preventDefault(); void choose(value) }}>
-      <Input aria-label="Your answer" className="min-w-24 flex-1" value={value} onChange={(e) => setValue(e.target.value)} />
-      <Button size="sm" type="submit" disabled={busy || !value.trim()}>Answer</Button>
+      <Input aria-label={t('Your answer')} className="min-w-24 flex-1" value={value} onChange={(e) => setValue(e.target.value)} />
+      <Button size="sm" type="submit" disabled={busy || !value.trim()}>{t('Answer')}</Button>
     </form>
     {error && <ErrorNote>{error}</ErrorNote>}
   </div>

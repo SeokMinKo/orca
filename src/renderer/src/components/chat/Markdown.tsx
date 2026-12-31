@@ -1,16 +1,96 @@
 import '@/assets/markdown-preview.css'
 import '@/assets/chat-find.css'
-import { memo, useLayoutEffect, useMemo, useRef } from 'react'
-import ReactMarkdown from 'react-markdown'
+import { Children, isValidElement, memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { Check, Copy } from 'lucide-react'
+import ReactMarkdown, { defaultUrlTransform } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
+import type { Token } from '@/lib/code-language'
+import { fileLink, splitFiles, type FileLink } from '@/lib/file-links'
 import { call, report } from '@/lib/ipc'
+import { openFileLink } from '@/lib/open-file-link'
 import { highlight, type Highlight } from '@/lib/textHighlight'
+import { t } from '@/lib/i18n'
 
 const isWebLink = (url: string | undefined): url is string => /^https?:\/\//i.test(url ?? '')
 
+function FileButton({ link, children }: { link: FileLink; children: ReactNode }) {
+  return (
+    <button type="button" className="file-link" title={`${link.path}${link.line ? `:${link.line}` : ''}`} onClick={() => openFileLink(link)}>
+      {children}
+    </button>
+  )
+}
+
+/** `code` of a block keeps its text for a search; colours come only while it is one plain text. */
+function BlockCode({ language, children }: { language: string; children?: ReactNode }) {
+  const text = typeof children === 'string' ? children : null
+  const [colored, setColored] = useState<{ text: string; tokens: Token[] } | null>(null)
+  useEffect(() => {
+    if (text === null || !language) return
+    let active = true
+    void import('@/lib/code-language').then(({ colorCode }) => {
+      const tokens = active ? colorCode(text, language) : null
+      if (tokens) setColored({ text, tokens })
+    })
+    return () => { active = false }
+  }, [text, language])
+  return (
+    <code>
+      {colored && colored.text === text
+        ? colored.tokens.map((token, index) => (token.className ? <span key={index} className={token.className}>{token.text}</span> : token.text))
+        : children}
+    </code>
+  )
+}
+
+function CodeBlock({ children }: { children?: ReactNode }) {
+  const pre = useRef<HTMLPreElement>(null)
+  const [copied, setCopied] = useState(false)
+  const copy = (): void => {
+    navigator.clipboard.writeText((pre.current?.textContent ?? '').replace(/\n$/, '')).then(() => {
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1500)
+    }, (e) => report(t('Could not copy'), e))
+  }
+  return (
+    <div className="code-block">
+      <pre ref={pre}>{children}</pre>
+      <button type="button" aria-label={t('Copy code')} title={t('Copy code')} onClick={copy}>{copied ? <Check /> : <Copy />}</button>
+    </div>
+  )
+}
+
+type Node = { type: string; value?: string; url?: string; children?: Node[] }
+/** File names in the text become links of their own, but not inside links and code. */
+const fileNames = () => (tree: Node): void => {
+  const walk = (node: Node): void => {
+    if (!node.children || node.type === 'link') return
+    node.children = node.children.flatMap((child): Node[] => {
+      if (child.type !== 'text' || !child.value) {
+        walk(child)
+        return [child]
+      }
+      const parts = splitFiles(child.value)
+      return parts.length === 1 && typeof parts[0] === 'string' ? [child] : parts.map((part) => (typeof part === 'string'
+        ? { type: 'text', value: part } : { type: 'link', url: part.text, children: [{ type: 'text', value: part.text }] }))
+    })
+  }
+  walk(tree)
+}
+
+const linkedFile = (href: string | undefined): FileLink | null => {
+  if (!href) return null
+  try {
+    return fileLink(decodeURI(href))
+  } catch {
+    return null
+  }
+}
+
 /** Called and not mounted, so a search marks the finished tree and nothing is parsed again. */
 const parse = (text: string) => ReactMarkdown({
-  remarkPlugins: [remarkGfm],
+  remarkPlugins: [remarkGfm, fileNames],
+  urlTransform: (url) => (linkedFile(url) ? url : defaultUrlTransform(url)),
   components: {
     a: ({ href, children }) =>
       isWebLink(href) ? (
@@ -19,15 +99,26 @@ const parse = (text: string) => ReactMarkdown({
           title={href}
           onClick={(event) => {
             event.preventDefault()
-            call('open_external', { url: href }).catch((e) => report('Could not open the link', e))
+            call('open_external', { url: href }).catch((e) => report(t('Could not open the link'), e))
           }}
         >
           {children}
         </a>
+      ) : linkedFile(href) ? (
+        <FileButton link={linkedFile(href)!}>{children}</FileButton>
       ) : (
         <span className="font-medium">{children}</span>
       ),
-    img: ({ alt }) => <span className="text-muted-foreground">[image: {alt || 'no description'}]</span>,
+    pre: ({ children }) => {
+      const code = Children.toArray(children)[0]
+      const props = isValidElement<{ className?: string; children?: ReactNode }>(code) ? code.props : null
+      return <CodeBlock><BlockCode language={/language-(\S+)/.exec(props?.className ?? '')?.[1] ?? ''}>{props?.children}</BlockCode></CodeBlock>
+    },
+    code: ({ children }) => {
+      const link = typeof children === 'string' ? fileLink(children) : null
+      return link ? <FileButton link={link}><code>{children}</code></FileButton> : <code>{children}</code>
+    },
+    img: ({ alt }) => <span className="text-muted-foreground">{t('[image:')} {alt || t('no description')}]</span>,
     // A wide table scrolls in a box of its own.
     table: ({ children }) => <div className="max-w-full overflow-x-auto"><table>{children}</table></div>
   },

@@ -1,9 +1,9 @@
-import { ChevronDown, ChevronUp, X } from 'lucide-react'
+import { ChevronDown, ChevronUp, KeyRound, X } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
-import { browser, type BrowserFindResult, type BrowserLoadError, type BrowserShortcutAction, type DownloadFinishedEvent, type PendingDialog, type PendingDownload } from '@/lib/browser'
+import { browser, type BrowserFindResult, type BrowserLoadError, type BrowserShortcutAction, type DownloadFinishedEvent, type LoginOffer, type PendingDialog, type PendingDownload } from '@/lib/browser'
 import { megabytes } from '@/lib/format'
 import { errorText, log } from '@/lib/ipc'
 import { isPrimaryMod, isShortcutKey } from '@/lib/keyboard/shortcut-platform'
@@ -88,6 +88,33 @@ export function Notice({ close, onClose, calm, children }: { close: string; onCl
       <p className="min-w-0 flex-1 break-words">{children}</p>
       <IconButton label={close} side="bottom" onClick={onClose}><X /></IconButton>
     </div>
+  )
+}
+
+export function LoginOfferBar({ offer, onAnswer }: {
+  offer: LoginOffer
+  onAnswer: (choice: 'save' | 'later' | 'never', username?: string) => Promise<void>
+}) {
+  const [username, setUsername] = useState(offer.username)
+  const [busy, setBusy] = useState(false)
+  const answer = (choice: 'save' | 'later' | 'never') => {
+    setBusy(true)
+    void onAnswer(choice, username.trim()).finally(() => setBusy(false))
+  }
+  return (
+    <form role="alert" aria-label="Vault 저장 제안" className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-border bg-muted/30 px-2 py-1.5 text-xs"
+      onSubmit={(event) => { event.preventDefault(); answer('save') }}>
+      <KeyRound className="size-3.5 shrink-0" />
+      <p className="min-w-40 flex-1 break-words">
+        {offer.update ? '바뀐 비밀번호를 Vault에 업데이트하시겠습니까?' : '이 로그인을 Vault에 저장하시겠습니까?'}{' '}
+        <span className="text-muted-foreground">{new URL(offer.origin).host}{offer.username && ` · ${offer.username}`}</span>
+      </p>
+      {!offer.username && <Input density="compact" className="w-40" aria-label="저장할 아이디" placeholder="아이디" autoComplete="off" spellCheck={false}
+        value={username} onChange={(event) => setUsername(event.target.value)} />}
+      <Button size="xs" type="submit" disabled={busy || !username.trim()}>{offer.update ? '업데이트' : '저장'}</Button>
+      <Button size="xs" type="button" variant="outline" disabled={busy} onClick={() => answer('later')}>나중에</Button>
+      {!offer.update && <Button size="xs" type="button" variant="ghost" disabled={busy} onClick={() => answer('never')}>이 사이트는 저장 안 함</Button>}
+    </form>
   )
 }
 

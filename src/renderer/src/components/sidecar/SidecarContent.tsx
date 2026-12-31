@@ -3,6 +3,7 @@ import { RefreshCw } from 'lucide-react'
 import { call, on, report } from '@/lib/ipc'
 import { sidecarBlocked, type Sidecar, type SidecarData } from '@/lib/sidecar'
 import { useLoad } from '@/lib/use-load'
+import { t } from '@/lib/i18n'
 import { ErrorNote, PillTab } from '../shell/simple-controls'
 import { SidecarIcon } from './SidecarIcon'
 import { SidecarIconButton } from './SidecarIconButton'
@@ -14,7 +15,7 @@ const SidecarPanelFrame = lazy(() => import('./SidecarPanelFrame').then(({ Sidec
 const SidecarBlocked = lazy(() => import('./SidecarBlocked').then(({ SidecarBlocked }) => ({ default: SidecarBlocked })))
 
 function LoadingContent() {
-  return <p role="status" className="p-3 text-xs text-muted-foreground">Loading sidecar…</p>
+  return <p role="status" className="p-3 text-xs text-muted-foreground">{t('Loading sidecar…')}</p>
 }
 
 export function SidecarTabs({ all, active, onSelect }: { all: Sidecar[]; active?: string; onSelect: (id: string) => void }) {
@@ -49,7 +50,7 @@ function StaticContent({ sidecar, onChanged }: { sidecar: Sidecar; onChanged: ()
       await call('sidecar_refresh', { id })
       setFailed(null)
     } catch (error) {
-      report('Could not refresh the sidecar', error)
+      report(t('Could not refresh the sidecar'), error)
     } finally {
       setBusy(false)
       await reload()
@@ -61,12 +62,12 @@ function StaticContent({ sidecar, onChanged }: { sidecar: Sidecar; onChanged: ()
   return <>
     <div className="flex min-h-9 shrink-0 items-center gap-2 border-b border-border px-3 text-xs">
       <h2 className="min-w-0 truncate font-medium">{sidecar.title}</h2>
-      {sidecar.sample || cards?.isSample ? <span className="shrink-0 rounded-full bg-secondary px-2 py-0.5 text-xs font-medium text-secondary-foreground">Sample Data</span> : null}
+      {sidecar.sample || cards?.isSample ? <span className="shrink-0 rounded-full bg-secondary px-2 py-0.5 text-xs font-medium text-secondary-foreground">{t('Sample Data')}</span> : null}
       <span className="min-w-0 flex-1 truncate text-right text-2xs text-muted-foreground">
         {cards?.updatedAt != null ? when(cards.updatedAt) : null}
       </span>
       {(sidecar.refresh || sidecar.refreshCommand) && sidecar.trusted && !blocked &&
-        <SidecarIconButton label="Refresh sidecar" disabled={busy} onClick={() => void refresh()}>
+        <SidecarIconButton label={t('Refresh sidecar')} disabled={busy} onClick={() => void refresh()}>
           <RefreshCw className={busy ? 'motion-safe:animate-spin' : undefined} />
         </SidecarIconButton>}
     </div>
@@ -90,7 +91,7 @@ function StaticContent({ sidecar, onChanged }: { sidecar: Sidecar; onChanged: ()
 /** One sidecar, shared by the Dock and the independent window. */
 export function SidecarContent({ sidecar, onChanged }: { sidecar: Sidecar; onChanged: () => void }) {
   if (sidecar.enabled !== true) return null
-  if (sidecar.checking) return <p role="status" className="p-3 text-xs text-muted-foreground">Checking package files…</p>
+  if (sidecar.checking) return <p role="status" className="p-3 text-xs text-muted-foreground">{t('Checking package files…')}</p>
   return <div className="flex min-h-0 flex-1 flex-col">
     {sidecar.problem ? <ErrorNote>{sidecar.problem}</ErrorNote> : sidecar.mode !== 'panel' ?
       <StaticContent sidecar={sidecar} onChanged={onChanged} /> :

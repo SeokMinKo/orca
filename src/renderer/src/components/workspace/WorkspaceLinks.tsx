@@ -7,10 +7,11 @@ import { timeAgo } from '@/lib/format'
 import { call, errorText, log, report } from '@/lib/ipc'
 import { local, type Ports, type Reference } from '@/lib/local'
 import { useLoad } from '@/lib/use-load'
+import { t } from '@/lib/i18n'
 import { ErrorNote, Field, FormDialog, IconButton } from '../shell/common'
 
 const CHECKS: Record<string, string> = {
-  passing: 'checks passed', failing: 'checks failed', pending: 'checks running', none: 'no checks'
+  passing: t('checks passed'), failing: t('checks failed'), pending: t('checks running'), none: t('no checks')
 }
 
 function ReferenceItem({ reference, reload }: { reference: Reference; reload: () => Promise<void> }) {
@@ -27,12 +28,12 @@ function ReferenceItem({ reference, reload }: { reference: Reference; reload: ()
     }
   }
   const { id, url, kind, number, title, state, checks, fetchedAt, error } = reference
-  const name = `${kind === 'pull' ? 'Pull request' : 'Issue'} #${number}`
+  const name = `${kind === 'pull' ? 'Pull request' : t('Issue')} #${number}`
   return (
     <li className="flex min-w-0 items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs">
-      <button type="button" title={url} aria-label={`Open ${name}`}
+      <button type="button" title={url} aria-label={t`Open ${name}`}
         className="flex min-w-0 items-center gap-1 rounded outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring"
-        onClick={() => call('open_external', { url }).catch((e) => report('Could not open the link', e))}>
+        onClick={() => call('open_external', { url }).catch((e) => report(t('Could not open the link'), e))}>
         <span className="shrink-0 font-medium">#{number}</span>
         <span className="max-w-60 truncate">{title ?? url.replace('https://github.com/', '')}</span>
         <ExternalLink className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
@@ -40,15 +41,15 @@ function ReferenceItem({ reference, reload }: { reference: Reference; reload: ()
       {state ? <Badge variant="compactMuted">{state}</Badge> : null}
       {checks ? <Badge variant="compactMuted">{CHECKS[checks] ?? checks}</Badge> : null}
       <span className="shrink-0 text-2xs text-muted-foreground">
-        {fetchedAt === null ? 'never looked up' : `as of ${timeAgo(fetchedAt)}`}
+        {fetchedAt === null ? t('never looked up') : t`as of ${timeAgo(fetchedAt)}`}
       </span>
       {error ? <span role="status" className="max-w-72 truncate text-2xs text-status-warning-text" title={error}>{error}</span> : null}
-      <IconButton label={`Refresh ${name}`} side="bottom" disabled={busy}
-        onClick={() => void act('Could not look this up', () => local.references.refresh(id))}>
+      <IconButton label={t`Refresh ${name}`} side="bottom" disabled={busy}
+        onClick={() => void act(t('Could not look this up'), () => local.references.refresh(id))}>
         {busy ? <LoadingSpinner /> : <RefreshCw />}
       </IconButton>
-      <IconButton label={`Remove ${name}`} side="bottom" disabled={busy}
-        onClick={() => void act('Could not remove the link', () => local.references.remove(id))}>
+      <IconButton label={t`Remove ${name}`} side="bottom" disabled={busy}
+        onClick={() => void act(t('Could not remove the link'), () => local.references.remove(id))}>
         <X />
       </IconButton>
     </li>
@@ -65,7 +66,7 @@ export function ReferenceStrip({ workspace, revision }: { workspace: string; rev
     return null
   }
   return (
-    <ul aria-label="Linked issues and pull requests" className="flex shrink-0 flex-wrap gap-1.5 border-b border-border px-3 py-1.5">
+    <ul aria-label={t('Linked issues and pull requests')} className="flex shrink-0 flex-wrap gap-1.5 border-b border-border px-3 py-1.5">
       {list.data.map((reference) => <ReferenceItem key={reference.id} reference={reference} reload={list.reload} />)}
     </ul>
   )
@@ -86,10 +87,10 @@ function AddReference({ workspace, onClose, onAdded }: { workspace: string; onCl
     }
   }
   return (
-    <FormDialog title="Link an issue or pull request" submit="Link" busy={busy} disabled={!url.trim()} error={error}
-      description="The link stays on this computer. OrcaLite asks GitHub about it through your gh only when you press its refresh button."
+    <FormDialog title={t('Link an issue or pull request')} submit={t('Link')} busy={busy} disabled={!url.trim()} error={error}
+      description={t('The link stays on this computer. OrcaLite asks GitHub about it through your gh only when you press its refresh button.')}
       onClose={onClose} onSubmit={() => void add()}>
-      <Field label="Address">
+      <Field label={t('Address')}>
         <Input autoFocus value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://github.com/owner/repo/pull/1"
           className="font-mono text-xs" spellCheck={false} autoCapitalize="off" autoCorrect="off" />
       </Field>
@@ -113,14 +114,14 @@ function PortsDialog({ workspace, onClose }: { workspace: string; onClose: () =>
   useEffect(() => void first.current(), [])
   const { found, error, busy } = state
   return (
-    <FormDialog wide title="Ports of this worktree" description="Local TCP ports that its programs and terminals listen on, as of the last look."
-      submit={busy ? 'Looking…' : 'Look again'} disabled={busy} onClose={onClose} onSubmit={() => void look()}>
+    <FormDialog wide title={t('Ports of this worktree')} description={t('Local TCP ports that its programs and terminals listen on, as of the last look.')}
+      submit={busy ? t('Looking…') : t('Look again')} disabled={busy} onClose={onClose} onSubmit={() => void look()}>
       <div aria-live="polite" className="grid gap-3 text-xs">
         {error ? <ErrorNote>{error}</ErrorNote> : null}
         {found && found.ports.length > 0 ? (
           <table className="w-full">
             <thead className="text-muted-foreground"><tr>
-              {['Port', 'Address', 'Program', 'PID', 'Terminal'].map((name) => <th key={name} className="py-1 text-left font-medium">{name}</th>)}
+              {[t('Port'), t('Address'), t('Program'), 'PID', t('Terminal')].map((name) => <th key={name} className="py-1 text-left font-medium">{name}</th>)}
             </tr></thead>
             <tbody className="divide-y divide-border tabular-nums select-text">
               {found.ports.map((port) => (
@@ -135,15 +136,15 @@ function PortsDialog({ workspace, onClose }: { workspace: string; onClose: () =>
             </tbody>
           </table>
         ) : null}
-        {found && found.ports.length === 0 ? <p>No program of this worktree listens on a port.</p> : null}
+        {found && found.ports.length === 0 ? <p>{t('No program of this worktree listens on a port.')}</p> : null}
         {found ? (
-          <ul aria-label="What could not be seen" className="grid gap-1 text-status-warning-text">
+          <ul aria-label={t('What could not be seen')} className="grid gap-1 text-status-warning-text">
             {found.unreadable.length > 0 ? (
-              <li>The ports of {found.unreadable.map((p) => `${p.process} (${p.pid})`).join(', ')} may not be read.</li>
+              <li>{t`The ports of ${found.unreadable.map((p) => `${p.process} (${p.pid})`).join(', ')} may not be read.`}</li>
             ) : null}
-            {found.hidden > 0 ? <li>{found.hidden} other {found.hidden === 1 ? 'program does' : 'programs do'} not tell the folder, so some may belong here.</li> : null}
-            {found.daemonError ? <li>Terminals are missing from this list: {found.daemonError}</li> : null}
-            {found.byFolder ? null : <li>This system does not tell the folder of a program, so only programs started from OrcaLite are listed.</li>}
+            {found.hidden > 0 ? <li>{t`${found.hidden} other ${found.hidden === 1 ? t('program does') : t('programs do')} not tell the folder, so some may belong here.`}</li> : null}
+            {found.daemonError ? <li>{t`Terminals are missing from this list: ${found.daemonError}`}</li> : null}
+            {found.byFolder ? null : <li>{t('This system does not tell the folder of a program, so only programs started from OrcaLite are listed.')}</li>}
           </ul>
         ) : null}
       </div>

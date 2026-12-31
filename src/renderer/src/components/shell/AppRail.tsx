@@ -2,12 +2,13 @@ import { Blocks, Bot, FolderGit2, Settings2, type LucideIcon } from 'lucide-reac
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { cn } from '@/lib/class-names'
 import { goTo, useApp, type Page } from '@/store/app-store'
+import { t } from '@/lib/i18n'
 
 export const PAGE_LABELS: Record<Page, { label: string; icon: LucideIcon; heading?: string }> = {
-  workspaces: { label: 'Workspaces', icon: FolderGit2 },
-  bots: { label: 'Local Bots', icon: Bot },
-  skills: { label: 'Skills & MCP', icon: Blocks },
-  settings: { label: 'Settings & Diagnostics', heading: 'Settings', icon: Settings2 }
+  workspaces: { label: t('Workspaces'), icon: FolderGit2 },
+  bots: { label: t('Local Bots'), icon: Bot },
+  skills: { label: t('Skills & MCP'), icon: Blocks },
+  settings: { label: t('Settings & Diagnostics'), heading: t('Settings'), icon: Settings2 }
 }
 
 function RailButton({ page }: { page: Page }) {
@@ -40,7 +41,7 @@ function RailButton({ page }: { page: Page }) {
 
 export function AppRail() {
   return (
-    <nav aria-label="App" className="flex w-10 shrink-0 flex-col items-center gap-1 bg-worktree-sidebar pt-1 pb-2">
+    <nav aria-label={t('App')} className="flex w-10 shrink-0 flex-col items-center gap-1 bg-worktree-sidebar pt-1 pb-2">
       <RailButton page="workspaces" />
       <RailButton page="bots" />
       <RailButton page="skills" />

@@ -59,6 +59,8 @@ pub struct PermissionNotice {
     pub message: String,
 }
 
+pub type ReplayAnswer = Rc<dyn Fn(&str, &str) -> Option<(bool, Option<String>)>>;
+
 #[derive(Clone)]
 pub struct NativeCallbacks {
     pub on_main_frame_will_navigate: StrCallback,
@@ -75,6 +77,8 @@ pub struct NativeCallbacks {
     pub on_download_requested: Rc<dyn Fn(PendingDownload, DownloadResponder)>,
     pub on_download_finished: Rc<dyn Fn(DownloadFinishedEvent)>,
     pub is_replaying: Rc<dyn Fn() -> bool>,
+    /// What the recording answered to this question.
+    pub replay_answer: ReplayAnswer,
 }
 
 pub fn is_incognito() -> bool {
@@ -904,6 +908,10 @@ mod macos_impl {
                     inner: Some(PlatformDialogReply::Confirm(completion_handler.copy())),
                 };
                 if (self.ivars().callbacks.is_replaying)() {
+                    if let Some((accept, text)) = (self.ivars().callbacks.replay_answer)("confirm", &msg) {
+                        responder.respond(accept, text.as_deref());
+                        return;
+                    }
                     responder.respond(false, None);
                     (self.ivars().callbacks.on_dialog_auto_handled)("confirm", msg, origin);
                     return;
@@ -936,6 +944,10 @@ mod macos_impl {
                     inner: Some(PlatformDialogReply::Prompt(completion_handler.copy())),
                 };
                 if (self.ivars().callbacks.is_replaying)() {
+                    if let Some((accept, text)) = (self.ivars().callbacks.replay_answer)("prompt", &msg) {
+                        responder.respond(accept, text.as_deref());
+                        return;
+                    }
                     responder.respond(false, None);
                     (self.ivars().callbacks.on_dialog_auto_handled)("prompt", msg, origin);
                     return;
@@ -1481,7 +1493,10 @@ mod windows_impl {
                             let mut err_status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
                             let _ = args.WebErrorStatus(&mut err_status);
                             let is_http_response = (400..=599).contains(&http_code);
-                            if err_status == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
+                            // Aborted is also how a download ends its navigation: the page stays as it was.
+                            if err_status == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED
+                                || err_status == COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED
+                            {
                                 (nav_cb.on_loading_stopped)();
                             } else if !is_http_response {
                                 let url = webview
@@ -1546,6 +1561,10 @@ mod windows_impl {
                         }),
                     };
                     if (dlg_cb.is_replaying)() {
+                        if let Some((accept, text)) = (dlg_cb.replay_answer)(kind, &msg) {
+                            responder.respond(accept, text.as_deref());
+                            return Ok(());
+                        }
                         responder.respond(kind == "alert", None);
                         (dlg_cb.on_dialog_auto_handled)(kind, msg, origin);
                         return Ok(());

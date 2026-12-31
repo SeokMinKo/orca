@@ -56,6 +56,9 @@ pub fn handler() -> impl Fn(crate::ipc::Invoke) -> bool + Send + Sync + 'static 
         browser_vault_remove,
         browser_vault_list,
         browser_vault_match,
+        browser_login_offer_respond,
+        browser_vault_never,
+        browser_vault_never_set,
         browser_vault_fill_login,
         browser_chat_send,
         browser_record_start,
@@ -138,9 +141,14 @@ pub fn handler() -> impl Fn(crate::ipc::Invoke) -> bool + Send + Sync + 'static 
         git_commit,
         git_branches,
         git_log,
+        git_restore,
+        git_sync,
         fs_list,
         fs_read,
         fs_write,
+        fs_create,
+        fs_rename,
+        fs_trash,
         fs_files,
         fs_search,
         watch_start,
@@ -166,6 +174,10 @@ pub fn handler() -> impl Fn(crate::ipc::Invoke) -> bool + Send + Sync + 'static 
         agent_settings_list,
         agent_defaults_set,
         thread_delete,
+        thread_rename,
+        chat_states,
+        chat_watch,
+        chat_attach,
         thread_messages,
         chat_send,
         chat_cancel,
@@ -242,6 +254,7 @@ pub fn handler() -> impl Fn(crate::ipc::Invoke) -> bool + Send + Sync + 'static 
         project_mcp,
         mcp_project_allow,
         workspace_verify_bash,
+        workspace_extra_bash,
         inspect_mcp_server,
         orchestration_action,
         item_answer,
@@ -312,6 +325,8 @@ impl App {
 
 #[tauri::command(async, root = "crate")]
 fn bootstrap(app: Ctx<'_>) -> Res<Value> {
+    // Left by a run that ended while a chat was on screen.
+    app.db.watch_chat(None)?;
     Ok(json!({
         "settings": app.db.setting("ui")?.unwrap_or_else(|| json!({})),
         "dataDir": app.config.data_dir,
@@ -703,8 +718,8 @@ async fn git_status(app: Ctx<'_>, workspace: String) -> Res<git::Status> {
 }
 
 #[tauri::command(root = "crate")]
-async fn git_diff(app: Ctx<'_>, workspace: String, scope: String, file: Option<String>) -> Res<git::Diff> {
-    git::diff(&app.workspace(&workspace).await?, &scope, file.as_deref()).await
+async fn git_diff(app: Ctx<'_>, workspace: String, scope: String, file: Option<String>, reference: Option<String>) -> Res<git::Diff> {
+    git::diff(&app.workspace(&workspace).await?, &scope, file.as_deref(), reference.as_deref()).await
 }
 
 #[tauri::command(root = "crate")]
@@ -732,7 +747,40 @@ async fn git_log(app: Ctx<'_>, workspace: String, limit: u32) -> Res<Vec<git::Co
     git::log(&app.workspace(&workspace).await?, limit).await
 }
 
+/// Gives up edits: tracked files go back to what is staged, new ones to the recycle bin.
+#[tauri::command(root = "crate")]
+async fn git_restore(app: Ctx<'_>, workspace: String, files: Vec<String>) -> Res<()> {
+    let root = app.workspace(&workspace).await?;
+    let status = git::status(&root).await?;
+    let (new, tracked): (Vec<String>, Vec<String>) =
+        files.into_iter().partition(|f| status.files.iter().any(|c| c.path == *f && c.worktree == '?'));
+    if !new.is_empty() {
+        fs_watch::trash(&root, &new)?;
+    }
+    if tracked.is_empty() { Ok(()) } else { git::restore(&root, &tracked).await }
+}
+
+#[tauri::command(root = "crate")]
+async fn git_sync(app: Ctx<'_>, workspace: String, action: String, branch: Option<String>) -> Res<String> {
+    git::sync(&app.workspace(&workspace).await?, &action, branch.as_deref()).await
+}
+
 // --- files
+
+#[tauri::command(root = "crate")]
+async fn fs_create(app: Ctx<'_>, workspace: String, path: String, is_dir: bool) -> Res<()> {
+    fs_watch::create(&app.workspace(&workspace).await?, &path, is_dir)
+}
+
+#[tauri::command(root = "crate")]
+async fn fs_rename(app: Ctx<'_>, workspace: String, from: String, to: String) -> Res<()> {
+    fs_watch::rename(&app.workspace(&workspace).await?, &from, &to)
+}
+
+#[tauri::command(root = "crate")]
+async fn fs_trash(app: Ctx<'_>, workspace: String, path: String) -> Res<()> {
+    fs_watch::trash(&app.workspace(&workspace).await?, &[path])
+}
 
 #[tauri::command(root = "crate")]
 async fn fs_list(app: Ctx<'_>, workspace: String, path: String) -> Res<Vec<fs_watch::Entry>> {
@@ -1292,6 +1340,29 @@ fn delete_thread_checked(app: &App, id: i64) -> Res<()> {
 }
 
 #[tauri::command(async, root = "crate")]
+fn thread_rename(app: Ctx<'_>, id: i64, title: &str) -> Res<Thread> {
+    app.db.rename_thread(id, title)
+}
+
+#[tauri::command(async, root = "crate")]
+fn chat_states(app: Ctx<'_>) -> Res<Vec<Value>> {
+    app.db.chat_states()
+}
+
+#[tauri::command(async, root = "crate")]
+fn chat_watch(app: Ctx<'_>, thread_id: Option<i64>) -> Res<()> {
+    app.db.watch_chat(thread_id)
+}
+
+/// Returns the path of the image from the folder the agent works in.
+#[tauri::command(root = "crate")]
+async fn chat_attach(app: Ctx<'_>, kind: String, scope: String, data: String) -> Res<String> {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(data).map_err(|_| "This image could not be read")?;
+    fs_watch::attach_image(&app.thread_cwd(&kind, &scope).await?, &bytes)
+}
+
+#[tauri::command(async, root = "crate")]
 fn thread_delete(app: Ctx<'_>, id: i64) -> Res<()> {
     delete_thread_checked(&app, id)
 }
@@ -1767,6 +1838,18 @@ fn workspace_verify_bash(app: Ctx<'_>, enabled: Option<bool>) -> Res<bool> {
         return Ok(enabled);
     }
     Ok(app.db.setting("workspaceVerifyBash")? != Some(json!(false)))
+}
+
+#[tauri::command(async, root = "crate")]
+fn workspace_extra_bash(app: Ctx<'_>, commands: Option<Vec<String>>) -> Res<Vec<String>> {
+    if let Some(commands) = commands {
+        agents::check_extra_bash(&commands)?;
+        app.db.set_setting(agents::EXTRA_BASH, &json!(commands))?;
+        orca_lite_core::log::log("info", "workspace_extra_bash_changed", json!({"count":commands.len()}));
+        return Ok(commands);
+    }
+    let saved = app.db.setting(agents::EXTRA_BASH)?;
+    Ok(saved.and_then(|value| serde_json::from_value(value).ok()).unwrap_or_default())
 }
 
 #[tauri::command(root = "crate")]
@@ -2304,6 +2387,7 @@ fn automation_action(app: Ctx<'_>, action: &str, input: Value) -> Res<Value> {
     match action {
         "list" => Ok(json!(app.db.automations()?)),
         "runs" => Ok(json!(app.db.automation_runs(None, 100)?)),
+        "watch_errors" => app.db.watch_errors(),
         "create" => {
             if let Some(bot) = input["bot"].as_str() {
                 bots::dir(&app.config, bot)?;
@@ -2312,10 +2396,9 @@ fn automation_action(app: Ctx<'_>, action: &str, input: Value) -> Res<Value> {
         }
         "remove" => {
             let id = input["id"].as_i64().ok_or("Missing automation")?;
-            match Client::connect(&app.config, Role::Cli, |_| {})? {
-                Some(client) => client.call("automation_delete", json!({"id":id})),
-                None => Ok(json!(app.db.delete_automation(id)?)),
-            }
+            // Not through the daemon: one of an older version still refuses while a run is stuck, but any version
+            // ends the work of a run that is gone.
+            Ok(json!(app.db.delete_automation(id)?))
         }
         _ => Err("Unknown schedule action".into()),
     }

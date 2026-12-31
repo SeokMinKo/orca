@@ -2,6 +2,7 @@ import { useEffect } from 'react'
 import { browser, type BrowserChatAgentPref, type BrowserPrefs } from '@/lib/browser'
 import { call, type Agent, type Bot } from '@/lib/ipc'
 import { useLoad } from '@/lib/use-load'
+import { t } from '@/lib/i18n'
 
 type Preferences = Omit<BrowserPrefs, 'zoom_by_origin'>
 let writing = Promise.resolve()
@@ -46,11 +47,11 @@ export function PageAgentSelect({ agents, value, select }: {
   value: string
   select: (agent: BrowserChatAgentPref | null) => void
 }) {
-  return <select aria-label="Page agent" className="h-7 min-w-0 flex-1 rounded-md border border-input bg-background px-2 text-xs outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/60"
+  return <select aria-label={t('Page agent')} className="h-7 min-w-0 flex-1 rounded-md border border-input bg-background px-2 text-xs outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/60"
     value={value} onChange={e => select(agents.all.find(a => agentKey(a.pref) === e.target.value)?.pref ?? null)}>
-    <option value="">Choose an agent</option>
+    <option value="">{t('Choose an agent')}</option>
     {([['CLI providers', agents.cli], ['Bots', agents.profiles]] as const).map(([label, list]) =>
       <optgroup key={label} label={label}>{list.map(({ pref, name, disabled }) =>
-        <option key={pref.id} disabled={disabled} value={agentKey(pref)}>{name}{disabled ? ' (unavailable)' : ''}</option>)}</optgroup>)}
+        <option key={pref.id} disabled={disabled} value={agentKey(pref)}>{name}{disabled ? t(' (unavailable)') : ''}</option>)}</optgroup>)}
   </select>
 }

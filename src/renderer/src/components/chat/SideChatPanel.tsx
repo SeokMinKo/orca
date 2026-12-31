@@ -38,6 +38,7 @@ import {
 } from '@/lib/sideChat'
 import { ImeTextarea } from '@/lib/text-input/ime/ime-text-field'
 import { goTo, insertIntoMainComposer, preferredAgent, useApp } from '@/store/app-store'
+import { t } from '@/lib/i18n'
 import { Empty, ErrorNote, IconButton } from '../shell/common'
 import { AgentPicker, asksItself, FullAccessBadge, ModePicker } from './AgentPicker'
 import { DeferredMarkdown as Markdown } from './DeferredMarkdown'
@@ -74,9 +75,9 @@ function SideUsage({ usage }: { usage: Usage }) {
 }
 
 const ENDED: Partial<Record<SideChatMessage['status'], string>> = {
-  cancelled: 'Stopped',
-  interrupted: 'Interrupted',
-  failed: 'Failed'
+  cancelled: t('Stopped'),
+  interrupted: t('Interrupted'),
+  failed: t('Failed')
 }
 
 function QuoteChips({
@@ -189,7 +190,7 @@ function SideMessageItem({
           <summary className="flex cursor-pointer list-none items-center gap-1 rounded py-0.5 outline-none select-none focus-visible:ring-1 focus-visible:ring-ring">
             <Wrench className="size-3 shrink-0" />
             <span className="min-w-0 wrap-anywhere">
-              {message.tools.length === 1 ? message.tools[0] : `${message.tools.length} steps, last: ${message.tools.at(-1)}`}
+              {message.tools.length === 1 ? message.tools[0] : t`${message.tools.length} steps, last: ${message.tools.at(-1)}`}
             </span>
             <ChevronRight className="size-3 shrink-0 transition-transform group-open/tools:rotate-90" />
           </summary>
@@ -464,8 +465,8 @@ function SideChatThread({
 
   const running = (state?.running ?? false) || messages.some((m) => m.status === 'running')
   const pendingApprovalId = !running ? state?.pendingApprovalMessageId ?? null : null
-  const locked = running ? 'Locked until this reply is done' : undefined
-  const skillLocked = confirm ? 'Confirm or deny this request first' : sending ? 'Sending request' : locked
+  const locked = running ? t('Locked until this reply is done') : undefined
+  const skillLocked = confirm ? t('Confirm or deny this request first') : sending ? t('Sending request') : locked
 
   const settingsOf = useAgentSettings()
   const agentSettings = settingsOf.of(agentId)
@@ -714,10 +715,10 @@ function SideChatThread({
           </strong>
           {confirm && confirm.message !== localDraft.draft.trim() ? <p className="scrollbar-sleek max-h-24 w-full overflow-y-auto wrap-anywhere whitespace-pre-wrap">{confirm.message}</p> : null}
           <Button type="button" size="xs" variant="ghost" disabled={sending} onClick={() => void decide(false)}>
-            Deny
+            {t('Deny')}
           </Button>
           <Button type="button" size="xs" disabled={sending} onClick={() => void decide(true)}>
-            Approve &amp; Apply
+            {t('Approve & Apply')}
           </Button>
         </div>
       )}

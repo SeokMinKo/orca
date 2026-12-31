@@ -33,13 +33,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     future::Future,
     io::{Read, Write},
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
@@ -51,6 +51,7 @@ type Res<T> = Result<T, String>;
 type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 const NAV_TIMEOUT: Duration = Duration::from_secs(15);
+const USABLE_AFTER: Duration = Duration::from_secs(2);
 const AGENT_TIMEOUT: Duration = Duration::from_secs(45);
 const BROWSER_AI_TIMEOUT: Duration = Duration::from_secs(60);
 const POST_ACTION_TIMEOUT: Duration = Duration::from_secs(60);
@@ -106,17 +107,24 @@ pub(super) enum Recorded {
     Click {
         anchor: StepAnchor,
     },
+    /// `login`: in a form whose password was typed already, so it belongs before the login step.
     Type {
         anchor: StepAnchor,
         text: String,
+        #[serde(default)]
+        login: bool,
     },
     Select {
         anchor: StepAnchor,
         value: String,
+        #[serde(default)]
+        login: bool,
     },
     Check {
         anchor: StepAnchor,
         checked: bool,
+        #[serde(default)]
+        login: bool,
     },
     Key {
         #[serde(default)]
@@ -144,6 +152,7 @@ pub(super) enum Recorded {
     Reload,
     PasswordDetected,
     Skipped,
+    FrameSkipped,
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -180,6 +189,7 @@ struct Recorder {
     last_password_doc: Option<u64>,
     viewport: Option<ViewportSize>,
     last_history_nav_at: Option<Instant>,
+    paused_url: Option<String>,
 }
 
 impl Recorder {
@@ -326,6 +336,9 @@ impl Recorder {
                     expect: None,
                 });
             }
+            Recorded::FrameSkipped => {
+                self.warn("What happens inside an embedded frame of the page is not recorded");
+            }
             Recorded::Skipped => {
                 self.warn("Sensitive OTP or payment field was skipped during recording");
             }
@@ -340,7 +353,7 @@ impl Recorder {
                     self.steps.push(step);
                 }
             }
-            Recorded::Type { anchor, text } => {
+            Recorded::Type { anchor, text, login } => {
                 let cleaned = anchor.cleaned();
                 let step = ActionStep::Type {
                     anchor: cleaned.clone(),
@@ -366,9 +379,9 @@ impl Recorder {
                         return;
                     }
                 }
-                self.steps.push(step);
+                self.push_step(step, document, login);
             }
-            Recorded::Select { anchor, value } => {
+            Recorded::Select { anchor, value, login } => {
                 let step = ActionStep::Select {
                     anchor: anchor.cleaned(),
                     value,
@@ -376,12 +389,12 @@ impl Recorder {
                     expect: None,
                 };
                 if step.check().is_ok() {
-                    self.steps.push(step);
+                    self.push_step(step, document, login);
                 } else {
                     self.warn("Sensitive selection was excluded from the recording");
                 }
             }
-            Recorded::Check { anchor, checked } => {
+            Recorded::Check { anchor, checked, login } => {
                 let step = ActionStep::Check {
                     anchor: anchor.cleaned(),
                     checked,
@@ -389,7 +402,7 @@ impl Recorder {
                     expect: None,
                 };
                 if step.check().is_ok() {
-                    self.steps.push(step);
+                    self.push_step(step, document, login);
                 }
             }
             Recorded::Key {
@@ -483,6 +496,32 @@ impl Recorder {
                 });
             }
         }
+    }
+
+    fn push_step(&mut self, step: ActionStep, document: u64, login: bool) {
+        let before = login
+            && self.last_password_doc == Some(document)
+            && matches!(self.steps.last(), Some(ActionStep::VaultLogin { .. } | ActionStep::VaultFill { .. }));
+        self.steps.insert(self.steps.len() - usize::from(before), step);
+    }
+
+    /// Binds the recorded sign-in to the login that was really typed.
+    fn assign_login(&mut self, entry: &VaultEntryMeta) -> bool {
+        let mut changed = false;
+        let mut last = true;
+        for step in self.steps.iter_mut().rev() {
+            if let ActionStep::VaultLogin { vault_ref, expected_origin, .. } = step {
+                // The last one was a guess from what the vault had for this site.
+                if *expected_origin == entry.origin && (std::mem::take(&mut last) || vault_ref == UNASSIGNED_VAULT_REF) {
+                    *vault_ref = format!("vault://{}", entry.id);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.warnings.retain(|w| !w.contains(UNASSIGNED_VAULT_REF));
+        }
+        changed
     }
 
     fn record_vault_login(&mut self, document: u64, entry: &VaultEntryMeta) {
@@ -654,10 +693,13 @@ pub(super) fn loaded(session: &Session, handle: &AppHandle, url: Option<&str>) {
     if url.is_some() {
         load_notify().notify_waiters();
     }
+    let started = session.state.borrow().url.clone();
     let inject = RECORDER.with_borrow_mut(|rec| {
         if !rec.active || rec.paused {
             return None;
         }
+        // Also the pages a sign-in only passes through.
+        rec.add_origin(&started);
         if let Some(url) = url {
             if url != "about:blank" {
                 rec.add_origin(url);
@@ -731,6 +773,85 @@ pub(super) fn signed_in(handle: &AppHandle, document: u64, entry: &VaultEntryMet
     });
     if recorded {
         emit_recorder(handle);
+    }
+}
+
+pub(super) fn login_saved(handle: &AppHandle, entry: &VaultEntryMeta) {
+    if RECORDER.with_borrow_mut(|rec| rec.active && rec.assign_login(entry)) {
+        emit_recorder(handle);
+    }
+}
+
+/// Alerts only have one answer, which a replay gives by itself.
+pub(super) fn answered(handle: &AppHandle, kind: &str, message: &str, accept: bool, text: Option<String>) {
+    let step = ActionStep::Dialog {
+        accept,
+        message: Some(clip(message, 1024).to_owned()).filter(|m| !m.trim().is_empty()),
+        text: text.filter(|_| accept && kind == "prompt"),
+    };
+    let recorded = kind != "alert" && step.check().is_ok() && RECORDER.with_borrow_mut(|rec| {
+        let on = rec.active && !rec.paused && rec.steps.len() < MAX_ACTION_STEPS;
+        if on {
+            rec.steps.push(step);
+        }
+        on
+    });
+    if recorded {
+        emit_recorder(handle);
+    }
+}
+
+type Answer = (bool, Option<String>, Option<String>);
+
+fn answers() -> std::sync::MutexGuard<'static, VecDeque<Answer>> {
+    static ANSWERS: Mutex<VecDeque<Answer>> = Mutex::new(VecDeque::new());
+    ANSWERS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A question the recording never saw is not answered for the user.
+pub(super) fn answer(kind: &str, message: &str) -> Option<(bool, Option<String>)> {
+    if kind == "alert" {
+        return None;
+    }
+    let mut answers = answers();
+    let (accept, expected, text) = answers.front()?.clone();
+    if expected.is_some_and(|expected| !same_question(&expected, clip(message, 1024))) {
+        return None;
+    }
+    answers.pop_front();
+    Some((accept, text))
+}
+
+/// Numbers may differ: "Delete 3 rows?" is asked again as "Delete 5 rows?".
+fn same_question(a: &str, b: &str) -> bool {
+    let plain = |s: &str| {
+        let mut out = String::new();
+        for c in s.split_whitespace().collect::<Vec<_>>().join(" ").chars() {
+            match c {
+                '0'..='9' | ',' | '.' if out.ends_with('#') => {}
+                '0'..='9' => out.push('#'),
+                c => out.push(c),
+            }
+        }
+        out
+    };
+    plain(a) == plain(b)
+}
+
+/// The answers that belong to step `i`; an answer still open stays for a question that comes late.
+fn expect_dialogs(steps: &[ActionStep], i: usize) {
+    if matches!(steps[i], ActionStep::Dialog { .. }) {
+        return;
+    }
+    let next: VecDeque<Answer> = steps[i + 1..]
+        .iter()
+        .map_while(|step| match step {
+            ActionStep::Dialog { accept, message, text } => Some((*accept, message.clone(), text.clone())),
+            _ => None,
+        })
+        .collect();
+    if !next.is_empty() {
+        *answers() = next;
     }
 }
 
@@ -883,6 +1004,7 @@ struct DomOutcome {
 
 #[derive(Debug, Clone, Default)]
 struct LoginOutcome {
+    has_password: bool,
     login_failed: bool,
     error_message: Option<String>,
 }
@@ -947,6 +1069,10 @@ trait BrowserDriver: Send + Sync {
     fn act(&self, step: &ActionStep, selector: Option<&str>) -> BoxFut<'_, Res<DomOutcome>>;
     fn act_autonomous(&self, step: &ActionStep, selector: Option<&str>) -> BoxFut<'_, Res<DomOutcome>> {
         self.act(step, selector)
+    }
+    /// Also what is not shown, as an entry of a menu that opens under a real pointer.
+    fn act_forced(&self, step: &ActionStep) -> BoxFut<'_, Res<DomOutcome>> {
+        self.act(step, None)
     }
     fn dismiss_popup(&self, selector: Option<&str>) -> BoxFut<'_, Res<DomOutcome>> {
         let sel = selector.map(str::to_owned);
@@ -1042,6 +1168,8 @@ trait BrowserDriver: Send + Sync {
 
 struct LiveDriver {
     app: AppHandle,
+    /// The document, counted from one, that is usable though something on it loads forever.
+    usable: AtomicU64,
 }
 
 impl LiveDriver {
@@ -1051,7 +1179,7 @@ impl LiveDriver {
         PageInfo {
             url: state.url.clone(),
             title: state.title.clone(),
-            loading: state.loading,
+            loading: state.loading || browser.session.navigating.get(),
             blocked_reason: state.blocked_reason.clone(),
             load_error: state.load_error.clone(),
             http_status: state.http_status,
@@ -1079,8 +1207,30 @@ impl LiveDriver {
         .await
     }
 
-    async fn wait_load_done(&self, cancelled: &AtomicBool, limit: Duration) -> Res<PageInfo> {
+    /// Adverts and long polls keep a page loading that people use already. `since` tells a new document from the old.
+    async fn check_usable(&self, since: Option<i64>) {
+        let Ok((document, navigating)) = main_thread(&self.app, |_| {
+            let browser = active()?;
+            Ok((browser.session.document.get() + 1, browser.session.navigating.get()))
+        })
+        .await
+        else {
+            return;
+        };
+        if navigating {
+            return;
+        }
+        if let Ok((Some(reply), _)) = self.eval_dom(json!({"action":"ready"})).await {
+            let new = since.is_none_or(|since| reply["since"].as_f64().is_some_and(|at| at >= since as f64 - 100.));
+            if reply["ready"] == true && new {
+                self.usable.store(document, Ordering::Release);
+            }
+        }
+    }
+
+    async fn wait_load_done(&self, cancelled: &AtomicBool, limit: Duration, since: Option<i64>) -> Res<PageInfo> {
         let deadline = Instant::now() + limit;
+        let mut look = Instant::now() + USABLE_AFTER;
         loop {
             if cancelled.load(Ordering::Acquire) {
                 return self.page_info().await;
@@ -1096,6 +1246,11 @@ impl LiveDriver {
             {
                 return Ok(info);
             }
+            if Instant::now() >= look {
+                look = Instant::now() + Duration::from_millis(500);
+                self.check_usable(since).await;
+                continue;
+            }
             let step_wait = Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now()));
             tokio::select! {
                 _ = notified => {}
@@ -1104,8 +1259,8 @@ impl LiveDriver {
         }
     }
 
-    fn act_with_mode(&self, step: &ActionStep, selector: Option<&str>, autonomous: bool) -> BoxFut<'_, Res<DomOutcome>> {
-        let mut payload = json!({"action":"act","op":step});
+    fn act_with_mode(&self, step: &ActionStep, selector: Option<&str>, autonomous: bool, force: bool) -> BoxFut<'_, Res<DomOutcome>> {
+        let mut payload = json!({"action":"act","op":step,"force":force});
         if let Some(sel) = selector {
             payload["selector"] = json!(sel);
         }
@@ -1114,9 +1269,10 @@ impl LiveDriver {
         }
         let nav_step = matches!(step, ActionStep::Click { .. } | ActionStep::Key { submit: true, .. });
         Box::pin(async move {
-            let (reply, loading) = self.eval_dom(payload).await?;
+            let (reply, _) = self.eval_dom(payload).await?;
             let Some(val) = reply else {
-                if nav_step && loading {
+                // The page it opened took the answer along, and may even be done by now.
+                if nav_step {
                     return Ok(DomOutcome {
                         ok: true,
                         ..DomOutcome::default()
@@ -1303,11 +1459,16 @@ impl BrowserDriver for LiveDriver {
 
     fn page_info(&self) -> BoxFut<'_, Res<PageInfo>> {
         Box::pin(async {
-            main_thread(&self.app, |_| {
+            let (mut info, document, navigating) = main_thread(&self.app, |_| {
                 let browser = active()?;
-                Ok(Self::read_info(&browser))
+                let session = &browser.session;
+                Ok((Self::read_info(&browser), session.document.get() + 1, session.navigating.get()))
             })
-            .await
+            .await?;
+            if !navigating && self.usable.load(Ordering::Acquire) == document {
+                info.loading = false;
+            }
+            Ok(info)
         })
     }
 
@@ -1315,6 +1476,7 @@ impl BrowserDriver for LiveDriver {
         let url = url.to_owned();
         Box::pin(async move {
             let dest = browser_policy::destination(&url)?;
+            let since = now_ms();
             let notified = load_notify().notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
@@ -1343,12 +1505,13 @@ impl BrowserDriver for LiveDriver {
                 _ = notified => {}
                 _ = tokio::time::sleep(Duration::from_millis(150)) => {}
             }
-            self.wait_load_done(cancelled, NAV_TIMEOUT).await
+            self.wait_load_done(cancelled, NAV_TIMEOUT, Some(since)).await
         })
     }
 
     fn reload<'a>(&'a self, cancelled: &'a AtomicBool) -> BoxFut<'a, Res<PageInfo>> {
         Box::pin(async move {
+            let since = now_ms();
             let notified = load_notify().notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
@@ -1369,7 +1532,7 @@ impl BrowserDriver for LiveDriver {
                 _ = notified => {}
                 _ = tokio::time::sleep(Duration::from_millis(150)) => {}
             }
-            self.wait_load_done(cancelled, NAV_TIMEOUT).await
+            self.wait_load_done(cancelled, NAV_TIMEOUT, Some(since)).await
         })
     }
 
@@ -1400,22 +1563,26 @@ impl BrowserDriver for LiveDriver {
     }
 
     fn wait_idle<'a>(&'a self, cancelled: &'a AtomicBool) -> BoxFut<'a, Res<PageInfo>> {
-        Box::pin(async move { self.wait_load_done(cancelled, NAV_TIMEOUT).await })
+        Box::pin(async move { self.wait_load_done(cancelled, NAV_TIMEOUT, None).await })
     }
 
     fn settle<'a>(&'a self, cancelled: &'a AtomicBool) -> BoxFut<'a, Res<PageInfo>> {
         Box::pin(async move {
             tokio::time::sleep(Duration::from_millis(150)).await;
-            self.wait_load_done(cancelled, NAV_TIMEOUT).await
+            self.wait_load_done(cancelled, NAV_TIMEOUT, None).await
         })
     }
 
     fn act(&self, step: &ActionStep, selector: Option<&str>) -> BoxFut<'_, Res<DomOutcome>> {
-        self.act_with_mode(step, selector, false)
+        self.act_with_mode(step, selector, false, false)
     }
 
     fn act_autonomous(&self, step: &ActionStep, selector: Option<&str>) -> BoxFut<'_, Res<DomOutcome>> {
-        self.act_with_mode(step, selector, true)
+        self.act_with_mode(step, selector, true, false)
+    }
+
+    fn act_forced(&self, step: &ActionStep) -> BoxFut<'_, Res<DomOutcome>> {
+        self.act_with_mode(step, None, false, true)
     }
 
     fn dismiss_popup(&self, selector: Option<&str>) -> BoxFut<'_, Res<DomOutcome>> {
@@ -1563,6 +1730,7 @@ impl BrowserDriver for LiveDriver {
                 return Ok(LoginOutcome::default());
             };
             Ok(LoginOutcome {
+                has_password: val["hasVisiblePassword"] == true,
                 login_failed: val["loginFailed"] == true,
                 error_message: val["errorMessage"].as_str().map(|s| clip(&redact(s, true), 256).to_owned()),
             })
@@ -2327,6 +2495,36 @@ fn synthesize_recovery_patch(
     })
 }
 
+/// A sign-in passes through other sites and comes back; nothing is done on them meanwhile.
+async fn land(ctx: &RunContext<'_>, allowed: &[String], mut info: PageInfo) -> Res<PageInfo> {
+    let deadline = Instant::now() + ctx.driver.poll_interval() * 60;
+    while verify_origin(allowed, &info) == Err("origin_mismatch")
+        && verify_page_health(&info).is_ok()
+        && !ctx.cancelled.load(Ordering::Acquire)
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(ctx.driver.poll_interval()).await;
+        info = ctx.driver.wait_idle(ctx.cancelled).await?;
+    }
+    Ok(info)
+}
+
+/// Where to go on when the session of an earlier run is still signed in, and the login page never comes.
+async fn after_login(ctx: &RunContext<'_>, steps: &[ActionStep], i: usize) -> Res<Option<usize>> {
+    let login = |step: &ActionStep| matches!(step, ActionStep::VaultLogin { .. } | ActionStep::VaultFill { .. });
+    let Some(at) = (i..steps.len().min(i + 5)).find(|&at| login(&steps[at])) else {
+        return Ok(None);
+    };
+    if ctx.driver.login_outcome().await?.has_password || ctx.driver.challenge().await?.is_some() {
+        return Ok(None);
+    }
+    let Some(anchor) = steps.get(at + 1).and_then(ActionStep::anchor) else {
+        return Ok((at == i).then_some(at + 1));
+    };
+    let there = ActionStep::Wait { ms: None, anchor: Some(anchor.clone()), text: None, url_contains: None };
+    Ok(ctx.driver.act(&there, None).await?.ok.then_some(at + 1))
+}
+
 async fn verify_step_expectation(
     ctx: &RunContext<'_>,
     allowed_origins: &[String],
@@ -2601,6 +2799,7 @@ fn build_result(
 }
 
 async fn execute_engine(ctx: &RunContext<'_>, mut state: PausedRun) -> Res<EngineOutcome> {
+    answers().clear();
     ctx.driver.ensure_open().await?;
     if let Some(vp) = state.action.recorded_viewport {
         log(
@@ -2748,6 +2947,7 @@ async fn execute_engine(ctx: &RunContext<'_>, mut state: PausedRun) -> Res<Engin
 
         let step = state.action.steps[i].clone();
         ctx.driver.emit_playback(&make_snap("running", i, None, None, &state));
+        expect_dialogs(&state.action.steps, i);
 
         // If user explicitly invoked `ai_resume` from this stopped point, jump directly into autonomous recovery.
         let mut enter_autonomous: Option<String> = if state.force_ai_from_current {
@@ -2787,7 +2987,7 @@ async fn execute_engine(ctx: &RunContext<'_>, mut state: PausedRun) -> Res<Engin
                         );
                         return Ok(EngineOutcome::Finished(payload));
                     };
-                    let info = ctx.driver.navigate(&dest, ctx.cancelled).await?;
+                    let info = land(ctx, &state.action.allowed_origins, ctx.driver.navigate(&dest, ctx.cancelled).await?).await?;
                     if ctx.cancelled.load(Ordering::Acquire) {
                         let (_, payload) = finish_with("cancelled", i, &info, Some("cancelled"), None, None, None, &state);
                         return Ok(EngineOutcome::Finished(payload));
@@ -2827,8 +3027,17 @@ async fn execute_engine(ctx: &RunContext<'_>, mut state: PausedRun) -> Res<Engin
                         return Ok(EngineOutcome::Finished(payload));
                     }
                 }
+                ActionStep::Dialog { .. } => {
+                    // Asked and answered while the step before it ran, or a moment later.
+                    let rest = state.action.steps[i + 1..].iter().take_while(|s| matches!(s, ActionStep::Dialog { .. })).count();
+                    let deadline = Instant::now() + ctx.driver.poll_interval() * 25;
+                    while answers().len() > rest && Instant::now() < deadline && !ctx.cancelled.load(Ordering::Acquire) {
+                        tokio::time::sleep(ctx.driver.poll_interval()).await;
+                    }
+                    answers().truncate(rest);
+                }
                 ActionStep::Reload { .. } => {
-                    let info = ctx.driver.reload(ctx.cancelled).await?;
+                    let info = land(ctx, &state.action.allowed_origins, ctx.driver.reload(ctx.cancelled).await?).await?;
                     if let Err((code, msg)) = verify_page_health(&info) {
                         return Ok(fail_resumable(state, i, &info, code, msg));
                     }
@@ -2838,7 +3047,7 @@ async fn execute_engine(ctx: &RunContext<'_>, mut state: PausedRun) -> Res<Engin
                     }
                 }
                 ActionStep::Back { .. } => {
-                    let info = ctx.driver.go_back(ctx.cancelled).await?;
+                    let info = land(ctx, &state.action.allowed_origins, ctx.driver.go_back(ctx.cancelled).await?).await?;
                     if let Err((code, msg)) = verify_page_health(&info) {
                         return Ok(fail_resumable(state, i, &info, code, msg));
                     }
@@ -2848,7 +3057,7 @@ async fn execute_engine(ctx: &RunContext<'_>, mut state: PausedRun) -> Res<Engin
                     }
                 }
                 ActionStep::Forward { .. } => {
-                    let info = ctx.driver.go_forward(ctx.cancelled).await?;
+                    let info = land(ctx, &state.action.allowed_origins, ctx.driver.go_forward(ctx.cancelled).await?).await?;
                     if let Err((code, msg)) = verify_page_health(&info) {
                         return Ok(fail_resumable(state, i, &info, code, msg));
                     }
@@ -2867,7 +3076,7 @@ async fn execute_engine(ctx: &RunContext<'_>, mut state: PausedRun) -> Res<Engin
                     expected_origin,
                     ..
                 } => {
-                    let info = ctx.driver.wait_idle(ctx.cancelled).await?;
+                    let info = land(ctx, &state.action.allowed_origins, ctx.driver.wait_idle(ctx.cancelled).await?).await?;
                     if let Err((code, msg)) = verify_page_health(&info) {
                         return Ok(fail_resumable(state, i, &info, code, msg));
                     }
@@ -2886,7 +3095,28 @@ async fn execute_engine(ctx: &RunContext<'_>, mut state: PausedRun) -> Res<Engin
                         );
                         return Ok(EngineOutcome::Finished(payload));
                     }
-                    let reference = VaultRef::resolve(Some(vault_ref), None)?;
+                    let known = if vault_ref == UNASSIGNED_VAULT_REF {
+                        vault::list(ctx.config, Some(expected_origin))
+                            .unwrap_or_default()
+                            .into_iter()
+                            .max_by_key(|e| (e.last_used_at, e.updated_at))
+                            .map(|e| format!("vault://{}", e.id))
+                    } else {
+                        Some(vault_ref.clone())
+                    };
+                    let Some(known) = known else {
+                        return Ok(pause_with(
+                            state,
+                            i,
+                            true,
+                            &info,
+                            "vault_unassigned",
+                            Some(format!("No login for {expected_origin} is saved in the Vault; sign in, then resume")),
+                        ));
+                    };
+                    let reference = VaultRef::resolve(Some(&known), None)?;
+                    let looked = Instant::now();
+                    let mut signed_in = None;
                     // Always run Vault credentials exclusively via Rust Blind Auto-Fill (0B to LLM).
                     let deadline = Instant::now() + ctx.driver.step_timeout(&step);
                     let interval = ctx.driver.poll_interval();
@@ -2918,6 +3148,12 @@ async fn execute_engine(ctx: &RunContext<'_>, mut state: PausedRun) -> Res<Engin
                             );
                             return Ok(EngineOutcome::Finished(payload));
                         }
+                        if looked.elapsed() >= interval * 12 {
+                            signed_in = after_login(ctx, &state.action.steps, i).await?;
+                            if signed_in.is_some() {
+                                break;
+                            }
+                        }
                         login = ctx.driver.fill_login(reference.clone(), expected_origin.clone()).await?;
                     }
                     if ctx.cancelled.load(Ordering::Acquire) {
@@ -2925,9 +3161,13 @@ async fn execute_engine(ctx: &RunContext<'_>, mut state: PausedRun) -> Res<Engin
                         let (_, payload) = finish_with("cancelled", i, &live, Some("cancelled"), None, None, None, &state);
                         return Ok(EngineOutcome::Finished(payload));
                     }
+                    if let Some(next) = signed_in {
+                        i = next;
+                        continue;
+                    }
                     match login["status"].as_str().unwrap_or("blocked") {
                         "submitted" => {
-                            let after = ctx.driver.settle(ctx.cancelled).await?;
+                            let after = land(ctx, &state.action.allowed_origins, ctx.driver.settle(ctx.cancelled).await?).await?;
                             if let Err((code, msg)) = verify_page_health(&after) {
                                 return Ok(fail_resumable(state, i, &after, code, msg));
                             }
@@ -2950,7 +3190,17 @@ async fn execute_engine(ctx: &RunContext<'_>, mut state: PausedRun) -> Res<Engin
                                 return Ok(EngineOutcome::Finished(payload));
                             }
                             // Post-submit DOM/URL outcome check (0B password reads), including after error-page redirects.
-                            if let Ok(outcome) = ctx.driver.login_outcome().await {
+                            let mut outcome = ctx.driver.login_outcome().await;
+                            let deadline = Instant::now() + interval * 40;
+                            while matches!(&outcome, Ok(o) if o.has_password && !o.login_failed)
+                                && Instant::now() < deadline
+                                && !ctx.cancelled.load(Ordering::Acquire)
+                            {
+                                tokio::time::sleep(interval).await;
+                                ctx.driver.wait_idle(ctx.cancelled).await?;
+                                outcome = ctx.driver.login_outcome().await;
+                            }
+                            if let Ok(outcome) = outcome {
                                 if outcome.login_failed {
                                     let msg = outcome
                                         .error_message
@@ -2985,7 +3235,7 @@ async fn execute_engine(ctx: &RunContext<'_>, mut state: PausedRun) -> Res<Engin
                     text,
                     url_contains,
                 } => {
-                    let info = ctx.driver.wait_idle(ctx.cancelled).await?;
+                    let info = land(ctx, &state.action.allowed_origins, ctx.driver.wait_idle(ctx.cancelled).await?).await?;
                     if let Err(reason) = verify_origin(&state.action.allowed_origins, &info) {
                         let (_, payload) = finish_with("blocked", i, &info, Some(reason), None, None, None, &state);
                         return Ok(EngineOutcome::Finished(payload));
@@ -3041,7 +3291,7 @@ async fn execute_engine(ctx: &RunContext<'_>, mut state: PausedRun) -> Res<Engin
                     }
                 }
                 ActionStep::Scroll { .. } => {
-                    let info = ctx.driver.wait_idle(ctx.cancelled).await?;
+                    let info = land(ctx, &state.action.allowed_origins, ctx.driver.wait_idle(ctx.cancelled).await?).await?;
                     if let Err((code, msg)) = verify_page_health(&info) {
                         return Ok(fail_resumable(state, i, &info, code, msg));
                     }
@@ -3060,7 +3310,7 @@ async fn execute_engine(ctx: &RunContext<'_>, mut state: PausedRun) -> Res<Engin
                     }
                 }
                 ActionStep::FileInput { paths, .. } => {
-                    let info = ctx.driver.wait_idle(ctx.cancelled).await?;
+                    let info = land(ctx, &state.action.allowed_origins, ctx.driver.wait_idle(ctx.cancelled).await?).await?;
                     if let Err((code, msg)) = verify_page_health(&info) {
                         return Ok(fail_resumable(state, i, &info, code, msg));
                     }
@@ -3103,7 +3353,7 @@ async fn execute_engine(ctx: &RunContext<'_>, mut state: PausedRun) -> Res<Engin
                 | ActionStep::Check { .. }
                 | ActionStep::Key { .. }
                 | ActionStep::Extract { .. } => {
-                    let info = ctx.driver.wait_idle(ctx.cancelled).await?;
+                    let info = land(ctx, &state.action.allowed_origins, ctx.driver.wait_idle(ctx.cancelled).await?).await?;
                     if let Err((code, msg)) = verify_page_health(&info) {
                         return Ok(fail_resumable(state, i, &info, code, msg));
                     }
@@ -3293,7 +3543,7 @@ async fn execute_engine(ctx: &RunContext<'_>, mut state: PausedRun) -> Res<Engin
                         let interval = ctx.driver.poll_interval();
                         let mut dom = ctx.driver.act(&step, None).await?;
                         while !dom.ok
-                            && matches!(dom.reason.as_deref(), Some("not_found" | "not_ready"))
+                            && matches!(dom.reason.as_deref(), Some("not_found" | "not_ready" | "ambiguous" | "page_changed"))
                             && !ctx.cancelled.load(Ordering::Acquire)
                             && Instant::now() < deadline
                         {
@@ -3318,6 +3568,17 @@ async fn execute_engine(ctx: &RunContext<'_>, mut state: PausedRun) -> Res<Engin
                             let (_, payload) =
                                 finish_with("cancelled", i, &live, Some("cancelled"), None, None, None, &state);
                             return Ok(EngineOutcome::Finished(payload));
+                        }
+                        if !dom.ok && !is_optional_click {
+                            if matches!(step, ActionStep::Click { .. }) && dom.reason.as_deref() == Some("not_ready") {
+                                dom = ctx.driver.act_forced(&step).await?;
+                            }
+                            if matches!(dom.reason.as_deref(), Some("not_found" | "ambiguous")) {
+                                if let Some(next) = after_login(ctx, &state.action.steps, i).await? {
+                                    i = next;
+                                    continue;
+                                }
+                            }
                         }
                         if dom.reason.as_deref() == Some("password_field") {
                             let (_, payload) = finish_with(
@@ -3386,7 +3647,7 @@ async fn execute_engine(ctx: &RunContext<'_>, mut state: PausedRun) -> Res<Engin
                                 }
                             }
                         } else if matches!(step, ActionStep::Click { .. } | ActionStep::Key { submit: true, .. }) {
-                            let after = ctx.driver.settle(ctx.cancelled).await?;
+                            let after = land(ctx, &state.action.allowed_origins, ctx.driver.settle(ctx.cancelled).await?).await?;
                             if let Err((code, msg)) = verify_page_health(&after) {
                                 return Ok(fail_resumable(state, i, &after, code, msg));
                             }
@@ -5039,7 +5300,7 @@ async fn run_state(app: &AppHandle, state: PausedRun) -> Res<Value> {
     let _guard = RunningGuard { app: app.clone() };
 
     let core = app.state::<App>();
-    let driver = LiveDriver { app: app.clone() };
+    let driver = LiveDriver { app: app.clone(), usable: AtomicU64::new(0) };
     let ctx = RunContext {
         config: &core.config,
         db: &core.db,
@@ -5446,11 +5707,17 @@ pub async fn browser_record_start(app: AppHandle, url: Option<String>) -> Res<Va
 #[tauri::command(root = "crate")]
 pub async fn browser_record_pause(app: AppHandle) -> Res<Value> {
     main_thread(&app, |handle| {
+        let here = current().map(|browser| {
+            browser.session.sync_url(&browser.view);
+            let url = browser.session.state.borrow().url.clone();
+            url
+        });
         let token = RECORDER.with_borrow_mut(|rec| -> Res<String> {
             if !rec.active {
                 return Err("No active recording".into());
             }
             rec.paused = true;
+            rec.paused_url = here;
             rec.picking_extract = false;
             Ok(rec.token.clone())
         })?;
@@ -5467,11 +5734,18 @@ pub async fn browser_record_pause(app: AppHandle) -> Res<Value> {
 pub async fn browser_record_resume(app: AppHandle) -> Res<Value> {
     main_thread(&app, |handle| {
         let browser = active()?;
+        browser.session.sync_url(&browser.view);
+        let here = browser.session.state.borrow().url.clone();
         let token = RECORDER.with_borrow_mut(|rec| -> Res<String> {
             if !rec.active {
                 return Err("No active recording".into());
             }
             rec.paused = false;
+            // Whatever was opened meanwhile is where the next steps happen.
+            let left = rec.paused_url.take();
+            if left.is_some_and(|url| url != here) {
+                rec.push_navigate(&here);
+            }
             Ok(rec.token.clone())
         })?;
         inject_recorder(&browser, &token, true, true);
@@ -6658,6 +6932,7 @@ fi
             username_selector: None,
             password_selector: None,
             submit_selector: None,
+            action_origin: None,
             created_at: 1,
             updated_at: 1,
             last_used_at: None,
@@ -6680,6 +6955,7 @@ fi
             Recorded::Type {
                 anchor: StepAnchor::css("#note"),
                 text: "password=hunter2".into(),
+                login: false,
             },
         );
         assert_eq!(rec.steps.len(), 1);
@@ -7491,6 +7767,7 @@ echo '{{"type":"result","is_error":false}}'
         let inner = MockDriver::default();
         inner.page.lock().unwrap().url = "https://example.com/login".into();
         *inner.login_out.lock().unwrap() = LoginOutcome {
+            has_password: true,
             login_failed: true,
             error_message: Some("Invalid password".into()),
         };
@@ -7511,5 +7788,39 @@ echo '{{"type":"result","is_error":false}}'
         rec.record_event(None, "https://example.com/app", 1, Recorded::Scroll { anchor: None, dx: 0.0, dy: -300.0 });
         assert!(rec.steps.is_empty(), "net zero scroll should be popped: {:?}", rec.steps);
         let _ = tmp;
+    }
+
+    #[test]
+    fn a_page_question_gets_only_the_answer_recorded_for_it() {
+        let steps: Vec<ActionStep> = serde_json::from_value(json!([
+            {"kind":"click","anchor":{"css":"#del"}},
+            {"kind":"dialog","accept":true,"message":"Delete 1,200 rows?"},
+            {"kind":"click","anchor":{"css":"#next"}}
+        ]))
+        .unwrap();
+        answers().clear();
+        assert_eq!(answer("confirm", "Delete 3 rows?"), None);
+        expect_dialogs(&steps, 0);
+        assert_eq!(answer("alert", "Delete 3 rows?"), None);
+        assert_eq!(answer("confirm", "Delete the account?"), None);
+        assert_eq!(answer("confirm", "Delete 3 rows?"), Some((true, None)));
+        assert_eq!(answer("confirm", "Delete 3 rows?"), None);
+    }
+
+    #[test]
+    fn the_login_that_was_typed_replaces_the_guess_and_the_rest_of_its_form_comes_first() {
+        let mut rec = Recorder { active: true, token: "t".repeat(32), ..Recorder::default() };
+        let url = "https://example.com/login";
+        rec.record_event(None, url, 1, Recorded::PasswordDetected);
+        rec.record_event(None, url, 1, Recorded::Check { anchor: StepAnchor::css("#keep"), checked: true, login: true });
+        assert!(matches!(rec.steps[..], [ActionStep::Check { .. }, ActionStep::VaultLogin { .. }]));
+        let entry: VaultEntryMeta = serde_json::from_value(json!({
+            "id":"typed","name":"n","origin":"https://example.com","username":"alice","username_selector":null,
+            "password_selector":null,"submit_selector":null,"created_at":1,"updated_at":1,"last_used_at":null
+        }))
+        .unwrap();
+        assert!(rec.assign_login(&entry));
+        assert!(matches!(&rec.steps[1], ActionStep::VaultLogin { vault_ref, .. } if vault_ref == "vault://typed"));
+        assert!(rec.warnings.is_empty());
     }
 }

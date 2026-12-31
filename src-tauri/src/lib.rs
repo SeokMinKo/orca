@@ -94,6 +94,8 @@ fn open_window(app: &tauri::App, dark: Option<bool>, background: bool) -> tauri:
         .min_inner_size(900.0, 560.0)
         .visible(!background)
         .focused(!background)
+        // On Windows it would keep dropped images from the page.
+        .disable_drag_drop_handler()
         .on_navigation(allow_local_navigation);
     #[cfg(target_os = "macos")]
     {

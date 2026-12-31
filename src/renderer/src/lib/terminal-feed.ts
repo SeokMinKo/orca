@@ -1,4 +1,5 @@
 import { call, on, report, type Exit } from './ipc'
+import { t } from './i18n'
 
 type Attached = { backlog: string; end: number; exit: Exit | null }
 type Chunk = { end: number; data: string }
@@ -87,7 +88,7 @@ export function openTerminal(id: number, sink: TerminalSink): { feed: TerminalFe
   feeds.set(id, entry)
   call<Attached>('pty_attach', { id }).then(
     (attached) => feeds.get(id) === entry && feed.attach(attached),
-    (error) => report('Could not open the terminal', error)
+    (error) => report(t('Could not open the terminal'), error)
   )
   return {
     feed,

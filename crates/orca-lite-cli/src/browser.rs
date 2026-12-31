@@ -325,6 +325,7 @@ fn vault(rest: &[String]) -> Res<Value> {
                 username_selector: args.text("userHint").map(str::to_owned),
                 password_selector: args.text("passHint").map(str::to_owned),
                 submit_selector: args.text("submitHint").map(str::to_owned),
+                action_origin: None,
             };
             let stdin = std::io::stdin();
             if stdin.is_terminal() {

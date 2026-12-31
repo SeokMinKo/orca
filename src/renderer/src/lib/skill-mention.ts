@@ -1,4 +1,5 @@
 import type { UnifiedSkill } from './ipc'
+import { t } from './i18n'
 
 /** The `@word` the caret is in. Only one at the start of a line or after a space: `user@example.com` is an address. */
 export function mentionAt(text: string, caret: number): { start: number; query: string } | null {
@@ -55,5 +56,5 @@ export function filterSkills(all: UnifiedSkill[], query: string): UnifiedSkill[]
 }
 
 export const SOURCES: Record<UnifiedSkill['source'], string> = {
-  bot: 'Bot', workspace: 'Workspace', browser_action: 'Browser', skill_md: 'SKILL.md', shared: 'SKILL.md · Shared', builtin: 'SKILL.md · Built-in'
+  bot: t('Bot'), workspace: t('Workspace'), browser_action: t('Browser'), skill_md: 'SKILL.md', shared: 'SKILL.md · Shared', builtin: 'SKILL.md · Built-in'
 }

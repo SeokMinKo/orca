@@ -36,6 +36,7 @@ export type GitStatus = {
   upstream: string | null
   ahead: number
   behind: number
+  merging?: boolean
   files: FileChange[]
 }
 export type Commit = {

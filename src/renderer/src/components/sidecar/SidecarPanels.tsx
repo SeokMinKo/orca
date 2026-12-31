@@ -8,6 +8,7 @@ import { call, on, type BotItem } from '@/lib/ipc'
 import type { View } from '@/lib/sidecar'
 import { useLoad } from '@/lib/use-load'
 import { findWorktree, isRailTab, openBot, openInEditor, useApp } from '@/store/app-store'
+import { t } from '@/lib/i18n'
 import { STATUSES } from '../bots/ItemBoard'
 import { Directory, fileView } from '../files/FilesPane'
 import { DiffFileView } from '../git/DiffView'
@@ -46,9 +47,9 @@ function Diff({ workspace }: { workspace: string }) {
   return (
     <>
       {diff.error ? <ErrorNote retry={reload}>{diff.error}</ErrorNote> : null}
-      {files?.length === 0 ? <Empty title="No uncommitted changes" /> : (
+      {files?.length === 0 ? <Empty title={t('No uncommitted changes')} /> : (
         <div className="scrollbar-editor grid min-h-0 flex-1 auto-rows-max gap-2 overflow-y-auto p-2">
-          {diff.data?.truncated ? <p role="status" className="text-xs text-status-warning-text">This diff is too large to show in full.</p> : null}
+          {diff.data?.truncated ? <p role="status" className="text-xs text-status-warning-text">{t('This diff is too large to show in full.')}</p> : null}
           {files?.map((file) => <DiffFileView key={file.path} file={file} review={review} />)}
         </div>
       )}
@@ -72,7 +73,7 @@ function Items() {
   return (
     <>
       {items.error ? <ErrorNote retry={reload}>{items.error}</ErrorNote> : null}
-      {open?.length === 0 ? <Empty title="No open items" /> : (
+      {open?.length === 0 ? <Empty title={t('No open items')} /> : (
         <ul className="scrollbar-sleek grid min-h-0 flex-1 auto-rows-max gap-1.5 overflow-y-auto p-3">
           {open?.map((item) => (
             <li key={item.id}>
@@ -96,10 +97,10 @@ const SidecarBrowser = lazy(() => import('./SidecarBrowser'))
 const SidecarCmdPane = lazy(() => import('./SidecarCmdPane'))
 
 export const PANELS: readonly { tab: string; label: string; icon?: LucideIcon }[] = [
-  { tab: ':files', label: 'Files' },
-  { tab: ':diff', label: 'Diff' },
-  { tab: ':items', label: 'Bot Items' },
-  { tab: ':browser', label: 'Browser' },
+  { tab: ':files', label: t('Files') },
+  { tab: ':diff', label: t('Diff') },
+  { tab: ':items', label: t('Bot Items') },
+  { tab: ':browser', label: t('Browser') },
   { tab: ':cmd', label: 'CMD', icon: Terminal },
   ...RAIL_TABS.map(({ tab, label }) => ({ tab, label }))
 ]
@@ -136,15 +137,15 @@ export function usePanelView(tab: string | undefined): View | null {
     }
   }
   if (tab === ':items') {
-    return { label: 'Bot Items', read: async () => ({ kind: 'other', label: 'Bot Items', title: 'Bot Items',
-      content: (await call<BotItem[]>('items_list', { bot: null })).filter(isOpen).map((item) => `#${item.id} ${item.title} · ${statusOf(item)} · ${item.bot}`).join('\n') || 'No open items' }) }
+    return { label: t('Bot Items'), read: async () => ({ kind: 'other', label: t('Bot Items'), title: t('Bot Items'),
+      content: (await call<BotItem[]>('items_list', { bot: null })).filter(isOpen).map((item) => `#${item.id} ${item.title} · ${statusOf(item)} · ${item.bot}`).join('\n') || t('No open items') }) }
   }
   if (!workspace) return null
-  if (tab === ':files') return { label: path ? baseName(path) : 'Files', read: () => fileView(workspace, path) }
+  if (tab === ':files') return { label: path ? baseName(path) : t('Files'), read: () => fileView(workspace, path) }
   if (tab !== ':diff') return null
-  return { label: 'Diff', read: async () => {
+  return { label: t('Diff'), read: async () => {
     const { patch, truncated } = await readDiff(workspace)
-    return { kind: 'diff', label: 'Diff', title: 'Uncommitted changes', cwd: workspace, language: 'diff', truncated, content: patch || 'No uncommitted changes' }
+    return { kind: 'diff', label: t('Diff'), title: t('Uncommitted changes'), cwd: workspace, language: 'diff', truncated, content: patch || t('No uncommitted changes') }
   } }
 }
 
@@ -165,7 +166,7 @@ export function QuickPanel({ tab }: { tab: string }) {
     return <RailPanel tab={tab} />
   }
   if (!workspace) {
-    return <Empty title="No worktree is open" />
+    return <Empty title={t('No worktree is open')} />
   }
   return tab === ':files' ? <Files key={workspace} workspace={workspace} /> : <Diff key={workspace} workspace={workspace} />
 }

@@ -38,7 +38,7 @@ Windows에서는 터미널이 ConPTY, 데몬이 named pipe, Computer Use가 원�
 
 ### 처음 설정
 
-에이전트는 **Settings → Agents**에서 설정하고 각 CLI에서 직접 로그인합니다. `⌘K` 또는 `⌘P`로 명령과 파일을 찾고, `⌘1`부터 `⌘4`까지 Chat, Terminal, Files, Changes를 전환합니다. `⌘,`는 설정, `⌘S`는 저장, `⌘↩`는 커밋입니다.
+에이전트는 **Settings → Agents**에서 설정하고 각 CLI에서 직접 로그인합니다. `⌘K` 또는 `⌘P`로 명령과 파일을 찾고, `⌘1`부터 `⌘4`까지 Chat, Terminal, Files, Changes를 전환합니다. `⌘,`는 설정, `⌘S`는 저장, `⌘↩`는 커밋입니다. 전체 목록은 `⌘/`로 엽니다. Windows에서 터미널에 포커스가 있으면 `Ctrl+P`, `Ctrl+K`, `Ctrl+Q`, `Ctrl+\`, `Ctrl+/`는 셸이 받고, `Ctrl+Shift+P`로 명령을 찾습니다. 답변 중에 `Enter`는 메시지를 대기열에 넣고, `⌘↩`는 답변을 멈추고 같은 세션에서 바로 이어 보냅니다(Steer). 화면 문구는 한국어이며 `src/renderer/src/lib/ko.ts`에 있습니다.
 
 ## Phase 3 핵심 기능
 

@@ -1,3 +1,5 @@
+import { t } from './i18n'
+
 export const baseName = (path: string): string => path.split(/[\\/]/).filter(Boolean).pop() ?? path
 
 export const dirName = (path: string): string => path.slice(0, Math.max(0, path.search(/[\\/][^\\/]*$/)))
@@ -5,16 +7,16 @@ export const dirName = (path: string): string => path.slice(0, Math.max(0, path.
 export function timeAgo(ms: number, now = Date.now()): string {
   const minutes = Math.floor((now - ms) / 60_000)
   if (minutes < 1) {
-    return 'now'
+    return t('now')
   }
   if (minutes < 60) {
-    return `${minutes}m`
+    return t`${minutes}m`
   }
   if (minutes < 60 * 24) {
-    return `${Math.floor(minutes / 60)}h`
+    return t`${Math.floor(minutes / 60)}h`
   }
   return minutes < 60 * 24 * 30
-    ? `${Math.floor(minutes / 1440)}d`
+    ? t`${Math.floor(minutes / 1440)}d`
     : new Date(ms).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' })
 }
 

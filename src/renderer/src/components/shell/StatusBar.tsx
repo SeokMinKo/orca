@@ -6,6 +6,7 @@ import { perfDetails, perfLabels } from '@/lib/perf'
 import { activePlace, isUsable, usePerfMetrics } from '@/lib/status-line'
 import { reasonText } from '@/lib/reasons'
 import { goTo, preferredAgent, useApp } from '@/store/app-store'
+import { t } from '@/lib/i18n'
 import { FullAccessBadge } from '../chat/AgentPicker'
 
 /** Only numbers the CLI reported; what it left out is left out here too. */
@@ -18,14 +19,14 @@ function Measured({ usage, current }: { usage: ThreadUsage; current: boolean }) 
   const partial = usage.repliesWithCost < usage.replies
   return (
     <>
-      {current && context.length > 0 ? <span title="Context window in use after the latest reply">Context {context.join(' · ')}</span> : null}
+      {current && context.length > 0 ? <span title={t('Context window in use after the latest reply')}>{t`Context ${context.join(' · ')}`}</span> : null}
       {(!current || context.length === 0) && (usage.inputTokens !== null || usage.outputTokens !== null) ? (
-        <span title="Tokens of this chat, as the CLI reported them">
+        <span title={t('Tokens of this chat, as the CLI reported them')}>
           {[[usage.inputTokens, 'in'], [usage.outputTokens, 'out']].filter(([n]) => n !== null).map(([n, what]) => `${compact(n as number)} ${what}`).join(' · ')}
         </span>
       ) : null}
       {usage.costUsd !== null ? (
-        <span title={partial ? `Only ${usage.repliesWithCost} of ${usage.replies} replies reported a cost` : 'Cost of this chat, as the CLI reported it'}>
+        <span title={partial ? t`Only ${usage.repliesWithCost} of ${usage.replies} replies reported a cost` : t('Cost of this chat, as the CLI reported it')}>
           {dollars(usage.costUsd)}{partial ? '+' : ''}
         </span>
       ) : null}
@@ -90,17 +91,17 @@ export function StatusBar() {
     const { bot, chat } = activePlace(state)
     return (chat?.mode ?? bot?.mode) === 'full'
   })
-  const trouble = !line?.config ? null : !line.approved ? 'Status line not approved' : run && !isUsable(run) ? 'Status line failed' : null
+  const trouble = !line?.config ? null : !line.approved ? t('Status line not approved') : run && !isUsable(run) ? t('Status line failed') : null
   const custom = line?.approved && isUsable(run)
   return (
-    <footer aria-label="Status bar"
+    <footer aria-label={t('Status bar')}
       className="flex min-h-6 shrink-0 items-center gap-4 bg-shell-frame px-3 py-1 text-2xs leading-4 text-muted-foreground tabular-nums select-none">
       <div className="min-w-0 flex-1">{custom ? <AnsiText text={run.stdout} /> : <DefaultStatus />}</div>
       {/* The user's own line cannot hide it. */}
       {full ? <FullAccessBadge /> : null}
       {fallback ? (
-        <span className="shrink-0 text-status-warning-text" title={`${fallback.from} could not answer (${reasonText(fallback.category)})`}>
-          Fallback: {fallback.from} → {fallback.to.agentId}{fallback.to.model ? ` (${fallback.to.model})` : ''}
+        <span className="shrink-0 text-status-warning-text" title={t`${fallback.from} could not answer (${reasonText(fallback.category)})`}>
+          {t`Fallback: ${fallback.from} → ${fallback.to.agentId}${fallback.to.model ? ` (${fallback.to.model})` : ''}`}
         </span>
       ) : null}
       {trouble ? (

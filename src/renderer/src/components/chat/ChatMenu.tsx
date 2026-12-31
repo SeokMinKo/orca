@@ -27,7 +27,9 @@ function focusItem(item: HTMLElement | null | undefined): void {
 }
 
 /** The menu of a right click in a chat. Its slot and role make the page of the built-in browser step aside. */
-export function ChatMenu({ x, y, groups, onClose }: { x: number; y: number; groups: ChatMenuItem[][]; onClose: () => void }) {
+export function ChatMenu({ x, y, groups, label: name = '채팅 메뉴', onClose }: {
+  x: number; y: number; groups: ChatMenuItem[][]; label?: string; onClose: () => void
+}) {
   const menu = useRef<HTMLDivElement>(null)
   const back = useRef(document.activeElement)
   const close = useRef(onClose)
@@ -68,7 +70,7 @@ export function ChatMenu({ x, y, groups, onClose }: { x: number; y: number; grou
     event.stopPropagation()
   }
   return createPortal(
-    <div ref={menu} data-slot="popover-content" role="menu" aria-label="채팅 메뉴" onKeyDown={onKeyDown}
+    <div ref={menu} data-slot="popover-content" role="menu" aria-label={name} onKeyDown={onKeyDown}
       // A press here must not take the selection away.
       onMouseDown={(event) => event.preventDefault()}
       className={cn(MENU_SURFACE_CLASS, 'scrollbar-sleek fixed z-[60] max-h-[calc(100vh-16px)] max-w-[calc(100vw-16px)] min-w-56 overflow-y-auto')}>

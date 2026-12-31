@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { File, GitBranch, LogOut, MessageSquarePlus, Monitor, Moon, PanelRight, Plus, Power, Sun, Trash2 } from 'lucide-react'
+import { Bot as BotIcon, File, GitBranch, Keyboard, LogOut, MessageSquarePlus, Monitor, Moon, PanelRight, Plus, Power, Sun, Trash2 } from 'lucide-react'
 import {
   CommandDialog,
   CommandEmpty,
@@ -9,31 +9,33 @@ import {
   CommandList
 } from '@/components/ui/command'
 import { baseName } from '@/lib/format'
-import { call, report, type Theme } from '@/lib/ipc'
+import { call, report, type Bot, type Theme } from '@/lib/ipc'
 import { formatShortcut } from '@/lib/keyboard/shortcut-platform'
 import { changeWindow } from '@/lib/sidecar'
 import { useLoad } from '@/lib/use-load'
-import { allWorktrees, findWorktree, goTo, openInEditor, PAGES, updateSettings, useApp } from '@/store/app-store'
+import { allWorktrees, findWorktree, goTo, openBot, openInEditor, PAGES, updateSettings, useApp } from '@/store/app-store'
 import { SIDECAR_KEYS } from '@/lib/sidecar'
+import { t } from '@/lib/i18n'
+import { SETTINGS_SECTIONS } from '../settings/sections'
 import { PAGE_LABELS } from './AppRail'
 import { TAB_LABELS } from '../workspace/tab-labels'
 
 const THEMES: { theme: Theme; label: string; icon: typeof Sun }[] = [
-  { theme: 'light', label: 'Light theme', icon: Sun },
-  { theme: 'dark', label: 'Dark theme', icon: Moon },
-  { theme: 'system', label: 'Match the system theme', icon: Monitor }
+  { theme: 'light', label: t('Light theme'), icon: Sun },
+  { theme: 'dark', label: t('Dark theme'), icon: Moon },
+  { theme: 'system', label: t('Match the system theme'), icon: Monitor }
 ]
 const QUITS = [
-  { label: 'Quit and keep terminals running', icon: LogOut },
-  { label: 'Quit and stop all terminals', icon: Power }
+  { label: t('Quit and keep terminals running'), icon: LogOut },
+  { label: t('Quit and stop all terminals'), icon: Power }
 ]
 const SIDECARS = [
   {
-    label: 'Toggle sidecar',
+    label: t('Toggle sidecar'),
     keys: SIDECAR_KEYS,
     run: () => updateSettings({ sidecarOpen: !useApp.getState().settings.sidecarOpen })
   },
-  { label: 'Open sidecar window', keys: null, run: () => void changeWindow({ visible: true }) }
+  { label: t('Open sidecar window'), keys: null, run: () => void changeWindow({ visible: true }) }
 ]
 const MAX_FILES = 50
 
@@ -86,6 +88,7 @@ function Results({ query, scope, run }: { query: string; scope: string; run: (ac
   const files = useLoad(`files:${workspace}`, () =>
     workspace ? call<string[]>('fs_files', { workspace }) : Promise.resolve([])
   )
+  const bots = useLoad('palette-bots', async () => (await call<Bot[] | null>('bots_list')) ?? [])
   const [result, setResult] = useState<{ query: string; scope: string; hits: Hit[] }>()
   useEffect(() => {
     if (!query.trim()) return
@@ -93,7 +96,7 @@ function Results({ query, scope, run }: { query: string; scope: string; run: (ac
     const timer = setTimeout(() => {
       call<Hit[]>('search_query', { query, scope, limit: 30 }).then((hits) => {
         if (active) setResult({ query, scope, hits: hits ?? [] })
-      }).catch((e) => { if (active) report('Search failed', e) })
+      }).catch((e) => { if (active) report(t('Search failed'), e) })
     }, 180)
     return () => { active = false; clearTimeout(timer) }
   }, [query, scope])
@@ -109,15 +112,17 @@ function Results({ query, scope, run }: { query: string; scope: string; run: (ac
   )
   const pages = PAGES.filter((page) => shows('go to', PAGE_LABELS[page].label))
   const tabs = workspace ? TAB_LABELS.filter(({ label }) => shows('go to', label)) : []
+  const foundBots = wanted ? (bots.data ?? []).filter(({ name, slug }) => shows('bot', name, slug)) : []
+  const sections = wanted ? SETTINGS_SECTIONS.filter(({ label, words }) => shows('settings', label, words)) : []
   const themes = THEMES.filter(({ label }) => shows(label))
   const sidecars = SIDECARS.filter(({ label }) => shows(label))
   const quits = QUITS.filter(({ label }) => shows(label))
   return (
     <CommandList>
-      <CommandEmpty>No results</CommandEmpty>
-      {hits.length > 0 && <CommandGroup heading="Search results">
+      <CommandEmpty>{t('No results')}</CommandEmpty>
+      {hits.length > 0 && <CommandGroup heading={t('Search results')}>
         {hits.map((hit) => <CommandItem key={hit.type + hit.id} value={hit.type + ':' + hit.id}
-          onSelect={() => run(() => void navigate(hit).catch((e) => report('Could not open result', e)))}>
+          onSelect={() => run(() => void navigate(hit).catch((e) => report(t('Could not open result'), e)))}>
           <span className="grid min-w-0 gap-1">
             <span className="truncate">{hit.snippet}</span>
             <span className="truncate text-xs text-muted-foreground">
@@ -128,7 +133,7 @@ function Results({ query, scope, run }: { query: string; scope: string; run: (ac
       </CommandGroup>}
       {scope === 'all' && <>
       {trees.length > 0 ? (
-        <CommandGroup heading="Worktrees">
+        <CommandGroup heading={t('Worktrees')}>
           {trees.map(({ repo, tree }) => (
             <CommandItem
               key={tree.path}
@@ -143,7 +148,7 @@ function Results({ query, scope, run }: { query: string; scope: string; run: (ac
         </CommandGroup>
       ) : null}
       {wanted && files.data ? (
-        <CommandGroup heading="Files">
+        <CommandGroup heading={t('Files')}>
           {matchFiles(files.data, wanted).map((file) => (
             <CommandItem key={file} value={`file:${file}`} onSelect={() => run(() => openInEditor(file))}>
               <File />
@@ -153,8 +158,32 @@ function Results({ query, scope, run }: { query: string; scope: string; run: (ac
           ))}
         </CommandGroup>
       ) : null}
+      {foundBots.length > 0 ? (
+        <CommandGroup heading={t('Bots')}>
+          {foundBots.map(({ slug, name }) => (
+            <CommandItem key={slug} value={`bot:${slug}`} onSelect={() => run(() => openBot(slug, 'chat'))}>
+              <BotIcon />
+              <span className="truncate">{name}</span>
+              <span className="ml-auto truncate text-xs text-muted-foreground">{slug}</span>
+            </CommandItem>
+          ))}
+        </CommandGroup>
+      ) : null}
+      {sections.length > 0 ? (
+        <CommandGroup heading={t('Settings')}>
+          {sections.map(({ section, label, icon: Icon }) => (
+            <CommandItem key={section} value={`settings:${section}`} onSelect={() => run(() => {
+              useApp.setState({ settingsSection: section })
+              goTo({ page: 'settings' })
+            })}>
+              <Icon />
+              {label}
+            </CommandItem>
+          ))}
+        </CommandGroup>
+      ) : null}
       {pages.length + tabs.length > 0 ? (
-        <CommandGroup heading="Go to">
+        <CommandGroup heading={t('Go to')}>
           {tabs.map(({ tab, label, icon: Icon }) => (
             <CommandItem key={tab} value={`tab:${tab}`} onSelect={() => run(() => goTo({ page: 'workspaces', tab }))}>
               <Icon />
@@ -172,12 +201,12 @@ function Results({ query, scope, run }: { query: string; scope: string; run: (ac
           })}
         </CommandGroup>
       ) : null}
-      {shows('add repository') || shows('new worktree') || removable || themes.length + quits.length + sidecars.length > 0 ? (
-        <CommandGroup heading="Actions">
+      {shows('add repository') || shows('new worktree') || shows('keyboard shortcuts') || removable || themes.length + quits.length + sidecars.length > 0 ? (
+        <CommandGroup heading={t('Actions')}>
           {shows('add repository') ? (
             <CommandItem value="add-repo" onSelect={() => run(() => useApp.setState({ dialog: { kind: 'add-repo' } }))}>
               <Plus />
-              Add repository
+              {t('Add repository')}
             </CommandItem>
           ) : null}
           {(repos ?? [])
@@ -189,16 +218,23 @@ function Results({ query, scope, run }: { query: string; scope: string; run: (ac
                 onSelect={() => run(() => useApp.setState({ dialog: { kind: 'add-worktree', repo } }))}
               >
                 <MessageSquarePlus />
-                New worktree in {repo.name}
+                {t`New worktree in ${repo.name}`}
               </CommandItem>
             ))}
+          {shows('keyboard shortcuts') ? (
+            <CommandItem value="shortcuts" onSelect={() => run(() => useApp.setState({ shortcutsOpen: true }))}>
+              <Keyboard />
+              {t('Keyboard shortcuts')}
+              <span className="ml-auto text-xs text-muted-foreground">{formatShortcut('CmdOrCtrl+/')}</span>
+            </CommandItem>
+          ) : null}
           {removable ? (
             <CommandItem
               value="remove-worktree"
               onSelect={() => run(() => useApp.setState({ dialog: { kind: 'remove-worktree', ...removable } }))}
             >
               <Trash2 />
-              Remove worktree
+              {t('Remove worktree')}
               <span className="ml-auto truncate text-xs text-muted-foreground">
                 {removable.tree.branch ?? baseName(removable.tree.path)}
               </span>
@@ -239,23 +275,23 @@ export function CommandPalette() {
   const [query, setQuery] = useState('')
   const [scope, setScope] = useState('all')
   const index = useLoad('search-index', () => call<Index>('search_index_status'))
-  const counts = index.data?.counts
   const setOpen = (paletteOpen: boolean): void => {
     useApp.setState({ paletteOpen })
     setQuery('')
   }
   return (
     <CommandDialog open={open} onOpenChange={setOpen} shouldFilter={false}>
-      <CommandInput placeholder="Search worktrees, files and actions" value={query} onValueChange={setQuery} />
+      <CommandInput placeholder={t('Search worktrees, files and actions')} value={query} onValueChange={setQuery} />
       <div className="flex items-center gap-3 border-b px-3 py-2 text-xs text-muted-foreground">
-        <select aria-label="Search scope" className="rounded-md border bg-background px-2 py-1 text-foreground"
+        <select aria-label={t('Search scope')} className="rounded-md border bg-background px-2 py-1 text-foreground"
           value={scope} onKeyDown={(e) => { if (e.key !== 'Escape') e.stopPropagation() }}
           onChange={(e) => setScope(e.target.value)}>
-          <option value="all">All</option><option value="messages">Messages</option>
-          <option value="items">Items</option><option value="memory">Memory</option>
+          <option value="all">{t('All')}</option><option value="messages">{t('Messages')}</option>
+          <option value="items">{t('Items')}</option><option value="memory">{t('Memory')}</option>
         </select>
-        <span>FTS5 · {index.error ?? (counts ? (index.data?.ready ? 'Ready' : 'Incomplete') +
-          ' · ' + counts.messages + ' messages · ' + counts.items + ' items · ' + counts.memory + ' notes' : 'Checking index…')}</span>
+        {index.error || index.data && !index.data.ready ? (
+          <span role="status">{index.error ?? t('Older messages are still being prepared for search.')}</span>
+        ) : null}
       </div>
       {open ? (
         <Results

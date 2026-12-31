@@ -7,9 +7,11 @@ use orca_lite_core::storage::{Automation, RunOutcome};
 use serde_json::json;
 use std::process::Command;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const RUN_LIMIT: Duration = Duration::from_secs(60 * 60);
+const STOP_LIMIT: Duration = Duration::from_secs(15);
+const LATE: &str = "Stopped after 60 minutes";
 
 /// Starts what is due now; returns how long until the next automation.
 pub fn run_due(daemon: &Arc<Daemon>) -> Res<Option<Duration>> {
@@ -42,7 +44,8 @@ pub fn start(daemon: &Arc<Daemon>, run: i64, automation: Automation, input: Opti
                 "automation": automation.id, "run": run, "exitCode": outcome.exit_code, "error": outcome.error,
             }),
         );
-        if let Err(e) = daemon.db.finish_automation_run(run, &outcome) {
+        let removed = matches!(daemon.db.run_status(run), Ok(None));
+        if let Err(e) = if removed { Ok(()) } else { daemon.db.finish_automation_run(run, &outcome) } {
             log("error", "automation_not_recorded", json!({ "run": run, "error": e }));
         }
         daemon.tell_apps(&json!(orca_lite_core::daemon_proto::Event::Automation {
@@ -58,7 +61,7 @@ pub fn start(daemon: &Arc<Daemon>, run: i64, automation: Automation, input: Opti
 /// Commands and bot turns share the scheduler and shutdown accounting.
 fn execute(daemon: &Arc<Daemon>, run: i64, automation: &Automation, input: Option<&str>) -> Res<RunOutcome> {
     let cancelled = || match daemon.db.run_status(run) {
-        Ok(s) => s != "running",
+        Ok(status) => status.as_deref() != Some("running"),
         Err(error) => {
             log("error", "automation_status_failed", json!({"run":run,"error":error}));
             true
@@ -72,17 +75,28 @@ fn execute(daemon: &Arc<Daemon>, run: i64, automation: &Automation, input: Optio
         let (accepted, result) = daemon.submit(json!({"bot":automation.bot,"body":body,"chat":"new"}))?;
         let thread = accepted["threadId"].as_i64().ok_or("Scheduled chat missing")?;
         let message = accepted["messageId"].as_i64().ok_or("Scheduled message missing")?;
+        let started = Instant::now();
+        let mut stopping: Option<(Instant, bool)> = None;
         loop {
             match result.recv_timeout(Duration::from_millis(50)) {
+                Ok(outcome) if stopping.is_some_and(|(_, late)| late) => {
+                    return Ok(RunOutcome { error: Some(LATE.into()), ..outcome });
+                }
                 Ok(outcome) => return Ok(outcome),
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err("Scheduled bot stopped".into()),
-                Err(_) if cancelled() => {
-                    if let Err(error) = daemon.runner.cancel_message(thread, message) {
-                        log("warn", "automation_cancel_race", json!({"run":run,"error":error}));
-                    }
-                    return result.recv().map_err(|_| "Scheduled bot stopped".into());
-                }
                 Err(_) => {}
+            }
+            let late = started.elapsed() >= RUN_LIMIT;
+            if stopping.is_none() && (late || cancelled()) {
+                stopping = Some((Instant::now(), late));
+            }
+            if let Some((since, late)) = stopping {
+                // Asked again each time: a turn that is only just starting cannot be cancelled yet.
+                let asked = daemon.runner.cancel_message(thread, message);
+                if since.elapsed() >= STOP_LIMIT {
+                    log("warn", "automation_cancel_race", json!({"run":run,"error":asked.err()}));
+                    return Err(if late { LATE } else { "Scheduled bot did not stop in time" }.into());
+                }
             }
         }
     };

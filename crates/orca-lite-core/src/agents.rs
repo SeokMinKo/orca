@@ -439,6 +439,11 @@ fn full_access(kind: Kind) -> Vec<String> {
     })
 }
 
+fn session_is_gone(error: Option<&str>) -> bool {
+    let error = error.unwrap_or_default().to_lowercase();
+    ["no conversation found", "session not found", "no such session", "no rollout found"].iter().any(|sign| error.contains(sign))
+}
+
 // Only daemon jobs have a sender. The sibling CLI is first on the child PATH.
 // Workers may only report to their run. Bots may send and reply to local mail.
 fn allow_job_mail(args: &mut Vec<String>, env: &[(String, String)]) {
@@ -476,8 +481,77 @@ const WORKSPACE_VERIFY_BASH_TOOLS: &[&str] = &[
     "Bash(git status)", "Bash(git status *)",
     "Bash(git diff)", "Bash(git diff *)",
     "Bash(git log)", "Bash(git log *)",
+    "Bash(pnpm test)", "Bash(pnpm test *)",
+    "Bash(pnpm run test)", "Bash(pnpm run test *)",
+    "Bash(pnpm run typecheck)", "Bash(pnpm run typecheck *)",
+    "Bash(pnpm run lint)", "Bash(pnpm run lint *)",
+    "Bash(pnpm run build)", "Bash(pnpm run build *)",
+    "Bash(yarn test)", "Bash(yarn test *)",
+    "Bash(yarn run test)", "Bash(yarn run test *)",
+    "Bash(yarn run typecheck)", "Bash(yarn run typecheck *)",
+    "Bash(yarn run lint)", "Bash(yarn run lint *)",
+    "Bash(yarn run build)", "Bash(yarn run build *)",
+    "Bash(bun test)", "Bash(bun test *)",
+    "Bash(bun run test)", "Bash(bun run test *)",
+    "Bash(bun run typecheck)", "Bash(bun run typecheck *)",
+    "Bash(bun run lint)", "Bash(bun run lint *)",
+    "Bash(bun run build)", "Bash(bun run build *)",
+    "Bash(npm run check)", "Bash(npm run check *)",
+    "Bash(npx vitest run)", "Bash(npx vitest run *)",
+    "Bash(npx tsc --noEmit)", "Bash(npx tsc --noEmit *)",
+    "Bash(npx eslint)", "Bash(npx eslint *)",
+    "Bash(cargo build)", "Bash(cargo build *)",
+    "Bash(cargo fmt)", "Bash(cargo fmt *)",
+    "Bash(python -m pytest)", "Bash(python -m pytest *)",
+    "Bash(python -m unittest)", "Bash(python -m unittest *)",
+    "Bash(py -m pytest)", "Bash(py -m pytest *)",
+    "Bash(uv run pytest)", "Bash(uv run pytest *)",
+    "Bash(go build)", "Bash(go build *)",
+    "Bash(go vet)", "Bash(go vet *)",
+    "Bash(dotnet test)", "Bash(dotnet test *)",
+    "Bash(dotnet build)", "Bash(dotnet build *)",
+    "Bash(make test)", "Bash(make test *)",
+    "Bash(mvn test)", "Bash(mvn test *)",
+    "Bash(gradlew test)", "Bash(gradlew test *)",
+    "Bash(./gradlew test)", "Bash(./gradlew test *)",
+    "Bash(git show)", "Bash(git show *)",
+    "Bash(git branch --list)", "Bash(git branch --list *)",
     "Bash(orca-lite cmd *)",
 ];
+
+/// Commands the user added in the settings; each also runs with arguments of its own.
+pub const EXTRA_BASH: &str = "workspaceExtraBash";
+
+pub fn check_extra_bash(commands: &[String]) -> Res<()> {
+    let plain = |c: char| c.is_alphanumeric() || " -_./:=@+\\".contains(c);
+    if commands.len() > 50 {
+        return Err("At most 50 commands".into());
+    }
+    match commands.iter().find(|c| c.trim() != c.as_str() || c.is_empty() || c.len() > 200 || !c.chars().all(plain)) {
+        Some(bad) => Err(format!("Only a plain command without shell signs can be allowed: {bad}")),
+        None => Ok(()),
+    }
+}
+
+/// None of them when the setting cannot be read: then the CLI asks, or refuses.
+fn verify_rules(db: &Db) -> Vec<String> {
+    let read = || -> Res<Vec<String>> {
+        if db.setting("workspaceVerifyBash")? == Some(json!(false)) {
+            return Ok(Vec::new());
+        }
+        let extra: Vec<String> = match db.setting(EXTRA_BASH)? {
+            Some(value) => serde_json::from_value(value).map_err(|e| e.to_string())?,
+            None => Vec::new(),
+        };
+        check_extra_bash(&extra)?;
+        let own = extra.iter().flat_map(|c| [format!("Bash({c})"), format!("Bash({c} *)")]);
+        Ok(WORKSPACE_VERIFY_BASH_TOOLS.iter().map(|&rule| rule.to_owned()).chain(own).collect())
+    };
+    read().unwrap_or_else(|error| {
+        diagnostics::log("warn", "workspace_verification_setting_failed", json!({"error":error}));
+        Vec::new()
+    })
+}
 
 /// `mcp`: the enabled servers and the file that lists them for CLIs that read one.
 fn invocation(
@@ -1098,18 +1172,9 @@ impl Job {
         // reads, or a plan nobody approved yet, leaves every tool to the CLI's own plan mode. Full access
         // needs no list, and one would only narrow it.
         if self.access == AccessMode::Edit && matches!(kind, Kind::Claude | Kind::OpenCode) {
-            let verify = match self.db.setting("workspaceVerifyBash") {
-                Ok(value) => value != Some(json!(false)),
-                Err(error) => {
-                    diagnostics::log("warn", "workspace_verification_setting_failed", json!({"thread":self.thread_id,"error":error}));
-                    false
-                }
-            };
             let mut rules = Vec::new();
             allow_job_mail(&mut rules, &self.extra_env);
-            if verify {
-                rules.extend(WORKSPACE_VERIFY_BASH_TOOLS.iter().map(|&rule| rule.to_owned()));
-            }
+            rules.extend(verify_rules(&self.db));
             if kind == Kind::OpenCode {
                 let commands: Vec<String> = rules.iter().filter_map(|r| Some(r.strip_prefix("Bash(")?.strip_suffix(')')?.to_owned())).collect();
                 call.env.retain(|(key, _)| key != OPENCODE_RULES);
@@ -1754,11 +1819,14 @@ impl AgentRunner {
             let changed_home = thread.session_profile != job.profiles[0].key();
             // A second model of the same agent never saw the session the first one was given.
             let first = attempts.is_empty();
+            // The agent opened this very session before it failed, on a limit or the network, so it still exists.
+            let alive = attempt.session.is_some() && attempt.session == job.session && !session_is_gone(attempt.error.as_deref());
+            let failed = outcome.status == "failed" && !alive;
             let session = attempt.session.as_deref()
                 .or(job.session.as_deref().filter(|_| outcome.status == "done" && own && first))
-                .filter(|_| own && !(outcome.status == "failed" && had_session));
+                .filter(|_| own && !(failed && had_session));
             let interrupted = outcome.status == "interrupted";
-            if !interrupted && (session.is_some() || (had_session && (changed_home || outcome.status == "failed" || !own || !first))) {
+            if !interrupted && (session.is_some() || (had_session && (changed_home || failed || !own || !first))) {
                 if let Err(error) = db.set_profile_session(thread_id, session, &job.profiles[0].key()) {
                     diagnostics::log("warn", "agent_session_not_saved", json!({"thread":thread_id,"error":error}));
                 } else if let Some(session) = session.filter(|_| outcome.status == "done") {
@@ -1877,14 +1945,7 @@ pub(crate) async fn run_isolated(
         .unwrap_or_default();
 
     if exec.access == AccessMode::Edit && matches!(kind, Kind::Claude | Kind::OpenCode) {
-        let verify = match exec.db.setting("workspaceVerifyBash") {
-            Ok(value) => value != Some(json!(false)),
-            Err(_) => false,
-        };
-        let mut rules = Vec::new();
-        if verify {
-            rules.extend(WORKSPACE_VERIFY_BASH_TOOLS.iter().map(|&rule| rule.to_owned()));
-        }
+        let mut rules = verify_rules(exec.db);
         if kind == Kind::OpenCode {
             let commands: Vec<String> = rules
                 .iter()
@@ -2893,6 +2954,23 @@ echo "{\"type\":\"result\",\"is_error\":false}""#,
         let outcome = done.await.unwrap();
         assert_eq!((outcome.status, outcome.error.as_deref()), ("failed", Some("no such session")));
         assert_eq!(f.db.thread(thread).unwrap().session_ref, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failure_after_the_session_was_opened_keeps_it() {
+        let failing = |error: &str| format!(
+            "cat >/dev/null; echo '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s1\"}}'
+echo '{{\"type\":\"result\",\"is_error\":true,\"session_id\":\"s1\",\"result\":\"{error}\"}}'; exit 1");
+        for (error, kept) in [("API Error: Connection error", Some("s1")), ("No conversation found with session ID: s1", None)] {
+            let f = fixture("claude", &failing(error));
+            let thread = f.thread("claude");
+            f.db.set_session_ref(thread, Some("s1")).unwrap();
+            let (started, done) = f.start(thread, "x");
+            started.unwrap();
+            assert_eq!(done.await.unwrap().status, "failed");
+            assert_eq!(f.db.thread(thread).unwrap().session_ref.as_deref(), kept, "{error}");
+        }
     }
 
     #[cfg(unix)]

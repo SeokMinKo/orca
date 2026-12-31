@@ -34,6 +34,7 @@ import {
 } from '@/lib/browser'
 import { errorText, log } from '@/lib/ipc'
 import { useLoad } from '@/lib/use-load'
+import { t } from '@/lib/i18n'
 import { ModelEffort, useAgentSettings } from '../chat/ModelEffort'
 import { Field, FormDialog, IconButton } from '../shell/common'
 import { AiProgress, AiResumeButton, anchorSummary, ResumeChoices, RunOutcome, StepLine, VAULT_RESUME } from './SidecarBrowserRun'
@@ -448,7 +449,7 @@ function SaveRecordingDialog({
           <span className="text-xs font-medium">Model · Effort 오버라이드 (선택)</span>
           <ModelEffort
             key={agentId}
-            name="Recording"
+            name={t('Recording')}
             agentId={agentId}
             bot={null}
             settings={agentSettings}
@@ -482,7 +483,7 @@ function QuickRun({ disabled, onRun }: { disabled: boolean; onRun: (id: string) 
           <DropdownMenuItem key={action.id} title={`@${action.name}`} onSelect={() => onRun(action.id)}>
             <Play className="size-3.5" />
             <span className="min-w-0 flex-1 truncate">{action.displayName}</span>
-            <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">{action.steps.length} steps</span>
+            <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">{t`${action.steps.length} steps`}</span>
           </DropdownMenuItem>
         ))}
         {list.length === 0 && (
@@ -594,7 +595,7 @@ export function useBrowserRecorder({ open, fail }: { open: boolean; fail: (reaso
           }
           aria-hidden="true"
         />
-        <span className="tabular-nums">{rec.stepCount} steps</span>
+        <span className="tabular-nums">{t`${rec.stepCount} steps`}</span>
         {drawerOpen ? <ChevronUp className="size-3" /> : <ChevronDown className="size-3" />}
       </Button>
       {recording ? (
@@ -749,7 +750,7 @@ export function useBrowserRecorder({ open, fail }: { open: boolean; fail: (reaso
             {play.mode && <Badge variant="compactMuted">{play.mode}</Badge>}
             {play.stepCount > 0 && (
               <Badge variant="compactMuted" className="tabular-nums">
-                Step {Math.min(play.currentStep + (play.status === 'completed' ? 0 : 1), play.stepCount)}/{play.stepCount}
+                {t`Step ${Math.min(play.currentStep + (play.status === 'completed' ? 0 : 1), play.stepCount)}/${play.stepCount}`}
               </Badge>
             )}
             {play.healedSteps > 0 && <Badge variant="secondary" className="tabular-nums">자가복구 {play.healedSteps}</Badge>}

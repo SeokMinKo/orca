@@ -5,6 +5,7 @@ import { Button } from '@/components/ui/button'
 import { formatShortcut } from '@/lib/keyboard/shortcut-platform'
 import { call, report } from '@/lib/ipc'
 import { findWorktree, goTo, updateSettings, useApp } from '@/store/app-store'
+import { t } from '@/lib/i18n'
 import { ChatPane } from '../chat/ChatPane'
 import { ContentHeader, Empty, IconButton, PillTab } from '../shell/common'
 import { Frame } from '../shell/Frame'
@@ -29,12 +30,12 @@ function Workspace({ path, repo, branch, changes }: { path: string; repo: string
     setTerminalUsed(true)
   }
   useEffect(() => {
-    call('watch_start', { workspace: path }).catch((e) => report('Could not watch this worktree', e))
+    call('watch_start', { workspace: path }).catch((e) => report(t('Could not watch this worktree'), e))
   }, [path])
   return (
     <>
       <ContentHeader>
-        <div role="tablist" aria-label="Worktree" className="flex min-w-0 flex-wrap items-center gap-1">
+        <div role="tablist" aria-label={t('Worktree')} className="flex min-w-0 flex-wrap items-center gap-1">
           {TAB_LABELS.map(({ tab: id, label, icon: Icon }, index) => (
             <PillTab key={id} active={tab === id} title={formatShortcut(`CmdOrCtrl+${index + 1}`)} onClick={() => goTo({ tab: id })}>
               <Icon />
@@ -46,8 +47,8 @@ function Workspace({ path, repo, branch, changes }: { path: string; repo: string
           ))}
         </div>
         <div className="min-w-0 flex-1 self-stretch" data-tauri-drag-region />
-        <IconButton label="Link an issue or pull request" side="bottom" onClick={() => setLinking('reference')}><Link /></IconButton>
-        <IconButton label="Ports of this worktree" side="bottom" onClick={() => setLinking('ports')}><Network /></IconButton>
+        <IconButton label={t('Link an issue or pull request')} side="bottom" onClick={() => setLinking('reference')}><Link /></IconButton>
+        <IconButton label={t('Ports of this worktree')} side="bottom" onClick={() => setLinking('ports')}><Network /></IconButton>
         {/* One piece, so a narrow header does not put the button on a line of its own. */}
         <div className="ml-auto flex max-w-full min-w-0 items-center">
           <span className="flex max-w-full min-w-0 items-center gap-1.5 px-2 text-xs text-muted-foreground" title={path}>
@@ -68,11 +69,11 @@ function Workspace({ path, repo, branch, changes }: { path: string; repo: string
           }} />
         ) : null}
       </Suspense>
-      {tab === 'chat' ? <ChatPane kind="worktree" scope={path} placeholder={`Ask about ${repo} (${branch})`} /> : null}
-      <Suspense fallback={tab === 'terminal' ? <p role="status" className="p-3 text-sm text-muted-foreground">Loading terminal…</p> : null}>
+      {tab === 'chat' ? <ChatPane kind="worktree" scope={path} placeholder={t`Ask about ${repo} (${branch})`} /> : null}
+      <Suspense fallback={tab === 'terminal' ? <p role="status" className="p-3 text-sm text-muted-foreground">{t('Loading terminal…')}</p> : null}>
         {terminalUsed || restored ? <TerminalPane workspace={path} visible={tab === 'terminal'} /> : null}
       </Suspense>
-      <Suspense fallback={<p role="status" className="p-3 text-sm text-muted-foreground">Loading worktree view…</p>}>
+      <Suspense fallback={<p role="status" className="p-3 text-sm text-muted-foreground">{t('Loading worktree view…')}</p>}>
         {tab === 'files' ? <FilesPane workspace={path} /> : null}
         {tab === 'changes' ? <GitPane workspace={path} /> : null}
       </Suspense>
@@ -106,11 +107,11 @@ export function WorkspacePage() {
       ) : repos ? (
         <>
           <ContentHeader>{null}</ContentHeader>
-          <Empty icon={<FolderGit2 />} title="Open a Git repository">
+          <Empty icon={<FolderGit2 />} title={t('Open a Git repository')}>
             <div className="grid justify-items-center gap-3">
-              Work on several branches at once: each worktree has its own chat, terminals, files and changes.
+              {t('Work on several branches at once: each worktree has its own chat, terminals, files and changes.')}
               <Button size="sm" onClick={() => useApp.setState({ dialog: { kind: 'add-repo' } })}>
-                Add repository
+                {t('Add repository')}
               </Button>
             </div>
           </Empty>

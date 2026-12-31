@@ -64,15 +64,23 @@
       el.dispatchEvent(new Event('input', { bubbles: true }))
       el.dispatchEvent(new Event('change', { bubbles: true }))
     }
+    // Some pages encrypt what was typed only after the click; on any other end nothing stays behind.
+    const wipe = (el, status = 'submitted') => {
+      if (status === 'submitted') setTimeout(() => { try { set.call(el, '') } catch {} }, 2000)
+      else set.call(el, '')
+    }
     const isRoleButton = el => Boolean(el && el.getAttribute?.('role') === 'button')
     const isButtonDisabled = el => Boolean(el && (el.matches?.(':disabled') || el.getAttribute?.('aria-disabled') === 'true'))
-    const destinationSafe = (form, submit) => !form || (new URL(submit?.getAttribute('formaction') ?? form.getAttribute('action') ?? '', document.baseURI).origin === entry.origin &&
+    const destinationSafe = (form, submit) => !form || ([new URL(submit?.getAttribute('formaction') ?? form.getAttribute('action') ?? '', document.baseURI)].some(to => to.origin === entry.origin || to.origin === entry.action_origin) &&
       !(submit?.getAttribute('formtarget') || form.getAttribute('target') || '').match(/^(?!_self$).+/i))
+    // A link that only runs a script, as many older pages have for a button.
+    const isLink = el => el.matches('a') && /^(?:#.*|javascript:.*)?$/i.test(el.getAttribute('href') ?? '') &&
+      /^(?:log\s*-?in|sign\s*-?in|로그인|확인)$/i.test((el.innerText || el.textContent || el.title || el.querySelector('img')?.alt || '').trim())
     const resolveSubmit = (form, fallbackPattern) => {
       if (entry.submit_selector) {
         const chosen = single(entry.submit_selector)
         if (!chosen) return { error: ambiguous }
-        const okTag = chosen.matches('button,input[type=submit],input[type=button],[role="button"]')
+        const okTag = chosen.matches('a,button,input[type=submit],input[type=button],input[type=image],[role="button"]')
         if (!okTag || (form && chosen.form && chosen.form !== form)) return { error: ambiguous }
         return { submit: chosen }
       }
@@ -87,6 +95,8 @@
           return fallbackPattern.test(txt)
         })
         if (matched.length === 1) return { submit: matched[0] }
+        const links = Array.from(form.querySelectorAll('a')).filter(el => visible(el) && isLink(el))
+        if (!softBtns.length && links.length === 1) return { submit: links[0] }
         return { submit: null }
       }
       const actionBtns = all('button,input[type="submit" i],[role="button"]').filter(el => {
@@ -94,6 +104,8 @@
         return fallbackPattern.test(txt)
       })
       if (actionBtns.length === 1) return { submit: actionBtns[0] }
+      const links = all('a').filter(isLink)
+      if (!actionBtns.length && links.length === 1) return { submit: links[0] }
       return { submit: null }
     }
     const enterKeySubmit = el => {
@@ -104,9 +116,9 @@
       el.dispatchEvent(new KeyboardEvent('keyup', init))
     }
 
+    const userHintRe = /email|e-mail|user|login|account|identifier|(?:^|[^a-z])id(?:$|[^a-z])|phone|아이디|이메일|계정|휴대폰/i
     // 2-step (multi-step) login support: Screen 1 has only username/email input (no visible password yet).
     if (!passwords.length) {
-      const userHintRe = /email|e-mail|user|login|account|identifier|(?:^|[^a-z])id(?:$|[^a-z])|phone|아이디|이메일|계정|휴대폰/i
       const nextBtnRe = /next|continue|proceed|sign\s*in|log\s*in|다음|계속|로그인/i
       const allTextInputs = all('input').filter(el => writable(el) && ['text', 'email', 'tel'].includes(el.type))
       const step1User = entry.username_selector
@@ -147,10 +159,11 @@
             if (finished) return
             finished = true
             clearInterval(timer)
-            if (filledPw) { try { set.call(filledPw, '') } catch {} }
+            if (filledPw) { try { wipe(filledPw, status) } catch {} }
             try { window.ipc.postMessage(JSON.stringify({ type: 'rpc_reply', reqId: doneToken, result: { status } })) } catch {}
           }
           const submitStep2 = (pwEl, pwForm, pwSubmit) => {
+            let status = ambiguous
             let submitted = false
             let sawSubmit = false
             const guard = event => {
@@ -162,22 +175,23 @@
             }
             if (pwForm) window.addEventListener('submit', guard)
             try {
-              if (!topOrigin() || !destinationSafe(pwForm, pwSubmit) || !pwEl.isConnected || pwEl.type !== 'password' || pwEl.form !== pwForm) return mismatch
+              if (!topOrigin() || !destinationSafe(pwForm, pwSubmit) || !pwEl.isConnected || pwEl.type !== 'password' || pwEl.form !== pwForm) return (status = mismatch)
               if (pwSubmit) {
-                if (!pwSubmit.isConnected || (pwForm && pwSubmit.form && pwSubmit.form !== pwForm) || isButtonDisabled(pwSubmit)) return ambiguous
+                if (!pwSubmit.isConnected || (pwForm && pwSubmit.form && pwSubmit.form !== pwForm) || isButtonDisabled(pwSubmit)) return (status = ambiguous)
                 pwSubmit.click()
-                if (sawSubmit) return submitted ? 'submitted' : ambiguous
-                if ((isRoleButton(pwSubmit) && pwSubmit.type !== 'submit') || pwSubmit.type === 'button') return 'submitted'
+                if (sawSubmit) return (status = submitted ? 'submitted' : ambiguous)
+                if (pwSubmit.matches('a') || (isRoleButton(pwSubmit) && pwSubmit.type !== 'submit') || pwSubmit.type === 'button') return (status = 'submitted')
               } else if (pwForm) {
                 HTMLFormElement.prototype.requestSubmit.call(pwForm)
               } else {
                 enterKeySubmit(pwEl)
-                return 'submitted'
+                return (status = 'submitted')
               }
-              return submitted ? 'submitted' : ambiguous
+              return (status = submitted ? 'submitted' : ambiguous)
             } finally {
               if (pwForm) window.removeEventListener('submit', guard)
-              set.call(pwEl, '')
+              if (status === 'submitted') wipe(pwEl)
+              else set.call(pwEl, '')
             }
           }
           const timer = setInterval(() => {
@@ -226,12 +240,15 @@
     if (resolved.error) return resolved.error
     const submit = resolved.submit
     if ((entry.submit_selector && !submit) || (!form && !submit && !entry.password_selector)) return ambiguous
-    const safeDestination = () => !form || (new URL(submit?.getAttribute('formaction') ?? form.getAttribute('action') ?? '', document.baseURI).origin === entry.origin &&
+    const safeDestination = () => !form || ([new URL(submit?.getAttribute('formaction') ?? form.getAttribute('action') ?? '', document.baseURI)].some(to => to.origin === entry.origin || to.origin === entry.action_origin) &&
       !(submit?.getAttribute('formtarget') || form.getAttribute('target') || '').match(/^(?!_self$).+/i))
     if (!safeDestination()) return mismatch
     const candidates = all('input').filter(el => el.form === form && writable(el) && ['text', 'email', 'tel'].includes(el.type))
-    const user = entry.username_selector ? single(entry.username_selector) : candidates.length === 1 ? candidates[0] : null
-    if ((entry.username_selector && !user) || (user && !candidates.includes(user)) || (!entry.username_selector && candidates.length > 1)) return ambiguous
+    const only = list => list.length === 1 ? list[0] : null
+    const user = entry.username_selector ? single(entry.username_selector) : only(candidates) ??
+      only(candidates.filter(el => /username|email/i.test(el.autocomplete || ''))) ??
+      only(candidates.filter(el => userHintRe.test([el.name, el.id, el.placeholder, el.getAttribute('aria-label'), ...Array.from(el.labels || [], l => l.textContent)].join(' '))))
+    if ((entry.username_selector && !user) || (user && !candidates.includes(user)) || (!user && candidates.length > 1)) return ambiguous
     if (!secret) return 'ready'
     if (user) {
       set.call(user, entry.username)
@@ -241,6 +258,7 @@
     // React 17+ delegates submit at the root container; observe at window bubble phase so
     // defaultPrevented reflects SPA handlers while still blocking native GET secret leaks.
     const submitNow = () => {
+      let status = ambiguous
       let submitted = false
       let sawSubmit = false
       const guard = event => {
@@ -252,22 +270,23 @@
       }
       if (form) window.addEventListener('submit', guard)
       try {
-        if (!topOrigin() || !safeDestination() || !password.isConnected || password.type !== 'password' || password.form !== form) return mismatch
+        if (!topOrigin() || !safeDestination() || !password.isConnected || password.type !== 'password' || password.form !== form) return (status = mismatch)
         if (submit) {
-          if (!submit.isConnected || (form && submit.form && submit.form !== form) || isButtonDisabled(submit)) return ambiguous
+          if (!submit.isConnected || (form && submit.form && submit.form !== form) || isButtonDisabled(submit)) return (status = ambiguous)
           submit.click()
-          if (sawSubmit) return submitted ? 'submitted' : ambiguous
-          if ((isRoleButton(submit) && submit.type !== 'submit') || submit.type === 'button') return 'submitted'
+          if (sawSubmit) return (status = submitted ? 'submitted' : ambiguous)
+          if (submit.matches('a') || (isRoleButton(submit) && submit.type !== 'submit') || submit.type === 'button') return (status = 'submitted')
         } else if (form) {
           HTMLFormElement.prototype.requestSubmit.call(form)
         } else {
           enterKeySubmit(password)
-          return 'submitted'
+          return (status = 'submitted')
         }
-        return submitted ? 'submitted' : ambiguous
+        return (status = submitted ? 'submitted' : ambiguous)
       } finally {
         if (form) window.removeEventListener('submit', guard)
-        set.call(password, '')
+        if (status === 'submitted') wipe(password)
+        else set.call(password, '')
       }
     }
     set.call(password, secret())
@@ -289,7 +308,7 @@
       if (finished) return
       finished = true
       clearInterval(timer)
-      try { set.call(password, '') } catch {}
+      try { wipe(password, status) } catch {}
       try { window.ipc.postMessage(JSON.stringify({ type: 'rpc_reply', reqId: doneToken, result: { status } })) } catch {}
     }
     const timer = setInterval(() => {

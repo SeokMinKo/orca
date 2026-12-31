@@ -10,6 +10,7 @@ import { errorText, type StatusLineConfig, type StatusLineState } from '@/lib/ip
 import { local } from '@/lib/local'
 import { isUsable, loadStatusLine, runStatusLine, setStatusLine } from '@/lib/status-line'
 import { MIN_STATUS_LINE_POLL, pollSeconds, updateSettings, useApp } from '@/store/app-store'
+import { t } from '@/lib/i18n'
 import { ErrorNote, Field } from '../shell/common'
 import { Group, Row } from './rows'
 
@@ -22,18 +23,18 @@ function LastRun() {
     return null
   }
   const facts = [
-    ['Exit code', run.exitCode ?? 'none'],
-    ['Time', `${run.durationMs} ms`],
-    ['Timed out', run.timedOut ? 'yes' : 'no'],
-    ['Output cut off', run.truncated ? 'yes' : 'no']
+    [t('Exit code'), run.exitCode ?? 'none'],
+    [t('Time'), `${run.durationMs} ms`],
+    [t('Timed out'), run.timedOut ? 'yes' : 'no'],
+    [t('Output cut off'), run.truncated ? 'yes' : 'no']
   ]
   return (
     <div className="grid gap-3 py-3 text-xs">
-      <section aria-label="Preview" className="min-w-0 rounded-md border border-border bg-shell-frame px-3 py-1 text-2xs leading-4 text-muted-foreground">
-        {run.stdout.trim() ? <AnsiText text={run.stdout} /> : 'The command printed nothing.'}
+      <section aria-label={t('Preview')} className="min-w-0 rounded-md border border-border bg-shell-frame px-3 py-1 text-2xs leading-4 text-muted-foreground">
+        {run.stdout.trim() ? <AnsiText text={run.stdout} /> : t('The command printed nothing.')}
       </section>
-      <section aria-label="Diagnostics" className="grid gap-2">
-        {isUsable(run) ? null : <p className="text-status-warning-text">This run failed or printed nothing, so the default status bar shows.</p>}
+      <section aria-label={t('Diagnostics')} className="grid gap-2">
+        {isUsable(run) ? null : <p className="text-status-warning-text">{t('This run failed or printed nothing, so the default status bar shows.')}</p>}
         <dl className="flex flex-wrap gap-x-4 gap-y-1">
           {facts.map(([name, value]) => (
             <div key={name} className="flex gap-1.5"><dt className="text-muted-foreground">{name}</dt><dd className="tabular-nums">{value}</dd></div>
@@ -41,7 +42,7 @@ function LastRun() {
         </dl>
         {run.error ? <p role="alert" className="break-words text-destructive select-text">{run.error}</p> : null}
         {run.stderr ? (
-          <pre aria-label="Standard error" className="scrollbar-sleek max-h-40 overflow-auto rounded-md bg-muted p-2 font-mono text-2xs break-all whitespace-pre-wrap select-text">{run.stderr}</pre>
+          <pre aria-label={t('Standard error')} className="scrollbar-sleek max-h-40 overflow-auto rounded-md bg-muted p-2 font-mono text-2xs break-all whitespace-pre-wrap select-text">{run.stderr}</pre>
         ) : null}
       </section>
     </div>
@@ -78,23 +79,23 @@ function Command({ saved }: { saved: StatusLineState | null }) {
         event.preventDefault()
         void act(save)
       }}>
-        <Field label="Command" hint="It gets JSON about the chat on standard input, with the field names of Claude Code. Its first two lines become the status bar.">
+        <Field label={t('Command')} hint={t('It gets JSON about the chat on standard input, with the field names of Claude Code. Its first two lines become the status bar.')}>
           <Textarea rows={2} value={command} onChange={(e) => setCommand(e.target.value)} placeholder="~/.claude/statusline.sh" className="font-mono text-xs md:text-xs" {...plain} />
         </Field>
         <div className="flex flex-wrap gap-4">
-          <Field label="Run with">
+          <Field label={t('Run with')}>
             <select value={shell} onChange={(e) => setShell(e.target.value as typeof shell)} className="h-9 rounded-md border bg-background px-2 text-xs">
-              <option value="system">System shell</option>
+              <option value="system">{t('System shell')}</option>
               <option value="powershell">PowerShell</option>
-              <option value="direct">No shell, a program by its absolute path</option>
+              <option value="direct">{t('No shell, a program by its absolute path')}</option>
             </select>
           </Field>
-          <Field label="Timeout (ms)">
+          <Field label={t('Timeout (ms)')}>
             <Input type="number" min={100} max={10000} value={timeoutMs} onChange={(e) => setTimeoutMs(e.target.value)} className="w-28" />
           </Field>
         </div>
         {shell === 'direct' ? (
-          <Field label="Arguments">
+          <Field label={t('Arguments')}>
             <Input value={args} onChange={(e) => setArgs(e.target.value)} className="font-mono text-xs" {...plain} />
           </Field>
         ) : null}
@@ -102,25 +103,25 @@ function Command({ saved }: { saved: StatusLineState | null }) {
         <div className="flex justify-end gap-2">
           <Button type="button" size="sm" variant="ghost" disabled={busy || !saved?.config}
             onClick={() => void act(async () => setStatusLine(await local.statusLine.clear()))}>
-            Remove command
+            {t('Remove command')}
           </Button>
-          <Button type="submit" size="sm" disabled={busy || !dirty || !command.trim()}>Save command</Button>
+          <Button type="submit" size="sm" disabled={busy || !dirty || !command.trim()}>{t('Save command')}</Button>
         </div>
       </form>
       {saved?.config ? (
         <>
-          <Row label="Approval" hint={reruns ? 'Save the change, then approve the new command.' : <code>SHA-256 {saved.sha256}</code>}>
-            <Badge variant="compactMuted">{approved ? 'Approved' : 'Not approved'}</Badge>
+          <Row label={t('Approval')} hint={reruns ? t('Save the change, then approve the new command.') : <code>SHA-256 {saved.sha256}</code>}>
+            <Badge variant="compactMuted">{approved ? t('Approved') : t('Not approved')}</Badge>
             {approved ? null : (
               <Button size="sm" disabled={busy || dirty}
                 onClick={() => void act(async () => setStatusLine(await local.statusLine.approve(saved.sha256!)))}>
-                Approve this command
+                {t('Approve this command')}
               </Button>
             )}
           </Row>
-          <Row label="Test" hint="Runs the approved command now, as the status bar does.">
+          <Row label={t('Test')} hint={t('Runs the approved command now, as the status bar does.')}>
             <Button size="sm" variant="outline" disabled={busy || dirty || !approved} onClick={() => void act(runStatusLine)}>
-              {busy ? 'Running…' : 'Run now'}
+              {busy ? t('Running…') : t('Run now')}
             </Button>
           </Row>
           {approved ? <LastRun /> : null}
@@ -137,9 +138,9 @@ export function StatusLineSettings() {
   useEffect(() => void loadStatusLine(), [])
   return (
     <>
-      <Group title="Status bar">
-        <Row label="Show the status bar" hint="Agent and model, context, cost, branch or bot, and whether a fallback answered">
-          <Switch aria-label="Show the status bar" checked={statusBar} onCheckedChange={(on) => updateSettings({ statusBar: on })} />
+      <Group title={t('Status bar')}>
+        <Row label={t('Show the status bar')} hint={t('Agent and model, context, cost, branch or bot, and whether a fallback answered')}>
+          <Switch aria-label={t('Show the status bar')} checked={statusBar} onCheckedChange={(on) => updateSettings({ statusBar: on })} />
         </Row>
         <Row label="Prefill TPS" hint="프롬프트 처리 속도 (Pre). ~ 표시는 첫 토큰까지의 시간으로 계산한 추정치입니다.">
           <Switch aria-label="Prefill TPS" checked={showPrefillTps} onCheckedChange={(on) => updateSettings({ showPrefillTps: on })} />
@@ -151,11 +152,11 @@ export function StatusLineSettings() {
           <Switch aria-label="Cache Hit" checked={showCacheHit} onCheckedChange={(on) => updateSettings({ showCacheHit: on })} />
         </Row>
       </Group>
-      <Group title="Custom status line"
-        hint="A command of yours that prints the status bar. It runs with your rights, only after you approve exactly this text, and never comes from a repository.">
+      <Group title={t('Custom status line')}
+        hint={t('A command of yours that prints the status bar. It runs with your rights, only after you approve exactly this text, and never comes from a repository.')}>
         <Command key={JSON.stringify(saved?.config)} saved={saved} />
-        <Row label="Also run every (seconds)" hint={`It runs after replies and when you switch chats. 0 adds no timer; the shortest is ${MIN_STATUS_LINE_POLL} s. The timer rests while the window is in the background.`}>
-          <Input type="number" min={0} max={3600} aria-label="Also run every (seconds)" defaultValue={statusLinePoll} className="h-7 w-20"
+        <Row label={t('Also run every (seconds)')} hint={t`It runs after replies and when you switch chats. 0 adds no timer; the shortest is ${MIN_STATUS_LINE_POLL} s. The timer rests while the window is in the background.`}>
+          <Input type="number" min={0} max={3600} aria-label={t('Also run every (seconds)')} defaultValue={statusLinePoll} className="h-7 w-20"
             onBlur={(event) => {
               const seconds = pollSeconds(event.target.valueAsNumber)
               event.target.value = String(seconds)

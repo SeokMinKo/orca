@@ -21,6 +21,7 @@ import {
 } from '@/lib/ipc'
 import { useLoad } from '@/lib/use-load'
 import { preferredAgent, useApp } from '@/store/app-store'
+import { t } from '@/lib/i18n'
 import { FullAccessBadge } from '../chat/AgentPicker'
 import { ChatPane } from '../chat/ChatPane'
 import { ContentHeader, Empty, ErrorNote, FormDialog, IconButton, PillTab, SideHeading, SideRow } from '../shell/common'
@@ -33,13 +34,13 @@ import { HandoffDialog, ItemBoard, STATUSES } from './ItemBoard'
 
 type View = 'history' | 'chat' | 'items' | 'soul' | 'memory' | 'tools' | 'details'
 const VIEWS: { view: View; label: string }[] = [
-  { view: 'chat', label: 'Chat' },
-  { view: 'history', label: 'Chats & asks' },
-  { view: 'items', label: 'Items' },
-  { view: 'soul', label: 'Soul' },
-  { view: 'memory', label: 'Memory' },
-  { view: 'tools', label: 'Skills & MCP' },
-  { view: 'details', label: 'Details' }
+  { view: 'chat', label: t('Chat') },
+  { view: 'history', label: t('Chats & asks') },
+  { view: 'items', label: t('Items') },
+  { view: 'soul', label: t('Soul') },
+  { view: 'memory', label: t('Memory') },
+  { view: 'tools', label: t('Skills & MCP') },
+  { view: 'details', label: t('Details') }
 ]
 const HANDOFFS = ':handoffs'
 // Outlives the page, so coming back opens the same bot.
@@ -59,9 +60,9 @@ function NewBot({ onClose, onCreated }: { onClose: () => void; onCreated: (bot: 
   const [error, setError] = useState<string | null>(null)
   return (
     <FormDialog
-      title="New bot"
-      description={`A bot is an agent with its own instructions, memory and board, kept in a folder on ${thisComputer()}.`}
-      submit="Create"
+      title={t('New bot')}
+      description={t`A bot is an agent with its own instructions, memory and board, kept in a folder on ${thisComputer()}.`}
+      submit={t('Create')}
       disabled={!meta.name.trim() || !meta.agentId}
       error={error}
       onClose={onClose}
@@ -95,9 +96,9 @@ function DocEditor({ bot, doc, onSaved }: { bot: Bot; doc: 'soul' | 'memory'; on
     try {
       await call('bot_save_doc', { slug: bot.slug, doc, before: base, text })
       setBase(text)
-      toast.success('Saved')
+      toast.success(t('Saved'))
     } catch (error) {
-      report('Could not save', error)
+      report(t('Could not save'), error)
     } finally {
       await onSaved()
       setBusy(false)
@@ -108,23 +109,23 @@ function DocEditor({ bot, doc, onSaved }: { bot: Bot; doc: 'soul' | 'memory'; on
       <div className="flex items-center gap-3">
         <p className="flex-1 text-xs text-muted-foreground">
           {doc === 'soul'
-            ? `Who ${bot.name} is and how it works. Sent with every message.`
-            : `Facts ${bot.name} should keep in mind. Sent with every message.`}
+            ? t`Who ${bot.name} is and how it works. Sent with every message.`
+            : t`Facts ${bot.name} should keep in mind. Sent with every message.`}
         </p>
         <Button size="sm" variant="ghost" disabled={!dirty || busy} onClick={show}>
-          Revert
+          {t('Revert')}
         </Button>
         <Button size="sm" disabled={!dirty || busy || outdated} onClick={() => void save()}>
-          Save
+          {t('Save')}
         </Button>
       </div>
       {outdated ? (
         <p role="status" className="text-xs text-status-warning-text">
-          This changed since you began to edit it. Copy what you want to keep, then use Revert to see the new text.
+          {t('This changed since you began to edit it. Copy what you want to keep, then use Revert to see the new text.')}
         </p>
       ) : null}
       <Textarea
-        aria-label={doc === 'soul' ? 'Soul' : 'Memory'}
+        aria-label={doc === 'soul' ? t('Soul') : t('Memory')}
         value={text}
         spellCheck={false}
         onChange={(event) => setText(event.target.value)}
@@ -163,31 +164,31 @@ function BotDetails({ bot, onSaved, onDeleted }: { bot: Bot; onSaved: () => void
         call('bot_update', { slug: bot.slug, meta }).then(
           () => {
             onSaved()
-            toast.success('Saved')
+            toast.success(t('Saved'))
           },
-          (e) => report('Could not save the bot', e)
+          (e) => report(t('Could not save the bot'), e)
         )
       }}
     >
       {fields}
       <div className="flex justify-between gap-2">
         <Button type="button" variant="ghost-destructive" onClick={() => setConfirm(true)}>
-          Delete bot
+          {t('Delete bot')}
         </Button>
         <Button type="submit" disabled={!dirty || !meta.name.trim()}>
-          Save
+          {t('Save')}
         </Button>
       </div>
       {confirm ? (
         <FormDialog
-          title={`Delete ${bot.name}?`}
-          description={`Its instructions, memory, chats and items are deleted from ${thisComputer()}.`}
-          submit="Delete"
+          title={t`Delete ${bot.name}?`}
+          description={t`Its instructions, memory, chats and items are deleted from ${thisComputer()}.`}
+          submit={t('Delete')}
           destructive
           onClose={() => setConfirm(false)}
           onSubmit={() => {
             setConfirm(false)
-            call('bot_delete', { slug: bot.slug }).then(onDeleted, (e) => report('Could not delete the bot', e))
+            call('bot_delete', { slug: bot.slug }).then(onDeleted, (e) => report(t('Could not delete the bot'), e))
           }}
         />
       ) : null}
@@ -203,19 +204,19 @@ function HandoffLog({ bots }: { bots: Bot[] }) {
     <>
       <ContentHeader className="px-3">
         <span className="flex-1 text-xs font-medium" data-tauri-drag-region>
-          Handoffs
+          {t('Handoffs')}
         </span>
         <Button size="xs" disabled={bots.length < 2} onClick={() => setFrom(bots[0])}>
           <Plus />
-          New handoff
+          {t('New handoff')}
         </Button>
       </ContentHeader>
       {log.error ? <ErrorNote retry={log.reload}>{log.error}</ErrorNote> : null}
       {log.data?.length === 0 ? (
-        <Empty icon={<ArrowRightLeft />} title="No handoffs">
+        <Empty icon={<ArrowRightLeft />} title={t('No handoffs')}>
           {bots.length < 2
-            ? 'Handoffs pass work from one bot to another. Create a second bot first.'
-            : 'When one bot passes work to another, it is listed here.'}
+            ? t('Handoffs pass work from one bot to another. Create a second bot first.')
+            : t('When one bot passes work to another, it is listed here.')}
         </Empty>
       ) : (
         <ul className="scrollbar-sleek mx-auto grid min-h-0 w-full max-w-3xl flex-1 auto-rows-max gap-2 overflow-y-auto p-6">
@@ -231,7 +232,7 @@ function HandoffLog({ bots }: { bots: Bot[] }) {
               <p className="mt-1 flex items-start gap-2 font-medium select-text">
                 <span className="min-w-0 flex-1 break-words">{handoff.title}</span>
                 <Badge variant="compactMuted">
-                  {STATUSES.find(({ status }) => status === handoff.itemStatus)?.label ?? 'Item deleted'}
+                  {STATUSES.find(({ status }) => status === handoff.itemStatus)?.label ?? t('Item deleted')}
                 </Badge>
               </p>
               {handoff.body ? (
@@ -257,7 +258,7 @@ function HandoffLog({ bots }: { bots: Bot[] }) {
 function MemoryNote({ bot, document, close }: { bot: string; document: string; close: () => void }) {
   const note = useLoad('note:' + bot + document, () => call<string>('search_memory_note', { bot, document }))
   return <div className="scrollbar-sleek min-h-0 flex-1 overflow-y-auto p-4">
-    <Button size="sm" variant="outline" onClick={close}>Back to Memory</Button>
+    <Button size="sm" variant="outline" onClick={close}>{t('Back to Memory')}</Button>
     <h2 className="my-3 text-sm font-medium">{document}</h2>
     {note.error && <ErrorNote retry={note.reload}>{note.error}</ErrorNote>}
     <pre className="text-xs whitespace-pre-wrap break-all select-text">{note.data}</pre>
@@ -321,7 +322,7 @@ function BotView({
           scope={bot.slug}
           defaults={{ agentId: bot.agentId, mode: bot.mode, model: bot.model, effort: bot.effort }}
           openThread={thread}
-          placeholder={`Message ${bot.name}`}
+          placeholder={t`Message ${bot.name}`}
         />
       ) : null}
       {view === 'items' ? (
@@ -334,7 +335,7 @@ function BotView({
           reload={reload}
           onRan={(threadId) => {
             setThread(threadId)
-            toast.success(`${bot.name} started`, { action: { label: 'Open chat', onClick: () => setView('chat') } })
+            toast.success(t`${bot.name} started`, { action: { label: t('Open chat'), onClick: () => setView('chat') } })
           }}
         />
       ) : null}
@@ -389,12 +390,12 @@ export function BotsPage() {
         <>
           <SideHeading
             actions={
-              <IconButton label="New bot" onClick={() => setCreating(true)}>
+              <IconButton label={t('New bot')} onClick={() => setCreating(true)}>
                 <Plus />
               </IconButton>
             }
           >
-            Bots
+            {t('Bots')}
           </SideHeading>
           <div className="worktree-sidebar-scrollbar flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto">
             {list.map((b) => (
@@ -410,15 +411,15 @@ export function BotsPage() {
             ))}
           </div>
           <div className="flex flex-col py-2">
-            <SideRow active={false} icon={<Download className="size-3.5 text-muted-foreground" />} onClick={() => setImporting(true)}>Import bot</SideRow>
-            <SideRow active={selected === ':runs'} icon={<Network className="size-3.5 text-muted-foreground" />} onClick={() => setSelected(':runs')}>Orchestration</SideRow>
-            <SideRow active={selected === ':schedules'} icon={<Clock className="size-3.5 text-muted-foreground" />} onClick={() => setSelected(':schedules')}>Automations</SideRow>
+            <SideRow active={false} icon={<Download className="size-3.5 text-muted-foreground" />} onClick={() => setImporting(true)}>{t('Import bot')}</SideRow>
+            <SideRow active={selected === ':runs'} icon={<Network className="size-3.5 text-muted-foreground" />} onClick={() => setSelected(':runs')}>{t('Orchestration')}</SideRow>
+            <SideRow active={selected === ':schedules'} icon={<Clock className="size-3.5 text-muted-foreground" />} onClick={() => setSelected(':schedules')}>{t('Automations')}</SideRow>
             <SideRow
               active={selected === HANDOFFS}
               icon={<ArrowRightLeft className="size-3.5 text-muted-foreground" />}
               onClick={() => setSelected(HANDOFFS)}
             >
-              Handoffs
+              {t('Handoffs')}
             </SideRow>
           </div>
         </>
@@ -452,11 +453,11 @@ export function BotsPage() {
       ) : bots.data ? (
         <>
           <ContentHeader>{null}</ContentHeader>
-          <Empty icon={<BotIcon />} title="No bots">
+          <Empty icon={<BotIcon />} title={t('No bots')}>
             <div className="grid justify-items-center gap-3">
-              Give an agent a role, a memory and a board of its own. Everything stays in a folder on {thisComputer()}.
+              {t`Give an agent a role, a memory and a board of its own. Everything stays in a folder on ${thisComputer()}.`}
               <Button size="sm" onClick={() => setCreating(true)}>
-                New bot
+                {t('New bot')}
               </Button>
             </div>
           </Empty>

@@ -8,6 +8,7 @@ import {
   DialogHeader,
   DialogTitle
 } from '@/components/ui/dialog'
+import { t } from '@/lib/i18n'
 
 export { ContentHeader, Empty, ErrorNote, Field, PillTab, SideHeading, SideRow } from './primitives'
 export { IconButton } from './IconButton'
@@ -69,7 +70,7 @@ export function FormDialog({
           <DialogFooter>
             {extra}
             <Button type="button" variant="ghost" disabled={busy} onClick={onClose}>
-              Cancel
+              {t('Cancel')}
             </Button>
             <Button type="submit" variant={destructive ? 'destructive' : 'default'} disabled={busy || disabled}>
               {submit}

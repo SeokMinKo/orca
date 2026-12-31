@@ -1,5 +1,5 @@
 import './assets/main.css'
-import { lazy, Suspense, useEffect, useState } from 'react'
+import { Fragment, lazy, Suspense, useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import { Toaster } from '@/components/ui/sonner'
 import { TooltipProvider } from '@/components/ui/tooltip'
@@ -7,13 +7,16 @@ import { FormDialog } from './components/shell/common'
 import { Button } from './components/ui/button'
 import { call, on, report, type TerminalInfo } from '@/lib/ipc'
 import { useActionResults } from '@/lib/action-results'
+import { useChatQueue } from '@/lib/chat-queue'
+import { loadChatStates, useChatStateEvents, useChatStates } from '@/lib/chat-states'
 import { useInterrupted } from '@/lib/interrupted'
-import { isPrimaryMod, isShortcutKey } from '@/lib/keyboard/shortcut-platform'
+import { formatShortcut, isMac } from '@/lib/keyboard/shortcut-platform'
+import { LOCAL_KEYS, onShortcut, SHORTCUTS } from '@/lib/shortcuts'
 import { useSidecarCmdEvents } from '@/lib/use-sidecar-cmd'
 import { useAgentReports, useStatusLine } from '@/lib/status-line'
 import { receiveHandoff } from '@/lib/chat-handoff'
-import { askInChat, browserClosed, browserShown, goTo, refreshRepos, showFile, toggleRail, updateSettings, useApp } from '@/store/app-store'
-import { TAB_LABELS } from './components/workspace/tab-labels'
+import { askInChat, browserClosed, browserShown, refreshRepos, showFile, updateSettings, useApp } from '@/store/app-store'
+import { t } from '@/lib/i18n'
 import { WorkspacePage } from './components/workspace/WorkspacePage'
 
 const BotsPage = lazy(() => import('./components/bots/BotsPage').then(({ BotsPage }) => ({ default: BotsPage })))
@@ -22,42 +25,27 @@ const RepoDialogs = lazy(() => import('./components/sidebar/RepoDialogs').then((
 const SettingsPage = lazy(() => import('./components/settings/SettingsPage').then(({ SettingsPage }) => ({ default: SettingsPage })))
 const SkillsPage = lazy(() => import('./components/skills/SkillsPage').then(({ SkillsPage }) => ({ default: SkillsPage })))
 
-function onShortcut(event: KeyboardEvent): void {
-  if (!isPrimaryMod(event) || event.altKey) {
-    return
-  }
-  if (event.shiftKey) {
-    if (isShortcutKey(event, 'f')) useApp.setState({ chatSearchFocus: true })
-    else if (isShortcutKey(event, 'o')) toggleRail(':navigator')
-    else if (isShortcutKey(event, 's')) toggleRail(':side-chat')
-    else return
-    event.preventDefault()
-    event.stopPropagation()
-    return
-  }
-  const key = event.key.toLowerCase()
-  const tab = TAB_LABELS[Number(key) - 1]
-  if (key === 'q') {
-    useApp.setState({ quitting: true })
-  } else if (key === 'k' || key === 'p') {
-    useApp.setState(({ paletteOpen }) => ({ paletteOpen: !paletteOpen }))
-  } else if (key === '\\' || event.code === 'Backslash') {
-    updateSettings({ sidecarOpen: !useApp.getState().settings.sidecarOpen })
-  } else if (key === '.' || event.code === 'Period') {
-    toggleRail(':side-chat')
-  } else if (key === ',') {
-    goTo({ page: 'settings' })
-  } else if (tab) {
-    goTo({ page: 'workspaces', tab: tab.tab })
-  } else {
-    return
-  }
-  event.preventDefault()
-  event.stopPropagation()
+function ShortcutsDialog() {
+  const close = () => useApp.setState({ shortcutsOpen: false })
+  return (
+    <FormDialog title={t('Keyboard shortcuts')} submit={t('Close')} onClose={close} onSubmit={close}
+      description={isMac() ? undefined : t('A terminal keeps Ctrl+P, Ctrl+K, Ctrl+Q, Ctrl+\\ and Ctrl+/ for its programs. Ctrl+Shift+P works there too.')}>
+      <dl className="scrollbar-sleek grid max-h-[60vh] grid-cols-[auto_1fr] items-center gap-x-4 gap-y-1.5 overflow-y-auto text-xs">
+        {[...SHORTCUTS, ...LOCAL_KEYS].map(({ keys, label }) => (
+          <Fragment key={keys + label}>
+            <dt><kbd className="rounded border bg-muted px-1.5 py-0.5 font-mono text-2xs">{formatShortcut(keys)}</kbd></dt>
+            <dd>{label}</dd>
+          </Fragment>
+        ))}
+      </dl>
+    </FormDialog>
+  )
 }
 
 function QuitDialog() {
   const [busy, setBusy] = useState(false)
+  const replying = useChatStates((state) => state.chats).filter((chat) => chat.status === 'running')
+  useEffect(() => void loadChatStates(), [])
   const close = () => useApp.setState({ quitting: false })
   const quit = async (terminate: boolean) => {
     setBusy(true)
@@ -67,15 +55,22 @@ function QuitDialog() {
       close()
     } catch (e) {
       setBusy(false)
-      report('Could not quit', e)
+      report(t('Could not quit'), e)
     }
   }
   return (
-    <FormDialog title="Quit OrcaLite?" busy={busy} onClose={close}
-      description="Keep terminal sessions and scheduled work available after closing, or stop the daemon and every running terminal and worker."
-      submit="Keep sessions running" onSubmit={() => void quit(false)}>
+    <FormDialog title={t('Quit OrcaLite?')} busy={busy} onClose={close}
+      description={t('Keep terminal sessions and scheduled work available after closing, or stop the daemon and every running terminal and worker.')}
+      submit={t('Keep sessions running')} onSubmit={() => void quit(false)}>
+      {replying.length > 0 ? (
+        <div role="alert" className="grid gap-1 rounded-lg border bg-muted p-3 text-xs">
+          <strong className="text-status-warning-text">{t`Chat replies still running: ${replying.length}`}</strong>
+          <p>{t('Both choices end them. You can resume them after the next start.')}</p>
+          <ul className="text-muted-foreground">{replying.map((chat) => <li key={chat.threadId} className="truncate">{chat.title}</li>)}</ul>
+        </div>
+      ) : null}
       <Button type="button" variant="destructive" disabled={busy} onClick={() => void quit(true)}>
-        Terminate all sessions
+        {t('Terminate all sessions')}
       </Button>
     </FormDialog>
   )
@@ -87,6 +82,7 @@ export function App({ onReady }: { onReady?: () => void }) {
   const paletteOpen = useApp((state) => state.paletteOpen)
   const dialogOpen = useApp((state) => state.dialog !== null)
   const quitting = useApp((state) => state.quitting)
+  const shortcutsOpen = useApp((state) => state.shortcutsOpen)
   useEffect(() => {
     const stop = on('app://quit', () => useApp.setState({ quitting: true }))
     let active = true
@@ -97,7 +93,7 @@ export function App({ onReady }: { onReady?: () => void }) {
     })
     void call<TerminalInfo[]>('pty_list').then((items) => {
       if (active) useApp.setState({ reconnected: items.filter((item) => !item.exit && !pending?.has(item.id)) })
-    }).catch((e) => report('Could not reconnect to terminals', e)).finally(() => { pending = undefined })
+    }).catch((e) => report(t('Could not reconnect to terminals'), e)).finally(() => { pending = undefined })
     const asked = on('sidecar://ask-bot', ({ bot, prompt, context, includeContext }) =>
       receiveHandoff(prompt, () => askInChat(bot, prompt, { context, includeContext })))
     let browserOpen = false
@@ -128,6 +124,8 @@ export function App({ onReady }: { onReady?: () => void }) {
   useAgentReports()
   useStatusLine()
   useInterrupted()
+  useChatQueue()
+  useChatStateEvents()
   useActionResults()
   useSidecarCmdEvents()
   useEffect(() => onReady?.(), [onReady])
@@ -156,7 +154,7 @@ export function App({ onReady }: { onReady?: () => void }) {
 
   return (
     <TooltipProvider>
-      <Suspense fallback={<p role="status" className="p-3 text-sm text-muted-foreground">Loading page…</p>}>
+      <Suspense fallback={<p role="status" className="p-3 text-sm text-muted-foreground">{t('Loading page…')}</p>}>
         {page === 'workspaces' ? <WorkspacePage /> : null}
         {page === 'bots' ? <BotsPage /> : null}
         {page === 'skills' ? <SkillsPage /> : null}
@@ -167,6 +165,7 @@ export function App({ onReady }: { onReady?: () => void }) {
         {dialogOpen && <RepoDialogs />}
       </Suspense>
       {quitting && <QuitDialog />}
+      {shortcutsOpen && <ShortcutsDialog />}
       <Toaster />
     </TooltipProvider>
   )

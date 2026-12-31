@@ -6,6 +6,7 @@ import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { browser, type BrowserAction, type RecoveryMode, type TroubleshootingEntry } from '@/lib/browser'
 import { useLoad } from '@/lib/use-load'
+import { t } from '@/lib/i18n'
 import { Field, FormDialog, IconButton } from '../shell/common'
 import { GuideText, useTask } from '../sidecar/SidecarBrowserRun'
 
@@ -104,7 +105,7 @@ export function BrowserActionRecovery({ action, onChanged }: { action: BrowserAc
             <li key={version.versionId} className="flex flex-wrap items-center gap-1.5">
               <Badge variant="compactMuted" className="tabular-nums">v{version.version}</Badge>
               <span className="min-w-0 flex-1 basis-40 break-words tabular-nums">
-                {new Date(version.createdAt).toLocaleString()} · {version.steps.length} steps · {version.reason}
+                {t`${new Date(version.createdAt).toLocaleString()} · ${version.steps.length} steps · ${version.reason}`}
               </span>
               <Button size="xs" variant="outline" disabled={busy} aria-label={`이 버전으로 되돌리기 v${version.version}`}
                 onClick={() => void run(() => browser.actionRollback(action.id, version.versionId).then(onChanged))}>

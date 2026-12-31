@@ -1,11 +1,12 @@
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from 'react'
 import { createPortal } from 'react-dom'
 import {
-  TriangleAlert, ArrowUp, ChevronRight, Copy, FolderOpen, Globe, Lightbulb, ListCollapse, Lock, MessageSquarePlus, MessagesSquare, Search, Square,
-  SquareTerminal, Terminal, TextQuote, Trash2, Wrench
+  TriangleAlert, ArrowUp, ChevronRight, Copy, CornerDownRight, FolderOpen, Globe, ImagePlus, Lightbulb, ListCollapse, ListPlus, Lock, MessageSquarePlus, MessagesSquare,
+  Pencil, RotateCcw, Search, Square, SquareTerminal, Terminal, TextQuote, Trash2, Wrench, X
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
 import { LoadingSpinner } from '@/components/ui/LoadingSpinner'
 import {
   Select,
@@ -17,8 +18,11 @@ import {
 import { browser } from '@/lib/browser'
 import { JUMP_EVENT, JUMP_MS } from '@/lib/chat-jump'
 import { useOutline } from '@/lib/chat-outline'
+import { enqueue, forgetQueue, steer, unqueue, useQueue, type Waiting } from '@/lib/chat-queue'
 import { EDITABLE, looksLikeCommand, quoted, readSelection, webAddress, type ChatSelection } from '@/lib/chat-selection'
-import { FILE_MANAGERS, formatShortcut, thisComputer } from '@/lib/keyboard/shortcut-platform'
+import { markSeen } from '@/lib/chat-states'
+import { keptMap } from '@/lib/kept'
+import { FILE_MANAGERS, formatShortcut, isPrimaryMod, thisComputer } from '@/lib/keyboard/shortcut-platform'
 import { ImeTextarea } from '@/lib/text-input/ime/ime-text-field'
 import { compact, dollars, duration, timeAgo } from '@/lib/format'
 import {
@@ -45,8 +49,9 @@ import { clearSideChatDraft } from '@/lib/sideChat'
 import { sidecarCmd } from '@/lib/sidecar-cmd'
 import type { Highlight } from '@/lib/textHighlight'
 import { useLoad } from '@/lib/use-load'
-import { askInSideChat, chatFolder, goTo, installedAgents, preferredAgent, updateSettings, useApp, type ActiveChat } from '@/store/app-store'
-import { ContentHeader, Empty, ErrorNote, FormDialog, IconButton } from '../shell/common'
+import { askInSideChat, chatFolder, goTo, installedAgents, preferredAgent, turnBegan, updateSettings, useApp, type ActiveChat } from '@/store/app-store'
+import { t } from '@/lib/i18n'
+import { ContentHeader, Empty, ErrorNote, Field, FormDialog, IconButton } from '../shell/common'
 import { InterruptedBar } from '../shell/Interrupted'
 import { ContextChip } from '../sidecar/ContextChip'
 import { ActionResults, useResults } from './ActionResults'
@@ -59,11 +64,17 @@ import { Marked } from './Marked'
 import { checkModel, ModelPicker, useAgentSettings, type Choice } from './ModelEffort'
 import { useSkills } from './SkillPicker'
 
-// Text typed but not sent, kept while the user looks at another tab.
-const unsent = new Map<string, string>()
+// Text typed but not sent, by chat.
+const unsent = keptMap<string>('chat-drafts')
+// The chat last open in each place.
+const opened = keptMap<number | 'new'>('chat-open')
 // What the user saw while asking, for a question that waits as such a text.
 const views = new Map<string, SidecarViewContext>()
 const CHUNK_REFRESH_MS = 120
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024
+/** More calls than this fold into one line. */
+const LOOSE_CALLS = 3
+const NO_QUEUE: Waiting[] = []
 
 function Tools({ tools, find }: { tools: string[]; find?: Highlight }) {
   if (tools.length === 0) {
@@ -73,7 +84,7 @@ function Tools({ tools, find }: { tools: string[]; find?: Highlight }) {
     <details className="group/tools mb-2 text-xs text-chat-foreground-faint">
       <summary className="flex cursor-pointer list-none items-center gap-1.5 rounded py-0.5 outline-none select-none focus-visible:ring-2 focus-visible:ring-ring">
         <Wrench className="size-3.5 shrink-0" />
-        <span className="min-w-0 wrap-anywhere">{tools.length === 1 ? tools[0] : `${tools.length} steps, last: ${tools.at(-1)}`}</span>
+        <span className="min-w-0 wrap-anywhere">{tools.length === 1 ? tools[0] : t`${tools.length} steps, last: ${tools.at(-1)}`}</span>
         <ChevronRight className="size-3 shrink-0 transition-transform group-open/tools:rotate-90" />
       </summary>
       <ol className="mt-1 ml-1.5 grid gap-0.5 border-l border-border pl-3 font-mono text-2xs select-text">
@@ -87,6 +98,42 @@ function Tools({ tools, find }: { tools: string[]; find?: Highlight }) {
   )
 }
 
+type ToolCall = NonNullable<Message['toolCalls']>[number]
+
+function CallRow({ tool, find }: { tool: ToolCall; find?: Highlight }) {
+  return (
+    <details className="mb-2 rounded-lg border bg-card p-2 text-xs">
+      <summary className="cursor-pointer">
+        <span className="font-medium wrap-anywhere"><Marked text={tool.name} find={find} /></span>
+        <span className="ml-2 rounded-md bg-muted px-1.5 py-0.5 text-2xs">{tool.status}</span>
+        {tool.durationMs != null && <span className="ml-2 text-muted-foreground tabular-nums">{tool.durationMs} ms</span>}
+        <code className="mt-1 block truncate text-muted-foreground">{tool.target}</code>
+      </summary>
+      <pre className="scrollbar-sleek mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-all select-text"><Marked text={`${tool.target}\n${tool.output ?? ''}`} find={find} /></pre>
+    </details>
+  )
+}
+
+function ToolCalls({ calls, running, find }: { calls: ToolCall[]; running: boolean; find?: Highlight }) {
+  const rows = calls.map((tool, i) => <CallRow key={tool.id ?? i} tool={tool} find={find} />)
+  if (calls.length <= LOOSE_CALLS) return rows
+  const counts = new Map<string, number>()
+  for (const { name } of calls) counts.set(name, (counts.get(name) ?? 0) + 1)
+  const last = calls.at(-1)!
+  return (
+    <details className="group/calls mb-2 text-xs">
+      <summary className="flex cursor-pointer list-none items-center gap-1.5 rounded py-0.5 text-chat-foreground-faint outline-none select-none focus-visible:ring-2 focus-visible:ring-ring">
+        <Wrench className="size-3.5 shrink-0" />
+        <span className="min-w-0 truncate">
+          {t`${calls.length} tool calls · ${running ? `${last.name} ${last.target}` : [...counts].map(([name, count]) => (count > 1 ? `${name} ×${count}` : name)).join(', ')}`}
+        </span>
+        <ChevronRight className="size-3 shrink-0 transition-transform group-open/calls:rotate-90" />
+      </summary>
+      <div className="mt-2">{rows}</div>
+    </details>
+  )
+}
+
 const targetName = ({ agentId, model }: ModelTarget): string =>
   model ? `${agentId} (${model})` : agentId
 
@@ -95,7 +142,7 @@ function FallbackBadge({ trace, actual, answered }: { trace: FallbackTrace; actu
   return (
     <details className="mt-1.5 text-xs">
       <summary className="inline-flex cursor-pointer list-none items-center gap-1 rounded-md bg-muted px-1.5 py-0.5 text-2xs text-chat-warning outline-none select-none focus-visible:ring-2 focus-visible:ring-ring">
-        Fallback: {trace.primary.agentId} → {actual.agentId} ({reasonText(trace.category)})
+        {t`Fallback: ${trace.primary.agentId} → ${actual.agentId} (${reasonText(trace.category)})`}
       </summary>
       <ol className="mt-1 grid gap-1 border-l border-border pl-3 text-2xs text-muted-foreground select-text">
         {trace.attempts.map((attempt, index) => (
@@ -104,7 +151,7 @@ function FallbackBadge({ trace, actual, answered }: { trace: FallbackTrace; actu
           </li>
         ))}
         <li>
-          <span className="font-medium">{targetName(actual)}</span> · {answered ? 'answered' : 'tried last'}
+          <span className="font-medium">{targetName(actual)}</span> · {answered ? t('answered') : t('tried last')}
         </li>
       </ol>
     </details>
@@ -125,21 +172,21 @@ function CoolingNote({ trace, wait, since }: { trace: FallbackTrace; wait: numbe
       }
       setState('ended')
     } catch (error) {
-      report('Could not end the cooldowns', error)
+      report(t('Could not end the cooldowns'), error)
       setState('idle')
     }
   }
   return (
-    <aside role="status" aria-label="All agents are cooling down" className="mt-1.5 grid gap-1.5 rounded-lg border bg-card p-3 text-xs">
-      <p>{state === 'ended' ? 'The cooldowns are over. Send the message again.'
-        : left > 0 ? `No agent was asked: all are cooling down. The first is free again in ${waitText(left)}.`
-          : 'No agent was asked: all were cooling down. The first may be free again, so send the message again.'}</p>
+    <aside role="status" aria-label={t('All agents are cooling down')} className="mt-1.5 grid gap-1.5 rounded-lg border bg-card p-3 text-xs">
+      <p>{state === 'ended' ? t('The cooldowns are over. Send the message again.')
+        : left > 0 ? t`No agent was asked: all are cooling down. The first is free again in ${waitText(left)}.`
+          : t('No agent was asked: all were cooling down. The first may be free again, so send the message again.')}</p>
       <ul className="text-muted-foreground">
         {trace.attempts.map((tried, index) => <li key={index}>{targetName(tried)} · {reasonText(tried.reason ?? tried.category)}</li>)}
       </ul>
       {state === 'ended' ? null : (
         <Button size="xs" variant="outline" className="justify-self-start" disabled={state === 'busy'} onClick={() => void end()}>
-          End these cooldowns
+          {t('End these cooldowns')}
         </Button>
       )}
     </aside>
@@ -153,7 +200,7 @@ function LimitNote({ limits, className }: { limits: Limit[]; className?: string 
     return null
   }
   return (
-    <aside role="status" aria-label="Limits of this agent" className={`flex items-start gap-2 text-xs text-chat-warning ${className ?? ''}`}>
+    <aside role="status" aria-label={t('Limits of this agent')} className={`flex items-start gap-2 text-xs text-chat-warning ${className ?? ''}`}>
       <TriangleAlert className="mt-px size-3.5 shrink-0" aria-hidden="true" />
       <ul className="min-w-0 break-words select-text">
         {[...new Set(limits.map((limit) => limitText(limit, agents?.find((a) => a.id === limit.agentId)?.name)))].map((message) => <li key={message}>{message}</li>)}
@@ -176,13 +223,16 @@ function UsageText({ usage }: { usage: Usage }) {
 }
 
 const ENDED: Partial<Record<Message['status'], string>> = {
-  cancelled: 'Stopped',
+  cancelled: t('Stopped'),
   interrupted: 'OrcaLite closed before this reply finished',
-  failed: 'Failed'
+  failed: t('Failed')
 }
 
 type ToolActions = { openTerminal?: () => void; manageMcp: () => void; isMcp: (message: Message, tool: string) => boolean }
 type TextActions = {
+  /** Only where the last reply did not finish. */
+  retry?: () => void
+  edit?: (text: string) => void
   quote: (text: string) => void
   find: (text: string) => void
   startNew: (text: string) => void
@@ -191,14 +241,16 @@ type TextActions = {
 }
 
 function toolFailure(output = ''): string {
-  if (/hook error|pretooluse|posttooluse/i.test(output)) return 'Hook blocked'
+  if (/hook error|pretooluse|posttooluse/i.test(output)) return t('Hook blocked')
   if (/requires approval|haven't granted|requested permissions|permission denied|rejected permission|rule which prevents|not allowed|operation not permitted|eperm/i.test(output)) {
-    return 'Permission blocked'
+    return t('Permission blocked')
   }
-  return 'Tool failed'
+  return t('Tool failed')
 }
 
-function MessageRow({ message, agent, root, actions, find }: { message: Message; agent: string; root: string; actions: ToolActions; find?: Highlight }) {
+function MessageRow({ message, agent, root, actions, last, find }: {
+  message: Message; agent: string; root: string; actions: ToolActions & TextActions; last: boolean; find?: Highlight
+}) {
   if (message.role === 'user') {
     return (
       <div data-message-id={message.id} data-role="user" className="group/message flex min-w-0 scroll-mt-6 flex-col items-end gap-1">
@@ -213,6 +265,7 @@ function MessageRow({ message, agent, root, actions, find }: { message: Message;
             >
               <MessagesSquare />
             </IconButton>
+            {actions.edit ? <IconButton label={t('Edit and send again')} onClick={() => actions.edit?.(message.content)}><Pencil /></IconButton> : null}
           </div>
         ) : null}
       </div>
@@ -227,33 +280,24 @@ function MessageRow({ message, agent, root, actions, find }: { message: Message;
         <aside role="status" className="mb-2 grid gap-2 rounded-lg border bg-muted p-3 text-xs">
           <strong className="flex items-center gap-2 text-chat-warning">
             <TriangleAlert className="size-4 shrink-0" aria-hidden="true" />
-            {failed.length} tool {failed.length === 1 ? 'call' : 'calls'} blocked or failed
+            {t`${failed.length} tool ${failed.length === 1 ? 'call' : 'calls'} blocked or failed`}
           </strong>
           <ul className="grid gap-0.5 break-words">
             {failed.map((tool, index) => <li key={tool.id ?? index}>{tool.name} · {toolFailure(tool.output)}</li>)}
           </ul>
           <div className="flex flex-wrap gap-2">
             {failed.some((tool) => actions.isMcp(message, tool.name)) && (
-              <Button size="xs" variant="outline" onClick={actions.manageMcp}>Manage MCP Permissions</Button>
+              <Button size="xs" variant="outline" onClick={actions.manageMcp}>{t('Manage MCP Permissions')}</Button>
             )}
             {actions.openTerminal && (
-              <Button size="xs" variant="outline" onClick={actions.openTerminal}><SquareTerminal /> Open in Terminal</Button>
+              <Button size="xs" variant="outline" onClick={actions.openTerminal}><SquareTerminal /> {t('Open in Terminal')}</Button>
             )}
           </div>
         </aside>
       )}
       {/* Paths inside this workspace read better without its long location. */}
-      {message.toolCalls?.length ? message.toolCalls.map((tool, i) => (
-        <details key={tool.id ?? i} className="mb-2 rounded-lg border bg-card p-2 text-xs">
-          <summary className="cursor-pointer">
-            <span className="font-medium wrap-anywhere"><Marked text={tool.name} find={find} /></span>
-            <span className="ml-2 rounded-md bg-muted px-1.5 py-0.5 text-2xs">{tool.status}</span>
-            {tool.durationMs != null && <span className="ml-2 text-muted-foreground tabular-nums">{tool.durationMs} ms</span>}
-            <code className="mt-1 block truncate text-muted-foreground">{tool.target}</code>
-          </summary>
-          <pre className="scrollbar-sleek mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-all select-text"><Marked text={`${tool.target}\n${tool.output ?? ''}`} find={find} /></pre>
-        </details>
-      )) : <Tools find={find} tools={message.tools.map((tool) => tool.replaceAll(`${root}/`, '').replaceAll(`${root}\\`, ''))} />}
+      {message.toolCalls?.length ? <ToolCalls calls={message.toolCalls} running={running} find={find} />
+        : <Tools find={find} tools={message.tools.map((tool) => tool.replaceAll(`${root}/`, '').replaceAll(`${root}\\`, ''))} />}
       {message.content ? <Markdown text={message.content} find={find} /> : null}
       {message.error ? <ErrorNote><Marked text={message.error} find={find} /></ErrorNote> : null}
       {message.fallback?.fellBack && message.fallback.actual ? (
@@ -265,7 +309,7 @@ function MessageRow({ message, agent, root, actions, find }: { message: Message;
         {running ? (
           <>
             <LoadingSpinner className="size-3.5" />
-            {agent} is working
+            {t`${agent} is working`}
             {message.permissionMode === 'full' ? <FullAccessBadge /> : null}
             {message.content ? (
               <IconButton
@@ -284,12 +328,15 @@ function MessageRow({ message, agent, root, actions, find }: { message: Message;
             {message.permissionMode === 'full' ? <FullAccessBadge /> : null}
             {message.durationMs !== null ? <span className="tabular-nums">{duration(message.durationMs)}</span> : null}
             {message.usage ? <UsageText usage={message.usage} /> : null}
+            {last && ENDED[message.status] && actions.retry ? (
+              <Button size="xs" variant="outline" onClick={actions.retry}><RotateCcw /> {t('Retry')}</Button>
+            ) : null}
             {message.content ? (
               <>
                 <IconButton
-                  label="Copy reply"
+                  label={t('Copy reply')}
                   className="opacity-0 group-focus-within/message:opacity-100 group-hover/message:opacity-100"
-                  onClick={() => void copyText(message.content, 'Reply copied')}
+                  onClick={() => void copyText(message.content, t('Reply copied'))}
                 >
                   <Copy />
                 </IconButton>
@@ -455,7 +502,7 @@ function Transcript({ threadId, messages, agent, root, actions, marks }: {
     <div
       ref={box}
       role="log"
-      aria-label="Conversation"
+      aria-label={t('Conversation')}
       className="scrollbar-sleek min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto"
       onContextMenu={openMenu}
       onScroll={(event) => {
@@ -472,7 +519,7 @@ function Transcript({ threadId, messages, agent, root, actions, marks }: {
         <ActionResults threadId={threadId} messages={messages} index={-1} />
         {messages.map((message, index) => (
           <Fragment key={message.id}>
-            <MessageRow message={message} agent={agent(message)} root={root} actions={actions} find={marks(message.id)} />
+            <MessageRow message={message} agent={agent(message)} root={root} actions={actions} last={index === messages.length - 1} find={marks(message.id)} />
             <ActionResults threadId={threadId} messages={messages} index={index} />
           </Fragment>
         ))}
@@ -506,7 +553,7 @@ function Transcript({ threadId, messages, agent, root, actions, marks }: {
 }
 
 const copyText = (text: string, done = '복사했습니다'): Promise<unknown> =>
-  navigator.clipboard.writeText(text).then(() => toast.success(done), (e) => report('Could not copy', e))
+  navigator.clipboard.writeText(text).then(() => toast.success(done), (e) => report(t('Could not copy'), e))
 
 async function openAddress(url: string): Promise<void> {
   try {
@@ -567,7 +614,12 @@ export function ChatPane({
   const threads = useLoad(`threads:${kind}:${scope}`, () => call<Thread[]>('threads_list', { kind, scope }))
   const requested = useApp((s) => s.openChat)
   const resume = requested?.workspace === scope ? requested.id : null
-  const [chosen, setChosen] = useState<number | 'new' | null>(openThread ?? resume ?? null)
+  const place = `${kind}:${scope}`
+  const [chosen, choose] = useState<number | 'new' | null>(openThread ?? resume ?? opened.get(place) ?? null)
+  const setChosen = (next: number | 'new' | null): void => {
+    opened.set(place, next ?? undefined)
+    choose(next)
+  }
   const { reload: reloadThreads } = threads
   useEffect(() => {
     if (resume === null) return
@@ -575,7 +627,10 @@ export function ChatPane({
     useApp.setState({ openChat: null })
     void reloadThreads()
   }, [resume, reloadThreads])
-  const selection = resume ?? chosen
+  // The chat that was open here may be gone since.
+  const gone = threads.data !== null && resume === null && openThread == null && typeof chosen === 'number'
+    && opened.get(place) === chosen && !threads.data.some((t) => t.id === chosen)
+  const selection = resume ?? (gone ? null : chosen)
   const thread = selection === 'new' ? undefined
     : selection === null ? threads.data?.[0] : threads.data?.find((t) => t.id === selection)
   const messages = useLoad(`messages:${thread?.id}`, () =>
@@ -596,10 +651,13 @@ export function ChatPane({
   const asksServers = messages.data?.some((message) => answererOf(message) === 'opencode'
     && message.toolCalls?.some((tool) => tool.status === 'failed' && tool.name.includes('_'))) ?? false
   const servers = useLoad(`mcp-names:${kind}:${scope}:${asksServers}`, () => (asksServers ? serverNames(kind, scope) : Promise.resolve([])))
-  const draftKey = `${kind}:${scope}`
-  const [draft, setDraft] = useState(unsent.get(draftKey) ?? '')
+  const keyOf = (id: number | undefined): string => `${place}:${id ?? 'new'}`
+  const draftKey = keyOf(thread?.id)
+  const [, redraw] = useState(0)
+  const draft = unsent.get(draftKey) ?? ''
   const [sending, setSending] = useState(false)
   const [deleting, setDeleting] = useState<Thread | null>(null)
+  const [renaming, setRenaming] = useState<{ thread: Thread; title: string } | null>(null)
   const running = messages.data?.some((m) => m.status === 'running') ?? false
 
   const { reload: reloadMessages } = messages
@@ -644,9 +702,16 @@ export function ChatPane({
     }
   }, [threadId, reloadMessages, reloadThreads, onChanged])
 
-  const type = (text: string): void => {
-    unsent.set(draftKey, text)
-    setDraft(text)
+  const revision = useApp((state) => state.chatRevision)
+  useEffect(() => {
+    if (revision === 0) return
+    void reloadMessages()
+    void reloadThreads()
+  }, [revision, reloadMessages, reloadThreads])
+
+  const type = (text: string, key = draftKey): void => {
+    unsent.set(key, text || undefined)
+    redraw((n) => n + 1)
   }
 
   const configure = async (next: { agentId: string; mode: AccessMode }): Promise<void> => {
@@ -662,7 +727,7 @@ export function ChatPane({
       if (kind === 'bot') keepPick(thread.id, next)
       await threads.reload()
     } catch (error) {
-      report('Could not change this chat', error)
+      report(t('Could not change this chat'), error)
     }
   }
 
@@ -680,14 +745,14 @@ export function ChatPane({
   }
 
   /** The text as it is now; `draft` is the one of the last render, which is old after a wait. */
-  const typed = (): string => unsent.get(draftKey) ?? ''
+  const typed = (key = draftKey): string => unsent.get(key) ?? ''
 
-  const [view, setView] = useState(views.get(draftKey))
+  const view = views.get(draftKey)
   const [withView, setWithView] = useState(true)
-  const attach = (next: SidecarViewContext | undefined): void => {
-    if (next) views.set(draftKey, next)
-    else views.delete(draftKey)
-    setView(next)
+  const attach = (next: SidecarViewContext | undefined, key = draftKey): void => {
+    if (next) views.set(key, next)
+    else views.delete(key)
+    redraw((n) => n + 1)
     setWithView(true)
   }
   /** Everything picked for this message, or nothing when nothing was. */
@@ -701,13 +766,23 @@ export function ChatPane({
     return Object.keys(options).length > 0 ? options : undefined
   }
 
-  const send = async (text = draft, context = withView ? view : undefined): Promise<void> => {
+  /** During a reply a message waits for its end, or with `now` ends it and takes its place. */
+  const send = async (text = draft, context: SidecarViewContext | null | undefined = withView ? view : null, now = false): Promise<void> => {
     const message = text.trim()
-    if (thread?.fenced || !message || running || sending || !agentId) {
+    if (thread?.fenced || !message || sending || !agentId) {
       return
     }
     const own = text === draft
-    const options = optionsFor(message, context)
+    const options = optionsFor(message, context ?? undefined)
+    if (running && thread) {
+      enqueue(thread.id, { text: message, ...(options && { options }), ...(mode === 'ask' && !native ? { confirm: true } : now && { steer: true }) })
+      if (own) {
+        type('')
+        attach(undefined)
+      }
+      return
+    }
+    let key = draftKey
     setSending(true)
     try {
       let target = thread
@@ -715,6 +790,12 @@ export function ChatPane({
         target = await call<Thread>('thread_create', { kind, scope, agentId, mode, ...(chosenHere.model && { model: chosenHere.model }), ...(chosenHere.effort && { effort: chosenHere.effort }) })
         if (pick) keepPick(target.id, { agentId, mode })
         await threads.reload()
+        // The text moves along into the chat it began.
+        key = keyOf(target.id)
+        type(typed(draftKey), key)
+        type('', draftKey)
+        attach(view, key)
+        attach(undefined, draftKey)
         setChosen(target.id)
         // What was chosen for this chat is not for the next one.
         setFresh(null)
@@ -726,14 +807,15 @@ export function ChatPane({
       forgetLimits(target.id)
       await call('chat_send', { threadId: target.id, message, ...(options && { options }) })
       // What was typed while it was sent stays.
-      if (own && typed() === draft) type('')
-      if (own) attach(undefined)
+      if (own && typed(key) === draft) type('', key)
+      if (own) attach(undefined, key)
+      turnBegan()
       await Promise.all([messages.reload(), threads.reload()])
     } catch (error) {
-      report('Could not send the message', error)
+      report(t('Could not send the message'), error)
       if (!own) {
-        type([typed(), text].filter(Boolean).join('\n\n'))
-        if (context) attach(context)
+        type([typed(key), text].filter(Boolean).join('\n\n'), key)
+        if (context) attach(context, key)
       }
       await messages.reload()
     } finally {
@@ -765,8 +847,9 @@ export function ChatPane({
         attach(undefined)
       }
       setConfirm(null)
+      turnBegan()
     } catch (e) {
-      report('Could not apply decision', e)
+      report(t('Could not apply decision'), e)
     } finally {
       await Promise.all([reloadMessages(), reloadThreads()])
       setSending(false)
@@ -779,23 +862,23 @@ export function ChatPane({
   useEffect(() => {
     if (asked === null || !ready) return
     useApp.setState({ ask: null })
-    if (thread?.fenced || running || sending || !agentId) {
+    if (thread?.fenced || sending || !agentId) {
       type(draft ? `${draft}\n\n${asked.prompt}` : asked.prompt)
       if (asked.context) attach(asked.context)
-      toast.info('Added to your message', { description: agentId ? 'Send it when this reply is done.' : 'Choose an agent first.' })
+      toast.info(t('Added to your message'), { description: agentId ? t('Send it when this reply is done.') : t('Choose an agent first.') })
     } else {
-      void send(asked.prompt, asked.context)
+      void send(asked.prompt, asked.context ?? null)
     }
   })
-  const locked = thread?.fenced ? 'Worker fenced: this chat is read-only' : running ? 'Locked until this reply is done' : undefined
+  const locked = thread?.fenced ? t('Worker fenced: this chat is read-only') : running ? t('Locked until this reply is done') : undefined
   const field = useRef<HTMLTextAreaElement>(null)
   const composerInsert = useApp((state) => state.mainComposerInsert)
   /** Adds this below what is typed already, and never sends it. */
-  const insert = (text: string): void => {
-    const current = typed()
+  const insert = (text: string, key = draftKey): void => {
+    const current = typed(key)
     const gap = /\n\n$/.test(current) ? '' : current.endsWith('\n') ? '\n' : '\n\n'
     const next = current.trim() ? `${current}${gap}${text}` : text
-    type(next)
+    type(next, key)
     queueMicrotask(() => {
       const node = field.current
       if (!node) return
@@ -808,11 +891,46 @@ export function ChatPane({
     useApp.setState({ mainComposerInsert: null })
     insert(composerInsert.text)
   }, [composerInsert, threadId])
-  const quote = (text: string): void => insert(`${quoted(text)}\n\n`)
+  const quote = (text: string, key = draftKey): void => insert(`${quoted(text)}\n\n`, key)
+  const waiting = useQueue((state) => (threadId === undefined ? undefined : state[threadId])) ?? NO_QUEUE
+  const [uploading, setUploading] = useState(false)
+  const picker = useRef<HTMLInputElement>(null)
+  /** Saves images where the agent can read them and names them in the message. */
+  const addImages = async (files: File[]): Promise<void> => {
+    const images = files.filter((file) => file.type.startsWith('image/'))
+    if (images.length === 0) return
+    setUploading(true)
+    try {
+      for (const image of images) {
+        if (image.size > MAX_IMAGE_BYTES) throw new Error(t('This image is larger than 10 MB'))
+        const data = await base64Of(image)
+        insert(`Attached image: ${await call<string>('chat_attach', { kind, scope, data })}`)
+      }
+    } catch (error) {
+      report(t('Could not attach the image'), error)
+    } finally {
+      setUploading(false)
+    }
+  }
+  const lastEnded = last?.role === 'assistant' && last.status !== 'running' ? last.id : undefined
+  useEffect(() => {
+    if (threadId === undefined || lastEnded === undefined) return
+    const see = (): void => { if (document.hasFocus()) markSeen(threadId, lastEnded) }
+    see()
+    window.addEventListener('focus', see)
+    return () => window.removeEventListener('focus', see)
+  }, [threadId, lastEnded])
   const startNew = (): void => {
     setFresh(null)
     setChosen('new')
   }
+  const wanted = useApp((state) => state.wantChat === scope)
+  useEffect(() => {
+    if (!wanted) return
+    useApp.setState({ wantChat: null })
+    startNew()
+    queueMicrotask(() => field.current?.focus())
+  }, [wanted])
   const skillPicker = useSkills({ context: skillContext(kind, scope), text: draft, onText: type, field, locked: thread?.fenced ? locked : undefined })
   const settingsOf = useAgentSettings()
   const agentSettings = settingsOf.of(agentId)
@@ -849,11 +967,11 @@ export function ChatPane({
       <ContentHeader className="px-3">
         {threads.data && threads.data.length > 0 ? (
           <Select value={thread ? String(thread.id) : 'new'} onValueChange={(id) => setChosen(id === 'new' ? 'new' : Number(id))}>
-            <SelectTrigger size="xs" aria-label="Chat" className="max-w-80 min-w-0 flex-[0_1_auto] border-transparent shadow-none">
+            <SelectTrigger size="xs" aria-label={t('Chat')} className="max-w-80 min-w-0 flex-[0_1_auto] border-transparent shadow-none">
               <SelectValue />
             </SelectTrigger>
             <SelectContent className="max-w-96">
-              {thread ? null : <SelectItem value="new">New chat</SelectItem>}
+              {thread ? null : <SelectItem value="new">{t('New chat')}</SelectItem>}
               {threads.data.map((t) => (
                 <SelectItem key={t.id} value={String(t.id)}>
                   <span className="truncate">{t.title}</span>
@@ -863,14 +981,14 @@ export function ChatPane({
             </SelectContent>
           </Select>
         ) : (
-          <span className="px-2 text-xs text-muted-foreground">New chat</span>
+          <span className="px-2 text-xs text-muted-foreground">{t('New chat')}</span>
         )}
         <div className="flex-1" data-tauri-drag-region />
         {mode === 'full' ? <FullAccessBadge /> : null}
         {thread && kind === 'worktree' && (
           <Button size="xs" variant="ghost" disabled={thread.fenced || running || !native || !thread.sessionRef}
             onClick={() => void openInTerminal(scope, agentId, thread)}>
-            <SquareTerminal /> Open in Terminal
+            <SquareTerminal /> {t('Open in Terminal')}
           </Button>
         )}
         <IconButton label={`대화 내 검색  ${formatShortcut('CmdOrCtrl+F')}`} side="bottom" aria-pressed={find.isOpen} disabled={!messages.data?.length}
@@ -878,11 +996,16 @@ export function ChatPane({
           <Search />
         </IconButton>
         <RailButtons />
-        <IconButton label="New chat" side="bottom" disabled={!thread} onClick={startNew}>
+        <IconButton label={t('New chat')} side="bottom" disabled={!thread} onClick={startNew}>
           <MessageSquarePlus />
         </IconButton>
         {thread ? (
-          <IconButton label="Delete chat" side="bottom" disabled={running} onClick={() => setDeleting(thread)}>
+          <IconButton label={t('Rename chat')} side="bottom" onClick={() => setRenaming({ thread, title: thread.title })}>
+            <Pencil />
+          </IconButton>
+        ) : null}
+        {thread ? (
+          <IconButton label={t('Delete chat')} side="bottom" disabled={running} onClick={() => setDeleting(thread)}>
             <Trash2 />
           </IconButton>
         ) : null}
@@ -891,7 +1014,7 @@ export function ChatPane({
       {threads.error ? <ErrorNote retry={threads.reload}>{threads.error}</ErrorNote> : null}
       {(!native && agentId || thread && !thread.sessionRef && !running) &&
         <p className="px-5 py-1 text-xs text-muted-foreground">
-          {!native ? 'This CLI has no native access controls or session switching. Read only is a prompt instruction.' : 'No resumable session ID yet.'}
+          {!native ? t('This CLI has no native access controls or session switching. Read only is a prompt instruction.') : t('No resumable session ID yet.')}
         </p>}
       <LimitNote limits={limits ?? []} className="px-5 py-1" />
       {messages.error ? <ErrorNote retry={messages.reload}>{messages.error}</ErrorNote> : null}
@@ -905,43 +1028,48 @@ export function ChatPane({
           openTerminal: kind === 'worktree' && native && thread?.sessionRef && !thread.fenced && !running
             ? () => void openInTerminal(scope, agentId, thread) : undefined,
           quote,
+          retry: running || sending || thread?.fenced ? undefined : () => {
+            const asked = messages.data?.findLast((message) => message.role === 'user')?.content
+            if (asked) void send(asked, null)
+          },
+          edit: thread?.fenced ? undefined : insert,
           find: find.search,
           startNew: (text) => {
             startNew()
-            quote(text)
+            quote(text, keyOf(undefined))
           },
           openFolder: (text) => void openFolder(text, chatFolder(kind, scope)),
           toCommandLine: (text) => void toCommandLine(text, chatFolder(kind, scope))
         }} />
       ) : (
-        <Empty title={noAgents ? 'No agent CLI found' : `Ask an agent on ${thisComputer()}`}>
+        <Empty title={noAgents ? t('No agent CLI found') : t`Ask an agent on ${thisComputer()}`}>
           {noAgents ? (
             <div className="grid justify-items-center gap-3">
-              Install Claude Code, Codex, Antigravity, Gemini CLI or OpenCode and sign in, or add your own command.
+              {t('Install Claude Code, Codex, Antigravity, Gemini CLI or OpenCode and sign in, or add your own command.')}
               <Button size="sm" variant="outline" onClick={() => goTo({ page: 'settings' })}>
-                Open settings
+                {t('Open settings')}
               </Button>
             </div>
           ) : (
-            `OrcaLite runs the CLI you already use, with your own login. Chats are stored only on ${thisComputer()}.`
+            t`OrcaLite runs the CLI you already use, with your own login. Chats are stored only on ${thisComputer()}.`
           )}
         </Empty>
       )}
       <InterruptedBar threadId={threadId} busy={running || sending} />
-      {thread?.fenced && <p className="px-5 py-2 text-xs text-muted-foreground">Worker fenced · Read-only history</p>}
+      {thread?.fenced && <p className="px-5 py-2 text-xs text-muted-foreground">{t('Worker fenced · Read-only history')}</p>}
       {pending && !thread?.fenced && (
         <div className="mx-auto mb-3 w-full max-w-(--chat-content-max-width) px-6">
           <div className="flex flex-wrap items-center gap-2 rounded-xl border bg-card p-3 text-xs">
-            <strong className="mr-auto">Allow this plan to edit the workspace?</strong>
-            <Button size="sm" variant="ghost" disabled={sending} onClick={() => void decide(false)}>Deny</Button>
+            <strong className="mr-auto">{t('Allow this plan to edit the workspace?')}</strong>
+            <Button size="sm" variant="ghost" disabled={sending} onClick={() => void decide(false)}>{t('Deny')}</Button>
             {kind === 'worktree' && <Button size="sm" variant="outline" disabled={sending}
-              onClick={() => void openInTerminal(scope, agentId, thread, last?.id)}>Open Interactive PTY</Button>}
-            <Button size="sm" disabled={sending} onClick={() => void decide(true)}>Approve &amp; Apply</Button>
+              onClick={() => void openInTerminal(scope, agentId, thread, last?.id)}>{t('Open Interactive PTY')}</Button>}
+            <Button size="sm" disabled={sending} onClick={() => void decide(true)}>{t('Approve & Apply')}</Button>
           </div>
         </div>
       )}
-      {confirm && !thread?.fenced && <FormDialog title="Allow this CLI to run?" description="This agent has no native permission controls."
-        onClose={() => setConfirm(null)} busy={sending} submit="Approve & Apply" onSubmit={() => void decide(true)}>
+      {confirm && !thread?.fenced && <FormDialog title={t('Allow this CLI to run?')} description={t('This agent has no native permission controls.')}
+        onClose={() => setConfirm(null)} busy={sending} submit={t('Approve & Apply')} onSubmit={() => void decide(true)}>
         <p className="max-h-48 overflow-auto whitespace-pre-wrap text-sm">{confirm.message}</p>
       </FormDialog>}
       <form
@@ -951,7 +1079,36 @@ export function ChatPane({
           void send()
         }}
       >
-        <div className="mx-6 rounded-xl border border-chat-composer-border bg-chat-composer-surface shadow-xs @max-xs:mx-2 focus-within:border-ring">
+        {waiting.length > 0 ? (
+          <ol aria-label={t('Waiting messages')} className="mx-6 mb-2 grid gap-1 rounded-xl border bg-card p-2 text-xs @max-xs:mx-2">
+            {waiting.map((one) => (
+              <li key={one.id} className="flex items-center gap-1">
+                <span className="mr-1 shrink-0 text-2xs text-muted-foreground">{one.steer ? t('Steering') : t('Waiting')}</span>
+                <span className="min-w-0 flex-1 truncate" title={one.text}>{one.text}</span>
+                <Button type="button" size="xs" variant="ghost" disabled={sending || one.steer && running || one.confirm && running} onClick={() => {
+                  if (one.confirm) {
+                    unqueue(threadId!, one.id)
+                    void send(one.text, null)
+                  } else steer(threadId!, one.id, running)
+                }}>
+                  <CornerDownRight /> {running ? t('Steer now') : t('Send now')}
+                </Button>
+                <IconButton label={t('Edit waiting message')} onClick={() => {
+                  unqueue(threadId!, one.id)
+                  insert(one.text)
+                }}><Pencil /></IconButton>
+                <IconButton label={t('Remove waiting message')} onClick={() => unqueue(threadId!, one.id)}><X /></IconButton>
+              </li>
+            ))}
+          </ol>
+        ) : null}
+        <div className="mx-6 rounded-xl border border-chat-composer-border bg-chat-composer-surface shadow-xs @max-xs:mx-2 focus-within:border-ring"
+          onDragOver={(event) => { if (event.dataTransfer.types.includes('Files')) event.preventDefault() }}
+          onDrop={(event) => {
+            if (event.dataTransfer.files.length === 0) return
+            event.preventDefault()
+            void addImages([...event.dataTransfer.files])
+          }}>
           {view || skillPicker.chips ? (
             <div className="grid gap-1.5 px-3 pt-2.5">
               {view && <ContextChip key={view.label ?? view.title ?? view.kind} view={{ label: view.label ?? view.title ?? view.kind, read: () => view }} included={withView} toggle={() => setWithView(!withView)} />}
@@ -960,7 +1117,7 @@ export function ChatPane({
           ) : null}
           <ImeTextarea
             ref={field}
-            aria-label="Message"
+            aria-label={t('Message')}
             {...skillPicker.aria}
             value={draft}
             onChange={(event) => {
@@ -972,10 +1129,16 @@ export function ChatPane({
               if (skillPicker.onKeyDown(event)) return
               if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
                 event.preventDefault()
-                void send()
+                void send(undefined, undefined, isPrimaryMod(event))
               }
             }}
-            placeholder={placeholder}
+            onPaste={(event) => {
+              const files = [...event.clipboardData.files]
+              if (!files.some((file) => file.type.startsWith('image/'))) return
+              event.preventDefault()
+              void addImages(files)
+            }}
+            placeholder={running ? t('Enter waits for this reply · Ctrl+Enter steers it now') : placeholder}
             rows={2}
             className="scrollbar-sleek field-sizing-content block max-h-60 min-h-16 w-full resize-none bg-transparent px-3.5 pt-3 text-sm outline-none placeholder:text-chat-hint"
           />
@@ -986,21 +1149,38 @@ export function ChatPane({
             </span>
             <ModelPicker agentId={agentId} bot={kind === 'bot' ? scope : null} settings={agentSettings} value={chosenHere} inherited={inherited} locked={locked} save={setModel} />
             {skillPicker.button}
+            <IconButton label={t('Attach an image')} disabled={uploading || thread?.fenced} onClick={() => picker.current?.click()}>
+              <ImagePlus />
+            </IconButton>
+            <input ref={picker} type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden onChange={(event) => {
+              void addImages([...(event.target.files ?? [])])
+              event.target.value = ''
+            }} />
             {kind === 'worktree' && agentId && !thread ? (
-              <IconButton label={`Open ${agentName} in a terminal`} onClick={() => void openInTerminal(scope, agentId, thread)}>
+              <IconButton label={t`Open ${agentName} in a terminal`} onClick={() => void openInTerminal(scope, agentId, thread)}>
                 <SquareTerminal />
               </IconButton>
             ) : null}
             {locked ? <span role="status" className="inline-flex items-center gap-1 text-2xs text-muted-foreground"><Lock className="size-3" aria-hidden="true" />{locked}</span> : null}
             <div className="flex-1" />
+            {running && draft.trim() && !thread?.fenced ? (
+              <>
+                <Button type="submit" size="sm" variant="composer-primary" title="Enter"><ListPlus /> {t('Queue')}</Button>
+                {mode === 'ask' && !native ? null : (
+                  <Button type="button" size="sm" variant="outline" title={formatShortcut('CmdOrCtrl+Enter')} onClick={() => void send(undefined, undefined, true)}>
+                    <CornerDownRight /> {t('Steer')}
+                  </Button>
+                )}
+              </>
+            ) : null}
             {running ? (
               <Button
                 type="button"
                 size="icon-sm"
                 variant="secondary"
-                aria-label="Stop"
+                aria-label={t('Stop')}
                 onClick={() =>
-                  thread && call('chat_cancel', { threadId: thread.id }).catch((e) => report('Could not stop the reply', e))
+                  thread && call('chat_cancel', { threadId: thread.id }).catch((e) => report(t('Could not stop the reply'), e))
                 }
               >
                 <Square className="size-3 fill-current" />
@@ -1010,7 +1190,7 @@ export function ChatPane({
                 type="submit"
                 size="icon-sm"
                 variant="composer-primary"
-                aria-label="Send"
+                aria-label={t('Send')}
                 disabled={thread?.fenced || !draft.trim() || !agentId || sending}
               >
                 <ArrowUp />
@@ -1019,11 +1199,24 @@ export function ChatPane({
           </div>
         </div>
       </form>
+      {renaming ? (
+        <FormDialog title={t('Rename chat')} submit={t('Rename')} disabled={!renaming.title.trim()} onClose={() => setRenaming(null)}
+          onSubmit={() => {
+            const { thread: { id }, title } = renaming
+            setRenaming(null)
+            call('thread_rename', { id, title }).then(() => threads.reload(), (e) => report(t('Could not rename the chat'), e))
+          }}>
+          <Field label={t('Name')}>
+            <Input autoFocus value={renaming.title} maxLength={120} onChange={(event) => setRenaming({ ...renaming, title: event.target.value })}
+              onFocus={(event) => event.target.select()} />
+          </Field>
+        </FormDialog>
+      ) : null}
       {deleting ? (
         <FormDialog
-          title="Delete this chat?"
-          description={`“${deleting.title}” is removed from OrcaLite. Files the agent changed stay as they are.`}
-          submit="Delete"
+          title={t('Delete this chat?')}
+          description={t`“${deleting.title}” is removed from OrcaLite. Files the agent changed stay as they are.`}
+          submit={t('Delete')}
           destructive
           onClose={() => setDeleting(null)}
           onSubmit={() => {
@@ -1031,16 +1224,25 @@ export function ChatPane({
             call('thread_delete', { id: deleting.id })
               .then(() => {
                 clearSideChatDraft(deleting.id)
+                forgetQueue(deleting.id)
+                unsent.set(keyOf(deleting.id), undefined)
                 setChosen(null)
                 return threads.reload()
               })
-              .catch((e) => report('Could not delete the chat', e))
+              .catch((e) => report(t('Could not delete the chat'), e))
           }}
         />
       ) : null}
     </div>
   )
 }
+
+const base64Of = (file: File): Promise<string> => new Promise((resolve, reject) => {
+  const reader = new FileReader()
+  reader.onerror = () => reject(reader.error ?? new Error(t('This image could not be read')))
+  reader.onload = () => resolve(String(reader.result).replace(/^[^,]*,/, ''))
+  reader.readAsDataURL(file)
+})
 
 /** The servers this chat may have, also those that are off now. */
 async function serverNames(kind: ThreadKind, scope: string): Promise<string[]> {
@@ -1069,6 +1271,6 @@ async function openInTerminal(workspace: string, agentId: string, thread: Thread
     useApp.setState({ openTerminal: terminal.id })
     goTo({ page: 'workspaces', tab: 'terminal' })
   } catch (error) {
-    report('Could not open a terminal', error)
+    report(t('Could not open a terminal'), error)
   }
 }

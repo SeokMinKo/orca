@@ -41,10 +41,17 @@ use native as backend;
 pub use native::run_internal_keychain_op;
 type Res<T> = Result<T, String>;
 const INDEX: &str = "browser-vault.json";
+const NEVER: &str = "browser-vault-never.json";
 const LOGIN: &str = include_str!("browser_login.js");
 const MAX_SECRET: usize = 2400;
 
+#[derive(Clone)]
 pub struct VaultSecret(Zeroizing<String>);
+impl<'de> Deserialize<'de> for VaultSecret {
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        String::deserialize(from).map(Self::new)
+    }
+}
 impl fmt::Debug for VaultSecret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("[REDACTED]")
@@ -53,6 +60,9 @@ impl fmt::Debug for VaultSecret {
 impl VaultSecret {
     pub fn new(value: String) -> Self {
         Self(Zeroizing::new(value))
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
     fn from_bytes(bytes: &[u8]) -> Res<Self> {
         Ok(Self::new(
@@ -150,6 +160,8 @@ pub struct VaultInput {
     pub username_selector: Option<String>,
     pub password_selector: Option<String>,
     pub submit_selector: Option<String>,
+    #[serde(default)]
+    pub action_origin: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -162,6 +174,9 @@ pub struct VaultEntryMeta {
     pub username_selector: Option<String>,
     pub password_selector: Option<String>,
     pub submit_selector: Option<String>,
+    /// Another site of the same service that the login form sends to, as seen when the user signed in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_origin: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
     pub last_used_at: Option<i64>,
@@ -169,6 +184,9 @@ pub struct VaultEntryMeta {
 impl VaultEntryMeta {
     fn validate(&self) -> Res<()> {
         VaultRef::from_id(&self.id)?;
+        if self.action_origin.as_ref().is_some_and(|raw| validate_vault_origin(raw).as_ref() != Ok(raw)) {
+            return Err("Invalid vault metadata".into());
+        }
         if validate_vault_origin(&self.origin)? != self.origin
             || self.name.trim().is_empty()
             || self.username.trim().is_empty()
@@ -237,6 +255,9 @@ pub fn save(
         username_selector: input.username_selector,
         password_selector: input.password_selector,
         submit_selector: input.submit_selector,
+        action_origin: input
+            .action_origin
+            .or_else(|| old.as_ref().filter(|e| e.origin == input.origin).and_then(|e| e.action_origin.clone())),
         created_at: old.as_ref().map_or(now, |e| e.created_at),
         updated_at: now,
         last_used_at: old.as_ref().and_then(|e| e.last_used_at),
@@ -246,7 +267,11 @@ pub fn save(
     let password = password.filter(|v| !v.0.is_empty());
     let rewrite = password.is_some() || old.as_ref().is_none_or(|e| e.origin != entry.origin);
     let previous = if rewrite && old.is_some() {
-        Some(backend::read(&ns, &entry.id)?)
+        // With a new password, one that Windows no longer has is nothing to stop for.
+        match backend::read(&ns, &entry.id) {
+            Err(e) if password.is_none() => return Err(e),
+            read => read.ok(),
+        }
     } else {
         None
     };
@@ -295,6 +320,41 @@ pub fn remove(config: &Config, id: &str) -> Res<()> {
     Ok(())
 }
 
+pub enum Offer {
+    /// Saved already, just as typed.
+    Known(VaultEntryMeta),
+    Unwanted,
+    Add,
+    Update(VaultEntryMeta),
+}
+
+/// Whether a login the user just typed is worth asking about.
+pub fn offer(config: &Config, origin: &str, username: &str, typed: &VaultSecret) -> Res<Offer> {
+    let Some(entry) = list(config, Some(origin))?.into_iter().find(|e| e.username == username) else {
+        return Ok(if never(config)?.iter().any(|o| o == origin) { Offer::Unwanted } else { Offer::Add });
+    };
+    let same = backend::read(&namespace(config), &entry.id)
+        .is_ok_and(|stored| bound(&stored, &entry).is_ok_and(|secret| secret == typed.0.as_str()));
+    Ok(if same { Offer::Known(entry) } else { Offer::Update(entry) })
+}
+
+/// The sites the user does not want to be asked about.
+pub fn never(config: &Config) -> Res<Vec<String>> {
+    store::load(config, NEVER)
+}
+
+pub fn set_never(config: &Config, origin: &str, on: bool) -> Res<()> {
+    crate::require_user()?;
+    let origin = validate_vault_origin(origin)?;
+    let _guard = lock(config, NEVER)?;
+    let mut origins = never(config)?;
+    origins.retain(|o| *o != origin);
+    if on {
+        origins.push(origin);
+    }
+    store::save(config, NEVER, &origins)
+}
+
 pub fn mark_used(config: &Config, used: &VaultEntryMeta) -> Res<()> {
     let _guard = lock(config, INDEX)?;
     let mut entries = list(config, None)?;
@@ -305,7 +365,7 @@ pub fn mark_used(config: &Config, used: &VaultEntryMeta) -> Res<()> {
 
 fn script_start(entry: &VaultEntryMeta) -> String {
     let data = json!({"origin":entry.origin,"username":entry.username,"username_selector":entry.username_selector,
-        "password_selector":entry.password_selector,"submit_selector":entry.submit_selector});
+        "password_selector":entry.password_selector,"submit_selector":entry.submit_selector,"action_origin":entry.action_origin});
     format!("{LOGIN}({data}")
 }
 
@@ -412,6 +472,7 @@ mod tests {
             username_selector: None,
             password_selector: None,
             submit_selector: None,
+            action_origin: None,
         };
         let password = VaultSecret::from_stdin("test-marker\r\n".as_bytes()).unwrap();
         assert_eq!(format!("{password:?}"), "[REDACTED]");

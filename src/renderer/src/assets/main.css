@@ -798,7 +798,7 @@ body[data-modal-overlay-open]
   }
 
   /* Dragging it would change the saved width and nothing on screen. */
-  .app-shell-frame[data-sidecar-open] [role='separator'][aria-label='Resize sidebar'] {
+  .app-shell-frame[data-sidecar-open] [role='separator'][data-side='right'] {
     display: none;
   }
 }
