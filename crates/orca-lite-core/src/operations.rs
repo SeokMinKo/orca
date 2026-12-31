@@ -71,6 +71,23 @@ pub fn delete_bot(config: &Config, db: &Db, slug: &str) -> Res<()> {
     Ok(())
 }
 
+pub fn bot_sidebar_order(config: &Config, db: &Db, slug: &str) -> Res<Option<Value>> {
+    bots::dir(config, slug)?;
+    db.setting(&crate::storage::bot_sidebar_order_key(slug))
+}
+
+pub fn save_bot_sidebar_order(config: &Config, db: &Db, slug: &str, order: Value) -> Res<()> {
+    let mut conn = db.conn();
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(crate::storage::db_err)?;
+    // Bot deletion holds the same write lock while it removes the directory and settings.
+    bots::dir(config, slug)?;
+    tx.execute(
+        "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+        params![crate::storage::bot_sidebar_order_key(slug), order.to_string()],
+    ).map_err(crate::storage::db_err)?;
+    tx.commit().map_err(crate::storage::db_err)
+}
+
 /// `on`, `off`, or `inherit` for None. A missing flag keeps `before`.
 fn switch(p: &Value, key: &str, before: Option<bool>) -> Res<Option<bool>> {
     match &p[key] {

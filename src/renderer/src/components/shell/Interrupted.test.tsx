@@ -32,9 +32,12 @@ async function app(open: Interruption[], answer: (command: string) => unknown = 
       if (at >= 0) open.splice(at, 1)
       return command === 'interrupted_resume' ? { started: at >= 0, state: 'resumed' } : { dismissed: at >= 0, state: 'dismissed' }
     }
+    if (command === 'bot_sidebar_threads') return [8, 9].map((id) => ({
+      ...chat(id, 'bot', 'rev'), createdAt: 0, lastReplyAt: null, running: false
+    }))
     if (command === 'threads_list') {
       const { kind, scope } = args as { kind: string; scope: string }
-      return kind === 'bot' ? [chat(8, kind, scope), chat(9, kind, scope)] : [chat(6, kind, scope), chat(7, kind, scope)]
+      return [chat(6, kind, scope), chat(7, kind, scope)]
     }
     if (command === 'thread_messages') return [{ ...reply, threadId: (args as { id: number }).id }]
     if (command === 'bots_list') return [{ slug: 'rev', name: 'Reviewer', description: '', agentId: 'claude', mode: 'read', soul: '', memory: '' }]

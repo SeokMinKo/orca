@@ -32,6 +32,7 @@ const ANSWERS: Record<string, unknown> = {
   repos_list: [{ id: 1, path: '/w/main', name: 'shop', worktrees: [tree('main', true, 0), tree('feature', false, 2)], error: null }],
   agents_list: [{ id: 'claude', name: 'Claude Code', command: 'claude', args: [], path: '/bin/claude', version: '1', custom: false, mcp: { stdio: true, http: true, sse: true, allowTools: true } }],
   threads_list: [thread],
+  bot_sidebar_threads: [],
   thread_messages: [message, { ...message, id: 2, role: 'assistant', content: 'Read `a.ts`', tools: ['Read /w/feature/a.ts'] }],
   pty_list: [],
   fs_list: [{ name: 'a.ts', path: 'a.ts', isDir: false }],
@@ -453,7 +454,7 @@ it('shows new data when the core says it changed, and why a refresh failed', asy
 })
 
 it('sends a question from a sidecar through the chat of the bot it is for', async () => {
-  ANSWERS.threads_list = ({ kind }: { kind: string }) => [{ ...thread, id: kind === 'bot' ? 8 : 7, kind, scope: kind === 'bot' ? 'rev' : '/w/feature' }]
+  ANSWERS.bot_sidebar_threads = [{ ...thread, id: 8, kind: 'bot', scope: 'rev', createdAt: 0, lastReplyAt: null, running: false }]
   await act(() => emit('sidecar://ask-bot', { bot: 'rev', prompt: 'Draft a reply' }))
   await until('bot reply request', () => sent().length > 0)
   expect(useApp.getState().settings.page).toBe('bots')
@@ -468,16 +469,18 @@ it('sends a question to the bot on screen when no worktree is open', async () =>
     await act(() => emit('sidecar://ask-bot', { bot: null, prompt }))
   }
   ANSWERS.bots_list = [...(ANSWERS.bots_list as object[]), { slug: 'ada', name: 'Ada', description: '', agentId: 'claude', mode: 'read', soul: '', memory: '' }]
-  ANSWERS.threads_list = ({ scope }: { scope: string }) => [{ ...thread, id: scope === 'ada' ? 9 : 8, kind: 'bot', scope }]
+  ANSWERS.bot_sidebar_threads = ['rev', 'ada'].map((scope, index) => ({
+    ...thread, id: 8 + index, kind: 'bot', scope, createdAt: 0, lastReplyAt: null, running: false
+  }))
   await act(async () => updateSettings({ page: 'bots', workspace: null }))
-  await press('Adaada') // its name and its slug
+  await press('Ada')
   await press('Items1')
   await ask('Explain this')
   await until('question for Ada', () => sent().length > 0)
   expect(sent()).toEqual([{ threadId: 9, message: 'Explain this' }])
   await press('Handoffs')
   await ask('To nobody')
-  await press('Reviewerrev') // the page remembers this for the next test
+  await press('Reviewer') // the page remembers this for the next test
   await act(async () => updateSettings({ page: 'settings' }))
   await element('aside[aria-label="Settings & Diagnostics"]')
   await ask('To nobody either')

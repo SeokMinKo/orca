@@ -611,8 +611,8 @@ impl Db {
             let promoted_mode = if mode == "full" { "read" } else { mode.as_str() };
 
             tx.execute(
-                "INSERT INTO threads (kind, scope, title, agent_id, mode, model, effort, session_ref, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?8)",
+                "INSERT INTO threads (id, kind, scope, title, agent_id, mode, model, effort, session_ref, created_at, updated_at)
+                 VALUES ((SELECT last_id + 1 FROM thread_id_sequence), ?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?8)",
                 params![kind, scope, title, agent_id, promoted_mode, model, effort, now],
             )
             .map_err(db_err)?;

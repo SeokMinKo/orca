@@ -1,7 +1,7 @@
 import { BotHistory } from './BotHistory'
 import { Orchestration, ImportBot } from './Orchestration'
 import { Schedules } from './Schedules'
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { ArrowRight, ArrowRightLeft, Bot as BotIcon, Clock, Download, Network, Plus, SlidersHorizontal, Users } from 'lucide-react'
 import { toast } from 'sonner'
 import { Badge } from '@/components/ui/badge'
@@ -12,24 +12,28 @@ import { timeAgo } from '@/lib/format'
 import {
   call,
   errorText,
+  log,
   on,
   report,
   type Bot,
   type BotItem,
   type BotMeta,
+  type BotSidebarThread,
   type Handoff
 } from '@/lib/ipc'
 import { groupChat } from '@/lib/group-chat'
 import { useLoad } from '@/lib/use-load'
 import { preferredAgent, useApp } from '@/store/app-store'
 import { t } from '@/lib/i18n'
-import { ChatPane } from '../chat/ChatPane'
+import { FullAccessBadge } from '../chat/AgentPicker'
+import { ChatPane, type BotChatNavigation } from '../chat/ChatPane'
 import { ContentHeader, Empty, ErrorNote, FormDialog, IconButton, PillTab, SideHeading, SideRow } from '../shell/common'
 import { Frame } from '../shell/Frame'
 import { SidecarToggle } from '../shell/SidecarToggle'
 import { BotAvatar } from './BotAvatar'
 import { GroupChat } from './GroupChat'
 import { GroupDefaultsDialog, GroupDialog } from './GroupDialogs'
+import { BotSidebarChats } from './BotSidebarChats'
 import { useBotForm } from './BotForm'
 import { BotTools, PolicyFields } from './BotTools'
 import { HandoffDialog, ItemBoard, STATUSES } from './ItemBoard'
@@ -269,6 +273,16 @@ function MemoryNote({ bot, document, close }: { bot: string; document: string; c
 }
 
 type Target = { slug: string; item?: number; document?: string }
+type ChatChoice = { id: number | 'new'; waiting?: true }
+const NO_CHATS: BotSidebarThread[] = []
+
+async function loadBotChats(): Promise<BotSidebarThread[]> {
+  try {
+    return await call<BotSidebarThread[]>('bot_sidebar_threads')
+  } catch {
+    throw new Error('Could not load bot chats')
+  }
+}
 
 function BotView({
   target,
@@ -277,7 +291,10 @@ function BotView({
   view,
   setView,
   reloadBots,
-  onDeleted
+  onDeleted,
+  chatNavigation,
+  openHistoryChat,
+  openItemChat
 }: {
   bot: Bot
   bots: Bot[]
@@ -286,8 +303,10 @@ function BotView({
   setView: (view: View) => void
   reloadBots: () => Promise<void>
   onDeleted: () => void
+  chatNavigation: BotChatNavigation
+  openHistoryChat: (id: number) => void
+  openItemChat: (id: number) => void
 }) {
-  const [thread, setThread] = useState<number | null>(null)
   const items = useLoad(`items:${bot.slug}`, () => call<BotItem[]>('items_list', { bot: bot.slug }))
   const { reload } = items
   useEffect(() => {
@@ -316,14 +335,13 @@ function BotView({
           <SidecarToggle />
         </div>
       </ContentHeader>
-      {view === 'history' && <BotHistory bot={bot.slug} open={(id) => { setThread(id); setView('chat') }} />}
+      {view === 'history' && <BotHistory bot={bot.slug} open={openHistoryChat} onChanged={chatNavigation.threads.reload} />}
       {view === 'chat' ? (
         <ChatPane
-          key={thread}
           kind="bot"
           scope={bot.slug}
           defaults={{ agentId: bot.agentId, mode: bot.mode, model: bot.model, effort: bot.effort }}
-          openThread={thread}
+          botChats={chatNavigation}
           placeholder={t`Message ${bot.name}`}
         />
       ) : null}
@@ -336,8 +354,8 @@ function BotView({
           error={items.error}
           reload={reload}
           onRan={(threadId) => {
-            setThread(threadId)
-            toast.success(t`${bot.name} started`, { action: { label: t('Open chat'), onClick: () => setView('chat') } })
+            void chatNavigation.threads.reload()
+            toast.success(t`${bot.name} started`, { action: { label: t('Open chat'), onClick: () => openItemChat(threadId) } })
           }}
         />
       ) : null}
@@ -358,6 +376,10 @@ function BotView({
 
 export function BotsPage() {
   const bots = useLoad('bots', () => call<Bot[]>('bots_list'))
+  const sidebarChats = useLoad('bot-sidebar-chats', loadBotChats)
+  const { data: chatSnapshot, reload: reloadChats } = sidebarChats
+  const [expandedBots, setExpandedBots] = useState(() => new Map<string, boolean>())
+  const [chatChoices, setChatChoices] = useState(() => new Map<string, ChatChoice>())
   const [importing, setImporting] = useState(false)
   const [selected, setSelected] = useState(lastOpen.bot)
   const [view, setView] = useState<View>(lastOpen.view)
@@ -384,6 +406,64 @@ export function BotsPage() {
   const list = bots.data ?? []
   const bot = selected?.startsWith(':') && !missing ? undefined : (list.find((b) => b.slug === selected) ?? list[0])
   const shown = bot?.slug ?? null
+  const chatsByBot = useMemo(() => {
+    if (chatSnapshot === null) return null
+    const grouped = new Map<string, BotSidebarThread[]>()
+    for (const chat of chatSnapshot) {
+      const group = grouped.get(chat.scope)
+      if (group) group.push(chat)
+      else grouped.set(chat.scope, [chat])
+    }
+    return grouped
+  }, [chatSnapshot])
+  const currentChats = chatsByBot && ((shown ? chatsByBot.get(shown) : undefined) ?? NO_CHATS)
+  const currentChoice = shown ? chatChoices.get(shown) : undefined
+  const currentChat = currentChoice?.id ?? currentChats?.[0]?.id ?? null
+  const requestedChat = useApp((state) => state.openChat)
+
+  useEffect(() => {
+    const stop = on('agent://done', () => void reloadChats())
+    const timer = setInterval(reloadChats, 2200)
+    return () => { stop(); clearInterval(timer) }
+  }, [reloadChats])
+
+  useEffect(() => {
+    if (shown) setExpandedBots((previous) => previous.has(shown) ? previous : new Map(previous).set(shown, true))
+  }, [shown])
+
+  useEffect(() => {
+    if (!shown || currentChats === null || view !== 'chat') return
+    const found = currentChats.some(({ id }) => id === currentChoice?.id)
+    let next: ChatChoice
+    if (currentChoice?.waiting) {
+      if (!found) return
+      next = { id: currentChoice.id }
+    } else {
+      if (currentChoice?.id === 'new' || found) return
+      next = { id: currentChats[0]?.id ?? 'new' }
+    }
+    setChatChoices((previous) => previous.get(shown) === currentChoice ? new Map(previous).set(shown, next) : previous)
+  }, [shown, view, currentChats, currentChoice])
+
+  const openBotChat = (slug: string, id: number | 'new', waiting = false): void => {
+    setTarget(undefined)
+    setSelected(slug)
+    setView('chat')
+    setExpandedBots((previous) => new Map(previous).set(slug, true))
+    setChatChoices((previous) => new Map(previous).set(slug, { id, ...(waiting && { waiting: true }) }))
+    log('info', 'bot_sidebar_chat_selected', { threadId: id === 'new' ? null : id })
+  }
+
+  useEffect(() => {
+    if (!shown || view !== 'chat' || requestedChat?.workspace !== shown) return
+    const id = requestedChat.id
+    setChatChoices((previous) => new Map(previous).set(shown, { id, waiting: true }))
+    setExpandedBots((previous) => new Map(previous).set(shown, true))
+    useApp.setState({ openChat: null })
+    void reloadChats()
+    log('info', 'bot_sidebar_chat_selected', { threadId: id })
+  }, [shown, view, requestedChat, reloadChats])
+
   useEffect(() => {
     useApp.setState({ activeBot: shown })
     return () => useApp.setState({ activeBot: null })
@@ -408,17 +488,27 @@ export function BotsPage() {
             {t('Bots')}
           </SideHeading>
           <div className="worktree-sidebar-scrollbar flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto">
-            {list.map((b) => (
-              <SideRow
-                key={b.slug}
-                active={b.slug === bot?.slug}
-                icon={<BotAvatar slug={b.slug} />}
-                detail={b.description || b.slug}
-                onClick={() => { setTarget(undefined); setSelected(b.slug) }}
-              >
-                {b.name}
-              </SideRow>
-            ))}
+            {sidebarChats.error && <ErrorNote retry={reloadChats}>{sidebarChats.error}</ErrorNote>}
+            {list.map((b) => {
+              const active = b.slug === shown
+              const expanded = expandedBots.get(b.slug) ?? active
+              return (
+                <BotSidebarChats
+                  key={b.slug}
+                  bot={b}
+                  chats={chatsByBot && (chatsByBot.get(b.slug) ?? NO_CHATS)}
+                  active={active}
+                  expanded={expanded}
+                  currentId={active && view === 'chat' && typeof currentChat === 'number' ? currentChat : null}
+                  onOpenBot={() => { setTarget(undefined); setSelected(b.slug) }}
+                  onToggle={() => {
+                    setExpandedBots((previous) => new Map(previous).set(b.slug, !expanded))
+                    log('info', 'bot_sidebar_disclosure_changed', { expanded: !expanded })
+                  }}
+                  onOpenChat={(id) => openBotChat(b.slug, id)}
+                />
+              )
+            })}
             {groups.data ? (
               <>
                 <SideHeading actions={
@@ -486,6 +576,17 @@ export function BotsPage() {
           target={target?.slug === bot.slug ? target : undefined}
           setView={(next) => { setTarget(undefined); setView(next) }}
           reloadBots={reloadBots}
+          chatNavigation={{
+            threads: { data: currentChats, error: null, reload: reloadChats },
+            selection: currentChat,
+            select: (id, created) => {
+              setChatChoices((previous) => previous.get(bot.slug) === currentChoice
+                ? new Map(previous).set(bot.slug, { id, ...(created && { waiting: true }) }) : previous)
+              log('info', 'bot_sidebar_chat_selection_requested', { threadId: id === 'new' ? null : id, created: !!created })
+            }
+          }}
+          openHistoryChat={(id) => openBotChat(bot.slug, id, true)}
+          openItemChat={(id) => { openBotChat(bot.slug, id, true); void reloadChats() }}
           onDeleted={() => {
             useApp.setState({ chat: null, shownBot: null })
             setSelected(null)

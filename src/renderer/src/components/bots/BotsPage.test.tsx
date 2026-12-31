@@ -15,7 +15,7 @@ async function open() {
   let finish: (() => void) | undefined
   await mount(<BotsPage />, (command, args) => {
     if (command === 'bots_list') return [{ ...bot, ...file }]
-    if (command === 'items_list' || command === 'threads_list' || command === 'thread_messages') return []
+    if (command === 'items_list' || command === 'bot_sidebar_threads' || command === 'thread_messages') return []
     if (command === 'bot_save_doc') {
       saves.push(args)
       // As the core does it.

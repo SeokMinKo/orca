@@ -245,6 +245,11 @@ export type Thread = {
   updatedAt: number
   usage?: ThreadUsage | null
 }
+export type BotSidebarThread = Thread & {
+  createdAt: number
+  lastReplyAt: number | null
+  running: boolean
+}
 export type Message = {
   id: number
   threadId: number

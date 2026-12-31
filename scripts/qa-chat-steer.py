@@ -248,7 +248,7 @@ def verify_inputs(root, events, thread, viewport, dimensions, final_png):
             "waiting": visible_rows, "inputs": inputs, "requestIds": keys}
 
 
-def verify_evidence(root, database, events, exit_code):
+def verify_evidence(root, database, events, exit_code, sidebar=None):
     if exit_code != 0:
         raise RuntimeError(f"Scene 30 exited {exit_code}")
     if any(event["event"] == "qa_snapshot_failed" for event in events):
@@ -280,6 +280,15 @@ def verify_evidence(root, database, events, exit_code):
         threads = db.execute("SELECT id FROM threads").fetchall()
         messages = db.execute("SELECT id, thread_id, role, content, status, steered_reply_id FROM messages ORDER BY id").fetchall()
         waiting = db.execute("SELECT COUNT(*) FROM queued_turns").fetchone()[0]
+    if sidebar is not None:
+        observed = [event["data"] for event in events if event["event"] == "qa_chat_sidebar"]
+        if observed != [sidebar] or {row[0] for row in threads} != set(sidebar["before"] + sidebar["otherOrder"]):
+            raise RuntimeError("Unexpected sidebar UI or synthetic chat identities")
+        unrelated = [row[1:] for row in messages if row[1] != sidebar["active"]]
+        if unrelated != [(sidebar["sameBot"], "assistant", "Sidebar earlier reply", "done", None)]:
+            raise RuntimeError("Unexpected saved chat data outside the selected sidebar row")
+        messages = [row for row in messages if row[1] == sidebar["active"]]
+        threads = [(sidebar["active"],)]
     users = [row for row in messages if row[2] == "user"]
     replies = [row for row in messages if row[2] == "assistant"]
     if len(threads) != 1 or waiting or len(messages) != 8 or len(replies) != 3 or any(
@@ -304,10 +313,11 @@ def verify_evidence(root, database, events, exit_code):
     input_evidence = verify_inputs(root, events, first[0], viewport, dimensions, capture)
     return {"ok": True, "provider": "synthetic", "ui": ui, "inputEvidence": input_evidence, "calls": calls, "evidence": str(root),
             "png": {"dimensions": list(dimensions), "bytes": len(capture)},
-            "sameTurn": {"thread": first[0], "message": first[1], "codexTurnId": first[2]}}
+            "sameTurn": {"thread": first[0], "message": first[1], "codexTurnId": first[2]},
+            **({"sidebar": sidebar} if sidebar is not None else {})}
 
 
-def collect_scene(app, profile, root):
+def collect_scene(app, profile, root, sidebar=None):
     requested_snapshot = False
 
     def scene_finished():
@@ -331,12 +341,36 @@ def collect_scene(app, profile, root):
     events = probe["read_log"](profile.data)
     if exit_code == 0 and not any(event["event"] == "qa_snapshot_failed" for event in events):
         read_native_frames(root)
-    return verify_evidence(root, profile.db, events, exit_code)
+    return verify_evidence(root, profile.db, events, exit_code, sidebar=sidebar)
+
+
+def seed_sidebar(profile, cli):
+    def run(*args):
+        result = subprocess.run([cli, *args], cwd=profile.repo, env=profile.env,
+                                check=True, capture_output=True, text=True, timeout=15)
+        return json.loads(result.stdout)["result"]
+
+    chats = []
+    for suffix in ("a", "b"):
+        slug = "steer-qa-" + suffix
+        run("bot", "create", "--name", "Steer QA " + suffix.upper(), "--slug", slug, "--agent", "codex", "--workspace", profile.repo)
+        chats.append([run("bot", "chats", "open", "--bot", slug)["id"] for _ in range(3)])
+    a, b = chats
+    with closing(sqlite3.connect(profile.db)) as db, db:
+        for ids in chats:
+            db.executemany("UPDATE threads SET title=?, created_at=?, updated_at=? WHERE id=?",
+                           [("Same title" if index < 2 else "Unanswered", 3-index, 3-index, chat)
+                            for index, chat in enumerate(ids)])
+        db.execute("INSERT INTO messages(thread_id,role,content,status,created_at,finished_at) "
+                   "VALUES (?,'assistant','Sidebar earlier reply','done',4,5)", (a[1],))
+    return {"active": a[0], "sameBot": a[1], "otherBot": b[0],
+            "before": [a[1], a[0], a[2]], "after": a, "otherOrder": b}
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--bundle-bin", type=Path, default=BIN, help="Built app's Contents/MacOS directory")
+    ap.add_argument("--with-sidebar", action="store_true", help="Seed two bots and route Scene 30 through their chat list")
     args = ap.parse_args()
     app_binary, cli = (args.bundle_bin.resolve() / name for name in ("OrcaLite", "orca-lite"))
     if not all(path.is_file() for path in (app_binary, cli)):
@@ -364,12 +398,13 @@ def main():
                    cwd=profile.repo, env=profile.env, check=True)
     subprocess.run([cli, "agent", "settings", "get"], cwd=profile.repo, env=profile.env, check=True,
                    stdout=subprocess.DEVNULL, timeout=15)
-    profile.settings(tab="chat", mode="read", sidecarOpen=False)
+    sidebar = seed_sidebar(profile, cli) if args.with_sidebar else None
+    profile.settings(page="bots" if sidebar else "workspaces", tab="chat", mode="read", sidecarOpen=False)
     with (root / "frames.bin").open("wb") as image, (root / "app.stderr").open("wb") as stderr:
         with subprocess.Popen([app_binary], cwd=profile.repo, env=profile.env, stdin=subprocess.PIPE,
                               stdout=image, stderr=stderr) as app:
             try:
-                print(json.dumps(collect_scene(app, profile, root)))
+                print(json.dumps(collect_scene(app, profile, root, sidebar=sidebar)))
             finally:
                 if app.poll() is None:
                     app.terminate()

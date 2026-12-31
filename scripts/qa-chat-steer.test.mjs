@@ -7,7 +7,7 @@ import { JSDOM } from 'jsdom'
 const { it } = process.env.VITEST ? await import('vitest') : createRequire(import.meta.url)('node:test')
 const scene = readFileSync('scripts/qa-scenes.js', 'utf8')
 
-it('waits for the Codex choice, committed draft and enabled Send before submitting A once', async () => {
+for (const withSidebar of [false, true]) it('waits for the Codex composer and binds it to the selected ' + (withSidebar ? 'sidebar chat' : 'worktree chat'), async () => {
   const dom = new JSDOM('<form><button type="button" aria-label="Agent">Choose an agent</button><textarea aria-label="Message"></textarea><button type="button" aria-label="Send" disabled></button><ol aria-label="Waiting requests"></ol></form><p id="reply"></p>')
   const { window } = dom
   const { document } = window
@@ -23,6 +23,34 @@ it('waits for the Codex choice, committed draft and enabled Send before submitti
   let clock = 0
   let draft = ''
   let request = 0
+  let chatGroups
+  if (withSidebar) {
+    chatGroups = document.createElement('aside')
+    let active = 2
+    const drafts = new Map()
+    for (const [suffix, ids] of [['A', [2, 1, 3]], ['B', [4, 5, 6]]]) {
+      const list = document.createElement('section')
+      list.setAttribute('aria-label', 'Steer QA ' + suffix + ' chats')
+      for (const id of ids) {
+        const button = document.createElement('button')
+        button.dataset.botChatId = id
+        button.textContent = 'Same title#' + id
+        button.setAttribute('aria-label', 'Same title (chat ' + id + ')')
+        button.addEventListener('click', () => {
+          drafts.set(active, textarea.value)
+          chatGroups.querySelector('[aria-current]')?.removeAttribute('aria-current')
+          active = id
+          button.setAttribute('aria-current', 'true')
+          textarea.value = draft = drafts.get(active) ?? ''
+          if (active === 1) send.form.append(queue)
+          else queue.remove()
+        })
+        list.append(button)
+      }
+      chatGroups.append(list)
+    }
+    document.body.append(chatGroups)
+  }
   const randomUUID = () => 'caller-request-' + ++request
   const crypto = { randomUUID }
   Object.defineProperty(document.body, 'innerText', { get: () => document.body.textContent })
@@ -48,6 +76,7 @@ it('waits for the Codex choice, committed draft and enabled Send before submitti
     event.preventDefault()
     crypto.randomUUID()
     add(textarea.value)
+    if (withSidebar) textarea.value = draft = ''
   })
   textarea.addEventListener('keydown', (event) => {
     if (event.shiftKey || event.isComposing) return
@@ -60,15 +89,21 @@ it('waits for the Codex choice, committed draft and enabled Send before submitti
     } else if (textarea.value === 'Item577-E') {
       queue.replaceChildren()
       reply.textContent = 'Item577 fixture answer D'
+      if (chatGroups) {
+        const older = chatGroups.querySelector('[data-bot-chat-id="2"]')
+        older.parentElement.insertBefore(older, chatGroups.querySelector('[data-bot-chat-id="3"]'))
+      }
     } else {
       add(textarea.value)
     }
     crypto.randomUUID()
+    if (withSidebar) textarea.value = draft = ''
     event.preventDefault()
   })
   queue.getBoundingClientRect = () => ({ x: 0, y: 0, width: 100, height: 100 })
   window.__TAURI_INTERNALS__ = { invoke: async (name, input) => {
     logs.push([name, input])
+    if (name === 'bots_list') return withSidebar ? [{ slug: 'steer-qa-a' }, { slug: 'steer-qa-b' }] : []
     if (input.event === 'qa_chat_waiting_visible') window.__qaShotDone = 30
     if (input.event === 'qa_chat_observed_input') observed.push(...input.data.inputs)
   } }
@@ -107,6 +142,12 @@ it('waits for the Codex choice, committed draft and enabled Send before submitti
     assert.deepEqual(JSON.parse(JSON.stringify(observed.map(e => e.generatedIds))), [
       ['caller-request-1'], [], [], [], ['caller-request-2'], ['caller-request-3'], ['caller-request-4'], [], ['caller-request-5']
     ])
+    if (withSidebar) {
+      const reports = logs.filter(([, record]) => record.event === 'qa_chat_sidebar')
+      assert.deepEqual(JSON.parse(JSON.stringify(reports.map(([, record]) => record.data))), [
+        { active: 1, sameBot: 2, otherBot: 4, before: [2, 1, 3], after: [1, 2, 3], otherOrder: [4, 5, 6] }
+      ])
+    }
     assert.equal(logs.filter(([name, record]) => name === 'ui_ready' && record.painted).length, 1)
   } finally {
     window.close()

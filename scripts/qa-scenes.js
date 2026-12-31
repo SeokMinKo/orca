@@ -130,6 +130,60 @@ async (scene) => {
         await fill(text)
         return readyToSend(text, label)
       }
+      let sidebar
+      let checkOtherDrafts
+      let focusSidebarRow
+      let finishSidebar
+      const bots = await invoke('bots_list', {})
+      if (['steer-qa-a', 'steer-qa-b'].every(slug => bots?.some(bot => bot.slug === slug))) {
+        const group = suffix => document.querySelector('[aria-label="Steer QA ' + suffix + ' chats"]')
+        for (const suffix of ['A', 'B']) {
+          if (!group(suffix)) await press('Show Steer QA ' + suffix + ' chats')
+        }
+        const cards = suffix => [...(group(suffix)?.querySelectorAll('button[data-bot-chat-id]') ?? [])]
+        const ids = suffix => cards(suffix).map(el => Number(el.dataset.botChatId))
+        await wait('three chats under each synthetic bot', () => cards('A').length === 3 && cards('B').length === 3)
+        const [sameBotRow, activeRow] = cards('A')
+        const [otherBotRow] = cards('B')
+        const [sameBot, active] = ids('A')
+        const [otherBot] = ids('B')
+        for (const [node, id] of [[sameBotRow, sameBot], [activeRow, active], [otherBotRow, otherBot]]) {
+          if (!node.textContent.includes('#' + id) || !node.getAttribute('aria-label')?.includes('(chat ' + id + ')')) {
+            throw Error('Missing distinguishable chat identity: ' + id)
+          }
+        }
+        sidebar = { active, sameBot, otherBot, before: ids('A'), otherOrder: ids('B') }
+        const open = async (node, draft) => {
+          node.click()
+          await wait('sidebar selection ' + node.dataset.botChatId, () =>
+            node.getAttribute('aria-current') === 'true' && form()?.value === draft)
+        }
+        const sameBotDraft = 'Draft in the other same-name chat'
+        const otherBotDraft = 'Draft in the other bot'
+        await open(sameBotRow, '')
+        await fill(sameBotDraft)
+        await open(otherBotRow, '')
+        await fill(otherBotDraft)
+        await open(activeRow, '')
+        checkOtherDrafts = async () => {
+          await open(sameBotRow, sameBotDraft)
+          if (rows().length) throw Error('Waiting list shown in the other same-name chat')
+          await open(otherBotRow, otherBotDraft)
+          if (rows().length) throw Error('Waiting list shown in the other bot')
+          await open(activeRow, '')
+        }
+        focusSidebarRow = () => activeRow.focus()
+        finishSidebar = async () => {
+          await wait('reply moved its chat to the top', () => ids('A')[0] === active)
+          if (ids('B').join() !== sidebar.otherOrder.join() || activeRow.getAttribute('aria-current') !== 'true'
+              || document.activeElement !== activeRow) {
+            throw Error('The sidebar lost its active chat, focus or another bot order')
+          }
+          sidebar.after = ids('A')
+          await checkOtherDrafts()
+          await invoke('log_event', { level: 'info', event: 'qa_chat_sidebar', data: sidebar })
+        }
+      }
       enter(await compose('Item577-A', 'Send'), { ctrlKey: true })
       await wait('first reply active', () => document.body.innerText.includes('Item577 fixture active'))
       const composing = await compose('Item577-B 한글', 'Add to waiting requests')
@@ -147,6 +201,8 @@ async (scene) => {
       if (rows().map(el => el.querySelector('p').textContent).join('|') !== 'Item577-B 한글|Item577-C|Item577-D') {
         throw Error('The visible queue is out of order')
       }
+      if (checkOtherDrafts) await checkOtherDrafts()
+      await wait('original waiting list restored', () => rows().length === 3)
       const snapshot = await wait('three visible waiting requests with enabled Steer buttons', () => {
         const entries = rows()
         const list = entries[0]?.parentElement
@@ -173,8 +229,11 @@ async (scene) => {
       const steer = await wait('waiting steer action', () => row('Item577-C') && button('Steer', row('Item577-C')))
       steer.click()
       await wait('selected request acknowledged', () => !row('Item577-C') && row('Item577-B 한글') && row('Item577-D'))
-      enter(await compose('Item577-E', 'Add to waiting requests'), { ctrlKey: true })
+      const steering = await compose('Item577-E', 'Add to waiting requests')
+      if (focusSidebarRow) focusSidebarRow()
+      enter(steering, { ctrlKey: true })
       await wait('FIFO complete', () => document.body.innerText.includes('Item577 fixture answer D') && rows().length === 0)
+      if (finishSidebar) await finishSidebar()
       await invoke('log_event', { level: 'info', event: 'qa_chat_observed_input', data: { inputs } })
       await invoke('log_event', { level: 'info', event: 'qa_chat_steer_done', data: {
         viewport: [innerWidth, innerHeight], firstSubmitReady: true, shiftEnterReleased: true, compositionEnterReleased: true, fifoDrained: true

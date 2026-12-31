@@ -5,7 +5,7 @@ import type { Message, RevealResult } from '@/lib/ipc'
 import { FILE_MANAGERS } from '@/lib/keyboard/shortcut-platform'
 import { clearSideChatDrafts, readSideChatDraft } from '@/lib/sideChat'
 import { useApp } from '@/store/app-store'
-import { fill, message, mount, press, type as pressKey, workspace } from '@/test-fixture'
+import { fill, message, mount, pickOption, press, type as pressKey, workspace } from '@/test-fixture'
 import { until } from '@/test-setup'
 import { SidecarDock } from '../sidecar/SidecarDock'
 import { ChatPane } from './ChatPane'
@@ -273,6 +273,10 @@ it.each(['worktree', 'bot'] as const)('starts a new %s chat with the selection a
   await until('the new chat', () => !document.querySelector('[data-message-id]'))
   expect(composer().value).toBe('> HMAC signatures\n\n')
   expect(of('thread_create')).toEqual([])
+  if (kind === 'bot') {
+    await pickOption('Chat', 'Chat')
+    expect(composer().value).toBe('kept')
+  }
 })
 
 it.each([['사이드 챗에 쉽게 설명 요청 (Explain)', '쉽게 설명'], ['사이드 챗에 요약 요청', '요약']])('sends "%s" with the quote and leaves the draft of the side chat alone', async (label, words) => {

@@ -412,3 +412,53 @@ it('keeps a draft and its waiting row when a running reply has no Steer target',
   await key(box(cases[0]), 'Enter')
   expect(calls.filter(call => call === 'chat_submit')).toHaveLength(1)
 })
+
+it('keeps a failed waiting submission and its retry ID in the original chat while another chat steers', async () => {
+  const scope = '/synthetic/integration-submit'
+  const first = 591
+  const second = 592
+  const chats = [first, second].map(id => ({ id, kind: 'worktree', scope, title: 'Same title', agentId: 'claude', mode: 'read' }))
+  const calls: Array<{ threadId: number; input: { requestId: string; message: string; steer: boolean; target?: { replyId: number; turn: string } } }> = []
+  let failFirst: ((error: Error) => void) | undefined
+  await mount(<ChatPane kind="worktree" scope={scope} placeholder="Ask" />, (command, args) => {
+    if (command === 'threads_list') return chats
+    if (command === 'thread_messages') {
+      const { id } = args as { id: number }
+      return [{ id: id + 10, threadId: id, role: 'assistant', status: 'running', content: '', tools: [] }]
+    }
+    if (command === 'chat_queue_state') {
+      const { threadId } = args as { threadId: number }
+      return { entries: [], target: { replyId: threadId + 10, turn: 'turn-' + threadId } }
+    }
+    if (command === 'chat_submit') {
+      const call = args as typeof calls[number]
+      calls.push(call)
+      if (calls.length === 1) return new Promise<void>((_resolve, reject) => { failFirst = reject })
+    }
+  })
+  await act(async () => useApp.setState({ agents }))
+  const select = (id: number) => act(async () => useApp.setState({ openChat: { id, workspace: scope } }))
+  await fill('Message', 'wait only in the first chat')
+  await press('Add to waiting requests')
+  expect(failFirst).toBeDefined()
+  await select(second)
+  await fill('Message', 'steer only the second chat')
+  await act(async () => {
+    box(cases[0]).dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true }))
+  })
+  expect(calls).toHaveLength(2)
+  expect(calls[1]).toMatchObject({ threadId: second, input: {
+    steer: true, message: 'steer only the second chat', target: { replyId: second + 10, turn: 'turn-' + second }
+  } })
+  await fill('Message', 'new draft in the second chat')
+  await act(async () => failFirst!(Error('synthetic submit failure')))
+  expect(box(cases[0]).value).toBe('new draft in the second chat')
+
+  await select(first)
+  expect(box(cases[0]).value).toBe('wait only in the first chat')
+  await press('Add to waiting requests')
+  expect(calls).toHaveLength(3)
+  expect(calls[2]).toEqual(calls[0])
+  await select(second)
+  expect(box(cases[0]).value).toBe('new draft in the second chat')
+})

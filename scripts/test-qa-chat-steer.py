@@ -103,6 +103,27 @@ class SceneEvidence(unittest.TestCase):
     def check(self, status=0):
         return verify(self.root, self.db, self.events, status)
 
+    def test_sidebar_requires_distinct_ids_and_keeps_delivery_in_the_selected_chat(self):
+        with closing(sqlite3.connect(self.db, isolation_level=None)) as db:
+            db.executemany("INSERT INTO threads VALUES (?)", [(i,) for i in range(2, 7)])
+            db.execute("INSERT INTO messages VALUES (20,2,'assistant','Sidebar earlier reply','done',NULL)")
+        sidebar = {"active": 1, "sameBot": 2, "otherBot": 4, "before": [2, 1, 3], "after": [1, 2, 3], "otherOrder": [4, 5, 6]}
+        checks = {"event": "qa_chat_sidebar", "data": sidebar.copy()}
+        self.events.insert(-1, checks)
+
+        def verify_sidebar():
+            return verify(self.root, self.db, self.events, 0, sidebar=sidebar)
+
+        self.assertEqual(verify_sidebar()["sidebar"], sidebar)
+        checks["data"]["after"] = [2, 1, 3]
+        with self.assertRaisesRegex(RuntimeError, "sidebar"):
+            verify_sidebar()
+        checks["data"]["after"] = sidebar["after"]
+        with closing(sqlite3.connect(self.db, isolation_level=None)) as db:
+            db.execute("UPDATE messages SET thread_id=4 WHERE id=3")
+        with self.assertRaisesRegex(RuntimeError, "saved chat"):
+            verify_sidebar()
+
     def test_accepts_the_positive_scene_exit_and_png_without_ui_ready(self):
         result = self.check()
         self.assertEqual(result["png"]["dimensions"], [1, 1])

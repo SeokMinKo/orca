@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { call, report } from '@/lib/ipc'
 import { useLoad } from '@/lib/use-load'
@@ -8,17 +8,25 @@ import { ErrorNote } from '../shell/common'
 type Chat = { id: number; title: string; closed: number }
 type Ask = { id: number; question: string; status: string; title: string }
 
-export function BotHistory({ bot, open }: { bot: string; open: (id: number) => void }) {
+export function BotHistory({ bot, open, onChanged }: { bot: string; open: (id: number) => void; onChanged?: () => Promise<void> }) {
   const [status, setStatus] = useState('pending')
   const [busy, setBusy] = useState(false)
+  const active = useRef(false)
+  useEffect(() => {
+    active.current = true
+    return () => { active.current = false }
+  }, [])
   const chats = useLoad('chats:' + bot, () => call<Chat[]>('bot_chats_list', { bot }))
   const asks = useLoad('asks:' + bot + status, () => call<Ask[]>('bot_asks_list', { bot, status }))
   async function change(chat?: number, close = false) {
     setBusy(true)
     try {
       if (close) await call('bot_chats_close', { bot, chat })
-      else open((await call<Chat>('bot_chats_open', { bot, chat })).id)
-      await chats.reload()
+      else {
+        const opened = await call<Chat>('bot_chats_open', { bot, chat })
+        if (active.current) open(opened.id)
+      }
+      await Promise.all([chats.reload(), onChanged?.()])
     } catch (e) { report(t('Could not change chat'), e) } finally { setBusy(false) }
   }
   return <div className="scrollbar-sleek min-h-0 flex-1 overflow-y-auto">

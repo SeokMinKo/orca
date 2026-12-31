@@ -8,7 +8,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
-const MIGRATIONS: [&str; 17] = ["
+const MIGRATIONS: [&str; 18] = ["
 CREATE TABLE repos (
   id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL, added_at INTEGER NOT NULL
 );
@@ -229,7 +229,7 @@ CREATE INDEX messages_thread ON messages(thread_id, id);
     include_str!("wave_b.sql"), include_str!("chat_events.sql"), include_str!("group_chat.sql"),
     "ALTER TABLE messages ADD COLUMN progress_json TEXT NOT NULL DEFAULT '[]';",
     "ALTER TABLE messages ADD COLUMN steered_reply_id INTEGER REFERENCES messages(id) ON DELETE CASCADE;
-     ALTER TABLE messages ADD COLUMN reply_agent_id TEXT;"];
+     ALTER TABLE messages ADD COLUMN reply_agent_id TEXT;", include_str!("bot_sidebar.sql")];
 
 const UPDATE_THREAD_ROUTE: &str =
     "UPDATE threads SET session_ref = CASE WHEN agent_id = ?2 THEN session_ref END,
@@ -272,6 +272,7 @@ pub struct Thread {
     #[serde(skip)]
     pub session_profile: String,
     pub updated_at: i64,
+    pub created_at: i64,
     /// The skill index that `skills_session_ref` was given.
     pub skills_hash: Option<String>,
     pub skills_session_ref: Option<String>,
@@ -279,6 +280,19 @@ pub struct Thread {
     pub usage: Option<Value>,
     #[serde(skip)]
     pub(crate) context: Option<Value>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotSidebarThread {
+    #[serde(flatten)]
+    pub thread: Thread,
+    pub last_reply_at: Option<i64>,
+    pub running: bool,
+}
+
+pub(crate) fn bot_sidebar_order_key(slug: &str) -> String {
+    format!("botSidebarOrder:{slug}")
 }
 
 impl Thread {
@@ -489,6 +503,17 @@ fn use_wal(conn: &Connection) -> rusqlite::Result<()> {
     }
 }
 
+// Early candidates used versions 14 and 15 for two different chat features.
+const CHAT_SCHEMA_LAYOUT: &str = "SELECT
+    (SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name IN ('steered_reply_id','reply_agent_id')),
+    EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='finished_at')
+        + EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='thread_id_sequence')
+        + EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='track_thread_id' AND tbl_name='threads'),
+    EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='event_chat'),
+    (SELECT COUNT(*) FROM sqlite_schema WHERE (type='table' AND name IN ('group_rooms','group_members','group_messages'))
+        OR (type='index' AND name='group_messages_room')),
+    EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='progress_json')";
+
 fn migrate(conn: &mut Connection, path: &Path) -> Res<()> {
     let version = |conn: &Connection| {
         conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).map(|v| v as usize).map_err(db_err)
@@ -507,25 +532,27 @@ fn migrate(conn: &mut Connection, path: &Path) -> Res<()> {
     }
     let mut start = from;
     let mut steer_installed = false;
-    if (14..=16).contains(&from) {
-        let steering_columns: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name IN ('steered_reply_id','reply_agent_id')",
-            [], |row| row.get(0),
-        ).map_err(db_err)?;
-        let chat_events: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='event_chat')",
-            [], |row| row.get(0),
-        ).map_err(db_err)?;
-        if steering_columns == 1 || (!chat_events && (from > 15 || steering_columns == 0)) {
-            return Err(format!("{} has an incomplete chat schema at v{from}", path.display()));
-        }
-        steer_installed = steering_columns == 2;
-        if !chat_events {
-            start = 13;
+    let mut sidebar_installed = false;
+    if (14..=17).contains(&from) {
+        let layout = tx.query_row(CHAT_SCHEMA_LAYOUT, [], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, bool>(2)?,
+                row.get::<_, i64>(3)?, row.get::<_, bool>(4)?))
+        }).map_err(db_err)?;
+        match (from, layout) {
+            (14, (2, 0, false, 0, false)) => { start = 13; steer_installed = true; }
+            (14, (0, 3, false, 0, false)) => { start = 13; sidebar_installed = true; }
+            (15, (2, 3, false, 0, false)) => {
+                start = 13;
+                steer_installed = true;
+                sidebar_installed = true;
+            }
+            (14, (0, 0, true, 0, false)) | (15, (0, 0, true, 4, false))
+                | (16, (0, 0, true, 4, true)) | (17, (2, 0, true, 4, true)) => {}
+            _ => return Err(format!("Unrecognized Orca Lite v{from} chat schema")),
         }
     }
     for (index, sql) in MIGRATIONS.iter().enumerate().skip(start) {
-        if index != 16 || !steer_installed {
+        if !(index == 16 && steer_installed || index == 17 && sidebar_installed) {
             tx.execute_batch(sql).map_err(db_err)?;
         }
     }
@@ -685,17 +712,36 @@ impl Db {
 
     pub fn threads(&self, kind: &str, scope: &str) -> Res<Vec<Thread>> {
         self.list(
-            "SELECT id, kind, scope, title, agent_id, mode, session_ref, updated_at, skills_hash, skills_session_ref, usage_json, context_json, session_profile, model, effort FROM threads
+            "SELECT id, kind, scope, title, agent_id, mode, session_ref, updated_at, skills_hash, skills_session_ref, usage_json, context_json, session_profile, model, effort, created_at FROM threads
              WHERE kind = ?1 AND scope = ?2 AND id NOT IN (SELECT thread_id FROM closed_chats) ORDER BY updated_at DESC, id DESC",
             [kind, scope],
             thread_from_row,
         )
     }
 
+    pub fn bot_sidebar_threads(&self) -> Res<Vec<BotSidebarThread>> {
+        self.list(
+            "SELECT id, kind, scope, title, agent_id, mode, session_ref, updated_at, skills_hash, skills_session_ref,
+                    usage_json, context_json, session_profile, model, effort, created_at,
+                    (SELECT MAX(COALESCE(m.finished_at, m.created_at + MAX(COALESCE(m.duration_ms, 0), 0)))
+                     FROM messages m WHERE m.thread_id = t.id AND m.role = 'assistant' AND m.status = 'done'
+                         AND length(trim(m.content, char(9, 10, 11, 12, 13, 32))) > 0),
+                    EXISTS(SELECT 1 FROM messages m WHERE m.thread_id = t.id AND m.status = 'running')
+             FROM threads t WHERE kind = 'bot' AND id NOT IN (SELECT thread_id FROM closed_chats)
+             ORDER BY updated_at DESC, id DESC",
+            [],
+            |row| Ok(BotSidebarThread {
+                thread: thread_from_row(row)?,
+                last_reply_at: row.get(16)?,
+                running: row.get(17)?,
+            }),
+        )
+    }
+
     pub fn thread(&self, id: i64) -> Res<Thread> {
         self.conn()
             .query_row(
-                "SELECT id, kind, scope, title, agent_id, mode, session_ref, updated_at, skills_hash, skills_session_ref, usage_json, context_json, session_profile, model, effort
+                "SELECT id, kind, scope, title, agent_id, mode, session_ref, updated_at, skills_hash, skills_session_ref, usage_json, context_json, session_profile, model, effort, created_at
                  FROM threads WHERE id = ?1",
                 [id],
                 thread_from_row,
@@ -709,8 +755,8 @@ impl Db {
         let id = {
             let conn = self.conn();
             conn.execute(
-                "INSERT INTO threads (kind, scope, title, agent_id, mode, created_at, updated_at)
-                 VALUES (?1, ?2, 'New chat', ?3, ?4, ?5, ?5)",
+                "INSERT INTO threads (id, kind, scope, title, agent_id, mode, created_at, updated_at)
+                 VALUES ((SELECT last_id + 1 FROM thread_id_sequence), ?1, ?2, 'New chat', ?3, ?4, ?5, ?5)",
                 params![kind, scope, agent_id, mode, now_ms()],
             )
             .map_err(db_err)?;
@@ -941,7 +987,7 @@ impl Db {
         .map_err(db_err)?;
         let id = tx.last_insert_rowid();
         link_resumed(&tx, origin, id)?;
-        // SQLite can reuse the last two rowids after a chat is deleted.
+        // SQLite can reuse message rowids after a chat is deleted.
         tx.execute(
             "DELETE FROM settings WHERE key IN (?1, ?2)",
             params![format!("approval:{}", id - 1), format!("approval:{id}")],
@@ -958,8 +1004,9 @@ impl Db {
     pub fn finish_message(&self, id: i64, done: &FinishedMessage<'_>) -> Res<()> {
         let tools = serde_json::to_string(done.tools).map_err(|e| e.to_string())?;
         self.change_one(
-            "UPDATE messages SET content = ?2, tools = ?3, status = ?4, error = ?5, duration_ms = ?6 WHERE id = ?1 AND status = 'running'",
-            params![id, done.content, tools, done.status, done.error, done.duration_ms],
+            "UPDATE messages SET content = ?2, tools = ?3, status = ?4, error = ?5, duration_ms = ?6, finished_at = ?7
+             WHERE id = ?1 AND status = 'running'",
+            params![id, done.content, tools, done.status, done.error, done.duration_ms, now_ms()],
             "This reply is not running",
         )
     }
@@ -1119,7 +1166,10 @@ impl Db {
         tx.execute("DELETE FROM bot_items WHERE bot = ?1", [slug]).map_err(db_err)?;
         tx.execute("DELETE FROM group_members WHERE bot = ?1", [slug]).map_err(db_err)?;
         tx.execute("DELETE FROM threads WHERE kind = 'bot' AND scope = ?1", [slug]).map_err(db_err)?;
-        tx.execute("DELETE FROM settings WHERE key IN ('botWorkspace:' || ?1, 'skills:bot:' || ?1)", [slug]).map_err(db_err)?;
+        tx.execute(
+            "DELETE FROM settings WHERE key IN ('botWorkspace:' || ?1, 'skills:bot:' || ?1, ?2)",
+            params![slug, bot_sidebar_order_key(slug)],
+        ).map_err(db_err)?;
         Ok(())
     }
 
@@ -1324,6 +1374,7 @@ fn thread_from_row(r: &Row<'_>) -> rusqlite::Result<Thread> {
         session_profile: r.get(12)?,
         model: r.get(13)?,
         effort: r.get(14)?,
+        created_at: r.get(15)?,
     })
 }
 
@@ -1505,6 +1556,153 @@ mod tests {
     ];
 
     #[test]
+    fn bot_sidebar_distinguishes_answers_from_turn_activity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Db::open(&tmp.path().join("orca-lite.db")).unwrap();
+        let a = db.create_thread("bot", "sidebar-a", "codex", "read").unwrap();
+        let b = db.create_thread("bot", "sidebar-b", "codex", "read").unwrap();
+        db.create_thread("worktree", "/fixture", "codex", "read").unwrap();
+        db.conn().execute("UPDATE threads SET created_at=100, updated_at=999 WHERE id=?1", [a.id]).unwrap();
+        let answer = db.begin_turn(a.id, "synthetic prompt").unwrap();
+        let snapshot = |id| db.bot_sidebar_threads().unwrap().into_iter().find(|row| row.thread.id == id).unwrap();
+        assert_eq!(snapshot(a.id).thread.created_at, 100);
+        assert!(snapshot(a.id).running);
+        assert_eq!(snapshot(a.id).last_reply_at, None);
+        db.finish_message(answer, &FinishedMessage {
+            content: "  \n\t", tools: &[], status: "done", error: None, duration_ms: 42,
+        }).unwrap();
+        assert!(!snapshot(a.id).running);
+        assert_eq!(snapshot(a.id).last_reply_at, None);
+        let answer = db.begin_turn(a.id, "new synthetic prompt").unwrap();
+        db.finish_message(answer, &FinishedMessage {
+            content: "a real answer", tools: &[], status: "done", error: None, duration_ms: 1,
+        }).unwrap();
+        let replied = snapshot(a.id).last_reply_at.unwrap();
+        db.begin_turn(a.id, "another user message").unwrap();
+        assert_eq!(snapshot(a.id).last_reply_at, Some(replied));
+        assert_eq!(snapshot(b.id).last_reply_at, None);
+        assert_eq!(db.bot_sidebar_threads().unwrap().len(), 2);
+        db.conn().execute("INSERT INTO closed_chats VALUES(?1,1)", [b.id]).unwrap();
+        assert_eq!(db.bot_sidebar_threads().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn bot_sidebar_order_is_stored_per_bot_and_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = crate::config::Config::at(tmp.path()).unwrap();
+        for slug in ["sidebar-a", "sidebar-b"] {
+            std::fs::create_dir_all(cfg.bots_dir().join(slug)).unwrap();
+        }
+        let path = cfg.database();
+        let db = Db::open(&path).unwrap();
+        let order = serde_json::json!({ "sort": "fixed", "fixedOrder": [3, 2, 1] });
+        crate::operations::save_bot_sidebar_order(&cfg, &db, "sidebar-a", order.clone()).unwrap();
+        drop(db);
+
+        let reopened = Db::open(&path).unwrap();
+        assert_eq!(crate::operations::bot_sidebar_order(&cfg, &reopened, "sidebar-a").unwrap(), Some(order));
+        assert_eq!(crate::operations::bot_sidebar_order(&cfg, &reopened, "sidebar-b").unwrap(), None);
+        assert!(crate::operations::save_bot_sidebar_order(&cfg, &reopened, "missing-bot", serde_json::json!({})).is_err());
+        assert_eq!(reopened.setting("botSidebarOrder:missing-bot").unwrap(), None);
+
+        let other_profile = crate::config::Config::at(&tmp.path().join("another-profile")).unwrap();
+        std::fs::create_dir_all(other_profile.bots_dir().join("sidebar-a")).unwrap();
+        let other_db = Db::open(&other_profile.database()).unwrap();
+        assert_eq!(crate::operations::bot_sidebar_order(&other_profile, &other_db, "sidebar-a").unwrap(), None);
+    }
+
+    #[test]
+    fn bot_sidebar_chat_ids_are_never_reused_after_delete_and_reopen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("orca-lite.db");
+        let db = Db::open(&path).unwrap();
+        let before = db.create_thread("bot", "sidebar", "codex", "read").unwrap();
+        db.delete_thread(before.id).unwrap();
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        let after = db.create_thread("bot", "sidebar", "codex", "read").unwrap();
+        assert!(after.id > before.id);
+    }
+
+    #[test]
+    fn both_v14_chat_layouts_upgrade_and_reopen_without_reinterpreting_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        for sidebar_first in [false, true] {
+            let path = tmp.path().join(format!("legacy-{sidebar_first}.db"));
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&MIGRATIONS[..13].concat()).unwrap();
+            let old = if sidebar_first { include_str!("bot_sidebar.sql") } else { MIGRATIONS[16] };
+            conn.execute_batch(old).unwrap();
+            conn.execute_batch(
+                "PRAGMA user_version = 14;
+                 INSERT INTO threads(id,kind,scope,title,agent_id,mode,session_ref,created_at,updated_at)
+                    VALUES (5,'bot','a','Same','codex','ask','session-a',10,30),
+                           (8,'bot','b','Same','codex','read',NULL,11,25);
+                 INSERT INTO messages(id,thread_id,role,content,status,created_at,permission_mode,session_id)
+                    VALUES (10,5,'assistant','answer A','done',30,'ask','session-a'),
+                           (12,8,'assistant','answer B','done',25,'read',NULL);
+                 INSERT INTO settings VALUES ('botSidebarOrder:a','{\"sort\":\"fixed\",\"fixedOrder\":[5]}');
+                 INSERT INTO queued_turns VALUES (61,5,'{\"message\":\"waiting\",\"mode\":\"read\",\"includeContext\":false}','fixture',31);",
+            ).unwrap();
+            if sidebar_first {
+                conn.execute_batch(
+                    "UPDATE messages SET finished_at=42 WHERE id=10;
+                     INSERT INTO threads(id,kind,scope,title,agent_id,mode,created_at,updated_at)
+                        VALUES (120,'bot','a','Deleted','codex','read',50,50);
+                     DELETE FROM threads WHERE id=120;",
+                ).unwrap();
+            } else {
+                conn.execute_batch(
+                    "UPDATE messages SET reply_agent_id='codex' WHERE id=10;
+                     INSERT INTO messages(id,thread_id,role,content,status,created_at,steered_reply_id)
+                        VALUES (11,5,'user','steer','done',31,10);",
+                ).unwrap();
+            }
+            drop(conn);
+            for _ in 0..2 {
+                let db = Db::open(&path).unwrap();
+                let chats = db.bot_sidebar_threads().unwrap();
+                assert_eq!(chats.iter().map(|row| (row.thread.id, row.thread.created_at)).collect::<Vec<_>>(), [(5, 10), (8, 11)]);
+                assert_eq!(chats[0].last_reply_at, Some(if sidebar_first { 42 } else { 30 }));
+                assert_eq!(db.setting("botSidebarOrder:a").unwrap(), Some(serde_json::json!({"sort":"fixed","fixedOrder":[5]})));
+                let conn = db.conn();
+                assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(18)"]);
+                assert!(dump(&conn, "PRAGMA foreign_key_check").is_empty());
+                let route: (i64, i64, String) = conn.query_row(
+                    "SELECT id,thread_id,request FROM queued_turns", [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                ).unwrap();
+                assert_eq!(route, (61, 5, "{\"message\":\"waiting\",\"mode\":\"read\",\"includeContext\":false}".into()));
+                let reply_agent: Option<String> = conn.query_row("SELECT reply_agent_id FROM messages WHERE id=10", [], |r| r.get(0)).unwrap();
+                assert_eq!(reply_agent.as_deref(), if sidebar_first { None } else { Some("codex") });
+                let steered: Option<(i64, i64)> = conn.query_row(
+                    "SELECT thread_id,steered_reply_id FROM messages WHERE id=11", [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                ).optional().unwrap();
+                assert_eq!(steered, if sidebar_first { None } else { Some((5, 10)) });
+            }
+            let db = Db::open(&path).unwrap();
+            db.decide(&db.thread(5).unwrap(), 10, false).unwrap();
+            let chat = db.create_thread("bot", "a", "codex", "read").unwrap();
+            assert_eq!(chat.id, if sidebar_first { 121 } else { 9 });
+        }
+    }
+
+    #[test]
+    fn an_unknown_partial_v14_chat_layout_is_left_intact() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("partial-v14.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(&MIGRATIONS[..13].concat()).unwrap();
+        conn.execute_batch("ALTER TABLE messages ADD COLUMN reply_agent_id TEXT; PRAGMA user_version=14;").unwrap();
+        drop(conn);
+        assert!(matches!(Db::open(&path), Err(error) if error.contains("Unrecognized Orca Lite v14")));
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(14)"]);
+        assert!(dump(&conn, "SELECT 1 FROM pragma_table_info('messages') WHERE name='finished_at'").is_empty());
+    }
+
+    #[test]
     fn upgrading_a_phase_1_database_keeps_every_row() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("orca-lite.db");
@@ -1566,7 +1764,7 @@ mod tests {
             ("process_instances", "id,role,pid,started_at"),
         ];
         let read = |conn: &Connection| TABLES.map(|(table, columns)| dump(conn, &format!("SELECT {columns} FROM {table} ORDER BY 1")));
-        let columns = |conn: &Connection| ["threads", "messages"].map(|t| dump(conn, &format!("SELECT name,type,\"notnull\",dflt_value,pk FROM pragma_table_info('{t}') WHERE name NOT IN ('session_profile','model','effort','steered_reply_id','reply_agent_id','progress_json') ORDER BY cid")));
+        let columns = |conn: &Connection| ["threads", "messages"].map(|t| dump(conn, &format!("SELECT name,type,\"notnull\",dflt_value,pk FROM pragma_table_info('{t}') WHERE name NOT IN ('session_profile','model','effort','steered_reply_id','reply_agent_id','progress_json','finished_at') ORDER BY cid")));
         let (before, shape) = {
             let conn = Connection::open(&path).unwrap();
             conn.execute_batch(&MIGRATIONS[..6].concat()).unwrap();
@@ -1862,8 +2060,13 @@ mod tests {
     fn a_deleted_bot_leaves_no_settings_for_the_next_one_of_its_name() {
         let (_tmp, db) = open();
         let item = db.create_item("ada", "t", "").unwrap();
-        let own = ["skills:bot:ada".to_string(), "botWorkspace:ada".into(), format!("itemChat:{item}")];
-        let other = ["skills:bot:ada-2", "botWorkspace:ada-2", "skills:global"];
+        let own = [
+            "skills:bot:ada".to_string(),
+            "botWorkspace:ada".into(),
+            "botSidebarOrder:ada".into(),
+            format!("itemChat:{item}"),
+        ];
+        let other = ["skills:bot:ada-2", "botWorkspace:ada-2", "botSidebarOrder:ada-2", "skills:global"];
         for key in own.iter().map(String::as_str).chain(other) {
             db.set_setting(key, &serde_json::json!({ "x": false })).unwrap();
         }

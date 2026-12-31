@@ -170,6 +170,9 @@ pub fn handler() -> impl Fn(crate::ipc::Invoke) -> bool + Send + Sync + 'static 
         custom_agent_add,
         custom_agent_delete,
         threads_list,
+        bot_sidebar_threads,
+        bot_sidebar_order_get,
+        bot_sidebar_order_set,
         thread_create,
         thread_update,
         thread_model_set,
@@ -1307,6 +1310,43 @@ fn threads_list(app: Ctx<'_>, kind: &str, scope: &str) -> Res<Vec<Visible<Thread
     let threads = app.db.threads(kind, scope)?;
     let fenced = app.db.fenced_threads()?;
     Ok(threads.into_iter().map(|entry| Visible { fenced: fenced.contains(&entry.id), entry }).collect())
+}
+
+#[tauri::command(async, root = "crate")]
+fn bot_sidebar_threads(app: Ctx<'_>) -> Res<Vec<Visible<orca_lite_core::storage::BotSidebarThread>>> {
+    let threads = app.db.bot_sidebar_threads()?;
+    let fenced = app.db.fenced_threads()?;
+    Ok(threads.into_iter().map(|entry| Visible { fenced: fenced.contains(&entry.thread.id), entry }).collect())
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum BotSidebarSort {
+    Latest,
+    Fixed,
+    Created,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BotSidebarOrder {
+    sort: BotSidebarSort,
+    fixed_order: Option<Vec<i64>>,
+}
+
+#[tauri::command(async, root = "crate")]
+fn bot_sidebar_order_get(app: Ctx<'_>, slug: &str) -> Res<Option<Value>> {
+    orca_lite_core::operations::bot_sidebar_order(&app.config, &app.db, slug)
+}
+
+#[tauri::command(async, root = "crate")]
+fn bot_sidebar_order_set(app: Ctx<'_>, slug: &str, order: BotSidebarOrder) -> Res<()> {
+    if matches!(order.sort, BotSidebarSort::Fixed) && order.fixed_order.is_none()
+        || order.fixed_order.as_ref().is_some_and(|ids| ids.iter().any(|id| *id <= 0))
+    {
+        return Err("Invalid bot chat order".into());
+    }
+    orca_lite_core::operations::save_bot_sidebar_order(&app.config, &app.db, slug, json!(order))
 }
 
 #[tauri::command(root = "crate")]
