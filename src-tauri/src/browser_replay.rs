@@ -2,15 +2,15 @@
 //! closed-loop self-hardening, value extractor, safety stops, and action CRUD commands.
 
 use super::{
-    active, attach, checked, current, dispatch, emit, error, evaluate, fill_login, main_thread, Browser, Session,
-    SCRIPT, TIMEOUT,
+    active, attach, current, dispatch, emit, error, fill_login, input, main_thread, Browser, Session,
+    SCRIPT,
 };
 use crate::{diagnostics::log, App};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use orca_lite_core::{
     agents,
     browser_actions::{
-        self, ActionInput, ActionRunSummary, ActionStep, ActionVersionBackup, AutonomousAction, AutonomousDiagnosis,
+        self, ActionInput, ActionRunSummary, ActionStep, ActionVersionBackup, AutonomousAction, DesktopAct, AutonomousDiagnosis,
         AutonomousLoopGuard, BrowserAction, ChatRunContext, ExecutionMode, ExtractMode, LoopGuard,
         PendingRecoveryPatch, RecordSave, RecoveryMode, RecoveryResult, ResumeMode, RunOverrides, StepAnchor,
         StepExpectation, TroubleshootingEntry, ViewportSize, DEFAULT_MAX_AI_ACTIONS_PER_RUN,
@@ -21,6 +21,7 @@ use orca_lite_core::{
     browser_store as store,
     browser_vault::{self as vault, validate_vault_origin, VaultEntryMeta, VaultRef},
     child_env::ChildEnv,
+    computer_use,
     config::Config,
     daemon_proto::{Client as DaemonClient, Role as DaemonRole},
     fallback::ModelTarget,
@@ -51,6 +52,8 @@ type Res<T> = Result<T, String>;
 type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 const NAV_TIMEOUT: Duration = Duration::from_secs(15);
+/// Why a run waits before it leaves the browser.
+const DESKTOP_CONFIRMATION: &str = "desktop_confirmation";
 const USABLE_AFTER: Duration = Duration::from_secs(2);
 const AGENT_TIMEOUT: Duration = Duration::from_secs(45);
 const BROWSER_AI_TIMEOUT: Duration = Duration::from_secs(60);
@@ -927,6 +930,8 @@ struct PausedRun {
     stopped_on_vault: bool,
     paused_status: &'static str,
     force_ai_from_current: bool,
+    /// The steps outside the browser that the user has allowed and that have not run yet.
+    desktop_allowed: std::ops::Range<usize>,
     last_failure_reason: Option<String>,
     ai_calls: usize,
     ai_provider: Option<String>,
@@ -1156,6 +1161,17 @@ trait BrowserDriver: Send + Sync {
     fn emit_playback(&self, snap: &PlaybackSnapshot);
     fn emit_completed(&self, _payload: &Value) {}
     fn emit_actions_changed(&self, _action_id: &str) {}
+    /// Does something in another program.
+    fn desktop(&self, config: &Config, app: String, act: DesktopAct, target: Option<String>, text: String, timeout: Duration) -> BoxFut<'_, Res<()>> {
+        let config = config.clone();
+        Box::pin(async move {
+            let work = move || {
+                let run = |command: &str, params: Value| computer_use::run(&config, command, params);
+                computer_use::step(run, &app, act, target.as_deref(), &text, timeout).map_err(|e| e.message)
+            };
+            tauri::async_runtime::spawn_blocking(work).await.map_err(error)?
+        })
+    }
     fn step_timeout(&self, step: &ActionStep) -> Duration {
         step.timeout_ms()
             .map(|ms| Duration::from_millis(ms.clamp(100, 60_000)))
@@ -1187,24 +1203,14 @@ impl LiveDriver {
     }
 
     async fn eval_dom(&self, payload: Value) -> Res<(Option<Value>, bool)> {
-        let (browser_id, req_id, rx) = main_thread(&self.app, move |_| {
-            let browser = active()?;
-            let (id, rx) = evaluate(&browser, &payload)?;
-            Ok((browser.id.clone(), id, rx))
-        })
-        .await?;
-        let received = tokio::time::timeout(TIMEOUT, rx).await;
-        main_thread(&self.app, move |_| {
-            let browser = checked(Some(&browser_id))?;
-            browser.session.pending.borrow_mut().remove(&req_id);
-            let loading = browser.session.state.borrow().loading;
-            match received {
-                Ok(Ok(val)) => Ok((Some(val), loading)),
-                Ok(Err(_)) => Ok((None, loading)),
-                Err(_) => Err("Browser script timed out".into()),
-            }
-        })
-        .await
+        input::ask(&self.app, None, payload).await
+    }
+
+    /// A step on an element, with real input where that works.
+    async fn eval_step(&self, mut payload: Value) -> Res<Option<Value>> {
+        input::offer(&mut payload);
+        let (reply, _) = self.eval_dom(payload.clone()).await?;
+        input::finish(&self.app, None, payload, reply, true).await
     }
 
     /// Adverts and long polls keep a page loading that people use already. `since` tells a new document from the old.
@@ -1269,8 +1275,7 @@ impl LiveDriver {
         }
         let nav_step = matches!(step, ActionStep::Click { .. } | ActionStep::Key { submit: true, .. });
         Box::pin(async move {
-            let (reply, _) = self.eval_dom(payload).await?;
-            let Some(val) = reply else {
+            let Some(val) = self.eval_step(payload).await? else {
                 // The page it opened took the answer along, and may even be done by now.
                 if nav_step {
                     return Ok(DomOutcome {
@@ -1452,6 +1457,12 @@ fn mime_for_path(path: &Path) -> &'static str {
     }
 }
 
+impl Drop for LiveDriver {
+    fn drop(&mut self) {
+        input::release(&self.app);
+    }
+}
+
 impl BrowserDriver for LiveDriver {
     fn ensure_open(&self) -> BoxFut<'_, Res<()>> {
         Box::pin(async { main_thread(&self.app, |h| attach(h).map(drop)).await })
@@ -1591,8 +1602,7 @@ impl BrowserDriver for LiveDriver {
             payload["selector"] = json!(sel);
         }
         Box::pin(async move {
-            let (reply, _) = self.eval_dom(payload).await?;
-            let Some(val) = reply else {
+            let Some(val) = self.eval_step(payload).await? else {
                 return Ok(DomOutcome {
                     ok: false,
                     reason: Some("page_changed".into()),
@@ -3025,6 +3035,21 @@ async fn execute_engine(ctx: &RunContext<'_>, mut state: PausedRun) -> Res<Engin
                             &state,
                         );
                         return Ok(EngineOutcome::Finished(payload));
+                    }
+                }
+                ActionStep::Desktop { app, act, target, text, timeout_ms } => {
+                    if !state.desktop_allowed.contains(&i) {
+                        let info = ctx.driver.page_info().await?;
+                        let asked = desktop_steps(&state.action.steps, i).iter().map(desktop_question).collect::<Vec<_>>().join("\n");
+                        return Ok(pause_with(state, i, false, &info, DESKTOP_CONFIRMATION, Some(asked)));
+                    }
+                    // One yes is for one time.
+                    state.desktop_allowed.start = i + 1;
+                    let timeout = Duration::from_millis(timeout_ms.unwrap_or(10_000));
+                    let (app, act, target) = (app.clone(), *act, target.clone());
+                    if let Err(e) = ctx.driver.desktop(ctx.config, app, act, target, text.clone().unwrap_or_default(), timeout).await {
+                        let info = ctx.driver.page_info().await?;
+                        return Ok(fail_resumable(state, i, &info, "desktop_step_failed", e));
                     }
                 }
                 ActionStep::Dialog { .. } => {
@@ -5452,6 +5477,7 @@ async fn run_action_inner(
         stopped_on_vault: false,
         paused_status: "running",
         force_ai_from_current: false,
+        desktop_allowed: 0..0,
         last_failure_reason: None,
         ai_calls: 0,
         ai_provider: None,
@@ -5479,6 +5505,37 @@ pub(crate) async fn run_action_for_turn(
         ..RunOverrides::default()
     };
     run_action_inner(app, action, overrides, false).await
+}
+
+/// The steps outside the browser that follow each other from here, which one yes covers.
+fn desktop_steps(steps: &[ActionStep], from: usize) -> &[ActionStep] {
+    let count = steps[from..].iter().take_while(|s| matches!(s, ActionStep::Desktop { .. })).count();
+    &steps[from..from + count]
+}
+
+/// Lets the steps outside the browser run that waited at `waiting`, unless the choice was to go past them. Only the
+/// user can: an agent that could would need no confirmation.
+fn allow_desktop(paused: &mut PausedRun, waiting: usize, by_user: bool) -> Res<()> {
+    let next = paused.next_step;
+    if next != waiting || paused.force_ai_from_current || !matches!(paused.action.steps.get(next), Some(ActionStep::Desktop { .. })) {
+        return Ok(());
+    }
+    if !by_user {
+        return Err("The next step works outside the browser. Only the user can allow it, in the browser panel".into());
+    }
+    paused.desktop_allowed = next..next + desktop_steps(&paused.action.steps, next).len();
+    Ok(())
+}
+
+/// The question the user reads, in the language of the panel that asks it.
+fn desktop_question(step: &ActionStep) -> String {
+    let ActionStep::Desktop { app, act, target, text, .. } = step else { return step.describe() };
+    let (target, text) = (target.as_deref().map(|t| clip(t, 200)), clip(text.as_deref().unwrap_or_default(), 500));
+    match act {
+        DesktopAct::Click => format!("{app}: \"{}\" 누르기", target.unwrap_or_default()),
+        DesktopAct::Type => format!("{app}: {}\"{text}\" 입력", target.map_or(String::new(), |t| format!("\"{t}\"에 "))),
+        DesktopAct::Key => format!("{app}: {text} 키 누르기"),
+    }
 }
 
 fn apply_resume_choice(paused: &mut PausedRun, skip: Option<bool>) {
@@ -5532,6 +5589,7 @@ async fn resume_action_inner(
     mode: Option<ResumeMode>,
     agent: Option<String>,
     model: Option<String>,
+    by_user: bool,
 ) -> Res<Value> {
     let mut paused = {
         let mut ctl = playback_lock();
@@ -5582,7 +5640,9 @@ async fn resume_action_inner(
         return Ok(payload);
     }
 
-    if let Err(err) = apply_resume_mode(&mut paused, skip, mode, agent, model) {
+    let waiting = paused.next_step;
+    let resumed = apply_resume_mode(&mut paused, skip, mode, agent, model).and_then(|()| allow_desktop(&mut paused, waiting, by_user));
+    if let Err(err) = resumed {
         playback_lock().paused = Some(paused);
         return Err(err);
     }
@@ -5632,7 +5692,7 @@ pub(super) async fn serve(app: &AppHandle, request: Request) -> Result<Res<Value
             mode,
             agent,
             model,
-        } => Ok(resume_action_inner(app, run_id, skip, mode, agent, model).await),
+        } => Ok(resume_action_inner(app, run_id, skip, mode, agent, model, false).await),
         Request::CancelAction => Ok(browser_action_cancel(app.clone()).await),
         Request::ActionStatus => Ok(browser_action_status(app.clone()).await),
         Request::RecordStart { url } => {
@@ -6113,7 +6173,7 @@ pub async fn browser_action_resume(
     agent: Option<String>,
     model: Option<String>,
 ) -> Res<Value> {
-    resume_action_inner(&app, run_id, skip, mode, agent, model).await
+    resume_action_inner(&app, run_id, skip, mode, agent, model, true).await
 }
 
 #[tauri::command(root = "crate")]
@@ -6315,6 +6375,10 @@ mod tests {
                 .unwrap_or_else(|| self.login_reply.lock().unwrap().clone());
             Box::pin(async move { Ok(reply) })
         }
+        fn desktop(&self, _: &Config, _: String, act: DesktopAct, _: Option<String>, _: String, _: Duration) -> BoxFut<'_, Res<()>> {
+            self.events.lock().unwrap().push(format!("desktop {act:?}"));
+            Box::pin(async { Ok(()) })
+        }
         fn emit_playback(&self, snap: &PlaybackSnapshot) {
             self.events.lock().unwrap().push(snap.status.into());
         }
@@ -6365,6 +6429,7 @@ mod tests {
             stopped_on_vault: false,
             paused_status: "running",
             force_ai_from_current: false,
+            desktop_allowed: 0..0,
             last_failure_reason: None,
             ai_calls: 0,
             ai_provider: None,
@@ -6405,6 +6470,46 @@ mod tests {
         assert_eq!(result["untrusted_web_content"]["outputs"]["total"], "142.50");
         assert_eq!(result["healedSteps"], 0);
         assert_eq!(result["aiCalls"], 0);
+    }
+
+    #[tokio::test]
+    async fn browser_replay_leaves_the_browser_only_when_the_user_allows_it_each_time() {
+        let (_tmp, config, db, action) = fixture_action(
+            ExecutionMode::Deterministic,
+            json!([
+                {"kind":"navigate","url":"https://example.com/"},
+                {"kind":"desktop","app":"Excel","act":"click","target":"Save"},
+                {"kind":"desktop","app":"Excel","act":"key","text":"Enter"},
+                {"kind":"wait","ms":1},
+                {"kind":"desktop","app":"Excel","act":"key","text":"ctrl+s"}
+            ]),
+        );
+        let driver = MockDriver::default();
+        let env = ChildEnv::with_path("/usr/bin:/bin");
+        let cancelled = AtomicBool::new(false);
+        let ctx = RunContext { config: &config, db: &db, env: &env, driver: &driver, cancelled: &cancelled };
+        let done = || driver.events.lock().unwrap().iter().filter(|e| e.starts_with("desktop")).cloned().collect::<Vec<_>>();
+        let paused = |outcome| match outcome {
+            EngineOutcome::Paused { state, payload } => (*state, payload),
+            _ => panic!("expected a question"),
+        };
+        let (mut state, payload) = paused(execute_engine(&ctx, start_state(action, ExecutionMode::Deterministic)).await.unwrap());
+        assert_eq!((&payload["reason"], state.next_step), (&json!(DESKTOP_CONFIRMATION), 1));
+        let asked = payload["error"].as_str().unwrap();
+        assert!(asked.contains("Save") && asked.contains("Enter") && !asked.contains("ctrl+s"), "{asked}");
+        assert!(done().is_empty());
+
+        apply_resume_mode(&mut state, None, Some(ResumeMode::Retry), None, None).unwrap();
+        assert!(allow_desktop(&mut state, 1, false).is_err(), "an agent can't say yes");
+        assert!(state.desktop_allowed.is_empty());
+        allow_desktop(&mut state, 1, true).unwrap();
+        let (mut state, _) = paused(execute_engine(&ctx, state).await.unwrap());
+        assert_eq!((done(), state.next_step), (vec!["desktop Click".into(), "desktop Key".to_owned()], 4), "the next ones ask again");
+
+        apply_resume_mode(&mut state, None, Some(ResumeMode::Skip), None, None).unwrap();
+        allow_desktop(&mut state, 4, false).unwrap();
+        assert!(matches!(execute_engine(&ctx, state).await.unwrap(), EngineOutcome::Finished(p) if p["status"] == "completed"));
+        assert_eq!(done().len(), 2);
     }
 
     #[tokio::test]

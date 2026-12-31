@@ -1,6 +1,7 @@
 //! Replies that ended with their app or daemon. Each waits until the user resumes or dismisses it;
 //! nothing here starts an agent. See `docs/interrupted-work.md`.
 
+use crate::progress::Progress;
 use crate::log::{log, now_ms};
 use crate::platform;
 use crate::storage::{db_err, json_list, Db, Thread};
@@ -233,12 +234,12 @@ impl Db {
     }
 
     /// Saves how far a running reply came. `session` is the agent it belongs to and its ID.
-    pub(crate) fn checkpoint_turn(&self, id: i64, content: &str, tools: &[String], session: Option<&(String, String, String)>) -> Res<()> {
+    pub(crate) fn checkpoint_turn(&self, id: i64, content: &str, tools: &[String], progress: &Progress, session: Option<&(String, String, String)>) -> Res<()> {
         let saved = self
             .conn()
             .execute(
-                "UPDATE messages SET content=?2,tools=?3 WHERE id=?1 AND status='running'",
-                params![id, content, json!(tools).to_string()],
+                "UPDATE messages SET content=?2,tools=?3,tool_calls_json=?4,progress_json=?5 WHERE id=?1 AND status='running'",
+                params![id, content, json!(tools).to_string(), json!(progress.calls.rows).to_string(), json!(progress.steps).to_string()],
             )
             .map_err(db_err)?;
         // A session that has not answered yet may not exist for its CLI either.
@@ -584,9 +585,9 @@ mod tests {
         assert_eq!(work.recap, "", "nothing was saved");
         let again = db.begin_owned_turn(thread, &work.message, None, Origin::Resume(id)).unwrap();
         let session = ("claude".to_owned(), "s1".to_owned(),String::new());
-        db.checkpoint_turn(again, "", &[], Some(&session)).unwrap();
+        db.checkpoint_turn(again, "", &[], &Progress::default(), Some(&session)).unwrap();
         assert_eq!(db.thread(thread).unwrap().session_ref, None, "a session without an answer may not exist");
-        db.checkpoint_turn(again, &format!("{}가나", "x".repeat(9_000)), &["Edit a.rs".into()], Some(&session)).unwrap();
+        db.checkpoint_turn(again, &format!("{}가나", "x".repeat(9_000)), &["Edit a.rs".into()], &Progress::default(), Some(&session)).unwrap();
         db.interrupt_message(again, Reason::Shutdown).unwrap();
         let open = db.interruptions().unwrap();
         assert_eq!((open.len(), open[0].request.as_str(), open[0].steps, open[0].native), (1, "do it", 1, true));
@@ -597,7 +598,7 @@ mod tests {
         // What the ended process still reports changes nothing.
         assert!(db.finish_message(again, &FinishedMessage { content: "", tools: &[], status: "failed", error: Some("killed"), duration_ms: 1 }).is_err());
         assert!(!db.interrupt_message(again, Reason::Crash).unwrap());
-        db.checkpoint_turn(again, "late", &[], None).unwrap();
+        db.checkpoint_turn(again, "late", &[], &Progress::default(), None).unwrap();
         assert!(db.messages(thread).unwrap()[3].content.ends_with("가나"));
     }
 

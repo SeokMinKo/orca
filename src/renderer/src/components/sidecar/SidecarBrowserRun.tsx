@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import {
+  AppWindow,
   ArrowDownUp,
   ArrowLeft,
   ArrowRight,
@@ -13,6 +14,7 @@ import {
   MessageCircleQuestion,
   MousePointerClick,
   Paperclip,
+  Play,
   RotateCw,
   ShieldCheck,
   SkipForward,
@@ -56,6 +58,7 @@ const STEP_LOOK: Record<ActionStep['kind'], [label: string, icon: LucideIcon]> =
   forward: ['앞으로', ArrowRight],
   dialog: ['질문에 답', MessageCircleQuestion],
   file_input: ['파일 첨부', Paperclip],
+  desktop: ['다른 프로그램', AppWindow],
   wait: ['대기', Clock],
   vault_login: ['Vault 로그인', KeyRound],
   vault_fill: ['Vault 로그인', KeyRound],
@@ -96,6 +99,8 @@ export function summarizeStep(step: ActionStep): {
       return { detail: `${step.accept ? '확인' : '취소'}${step.text ? ` "${step.text}"` : ''}${step.message ? ' · ' + step.message : ''}` }
     case 'file_input':
       return { detail: `${step.paths.join(', ')} → ${anchorSummary(step.anchor)}` }
+    case 'desktop':
+      return { detail: [step.app, step.target, step.act === 'click' ? '누르기' : step.act === 'key' ? `${step.text} 키` : `"${step.text}" 입력`].filter(Boolean).join(' · ') }
     case 'wait':
       return {
         detail: [step.text, step.urlContains, step.anchor ? anchorSummary(step.anchor) : '', step.ms ? `${step.ms}ms` : '']
@@ -163,6 +168,29 @@ export function AiResumeButton({ busy, onClick }: { busy: boolean; onClick: () =
   )
 }
 
+/** Why a run waits before it works outside the browser. */
+export const DESKTOP_CONFIRMATION = 'desktop_confirmation'
+
+/** The user's yes or no to the steps outside the browser that the run has named. */
+export function DesktopConfirm({ busy, onResume, onStop }: { busy: boolean; onResume: (mode: ResumeMode) => void; onStop: () => void }) {
+  return (
+    <>
+      <Button size="xs" disabled={busy} onClick={() => onResume('retry')}>
+        <Play className="size-3" />
+        허용하고 실행
+      </Button>
+      <Button size="xs" variant="outline" disabled={busy} onClick={() => onResume('skip')}>
+        <SkipForward className="size-3" />
+        이 스텝 건너뛰기
+      </Button>
+      <Button size="xs" variant="ghost" aria-label="액션 중단" disabled={busy} onClick={onStop}>
+        <Square className="size-3" />
+        중단
+      </Button>
+    </>
+  )
+}
+
 /** The ways on from a step that failed. */
 export function ResumeChoices({ busy, onResume }: { busy: boolean; onResume: (mode: ResumeMode) => void }) {
   return (
@@ -207,6 +235,7 @@ const BLOCKED: Record<string, string> = {
   dangerous_scheme_blocked: '허용되지 않는 주소 형식이 들어 있습니다',
   password_field_blocked: '비밀번호 필드를 다루려 합니다',
   file_input_blocked: '로컬 파일 첨부 스텝을 추가하거나 바꾸려 합니다',
+  desktop_step_blocked: '브라우저 밖 프로그램을 조작하는 스텝을 추가하거나 바꾸려 합니다',
   invalid_step_blocked: '실행할 수 없는 스텝이 들어 있습니다',
   sensitive_action_blocked: '결제·삭제·전송 같은 민감한 동작이 들어 있습니다'
 }

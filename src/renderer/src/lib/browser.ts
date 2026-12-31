@@ -189,6 +189,8 @@ export type ActionStep =
   | { kind: 'dialog'; accept: boolean; message?: string; text?: string }
   | { kind: 'forward'; timeoutMs?: number; expect?: StepExpectation }
   | { kind: 'file_input'; anchor: StepAnchor; paths: string[]; timeoutMs?: number; expect?: StepExpectation }
+  /** In another program or a window of the system. The user allows it each time. */
+  | { kind: 'desktop'; app: string; act: 'click' | 'type' | 'key'; target?: string; text?: string; timeoutMs?: number }
   | { kind: 'wait'; ms?: number; anchor?: StepAnchor; text?: string; urlContains?: string }
   | { kind: 'vault_login'; vaultRef: string; expectedOrigin: string; timeoutMs?: number; expect?: StepExpectation }
   | { kind: 'vault_fill'; vaultRef: string; expectedOrigin: string; timeoutMs?: number; expect?: StepExpectation }

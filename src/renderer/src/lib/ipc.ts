@@ -251,7 +251,9 @@ export type Message = {
   role: 'user' | 'assistant'
   content: string
   tools: string[]
-  toolCalls?: { id: string; name: string; target: string; output?: string; durationMs?: number; status: string }[]
+  toolCalls?: { id: string; name: string; target: string; output?: string; durationMs?: number; startedAt?: number; status: string }[]
+  /** How the reply came about: how long each text is, and what was done in between. */
+  progress?: ({ text: number } | { tool: string } | { thinking: string; at: number; ms?: number })[]
   sessionId?: string | null
   decided?: boolean
   permissionMode?: AccessMode | null
@@ -496,7 +498,7 @@ type Events = {
   'pty://data': { id: number; end: number; data: string }
   'pty://exit': { id: number; exit: Exit }
   'fs://changed': { root: string; paths: string[]; git: boolean; overflow: boolean }
-  'agent://chunk': { threadId: number; messageId: number; text?: string; tool?: string }
+  'agent://chunk': { threadId: number; messageId: number; text?: string; tool?: string; step?: true }
   'agent://done': { threadId: number; messageId: number; status: string; error: string | null }
   'agent://fallback': { threadId: number; messageId: number; from: ModelTarget; to: ModelTarget; category: string }
   'group:changed': { roomId: number }

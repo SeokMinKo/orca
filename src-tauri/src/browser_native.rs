@@ -1801,6 +1801,29 @@ pub(crate) fn qa_probe_dom_key(_view: &WebView, _key: &str) -> bool {
     false
 }
 
+/// Calls a method of the DevTools protocol. Its answer comes when the page has taken it.
+#[cfg(windows)]
+pub fn devtools(view: &WebView, method: &str, params: &serde_json::Value, send: oneshot::Sender<Result<(), String>>) -> Result<(), String> {
+    use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
+    use windows::core::HSTRING;
+    use wry::WebViewExtWindows;
+    let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |status, _| {
+        drop(send.send(status.map_err(|e| e.to_string())));
+        Ok(())
+    }));
+    // SAFETY: called on the thread that owns the view; the strings outlive the call, which copies them.
+    unsafe {
+        view.webview()
+            .CallDevToolsProtocolMethod(&HSTRING::from(method), &HSTRING::from(params.to_string()), &done)
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(not(windows))]
+pub fn devtools(_: &WebView, _: &str, _: &serde_json::Value, _: oneshot::Sender<Result<(), String>>) -> Result<(), String> {
+    Err("Only WebView2 has the DevTools protocol".into())
+}
+
 #[cfg(windows)]
 pub fn capture(view: &WebView, send: Snapshot) -> Result<(), String> {
     use webview2_com::{CapturePreviewCompletedHandler, Microsoft::Web::WebView2::Win32::*};

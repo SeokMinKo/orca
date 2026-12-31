@@ -655,6 +655,7 @@ mod tests {
             content: content.into(),
             tools: vec![],
             tool_calls: vec![],
+            progress: vec![],
             session_id: None,
             permission_mode: None,
             decided: false,

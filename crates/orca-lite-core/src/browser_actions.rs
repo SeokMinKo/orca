@@ -291,6 +291,15 @@ pub struct ExtractColumn {
     pub attribute: Option<String>,
 }
 
+/// What a step does in another program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopAct {
+    Click,
+    Type,
+    Key,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum ActionStep {
@@ -392,6 +401,20 @@ pub enum ActionStep {
         message: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
+    },
+    /// Something in another program, or in a window of the system such as a file chooser. Runs only after the
+    /// user has allowed it, each time.
+    Desktop {
+        app: String,
+        act: DesktopAct,
+        /// The name of the button or field, as the program shows it. Without one, text goes where the caret is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        /// What to type, or the key to press such as `Enter` or `ctrl+s`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
     },
     /// Until all of what is named is there, for at most `ms`. Only `ms` is a plain pause.
     Wait {
@@ -572,6 +595,7 @@ impl ActionStep {
             Self::Key { anchor, .. } | Self::Scroll { anchor, .. } | Self::Wait { anchor, .. } => anchor.as_ref(),
             Self::Navigate { .. }
             | Self::Dialog { .. }
+            | Self::Desktop { .. }
             | Self::Reload { .. }
             | Self::Back { .. }
             | Self::Forward { .. }
@@ -594,6 +618,7 @@ impl ActionStep {
             | Self::FileInput { timeout_ms, .. }
             | Self::VaultLogin { timeout_ms, .. }
             | Self::VaultFill { timeout_ms, .. }
+            | Self::Desktop { timeout_ms, .. }
             | Self::Extract { timeout_ms, .. } => *timeout_ms,
             Self::Wait { ms, .. } => *ms,
             Self::Navigate { .. } | Self::Dialog { .. } => None,
@@ -616,7 +641,7 @@ impl ActionStep {
             | Self::VaultLogin { expect, .. }
             | Self::VaultFill { expect, .. }
             | Self::Extract { expect, .. } => expect.as_ref(),
-            Self::Wait { .. } | Self::Dialog { .. } => None,
+            Self::Wait { .. } | Self::Dialog { .. } | Self::Desktop { .. } => None,
         }
     }
 
@@ -656,6 +681,15 @@ impl ActionStep {
             Self::Dialog { accept, message, .. } => {
                 let message = message.as_ref().map_or(String::new(), |m| format!(" {:?}", clip(m, 80)));
                 format!("{} the page's question{message}", if *accept { "Accept" } else { "Dismiss" })
+            }
+            Self::Desktop { app, act, target, text, .. } => {
+                let target = target.as_deref().map(|t| clip(t, 80));
+                let text = clip(text.as_deref().unwrap_or_default(), 80);
+                match act {
+                    DesktopAct::Click => format!("Click {:?} in the program {app:?}", target.unwrap_or_default()),
+                    DesktopAct::Type => format!("Type {text:?}{} in the program {app:?}", target.map_or(String::new(), |t| format!(" into {t:?}"))),
+                    DesktopAct::Key => format!("Press {text} in the program {app:?}"),
+                }
             }
             Self::Back { .. } => "Go back in page history".into(),
             Self::Forward { .. } => "Go forward in page history".into(),
@@ -699,6 +733,18 @@ impl ActionStep {
                     if text.len() > 4096 || text.contains('\0') {
                         return Err("The answer to a page's question is too long".into());
                     }
+                }
+            }
+            Self::Desktop { app, act, target, text, .. } => {
+                short(app, 256, "The program")?;
+                if let Some(target) = target {
+                    short(target, 256, "The button or field")?;
+                }
+                match act {
+                    DesktopAct::Click if target.is_none() => return Err("Say what to click in the program".into()),
+                    DesktopAct::Click => {}
+                    DesktopAct::Type => short(text.as_deref().unwrap_or_default(), MAX_TYPED, "The text to type")?,
+                    DesktopAct::Key => short(text.as_deref().unwrap_or_default(), 64, "The key")?,
                 }
             }
             Self::Select { value, .. } if value.len() > 1024 => return Err("The value to choose is too long".into()),
@@ -1282,13 +1328,14 @@ pub struct PatchValidation {
 }
 
 /// Hard safety reasons that can NEVER be overridden even on manual patch application.
-const HARD_BLOCKED_REASONS: [&str; 7] = [
+const HARD_BLOCKED_REASONS: [&str; 8] = [
     "origin_expansion_blocked",
     "vault_step_modification_blocked",
     "secret_leak_blocked",
     "dangerous_scheme_blocked",
     "password_field_blocked",
     "file_input_blocked",
+    "desktop_step_blocked",
     "invalid_step_blocked",
 ];
 
@@ -1408,6 +1455,11 @@ pub fn validate_recovery_patch(
         // Hard-block any added or modified FileInput step in a recovery patch.
         if is_new_or_changed && matches!(step, ActionStep::FileInput { .. }) {
             push_reason("file_input_blocked");
+        }
+
+        // An AI may never bring in something that acts outside the browser.
+        if is_new_or_changed && matches!(step, ActionStep::Desktop { .. }) {
+            push_reason("desktop_step_blocked");
         }
 
         // Check newly introduced / modified steps for sensitive irreversible actions

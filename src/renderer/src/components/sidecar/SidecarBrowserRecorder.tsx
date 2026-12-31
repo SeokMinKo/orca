@@ -37,7 +37,7 @@ import { useLoad } from '@/lib/use-load'
 import { t } from '@/lib/i18n'
 import { ModelEffort, useAgentSettings } from '../chat/ModelEffort'
 import { Field, FormDialog, IconButton } from '../shell/common'
-import { AiProgress, AiResumeButton, anchorSummary, ResumeChoices, RunOutcome, StepLine, VAULT_RESUME } from './SidecarBrowserRun'
+import { DESKTOP_CONFIRMATION, DesktopConfirm, AiProgress, AiResumeButton, anchorSummary, ResumeChoices, RunOutcome, StepLine, VAULT_RESUME } from './SidecarBrowserRun'
 
 const IDLE_RECORDER: RecorderState = {
   status: 'idle',
@@ -74,6 +74,8 @@ const TAKEOVER_REASONS: Record<string, string> = {
   cross_origin_redirect: '허용되지 않은 외부 Origin으로 리다이렉트되어 안전 차단되었습니다.',
   frame_or_origin_mismatch: '프레임 또는 Origin이 일치하지 않아 안전 차단되었습니다.',
   navigation_blocked: '보안 정책에 의해 페이지 이동이 차단되었습니다.',
+  desktop_confirmation: '다음 스텝은 브라우저 밖의 프로그램을 조작합니다. 아래 내용을 확인하고 허용해 주세요.',
+  desktop_step_failed: '다른 프로그램을 조작하지 못했습니다.',
   password_field: '비밀번호 입력은 Vault 자동 로그인 스텝으로만 실행할 수 있습니다.'
 }
 
@@ -564,6 +566,7 @@ export function useBrowserRecorder({ open, fail }: { open: boolean; fail: (reaso
   const recording = rec.status === 'recording'
   const activeRecording = rec.status !== 'idle'
   const playKey = `${play.runId ?? ''}:${play.status}:${play.reason ?? ''}`
+  const confirming = play.status === 'takeover_required' && play.reason === DESKTOP_CONFIRMATION && !!play.runId
   const showPlayback = play.status !== 'idle' && dismissedKey !== playKey
 
   const result = ended && ended.runId === play.runId && ended.status === play.status ? ended : null
@@ -763,7 +766,11 @@ export function useBrowserRecorder({ open, fail }: { open: boolean; fail: (reaso
               {play.status === 'failed' && play.resumable && play.runId && (
                 <ResumeChoices busy={busy} onResume={(mode) => void act(() => browser.actionResume(play.runId!, { mode }))} />
               )}
-              {play.status === 'takeover_required' && play.runId && (
+              {confirming && (
+                <DesktopConfirm busy={busy} onResume={(mode) => void act(() => browser.actionResume(play.runId!, { mode }))}
+                  onStop={() => void act(browser.actionCancel, (next) => next && setPlay(next))} />
+              )}
+              {play.status === 'takeover_required' && !confirming && play.runId && (
                 <>
                   <Button
                     size="xs"
@@ -827,6 +834,9 @@ export function useBrowserRecorder({ open, fail }: { open: boolean; fail: (reaso
             <p className="break-words text-muted-foreground">
               {(play.reason && TAKEOVER_REASONS[play.reason]) || play.error || play.stepDescription}
             </p>
+          )}
+          {(confirming || play.reason === 'desktop_step_failed') && play.error && (
+            <p className="rounded-md bg-muted/50 p-2 whitespace-pre-wrap wrap-anywhere select-text">{play.error}</p>
           )}
           {play.status === 'takeover_required' && play.stoppedOnVault && <p className="break-words">{VAULT_RESUME}</p>}
           {!result && <AiProgress play={play} />}

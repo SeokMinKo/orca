@@ -34,6 +34,8 @@ pub mod search;
 pub mod sidecar_cmd;
 pub mod skill_registry;
 pub mod skills;
+mod opencode;
+mod progress;
 mod tool_calls;
 pub mod worktrees;
 pub type Emit = std::sync::Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>;

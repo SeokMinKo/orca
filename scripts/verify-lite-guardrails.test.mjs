@@ -404,6 +404,8 @@ describe('interrupted work', () => {
     [`${core}agents.rs`, 'run.db.interrupt_message(run.message_id, interrupted::Reason::Shutdown)', 'Ok::<_, String>(false)', 'before it kills'],
     [`${core}config.rs`, '"ORCA_LITE_AGENT"', '"ORCA_LITE_ROBOT"', 'carries ORCA_LITE_AGENT'],
     [`${core}agents.rs`, '.env(AGENT_ENV, "1")', '', 'carries ORCA_LITE_AGENT'],
+    [`${core}opencode.rs`, 'Some("127.0.0.1") && ', 'parsed.host_str() && ', 'on this computer'],
+    [`${core}opencode.rs`, '.max_redirects(0)', '', 'on this computer'],
     [`${core}agents.rs`, '.envs(self.extra_env.clone())\n            .env("ORCA_LITE_ACCESS_MODE", self.access.as_str())\n            .env(AGENT_ENV, "1")', '.env(AGENT_ENV, "1")\n            .envs(self.extra_env.clone())', 'set last'],
     [`${core}orca_yaml.rs`, '.env(crate::config::AGENT_ENV, "1")', '', 'carries ORCA_LITE_AGENT'],
     [`${core}statusline.rs`, '.env(AGENT_ENV, "1")', '', 'carries ORCA_LITE_AGENT'],

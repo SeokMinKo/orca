@@ -1,6 +1,7 @@
 //! Bring-your-own-subscription agents: finds locally installed CLIs, runs them in a workspace,
 //! streams their replies and stores the conversation. Credentials stay with each CLI.
 
+use crate::progress::Progress;
 use crate::access::AccessMode;
 use crate::child_env::ChildEnv;
 use crate::config::{Config, AGENT_ENV};
@@ -30,6 +31,7 @@ type Res<T> = Result<T, String>;
 /// How long a CLI may stay silent before the next agent of a chain is asked.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const KILL_GRACE: Duration = Duration::from_secs(2);
+const LAST_EVENTS: Duration = Duration::from_millis(200);
 const CHECKPOINT_EVERY: Duration = Duration::from_millis(500);
 /// How long an ending app waits for its killed agents to be written down.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
@@ -316,8 +318,7 @@ pub fn configure_mcp(agent: &str, args: &mut Vec<String>, env: &mut Vec<(String,
     }
 }
 
-const OPENCODE_CONFIG: &str = "OPENCODE_CONFIG_CONTENT";
-const OPENCODE_RULES: &str = "OPENCODE_PERMISSION";
+use crate::opencode::{CONFIG as OPENCODE_CONFIG, RULES as OPENCODE_RULES};
 
 fn opencode_server(server: &McpServer) -> Value {
     if server.transport == "stdio" {
@@ -772,6 +773,10 @@ enum Event {
     /// The first output of any kind.
     Started,
     Text(String),
+    /// A piece of what the agent thinks; empty when it only says that it does.
+    Thinking(String),
+    /// A text or a thought is complete.
+    Ended,
     Tool(String),
     Session(String),
     Failed(String),
@@ -784,11 +789,14 @@ struct Parser {
     any_text: bool,
     in_block: bool,
     session: Option<String>,
+    said: crate::opencode::Said,
+    /// Calls already named, for OpenCode tells of one when it starts and again when it ends.
+    named: std::collections::HashSet<String>,
 }
 
 impl Parser {
     fn new(kind: Kind) -> Self {
-        Self { kind, streamed: false, any_text: false, in_block: false, session: None }
+        Self { kind, streamed: false, any_text: false, in_block: false, session: None, said: Default::default(), named: Default::default() }
     }
 
     fn is_json(&self) -> bool {
@@ -805,14 +813,15 @@ impl Parser {
     }
 
     fn line(&mut self, line: &str) -> Vec<Event> {
-        let Ok(value) = serde_json::from_str::<Value>(line) else {
-            return Vec::new();
-        };
+        serde_json::from_str::<Value>(line).map(|value| self.value(&value)).unwrap_or_default()
+    }
+
+    fn value(&mut self, value: &Value) -> Vec<Event> {
         match self.kind {
-            Kind::Claude => self.claude(&value),
-            Kind::Codex => self.codex(&value),
-            Kind::Antigravity => self.antigravity(&value),
-            Kind::OpenCode => self.opencode(&value),
+            Kind::Claude => self.claude(value),
+            Kind::Codex => self.codex(value),
+            Kind::Antigravity => self.antigravity(value),
+            Kind::OpenCode => self.opencode(value),
             _ => Vec::new(),
         }
     }
@@ -833,6 +842,12 @@ impl Parser {
                     if self.any_text {
                         events.push(Event::Text("\n\n".into()));
                     }
+                } else if event["type"] == "content_block_start" && matches!(event["content_block"]["type"].as_str(), Some("thinking" | "redacted_thinking")) {
+                    events.push(Event::Thinking(String::new()));
+                } else if event["delta"]["type"] == "thinking_delta" {
+                    events.extend(event["delta"]["thinking"].as_str().map(|t| Event::Thinking(t.into())));
+                } else if event["type"] == "content_block_stop" {
+                    events.push(Event::Ended);
                 } else if event["delta"]["type"] == "text_delta" {
                     self.streamed = true;
                     events.extend(event["delta"]["text"].as_str().and_then(|t| self.text(t, false)));
@@ -875,6 +890,9 @@ impl Parser {
                 .and_then(|t| self.text(t, true))
                 .into_iter()
                 .collect(),
+            (Some("item.completed"), Some("reasoning")) => {
+                item["text"].as_str().map(|t| vec![Event::Thinking(t.into()), Event::Ended]).unwrap_or_default()
+            }
             (Some("item.started"), Some("command_execution")) => {
                 vec![Event::Tool(shorten("Run", item["command"].as_str().unwrap_or_default()))]
             }
@@ -934,8 +952,19 @@ impl Parser {
             events.extend(session.map(|s| Event::Session(s.into())));
         }
         match v["type"].as_str() {
-            Some("text") => events.extend(part["text"].as_str().and_then(|t| self.text(t, true))),
-            Some("tool_use") => {
+            Some("live") => {
+                let field = |name: &str| v[name].as_str().unwrap_or_default();
+                if field("kind") == "reasoning" {
+                    events.push(Event::Thinking(field("text").into()));
+                } else if let (true, begins) = self.said.piece(field("message"), field("id"), field("text")) {
+                    events.extend(self.text(field("text"), begins));
+                }
+            }
+            Some("text") => {
+                let (rest, begins) = self.said.whole(part["messageID"].as_str().unwrap_or_default(), part["text"].as_str().unwrap_or_default());
+                events.extend(self.text(rest, begins));
+            }
+            Some("tool_use") if part["callID"].as_str().or(part["id"].as_str()).is_none_or(|id| self.named.insert(id.into())) => {
                 events.push(Event::Tool(tool_label(&json!({ "name": part["tool"], "input": part["state"]["input"] }))));
             }
             Some("error") => events.push(Event::Failed(opencode_error(&v["error"]))),
@@ -992,6 +1021,7 @@ fn take_utf8(pending: &mut Vec<u8>) -> String {
 struct Partial {
     content: String,
     tools: Vec<String>,
+    progress: Progress,
     /// Which agent reported a session, and its ID.
     session: Option<(String, String, String)>,
     /// Something here is not in the database yet.
@@ -1000,7 +1030,7 @@ struct Partial {
 
 impl Partial {
     fn save(&mut self, db: &Db, message: i64) {
-        match db.checkpoint_turn(message, &self.content, &self.tools, self.session.as_ref()) {
+        match db.checkpoint_turn(message, &self.content, &self.tools, &self.progress, self.session.as_ref()) {
             Ok(()) => self.unsaved = false,
             Err(error) => diagnostics::log("error", "agent_checkpoint_failed", json!({"message":message,"error":error})),
         }
@@ -1113,7 +1143,8 @@ impl Attempt {
         let error = self.error.as_deref().filter(|_| self.status == "failed")?;
         let blind = matches!(kind, Kind::Custom | Kind::Gemini);
         let changed = self.calls.iter().any(|call| {
-            (edit || self.signals.structured() || call["status"] != "running")
+            // Its input was not even complete, so it cannot have run.
+            call["status"] != "preparing" && (edit || self.signals.structured() || call["status"] != "running")
                 && fallback::changed_something(std::slice::from_ref(call), kind == Kind::Codex)
         });
         let denied = crate::tool_calls::classify_issues(&self.calls)
@@ -1206,6 +1237,16 @@ impl Job {
             diagnostics::log("error", "account_home_rejected", json!({"thread":self.thread_id,"agent":target.agent_id}));
             return Attempt { unavailable: false, ..Attempt::unavailable(error) };
         }
+        vars.extend(self.extra_env.clone());
+        vars.extend(agent_vars(self.access));
+        let mut live = None;
+        if kind == Kind::OpenCode {
+            let tools = self.access == AccessMode::Edit && mcp.0.iter().any(|server| server.enabled && server.allow_tools);
+            tokio::select! {
+                found = crate::opencode::prepare(&program, &mut call.args, &mut vars, &self.cwd, tools) => live = found,
+                () = self.cancel.notified() => return Attempt { status: "cancelled", error: None, ..Attempt::unavailable(String::new()) },
+            }
+        }
         let mut command = Command::new(&program);
         command
             .args(&call.args)
@@ -1215,8 +1256,6 @@ impl Job {
             .envs(self.extra_env.clone())
             .env("ORCA_LITE_ACCESS_MODE", self.access.as_str())
             .env(AGENT_ENV, "1")
-            .env("NO_COLOR", "1")
-            .env("TERM", "dumb")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -1241,7 +1280,6 @@ impl Job {
         let mut errors = tokio::spawn(async move { read_tail(stderr).await });
 
         let mut session_seen = None;
-        let mut calls = crate::tool_calls::Calls::default();
         let usage = Mutex::new(Usage { agent_id: Some(target.agent_id.clone()), model: target.model.clone(), ..Usage::default() });
         let first_output: Mutex<Option<Instant>> = Mutex::new(None);
         let last_perf_emit: Mutex<Option<Instant>> = Mutex::new(None);
@@ -1313,7 +1351,16 @@ impl Job {
                 if let Some(error) = envelope {
                     signals.error(error, diagnostics::now_ms());
                 }
-                calls.accept(value);
+                {
+                    let mut partial = lock(&self.partial);
+                    let before = partial.progress.calls.rows.len();
+                    partial.progress.calls.accept(value);
+                    if matches!(value["type"].as_str(), Some("user" | "item.completed" | "tool_use" | "step_update")) || before != partial.progress.calls.rows.len() {
+                        partial.unsaved = true;
+                        drop(partial);
+                        self.chunk(json!({ "step": true }));
+                    }
+                }
                 lock(&usage).accept(&target.agent_id, value);
             };
             // A CLI that prints only its final answer is quiet while it works, which proves nothing.
@@ -1335,8 +1382,11 @@ impl Job {
                         emit_live_perf(now, is_first);
                     }
                     let mut partial = lock(&self.partial);
+                    // What is stored has no blank start, and the steps count from there.
+                    let text = if partial.content.is_empty() { text.trim_start().to_owned() } else { text };
                     if partial.content.len() + text.len() <= MAX_REPLY_BYTES {
                         partial.content.push_str(&text);
+                        partial.progress.text(&text);
                         partial.unsaved = true;
                         self.chunk(json!({ "text": text }));
                     }
@@ -1344,17 +1394,27 @@ impl Job {
                 Event::Tool(label) => {
                     let mut partial = lock(&self.partial);
                     partial.tools.push(label.clone());
+                    partial.progress.place();
                     partial.unsaved = true;
                     drop(partial);
                     self.chunk(json!({ "tool": label }));
                 }
+                Event::Thinking(text) => {
+                    let mut partial = lock(&self.partial);
+                    partial.progress.think(&text);
+                    partial.unsaved = true;
+                    drop(partial);
+                    self.chunk(json!({ "step": true }));
+                }
+                Event::Ended => lock(&self.partial).progress.thought(),
                 Event::Session(id) => {
                     lock(&self.partial).session = Some((target.agent_id.clone(), id.clone(), profile.key()));
                     session_seen = Some(id);
                 }
                 Event::Failed(reason) => failure = Some(reason),
             };
-            let reply = read_reply(stdout, parser, &mut on_line, &mut on_event);
+            let events = live.as_mut().and_then(|live| live.events.take());
+            let reply = read_reply(stdout, events, parser, &mut on_line, &mut on_event);
             tokio::pin!(reply);
             tokio::select! {
                 () = &mut reply => {}
@@ -1411,6 +1471,9 @@ impl Job {
             tree.kill();
         }
         feed.abort();
+        if let Some(live) = live {
+            live.stop().await;
+        }
         let stderr = match tokio::time::timeout(KILL_GRACE, &mut errors).await {
             Ok(Ok(text)) => text,
             _ => {
@@ -1466,7 +1529,12 @@ impl Job {
             total_duration_ms: Some(ended.saturating_duration_since(turn_started).as_millis() as u64),
         };
         usage.perf = Some(usage.compute_perf(&timing, status == "done", false));
-        Attempt { signals, exit, status, error, session: session_seen, calls: calls.rows, usage, limits, unavailable: silent, ran: true, midway:midway || incomplete }
+        let calls = {
+            let mut partial = lock(&self.partial);
+            partial.progress.end();
+            partial.progress.calls.rows.clone()
+        };
+        Attempt { signals, exit, status, error, session: session_seen, calls, usage, limits, unavailable: silent, ran: true, midway:midway || incomplete }
     }
 
     /// The index names skills by a path outside the workspace; OpenCode would refuse to read them.
@@ -1626,6 +1694,8 @@ impl AgentRunner {
                 let partial = lock(&run.partial);
                 message.content.clone_from(&partial.content);
                 message.tools.clone_from(&partial.tools);
+                message.tool_calls.clone_from(&partial.progress.calls.rows);
+                message.progress.clone_from(&partial.progress.steps);
             }
         }
     }
@@ -1784,8 +1854,8 @@ impl AgentRunner {
                 };
                 let session = attempt.session.as_ref().or(job.session.as_ref().filter(|_| attempts.is_empty()));
                 if let Err(e) = db.conn().execute(
-                    "UPDATE messages SET session_id=?2,permission_mode=?3,tool_calls_json=?4,fallback_json=?5 WHERE id=?1",
-                    rusqlite::params![message_id, session, access.as_str(), json!(attempt.calls).to_string(), fallback],
+                    "UPDATE messages SET session_id=?2,permission_mode=?3,tool_calls_json=?4,fallback_json=?5,progress_json=?6 WHERE id=?1",
+                    rusqlite::params![message_id, session, access.as_str(), json!(attempt.calls).to_string(), fallback, json!(partial.progress.steps).to_string()],
                 ) {
                     diagnostics::log(
                         "error",
@@ -1993,17 +2063,22 @@ pub(crate) async fn run_isolated(
         })
         .cloned()
         .collect();
+    vars.extend(clean_extra);
+    vars.extend(agent_vars(exec.access));
+    let mut live = None;
+    if kind == Kind::OpenCode {
+        let tools = exec.access == AccessMode::Edit && exec.mcp.0.iter().any(|server| server.enabled && server.allow_tools);
+        tokio::select! {
+            found = crate::opencode::prepare(&program, &mut call.args, &mut vars, exec.cwd, tools) => live = found,
+            () = exec.cancel.notified() => return IsolatedOutcome { status: "cancelled", error: None, ..fail(String::new()) },
+        }
+    }
     let mut command = Command::new(&program);
     command
         .args(&call.args)
         .current_dir(exec.cwd)
         .env_clear()
         .envs(vars)
-        .envs(clean_extra)
-        .env("ORCA_LITE_ACCESS_MODE", exec.access.as_str())
-        .env(AGENT_ENV, "1")
-        .env("NO_COLOR", "1")
-        .env("TERM", "dumb")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -2065,12 +2140,15 @@ pub(crate) async fn run_isolated(
                 drop(state);
                 on_tool(&label);
             }
+            // The small windows show the answer only.
+            Event::Thinking(_) | Event::Ended => {}
             Event::Session(id) => {
                 lock(&buf).session_seen = Some(id);
             }
             Event::Failed(reason) => failure = Some(reason),
         };
-        let reply = read_reply(stdout, parser, &mut on_line, &mut on_event);
+        let events = live.as_mut().and_then(|live| live.events.take());
+        let reply = read_reply(stdout, events, parser, &mut on_line, &mut on_event);
         tokio::pin!(reply);
         tokio::select! {
             () = &mut reply => {}
@@ -2124,6 +2202,9 @@ pub(crate) async fn run_isolated(
         tree.kill();
     }
     feed.abort();
+    if let Some(live) = live {
+        live.stop().await;
+    }
     let stderr = match tokio::time::timeout(KILL_GRACE, &mut errors).await {
         Ok(Ok(text)) => text,
         _ => {
@@ -2226,16 +2307,16 @@ async fn ask_once_inner(
     vars.extend(call.env);
     let profile = crate::accounts::selected(db, &target.agent_id, None)?;
     crate::child_env::apply_profile(&mut vars, &target.agent_id, &profile)?;
+    vars.extend(agent_vars(access));
+    if kind == Kind::OpenCode {
+        crate::opencode::fit(&program, &mut call.args, &mut vars, &cwd, false).await;
+    }
     let mut command = Command::new(&program);
     command
         .args(&call.args)
         .current_dir(&cwd)
         .env_clear()
         .envs(vars)
-        .env("ORCA_LITE_ACCESS_MODE", access.as_str())
-        .env(AGENT_ENV, "1")
-        .env("NO_COLOR", "1")
-        .env("TERM", "dumb")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -2256,7 +2337,7 @@ async fn ask_once_inner(
             }
         };
         let mut on_line = |_: &Value| {};
-        let ((), (), errors) = tokio::join!(feed, read_reply(stdout, Parser::new(kind), &mut on_line, &mut on_event), read_tail(stderr));
+        let ((), (), errors) = tokio::join!(feed, read_reply(stdout, None, Parser::new(kind), &mut on_line, &mut on_event), read_tail(stderr));
         (child.wait().await, errors)
     };
     let (status, errors) = tokio::time::timeout(limit, work)
@@ -2429,8 +2510,14 @@ async fn ask_override_cmd(
     }
 }
 
+fn agent_vars(access: AccessMode) -> [(String, String); 4] {
+    [("ORCA_LITE_ACCESS_MODE", access.as_str()), (AGENT_ENV, "1"), ("NO_COLOR", "1"), ("TERM", "dumb")].map(|(k, v)| (k.into(), v.into()))
+}
+
+/// `events` are lines from elsewhere that belong to the same reply.
 async fn read_reply(
     mut stdout: tokio::process::ChildStdout,
+    mut events: Option<tokio::sync::mpsc::UnboundedReceiver<Value>>,
     mut parser: Parser,
     on_line: &mut (impl FnMut(&Value) + Send),
     on_event: &mut (impl FnMut(Event) + Send),
@@ -2438,7 +2525,15 @@ async fn read_reply(
     let mut pending = Vec::new();
     let mut chunk = vec![0_u8; 32 * 1024];
     loop {
-        let read = stdout.read(&mut chunk).await.unwrap_or(0);
+        let read = tokio::select! {
+            read = stdout.read(&mut chunk) => read.unwrap_or(0),
+            Some(value) = async { events.as_mut()?.recv().await }, if events.is_some() => {
+                on_event(Event::Started);
+                on_line(&value);
+                parser.value(&value).into_iter().for_each(&mut *on_event);
+                continue;
+            }
+        };
         if read > 0 {
             on_event(Event::Started);
         }
@@ -2460,8 +2555,16 @@ async fn read_reply(
             }
         }
         if read == 0 {
-            return;
+            break;
         }
+    }
+    // `run` may end before the last events have arrived.
+    while let Some(Ok(Some(value))) = match events.as_mut() {
+        Some(events) => Some(tokio::time::timeout(LAST_EVENTS, events.recv()).await),
+        None => None,
+    } {
+        on_line(&value);
+        parser.value(&value).into_iter().for_each(&mut *on_event);
     }
 }
 
@@ -3842,12 +3945,85 @@ sleep 60 & echo $! > child; wait"#;
     }
 
     #[cfg(unix)]
-    const OPENCODE: &str = r#"printf '%s\n' "$*" >> calls; printf '%s' "$OPENCODE_PERMISSION" > rules; cat > prompt
+    const OPENCODE: &str = r#"[ "$1" = --version ] && echo 1.4.0 && exit
+printf '%s\n' "$*" >> calls; printf '%s' "$OPENCODE_PERMISSION" > rules; cat > prompt
 printf '%s' "$ORCA_LITE_AGENT" > who
 echo '{"type":"step_start","sessionID":"ses_1","part":{}}'
 echo '{"type":"tool_use","sessionID":"ses_1","part":{"callID":"c","tool":"read","state":{"status":"completed","input":{"filePath":"a.rs"},"output":"x"}}}'
 echo '{"type":"text","sessionID":"ses_1","part":{"text":"from opencode"}}'
 echo '{"type":"step_finish","sessionID":"ses_1","part":{"cost":0.5,"tokens":{"input":7,"output":3,"cache":{"read":1,"write":0}}}}'"#;
+
+    /// A server that tells of a reply as it happens, for a `run` that prints only what is complete.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_live_opencode_reply_comes_piece_by_piece_and_keeps_its_order() {
+        for (version, path, listening, attach, events) in [
+            ("1.19.6", "/global/event", "opencode server listening on ", "--attach", [
+                r#"{"payload":{"type":"message.part.updated","properties":{"part":{"id":"r","type":"reasoning","messageID":"m","sessionID":"ses_1"},"delta":"let me see"}}}"#,
+                r#"{"payload":{"type":"message.part.updated","properties":{"part":{"id":"a","type":"text","messageID":"m","sessionID":"ses_1"},"delta":"Look"}}}"#,
+                r#"{"payload":{"type":"message.part.updated","properties":{"part":{"id":"t","type":"tool","callID":"c","tool":"bash","messageID":"m","sessionID":"ses_1","state":{"status":"running","input":{"command":"ls"}}}}}}"#,
+            ]),
+            ("2.7.0", "/api/event", "", "--server", [
+                r#"{"type":"session.reasoning.delta","data":{"sessionID":"ses_1","assistantMessageID":"m","ordinal":0,"delta":"let me see"}}"#,
+                r#"{"type":"session.text.delta","data":{"sessionID":"ses_1","assistantMessageID":"m","ordinal":0,"delta":"Look"}}"#,
+                r#"{"type":"session.tool.called","data":{"sessionID":"ses_1","assistantMessageID":"m","id":"c","input":{"command":"ls"}}}"#,
+            ]),
+        ] {
+            let (url, server) = crate::opencode::tests::tell(&events);
+            let f = fixture("opencode", &format!(r#"[ "$1" = --version ] && echo {version} && exit
+if [ "$1" = serve ]; then
+  echo "$*" > serve; echo "$OPENCODE_CONFIG_CONTENT" > config; echo "{listening}{url}"; exec sleep 60
+fi
+echo "$*" > run; echo "$OPENCODE_SERVER_PASSWORD$OPENCODE_PASSWORD" > password; cat > prompt
+while [ ! -f go ]; do sleep 0.02; done
+echo '{{"type":"text","sessionID":"ses_1","part":{{"messageID":"m","text":"Looking"}}}}'
+echo '{{"type":"tool_use","sessionID":"ses_1","part":{{"callID":"c","tool":"bash","state":{{"status":"completed","input":{{"command":"ls"}},"output":"x"}}}}}}'
+echo '{{"type":"text","sessionID":"ses_1","part":{{"messageID":"n","text":"Done"}}}}'"#));
+            let id = f.db.create_thread("worktree", "/w", "opencode", "read").unwrap().id;
+            let (started, done) = f.start(id, "hi");
+            started.unwrap();
+            let live = || {
+                let mut messages = f.db.messages(id).unwrap();
+                f.runner.overlay(&mut messages);
+                messages.pop().unwrap()
+            };
+            for _ in 0..500 {
+                if !live().tool_calls.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let early = live();
+            assert_eq!((early.content.as_str(), &early.tool_calls[0]["status"], &early.tool_calls[0]["target"]), ("Look", &json!("running"), &json!("ls")), "{version}");
+            assert_eq!(early.progress[0]["thinking"], "let me see");
+            fs::write(f.tmp.path().join("go"), "").unwrap();
+            let outcome = done.await.unwrap();
+            assert_eq!((outcome.status, outcome.content.as_str()), ("done", "Looking\n\nDone"), "{version}: {:?}", outcome.error);
+            let message = f.db.messages(id).unwrap().pop().unwrap();
+            let kinds: Vec<&str> = message.progress.iter().map(|s| ["thinking", "text", "tool"].into_iter().find(|k| s.get(*k).is_some()).unwrap()).collect();
+            // The rest of a text that `run` completes after the call has begun follows it.
+            assert_eq!(kinds, ["thinking", "text", "tool", "text"], "{version}");
+            assert_eq!((message.tool_calls.len(), &message.tool_calls[0]["status"], message.tools.len()), (1, &json!("done"), 1), "{version}");
+            let read = |file: &str| fs::read_to_string(f.tmp.path().join(file)).unwrap();
+            assert!(read("run").contains(&format!("{attach} {url}")) && !read("run").contains("--standalone"), "{}", read("run"));
+            assert_eq!(read("config").contains(r#""permission":{"*":"deny""#), version.starts_with('2'), "version 2 reads its limits from there only");
+            let (head, _stream) = server.join().unwrap();
+            assert!(head[0].contains(path) && head.iter().any(|line| line.to_lowercase().starts_with("authorization: basic")), "{head:?}");
+            assert_eq!(read("password").trim().len(), 64);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn opencode_without_a_server_runs_as_before() {
+        let f = fixture("opencode", &OPENCODE.replace("echo 1.4.0 && exit", "echo 2.7.0 && exit; [ \"$1\" = serve ] && exit 1").replace("rules; cat", "rules; echo \"$OPENCODE_CONFIG_CONTENT\" > config; cat"));
+        let id = f.db.create_thread("worktree", "/w", "opencode", "read").unwrap().id;
+        let (outcome, _) = f.chain_in(id, &[ModelTarget { agent_id: "opencode".into(), model: Some("a/b".into()), effort: Some("high".into()) }]).await;
+        assert_eq!((outcome.status, outcome.content.as_str()), ("done", "from opencode"));
+        let read = |file: &str| fs::read_to_string(f.tmp.path().join(file)).unwrap();
+        assert_eq!(read("calls"), "run --standalone --model a/b#high --format json --agent plan\n");
+        assert!(read("config").contains(r#""permission":{"*":"deny""#));
+    }
 
     #[cfg(unix)]
     #[tokio::test]

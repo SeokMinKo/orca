@@ -241,6 +241,76 @@
     el.dispatchEvent(new Event('change', { bubbles: true }))
     return true
   }
+  const LANDED = 'orca-lite-landed'
+  // Where real input can reach the element, says so instead of doing the step here. The app sends the input and then
+  // asks whether it landed. A press that would hit something else is stopped, so nothing wrong is ever clicked.
+  const native = (kind, el, answer, more = {}) => {
+    if (!request.native || document.visibilityState !== 'visible' || (window.visualViewport?.scale ?? 1) !== 1) return false
+    let spot = {}
+    if (kind === 'click') {
+      // This element's click opens a file chooser of the system; as an event of ours it does not.
+      if (el.matches('input[type="file" i]') || el.closest('label')?.control?.type === 'file') return false
+      el.scrollIntoView({ block: 'center', behavior: 'instant' })
+      const part = [el.getBoundingClientRect(), ...el.getClientRects()].find((r) => {
+        if (r.width < 1 || r.height < 1) return false
+        const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)
+const inner = hit?.closest(interactive + ',label')
+        return hit === el || el.contains(hit) && (inner === el || !el.contains(inner))
+      })
+      if (!part) return false
+      spot = { x: part.x + part.width / 2, y: part.y + part.height / 2 }
+    } else if (document.activeElement !== el) return false
+    const old = {}
+    document.dispatchEvent(new CustomEvent(LANDED, { detail: old }))
+    const watch = new AbortController()
+    let landed = false
+    const seen = (type) => window.addEventListener(type, (event) => {
+      if (!event.isTrusted || landed) return
+      if (kind !== 'click' || event.composedPath().includes(el)) landed = true
+      else { event.preventDefault(); event.stopImmediatePropagation() }
+    }, { capture: true, signal: watch.signal })
+    for (const type of { click: ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'], type: ['input'], key: ['keydown'] }[kind]) seen(type)
+    // The user's own clicks are never held up for long.
+    setTimeout(() => watch.abort(), 6000)
+    document.addEventListener(LANDED, (event) => {
+      event.detail.landed = landed
+      watch.abort()
+      if (landed && kind === 'type') el.dispatchEvent(new Event('change', { bubbles: true }))
+    }, { once: true })
+    reply({ ...answer, native: { kind, focused: document.hasFocus(), ...spot, ...more } })
+    return true
+  }
+  const keyOf = (name) => {
+    const key = name === 'Space' ? ' ' : name
+    const one = Array.from(key).length === 1
+    return { key, code: one && name !== 'Space' ? '' : name, keyCode: KEY_CODES[name] ?? (/^[a-z0-9]$/i.test(name) ? name.toUpperCase().charCodeAt(0) : 229),
+      ...(name === 'Enter' ? { insert: '\r' } : one ? { insert: key } : {}) }
+  }
+  // Puts the caret where the text belongs: over the old text, or behind it.
+  const caret = (el, all) => {
+    if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement && /^(?:text|search|url|tel|email|number)$/.test(el.type)) {
+      if (all) el.select()
+      else if (el.selectionEnd !== null) el.setSelectionRange(el.value.length, el.value.length)
+      // The caret of an e-mail or number field can't be set.
+      else return el.value === ''
+      return true
+    }
+    if (!el.isContentEditable) return false
+    const range = document.createRange()
+    range.selectNodeContents(el)
+    if (!all) range.collapse(false)
+    const selection = window.getSelection()
+    selection?.removeAllRanges()
+    selection?.addRange(range)
+    return Boolean(selection)
+  }
+  const typeNatively = (el, value, clear, answer) => {
+    if (!request.native || !value && !clear) return false
+    el.focus()
+    const last = value ? keyOf(Array.from(value).at(-1)) : keyOf('Backspace')
+    delete last.insert
+    return document.activeElement === el && caret(el, clear) && native('type', el, answer, { text: value, ...last })
+  }
   const insertNewline = (el, wasFocused = false) => {
     el.focus()
     if (el instanceof HTMLTextAreaElement) {
@@ -467,6 +537,7 @@
       }
       if (closeEl && strictVisible(closeEl) && !closeEl.matches(':disabled')) {
         const resolvedAnchor = anchor(closeEl)
+        if (native('click', closeEl, { ok: true, method: 'click', selector: resolvedAnchor.css, anchor: resolvedAnchor })) return
         try {
           closeEl.click()
           return reply({ ok: true, method: 'click', selector: resolvedAnchor.css, anchor: resolvedAnchor })
@@ -550,6 +621,7 @@
       }
       const resolvedAnchor = isSensitiveField(el) ? undefined : anchor(el)
       const urlBefore = location.href
+      if (native('click', el, { ok: true, clicked: true, urlBefore, resolvedAnchor })) return
       try {
         press(el)
       } catch (err) {
@@ -561,6 +633,7 @@
     if (op.kind === 'type') {
       if (!writes(el) || el.readOnly) return fail('not_ready')
       const resolvedAnchor = anchor(el)
+      if (typeNatively(el, op.text, op.clear, { ok: true, resolvedAnchor })) return
       return reply({ ok: fill(el, op.text, op.clear), resolvedAnchor })
     }
     if (op.kind === 'select') {
@@ -581,8 +654,10 @@
         if (secret(el) || isSensitiveField(el)) return fail('password_field')
         if (isSensitiveActionEl(el)) return fail('sensitive_action_confirmation')
       }
+      const wrong = (el.checked ?? el.getAttribute('aria-checked') === 'true') !== op.checked
+      if (wrong && native('click', el, { ok: true, resolvedAnchor: anchor(el) })) return
       try {
-        if ((el.checked ?? el.getAttribute('aria-checked') === 'true') !== op.checked) el.click()
+        if (wrong) el.click()
       } catch (err) {
         return reply({ ok: false, reason: 'click_failed', error: text(err?.message ?? err, 256) })
       }
@@ -604,6 +679,12 @@
       const button = op.key === 'Enter' && op.submit && !op.multiline && el.form &&
         Array.from(el.form.elements).find((item) => item.matches('button,input') && /^(?:submit|image)$/.test(item.type))
       if (button?.disabled) return fail('not_ready')
+      // A real Enter does by itself what the page has it do, also where the recorded one did nothing.
+      const many = el instanceof HTMLTextAreaElement || el.isContentEditable
+      if (op.key !== 'Enter' || (op.multiline ? many : Boolean(op.submit) === Boolean(el.form) && !many)) {
+        if (!wasFocused && many) caret(el, false)
+        if (native('key', el, { ok: true }, keyOf(op.key))) return
+      }
       let go = strike(el, 'keydown', op.key)
       if (go && (op.key === 'Enter' || op.key === 'Space' || op.key.length === 1)) go = strike(el, 'keypress', op.key)
       if (go && op.multiline && op.key === 'Enter' && (el instanceof HTMLTextAreaElement || el.isContentEditable)) {
@@ -1367,6 +1448,12 @@
         canvasOnly,
       })
     }
+    if (request.action === 'landed') {
+      const detail = {}
+      document.dispatchEvent(new CustomEvent(LANDED, { detail }))
+      // Nobody there to answer: the input has opened another page.
+      return reply({ landed: detail.landed !== false })
+    }
     if (request.action === 'snapshot') {
       const { items: ranked, truncated: isTrunc } = rankInteractive(request.max_elements)
       const elements = ranked.map((item, i) => ({
@@ -1385,7 +1472,10 @@
       if (secret(el)) recorded(request.record, { kind: 'password_detected' })
       else if (request.action === 'click') recorded(request.record, { kind: 'click', anchor: anchor(el) })
     }
-    if (request.action === 'click') el.click()
+    if (request.action === 'click') {
+      if (native('click', el, { ok: true })) return
+      el.click()
+    }
     if (request.action === 'scroll') {
       el.scrollBy(request.dx, request.dy)
       if (request.record && (Math.abs(request.dx || 0) >= 40 || Math.abs(request.dy || 0) >= 40)) {
@@ -1395,6 +1485,7 @@
       }
     }
     if (request.action === 'type') {
+      if (!el.matches(':disabled') && !el.readOnly && typeNatively(el, request.text, request.clear, { ok: true })) return
       if (!fill(el, request.text, request.clear)) return reply({ ok: false })
       if (request.record && !secret(el)) recorded(request.record, { kind: 'type', anchor: anchor(el), text: text(el.value ?? shown(el), 16384) })
     }

@@ -42,7 +42,7 @@ import { useLoad } from '@/lib/use-load'
 import { t } from '@/lib/i18n'
 import { ModelEffort, useAgentSettings } from '../chat/ModelEffort'
 import { ErrorNote, Field, FormDialog, IconButton } from '../shell/common'
-import { AiResumeButton, PendingPatch, ResumeChoices, RunOutcome, summarizeStep, VAULT_RESUME } from '../sidecar/SidecarBrowserRun'
+import { DESKTOP_CONFIRMATION, DesktopConfirm, AiResumeButton, PendingPatch, ResumeChoices, RunOutcome, summarizeStep, VAULT_RESUME } from '../sidecar/SidecarBrowserRun'
 import { BrowserActionRecovery } from './BrowserActionRecovery'
 import { Group } from './rows'
 
@@ -65,6 +65,7 @@ const STEP_KINDS: readonly { value: StepKind; label: string }[] = [
   { value: 'forward', label: 'forward (앞으로)' },
   { value: 'dialog', label: 'dialog (페이지 질문에 답)' },
   { value: 'file_input', label: 'file_input (파일 첨부)' },
+  { value: 'desktop', label: 'desktop (다른 프로그램 · 실행 전 확인)' },
   { value: 'wait', label: 'wait (대기)' },
   { value: 'vault_login', label: 'vault_login (Vault 로그인)' },
   { value: 'extract', label: 'extract (값 추출)' }
@@ -116,6 +117,8 @@ function defaultStep(kind: StepKind, defaultOrigin: string, firstVault?: VaultEn
       return { kind: 'dialog', accept: true }
     case 'file_input':
       return { kind: 'file_input', anchor: { css: 'input[type="file"]' }, paths: ['file.txt'] }
+    case 'desktop':
+      return { kind: 'desktop', app: '', act: 'click' }
     case 'wait':
       return { kind: 'wait', ms: 1000 }
     case 'vault_login':
@@ -719,6 +722,42 @@ function StepRowEditor({
         </div>
       )}
 
+      {step.kind === 'desktop' && (
+        <div className="grid gap-1.5">
+          <div className="grid grid-cols-2 gap-1.5">
+            <label className="grid gap-1 text-2xs">
+              <span className="text-muted-foreground">프로그램 이름 또는 창 제목</span>
+              <Input density="compact" aria-label={`스텝 ${index + 1} 프로그램`} placeholder="notepad" value={step.app}
+                onChange={(e) => onChange({ ...step, app: e.target.value })} />
+            </label>
+            <label className="grid gap-1 text-2xs">
+              <span className="text-muted-foreground">동작</span>
+              <select aria-label={`스텝 ${index + 1} 동작`} className={SELECT_CLS} value={step.act}
+                onChange={(e) => onChange({ ...step, act: e.target.value as typeof step.act })}>
+                <option value="click">누르기</option>
+                <option value="type">입력</option>
+                <option value="key">키</option>
+              </select>
+            </label>
+          </div>
+          {step.act !== 'key' && (
+            <label className="grid gap-1 text-2xs">
+              <span className="text-muted-foreground">{step.act === 'click' ? '버튼·메뉴 이름' : '칸 이름 (비우면 커서가 있는 곳)'}</span>
+              <Input density="compact" aria-label={`스텝 ${index + 1} 대상 이름`} placeholder={step.act === 'click' ? '저장' : '파일 이름'} value={step.target ?? ''}
+                onChange={(e) => onChange({ ...step, target: e.target.value || undefined })} />
+            </label>
+          )}
+          {step.act !== 'click' && (
+            <label className="grid gap-1 text-2xs">
+              <span className="text-muted-foreground">{step.act === 'key' ? '키 (예: Enter, ctrl+s)' : '입력할 글'}</span>
+              <Input density="compact" aria-label={`스텝 ${index + 1} 내용`} value={step.text ?? ''}
+                onChange={(e) => onChange({ ...step, text: e.target.value || undefined })} />
+            </label>
+          )}
+          <p className="text-2xs text-muted-foreground">Computer Use로 실행합니다. 실행할 때마다 먼저 허용을 묻습니다.</p>
+        </div>
+      )}
+
       {step.kind === 'wait' && (
         <div className="grid gap-1.5">
           <div className="grid grid-cols-3 gap-1.5">
@@ -924,7 +963,7 @@ function StepRowEditor({
         </div>
       )}
 
-      {step.kind !== 'wait' && step.kind !== 'dialog' && (
+      {step.kind !== 'wait' && step.kind !== 'dialog' && step.kind !== 'desktop' && (
         <ExpectEditor stepIndex={index} expect={step.expect} onChange={(expect) => onChange({ ...step, expect })} />
       )}
     </li>
@@ -1620,7 +1659,13 @@ export function BrowserActionSettings({ vaultEntries }: { vaultEntries: VaultEnt
                         <ResumeChoices busy={run.running} onResume={(mode) => void follow(action.id, () => browser.actionResume(run.result!.runId, { mode }))} />
                       </div>
                     )}
-                    {run.result?.status === 'takeover_required' && run.result.runId && (
+                    {run.result?.status === 'takeover_required' && run.result.reason === DESKTOP_CONFIRMATION && (
+                      <div className="ml-auto flex flex-wrap items-center justify-end gap-1">
+                        <DesktopConfirm busy={run.running} onResume={(mode) => void follow(action.id, () => browser.actionResume(run.result!.runId, { mode }))}
+                          onStop={() => void cancelTest(action.id)} />
+                      </div>
+                    )}
+                    {run.result?.status === 'takeover_required' && run.result.reason !== DESKTOP_CONFIRMATION && run.result.runId && (
                       <div className="ml-auto flex flex-wrap items-center justify-end gap-1">
                         <Button
                           size="xs"
@@ -1662,7 +1707,7 @@ export function BrowserActionSettings({ vaultEntries }: { vaultEntries: VaultEnt
                   </div>
                   {run.result?.status === 'takeover_required' && run.result.stoppedOnVault && <p className="break-words">{VAULT_RESUME}</p>}
                   {(run.error || run.result?.error) && (
-                    <p role="alert" className="break-words text-destructive">
+                    <p role="alert" className="break-words whitespace-pre-wrap text-destructive">
                       {run.error || run.result?.error}
                     </p>
                   )}
