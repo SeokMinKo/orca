@@ -102,15 +102,44 @@ it.each(cases)('lets every choice be made in an idle $name and sends it with the
   if (at.bot || at.page) expect(input.options).toMatchObject({ agentId: 'claude', mode: 'edit' })
 })
 
+it('keeps a draft editable during agent detection and submits it only after explicit ready Enter', async () => {
+  const calls: string[] = []
+  const scope = '/w/qa-scene-readiness'
+  await mount(<ChatPane kind="worktree" scope={scope} placeholder="Ask" />, (command, args) => {
+    calls.push(command)
+    if (command === 'threads_list') return []
+    if (command === 'thread_create') return { id: 20, ...(args as object) }
+    if (command === 'thread_messages') return []
+  })
+  await act(async () => useApp.setState({ agents: null }))
+  await fill('Message', 'held draft')
+  const field = box(cases[0])
+  await key(field, 'Enter')
+  expect(field.value).toBe('held draft')
+  expect(button('Send').disabled).toBe(true)
+  expect(document.body.textContent).toContain('Checking installed agents')
+  expect(calls).not.toContain('thread_create')
+  await act(async () => useApp.setState({ agents }))
+  expect(field.value).toBe('held draft')
+  expect(button('Send').disabled).toBe(false)
+  expect(calls).not.toContain('chat_submit')
+  await key(field, 'Enter')
+  expect(calls.filter((call) => call === 'thread_create')).toHaveLength(1)
+  expect(calls.filter((call) => call === 'chat_submit')).toHaveLength(1)
+})
+
 it.each(cases.filter(({ page }) => !page))('locks the choices of a running $name and says why', async (at) => {
   const { finish } = await open(at, { thread: true, running: true })
   for (const label of ['Agent', 'Access', 'Model and effort']) {
     expect(control(label).disabled, label).toBe(true)
-    expect(control(label).closest('[title]')!.getAttribute('title'), label).toBe('Locked until this reply is done')
+    expect(control(label).closest('[title]')!.getAttribute('title'), label).toBe('Agent, access, and model settings are locked during this reply')
   }
-  expect(document.body.textContent).toContain('Locked until this reply is done')
+  expect(document.body.textContent).toContain('Agent, access, and model settings are locked during this reply')
   // What the next message picks can be prepared meanwhile.
   expect(control('Skills').disabled).toBe(false)
+  await type(at, 'next request')
+  expect(button('Add to waiting requests').disabled).toBe(false)
+  await type(at, '')
   finish()
   await act(() => emit('agent://done', { threadId: 4, messageId: 9, status: 'done', error: null }))
   await until('unlocked', () => !control('Access').disabled)

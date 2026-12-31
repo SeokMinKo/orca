@@ -66,9 +66,18 @@ async (scene) => {
       const enter = (node, mods = {}) => node.dispatchEvent(new KeyboardEvent('keydown', {
         key: 'Enter', bubbles: true, cancelable: true, ...mods
       }))
-      enter(await fill('Item577-A'), { ctrlKey: true })
+      const readyToSend = (text, label) => wait(`Codex composer ready for ${text}`, () => {
+        const node = form()
+        return node?.value === text && node.form?.querySelector('[aria-label="Agent"]')?.textContent.trim() === 'Codex'
+          && button(label, node.form) ? node : null
+      })
+      const compose = async (text, label) => {
+        await fill(text)
+        return readyToSend(text, label)
+      }
+      enter(await compose('Item577-A', 'Send'), { ctrlKey: true })
       await wait('first reply active', () => document.body.innerText.includes('Item577 fixture active'))
-      const composing = await fill('Item577-B 한글')
+      const composing = await compose('Item577-B 한글', 'Add to waiting requests')
       if (!enter(composing, { shiftKey: true })) throw Error('Shift+Enter was captured')
       composing.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: '한' }))
       if (!enter(composing, { ctrlKey: true, isComposing: true })) throw Error('IME Enter was captured')
@@ -76,9 +85,9 @@ async (scene) => {
       const waiting = await wait('queue button after IME', () => button('Add to waiting requests'))
       waiting.click()
       await wait('first waiting input', () => row('Item577-B 한글'))
-      enter(await fill('Item577-C'))
+      enter(await compose('Item577-C', 'Add to waiting requests'))
       await wait('second waiting input', () => row('Item577-C'))
-      enter(await fill('Item577-D'))
+      enter(await compose('Item577-D', 'Add to waiting requests'))
       await wait('third waiting input', () => row('Item577-D'))
       if (rows().map(el => el.querySelector('p').textContent).join('|') !== 'Item577-B 한글|Item577-C|Item577-D') {
         throw Error('The visible queue is out of order')
@@ -87,10 +96,10 @@ async (scene) => {
       steer.click()
       steer.click()
       await wait('selected request acknowledged', () => !row('Item577-C') && row('Item577-B') && row('Item577-D'))
-      enter(await fill('Item577-E'), { ctrlKey: true })
+      enter(await compose('Item577-E', 'Add to waiting requests'), { ctrlKey: true })
       await wait('FIFO complete', () => document.body.innerText.includes('Item577 fixture answer D') && rows().length === 0)
       await invoke('log_event', { level: 'info', event: 'qa_chat_steer_done', data: {
-        viewport: [innerWidth, innerHeight], shiftEnterReleased: true, compositionEnterReleased: true, fifoDrained: true
+        viewport: [innerWidth, innerHeight], firstSubmitReady: true, shiftEnterReleased: true, compositionEnterReleased: true, fifoDrained: true
       } })
       await invoke('ui_ready', { painted: true })
       return

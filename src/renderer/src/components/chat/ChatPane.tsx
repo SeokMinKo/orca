@@ -715,6 +715,10 @@ export function ChatPane({
   const kept = useApp((state) => (thread ? state.picks[thread.id] : undefined))
   const pick = kind === 'bot' ? (thread ? kept : fresh) : undefined
   const agentId = pick?.agentId ?? defaults?.agentId ?? thread?.agentId ?? preferredAgent(agents, fresh?.agentId ?? settings.agentId)?.id ?? ''
+  const ready = agents !== null && threads.data !== null && messages.data !== null
+    && (typeof selection !== 'number' || !!thread)
+  const preparing = agents === null ? 'Checking installed agents…'
+    : !ready && !threads.error && !messages.error ? 'Loading chat…' : undefined
   const mode = pick?.mode ?? defaults?.mode ?? thread?.mode ?? fresh?.mode ?? settings.mode
   const nameOf = (id: string): string => agents?.find((a) => a.id === id)?.name ?? id
   const agentName = nameOf(agentId)
@@ -864,7 +868,7 @@ export function ChatPane({
 
   const send = async (text = draft, context: SidecarViewContext | null | undefined = withView ? view : null, steer = false): Promise<void> => {
     const message = text.trim()
-    if (thread?.fenced || !message || sending || dispatching.current || !agentId) return
+    if (!ready || thread?.fenced || !message || sending || dispatching.current || !agentId) return
     const targetTurn = steer ? queue.data?.target : undefined
     if (steer && running && !targetTurn) {
       toast.info('Steering is unavailable for this reply. Your message is still in the composer.')
@@ -968,8 +972,6 @@ export function ChatPane({
   }
   const ask = useApp((state) => state.ask)
   const asked = ask?.kind === kind && ask.scope === scope ? ask : null
-  const ready = agents !== null && threads.data !== null && messages.data !== null
-    && (typeof selection !== 'number' || !!thread)
   useEffect(() => {
     if (asked === null || !ready) return
     useApp.setState({ ask: null })
@@ -981,7 +983,7 @@ export function ChatPane({
       void send(asked.prompt, asked.context ?? null)
     }
   })
-  const locked = thread?.fenced ? t('Worker fenced: this chat is read-only') : running ? t('Locked until this reply is done') : undefined
+  const locked = thread?.fenced ? t("Worker fenced: this chat is read-only") : running ? t("Agent, access, and model settings are locked during this reply") : undefined
   const field = useRef<HTMLTextAreaElement>(null)
   const composerInsert = useApp((state) => state.mainComposerInsert)
   /** Adds this below what is typed already, and never sends it. */
@@ -1256,7 +1258,8 @@ export function ChatPane({
                 <SquareTerminal />
               </IconButton>
             ) : null}
-            {locked ? <span role="status" className="inline-flex items-center gap-1 text-2xs text-muted-foreground"><Lock className="size-3" aria-hidden="true" />{locked}</span> : null}
+            {preparing ? <span role="status" className="text-2xs text-muted-foreground">{preparing}</span>
+              : locked ? <span role="status" className="inline-flex items-center gap-1 text-2xs text-muted-foreground"><Lock className="size-3" aria-hidden="true" />{locked}</span> : null}
             <div className="flex-1" />
             {running && draft.trim() && !thread?.fenced && !(mode === 'ask' && !native) ? (
               <>
@@ -1285,7 +1288,7 @@ export function ChatPane({
               size="icon-sm"
               variant="composer-primary"
               aria-label={running ? 'Add to waiting requests' : 'Send'}
-              disabled={thread?.fenced || !draft.trim() || !agentId || sending}
+              disabled={!ready || thread?.fenced || !draft.trim() || !agentId || sending}
             >
               <ArrowUp />
             </Button>

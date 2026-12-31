@@ -1144,7 +1144,7 @@ describe('Item 525 composer, skills and context', () => {
     [pane, '<AgentPicker value={agentId} disabled={!!locked}', "<AgentPicker value={agentId} disabled={!!locked || kind === 'bot'}"],
     [pane, '<ModePicker value={mode} disabled={!!locked}', "<ModePicker value={mode} disabled={kind === 'bot'}"],
     [pane, 'inherited={inherited} locked={locked}', "inherited={inherited} locked={kind === 'bot' ? 'Set by the bot' : locked}"],
-    [pane, "running ? 'Locked until this reply is done' : undefined", "running || kind === 'bot' ? 'Locked until this reply is done' : undefined"],
+    [pane, ": running ? '", ": running || kind === 'bot' ? '"],
     [pane, '{skillPicker.button}', "{kind === 'worktree' && skillPicker.button}"],
     [page, 'disabled={!selected || !!locked}', 'disabled={!selected || !!bot || !!locked}'],
     [page, '{skills.button}', ''],
