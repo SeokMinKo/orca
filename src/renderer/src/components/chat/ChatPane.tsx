@@ -304,12 +304,12 @@ function MessageRow({ message, agent, mode, root, actions, last, find }: {
         <Progress
           message={message}
           short={(text) => text.replaceAll(`${root}/`, '').replaceAll(`${root}\\`, '')}
-          text={(text, key) => <Markdown key={key} text={text} find={find} />}
+          text={(text, key) => <Markdown key={key} text={text} find={find} copyCodeBlocks />}
           mark={(text) => <Marked text={text} find={find} />}
         />
       ) : message.toolCalls?.length ? <ToolCalls calls={message.toolCalls} running={running} find={find} />
         : <Tools find={find} tools={message.tools.map((tool) => tool.replaceAll(`${root}/`, '').replaceAll(`${root}\\`, ''))} />}
-      {message.content && !message.progress?.length ? <Markdown text={message.content} find={find} /> : null}
+      {message.content && !message.progress?.length ? <Markdown text={message.content} find={find} copyCodeBlocks /> : null}
       {message.error ? <ErrorNote><Marked text={message.error} find={find} /></ErrorNote> : null}
       {message.fallback?.fellBack && message.fallback.actual ? (
         <FallbackBadge trace={message.fallback} actual={message.fallback.actual} answered={message.status === 'done'} />

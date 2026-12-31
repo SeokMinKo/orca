@@ -108,6 +108,28 @@
   line-height: 1.55;
 }
 
+.markdown-body .chat-code-block {
+  min-width: 0;
+  margin: 1em 0;
+  border: 1px solid var(--markdown-block-border);
+  border-radius: 8px;
+  background: var(--markdown-block);
+}
+
+.markdown-body > .chat-code-block:first-child {
+  margin-top: 0;
+}
+
+.markdown-body > .chat-code-block:last-child {
+  margin-bottom: 0;
+}
+
+.markdown-body .chat-code-block pre {
+  margin: 0;
+  border: 0;
+  background: transparent;
+}
+
 .markdown-body > div {
   overflow-y: hidden;
   scrollbar-width: auto;

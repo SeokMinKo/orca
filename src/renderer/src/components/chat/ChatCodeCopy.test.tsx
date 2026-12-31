@@ -1,0 +1,165 @@
+import { act, createRef, useImperativeHandle, useState } from 'react'
+import { afterEach, expect, it, vi } from 'vitest'
+import { log } from '@/lib/ipc'
+import { chatOf, fill, message, mount, press, workspace } from '@/test-fixture'
+import { until } from '@/test-setup'
+import { ChatPane } from './ChatPane'
+import { DeferredMarkdown } from './DeferredMarkdown'
+
+const delimiter = String.fromCharCode(96).repeat(4)
+const unicode = String.fromCodePoint(0xd55c, 0x1f984)
+const literal = String.fromCharCode(0x26, 0x3c, 0x3e, 0x5c, 0x30) + delimiter.slice(1)
+const body = '\t  ' + unicode + '  \r\n\r\n' + '  ' + literal + '\t'
+const payload = body + '\r\n'
+const fence = (code: string, info = '', ending = '\r\n') => delimiter + info + ending + code + ending + delimiter
+const transcript = () => document.querySelector<HTMLElement>('[role=log][aria-label="Conversation"]')!
+const copyButtons = () => [...document.querySelectorAll<HTMLButtonElement>('button[data-copy-code]')]
+const states = () => copyButtons().map((control) => control.dataset.copyCode)
+const click = (control: HTMLButtonElement) => act(async () => control.click())
+const compare = (actual: string | undefined, expected: string) => expect(actual === expected).toBe(true)
+const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+const setClipboard = (writeText?: (text: string) => Promise<void>) => Object.defineProperty(navigator, 'clipboard', {
+  configurable: true, value: writeText ? { writeText } : undefined
+})
+afterEach(() => {
+  if (originalClipboard) Object.defineProperty(navigator, 'clipboard', originalClipboard)
+  else Reflect.deleteProperty(navigator, 'clipboard')
+  window.getSelection()?.removeAllRanges()
+})
+
+async function open(kind: 'worktree' | 'bot', markdown: string) {
+  const scope = kind === 'bot' ? 'copy-fixture' : workspace
+  const answer = chatOf([message(1, 'assistant', markdown)])
+  await mount(<ChatPane kind={kind} scope={scope} placeholder="Ask" />, (command, args) =>
+    command === 'threads_list'
+      ? [{ id: 1, kind, scope, title: 'Chat', agentId: 'claude', mode: 'read', updatedAt: 0 }]
+      : answer(command, args))
+  await until('formatted block', () => transcript()?.querySelector('pre'))
+}
+
+it.each(['worktree', 'bot'] as const)('copies exact block content and keeps selection and draft in %s chat', async (kind) => {
+  const writes: string[] = []
+  setClipboard(async (text) => { writes.push(text) })
+  const same = fence(payload)
+  await open(kind, [fence(body, 'sh'), same, same, String.fromCharCode(96) + unicode + String.fromCharCode(96)].join('\n\n'))
+  expect(states()).toEqual(['idle', 'idle', 'idle'])
+  await fill('Message', unicode)
+  const third = copyButtons()[2]
+  await act(async () => third.focus())
+  expect(document.activeElement === third).toBe(true)
+  await click(third)
+  expect(states()).toEqual(['idle', 'idle', 'copied'])
+  await click(copyButtons()[0])
+  expect(writes.length).toBe(2)
+  compare(writes[0], payload)
+  compare(writes[1], body)
+  const range = document.createRange()
+  const [one, two] = transcript().querySelectorAll('pre code')
+  range.setStart(one.firstChild!, 0)
+  range.setEnd(two.firstChild!, 1)
+  const selection = window.getSelection()!
+  await act(async () => {
+    selection.removeAllRanges()
+    selection.addRange(range)
+    transcript().dispatchEvent(new MouseEvent('mouseup', { bubbles: true }))
+  })
+  const selected = selection.toString().trim()
+  expect(selected.includes('복사')).toBe(false)
+  expect(selected.includes('다시 시도')).toBe(false)
+  const menu = document.querySelector('[aria-label="선택 텍스트 인용"]')!
+  await press('인용', menu)
+  const composer = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]')
+  compare(composer?.value, unicode + '\n\n' + selected.split(/\r?\n/).map((line) => line ? '> ' + line : '>').join('\n') + '\n\n')
+})
+
+it('preserves source endings and literal characters in indented, quoted and unfinished blocks', async () => {
+  const writes: string[] = []
+  setClipboard(async (text) => { writes.push(text) })
+  const embedded = unicode + String.fromCharCode(0) + literal
+  const quoted = fence('\t' + embedded, '', '\r').split('\r').map((line) => '> ' + line).join('\r')
+  await open('worktree', ['    ' + unicode + '\n    \t' + literal, quoted, delimiter + '\r\n' + embedded + '\r\n'].join('\n\n'))
+  expect(copyButtons().length).toBe(3)
+  for (const control of copyButtons()) await click(control)
+  compare(writes[0], unicode + '\n\t' + literal + '\n')
+  compare(writes[1], '\t' + embedded)
+  compare(writes[2], embedded + '\r\n')
+})
+
+it('copies empty blocks and literal fence-like endings without creating a line break', async () => {
+  const writes: string[] = []
+  setClipboard(async (text) => { writes.push(text) })
+  const mention = unicode + ' ' + delimiter
+  const unclosed = delimiter + '\n' + mention
+  await open('worktree', [delimiter + '\n' + delimiter, fence(mention), unclosed].join('\n\n'))
+  expect(copyButtons().length).toBe(3)
+  for (const control of copyButtons()) await click(control)
+  expect(writes.length).toBe(3)
+  compare(writes[0], '')
+  compare(writes[1], mention)
+  compare(writes[2], mention)
+})
+
+it('keeps raw errors private and lets the failed block retry', async () => {
+  const records: unknown[] = []
+  vi.mocked(log).mockImplementation((level, event, data) => { records.push({ level, event, data }) })
+  setClipboard()
+  await open('worktree', fence(body))
+  expect(copyButtons().length).toBe(1)
+  const control = copyButtons()[0]
+  await click(control)
+  expect(states()).toEqual(['failed'])
+  expect(control.getAttribute('aria-label')).toBe('코드 복사 다시 시도')
+  setClipboard(() => { throw new Error(body) })
+  await click(control)
+  expect(states()).toEqual(['failed'])
+  setClipboard(async () => { throw new DOMException(body, 'NotAllowedError') })
+  await click(control)
+  expect(states()).toEqual(['failed'])
+  const captured: string[] = []
+  setClipboard(async (text) => { captured.push(text) })
+  await click(control)
+  expect(states()).toEqual(['copied'])
+  compare(captured[0], body)
+  const safe = records.filter((record) => (record as { event: string }).event === 'chat_code_copy')
+  expect(safe.map((record) => (record as { data?: { outcome?: string } }).data?.outcome).filter(Boolean))
+    .toEqual(['unavailable', 'failed', 'denied', 'copied'])
+  expect(JSON.stringify(safe).includes(unicode)).toBe(false)
+  expect(JSON.stringify(safe).includes(literal)).toBe(false)
+})
+
+it('ignores superseded writes and old source versions when they settle late', async () => {
+  const change = createRef<{ render: (value: string) => void }>()
+  const writes: { value: string; resolve: () => void; reject: () => void }[] = []
+  setClipboard((value) => new Promise<void>((resolve, reject) => {
+    writes.push({ value, resolve, reject: () => reject(new Error(value)) })
+  }))
+  function Fixture() {
+    const [text, render] = useState(fence(body) + '\n\n' + fence(body))
+    useImperativeHandle(change, () => ({ render }), [])
+    return <DeferredMarkdown text={text} copyCodeBlocks />
+  }
+  await mount(<Fixture />, () => undefined)
+  await until('formatted block', () => document.querySelector('pre'))
+  expect(copyButtons().length).toBe(2)
+  await click(copyButtons()[0])
+  await click(copyButtons()[0])
+  expect(states()).toEqual(['pending', 'idle'])
+  await act(async () => writes[1].resolve())
+  await act(async () => writes[0].reject())
+  expect(states()).toEqual(['copied', 'idle'])
+  await click(copyButtons()[1])
+  await act(async () => change.current!.render(fence(payload) + '\n\n' + fence(body)))
+  expect(states()).toEqual(['idle', 'idle'])
+  await act(async () => writes[2].resolve())
+  expect(states()).toEqual(['idle', 'idle'])
+  await click(copyButtons()[0])
+  compare(writes[3].value, payload)
+  await act(async () => change.current!.render(unicode))
+  await act(async () => writes[3].resolve())
+  expect(states()).toEqual([])
+})
+
+vi.mock('@/lib/ipc', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/lib/ipc')>(),
+  log: vi.fn()
+}))

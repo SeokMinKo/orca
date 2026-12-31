@@ -10,6 +10,8 @@ import { call, report } from '@/lib/ipc'
 import { openFileLink } from '@/lib/open-file-link'
 import { highlight, type Highlight } from '@/lib/textHighlight'
 import { t } from '@/lib/i18n'
+import { ChatCodeBlock, ChatCodeSources } from './ChatCodeBlock'
+import { collectCodeSources, type CodeSources } from './markdownCodeSource'
 
 const isWebLink = (url: string | undefined): url is string => /^https?:\/\//i.test(url ?? '')
 
@@ -88,8 +90,10 @@ const linkedFile = (href: string | undefined): FileLink | null => {
 }
 
 /** Called and not mounted, so a search marks the finished tree and nothing is parsed again. */
-const parse = (text: string) => ReactMarkdown({
-  remarkPlugins: [remarkGfm, fileNames],
+const parse = (text: string, blocks: CodeSources, copyCodeBlocks: boolean) => ReactMarkdown({
+  remarkPlugins: copyCodeBlocks
+    ? [remarkGfm, () => (tree) => collectCodeSources(tree, text, blocks), fileNames]
+    : [remarkGfm, fileNames],
   urlTransform: (url) => (linkedFile(url) ? url : defaultUrlTransform(url)),
   components: {
     a: ({ href, children }) =>
@@ -109,10 +113,13 @@ const parse = (text: string) => ReactMarkdown({
       ) : (
         <span className="font-medium">{children}</span>
       ),
-    pre: ({ children }) => {
+    pre: ({ node, children, ...rest }) => {
       const code = Children.toArray(children)[0]
       const props = isValidElement<{ className?: string; children?: ReactNode }>(code) ? code.props : null
-      return <CodeBlock><BlockCode language={/language-(\S+)/.exec(props?.className ?? '')?.[1] ?? ''}>{props?.children}</BlockCode></CodeBlock>
+      const block = <BlockCode language={/language-(\S+)/.exec(props?.className ?? '')?.[1] ?? ''}>{props?.children}</BlockCode>
+      return copyCodeBlocks
+        ? <ChatCodeBlock node={node} {...rest}>{block}</ChatCodeBlock>
+        : <CodeBlock>{block}</CodeBlock>
     },
     code: ({ children }) => {
       const link = typeof children === 'string' ? fileLink(children) : null
@@ -126,8 +133,13 @@ const parse = (text: string) => ReactMarkdown({
 })
 
 /** Raw HTML stays text, links open in the user's browser, and images are never fetched. */
-export const Markdown = memo(function Markdown({ text, find }: { text: string; find?: Highlight }) {
-  const tree = useMemo(() => parse(text), [text])
+export type MarkdownProps = { text: string; find?: Highlight; copyCodeBlocks?: boolean }
+
+export const Markdown = memo(function Markdown({ text, find, copyCodeBlocks = false }: MarkdownProps) {
+  const { tree, blocks } = useMemo(() => {
+    const blocks: CodeSources = new Map()
+    return { tree: parse(text, blocks, copyCodeBlocks), blocks }
+  }, [text, copyCodeBlocks])
   const shown = useMemo(() => highlight(tree, find), [tree, find])
   const rootRef = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
@@ -185,5 +197,9 @@ export const Markdown = memo(function Markdown({ text, find }: { text: string; f
       observer?.disconnect()
     }
   }, [shown])
-  return <div ref={rootRef} className="markdown-body min-w-0 text-sm select-text">{shown}</div>
+  return (
+    <div ref={rootRef} className="markdown-body min-w-0 text-sm select-text">
+      <ChatCodeSources.Provider value={blocks}>{shown}</ChatCodeSources.Provider>
+    </div>
+  )
 })

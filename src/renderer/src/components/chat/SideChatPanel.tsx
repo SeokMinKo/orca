@@ -205,7 +205,7 @@ function SideMessageItem({
           </ol>
         </details>
       ) : null}
-      {message.content ? <Markdown text={message.content} /> : null}
+      {message.content ? <Markdown text={message.content} copyCodeBlocks /> : null}
       {message.error ? <ErrorNote>{message.error}</ErrorNote> : null}
       <footer className="mt-1.5 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 text-2xs text-chat-foreground-faint">
         {running ? (
