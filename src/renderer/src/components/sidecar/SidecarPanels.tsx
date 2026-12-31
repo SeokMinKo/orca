@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from 'react'
-import { Terminal, type LucideIcon } from 'lucide-react'
+import { FileDiff, Folder, Globe, ListTodo, Terminal, type LucideIcon } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { browser, type BrowserState } from '@/lib/browser'
 import { parsePatch } from '@/lib/diff'
@@ -96,13 +96,13 @@ function Items() {
 const SidecarBrowser = lazy(() => import('./SidecarBrowser'))
 const SidecarCmdPane = lazy(() => import('./SidecarCmdPane'))
 
-export const PANELS: readonly { tab: string; label: string; icon?: LucideIcon }[] = [
-  { tab: ':files', label: t('Files') },
-  { tab: ':diff', label: t('Diff') },
-  { tab: ':items', label: t('Bot Items') },
-  { tab: ':browser', label: t('Browser') },
+export const PANELS: readonly { tab: string; label: string; icon: LucideIcon }[] = [
+  { tab: ':files', label: t('Files'), icon: Folder },
+  { tab: ':diff', label: t('Diff'), icon: FileDiff },
+  { tab: ':items', label: t('Bot Items'), icon: ListTodo },
+  { tab: ':browser', label: t('Browser'), icon: Globe },
   { tab: ':cmd', label: 'CMD', icon: Terminal },
-  ...RAIL_TABS.map(({ tab, label }) => ({ tab, label }))
+  ...RAIL_TABS.map(({ tab, label, icon }) => ({ tab, label, icon }))
 ]
 
 /** What a question about the open panel takes along. */
