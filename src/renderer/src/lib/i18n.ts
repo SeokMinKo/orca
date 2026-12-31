@@ -3,6 +3,9 @@ import { KO } from './ko'
 // Tests and the hidden QA scenes read the text of the source, so a better translation breaks none of them.
 const texts: Record<string, string> = import.meta.env.MODE === 'test' || '__ORCA_LITE_HIDDEN' in window ? {} : KO
 
+/** The language of dates, which always follows the texts. */
+export const locale = (): string => (texts === KO ? 'ko-KR' : 'en-US')
+
 const find = (key: string): string => (Object.hasOwn(texts, key) ? texts[key] : key)
 
 /**

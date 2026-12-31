@@ -14,19 +14,20 @@ import { Group, Row } from './rows'
 
 const EVENTS: Record<string, string> = {
   'item.needs_you': t('An item needs you'),
-  'gate.created': 'A decision is needed',
-  'worker.done': 'A worker finished',
-  'worker.failed': 'A worker failed',
+  'gate.created': t('A decision is needed'),
+  'worker.done': t('A worker finished'),
+  'worker.failed': t('A worker failed'),
   'automation.failed': t('An automation failed'),
-  'chat.done': 'A reply finished',
-  'chat.failed': 'A reply failed',
-  'chat.approval': 'A plan waits for approval'
+  'chat.done': t('A reply finished'),
+  'chat.failed': t('A reply failed'),
+  'chat.approval': t('A plan waits for approval'),
+  'group.done': t('A discussion finished')
 }
 const NOTICES: Record<string, string> = {
-  shown: 'shown', recorded: t('recorded only'), off: t('notifications were off'), expired: t('too old to show'), limited: t('too many at once')
+  shown: t('shown'), recorded: t('recorded only'), off: t('notifications were off'), expired: t('too old to show'), limited: t('too many at once')
 }
 const STATES: Record<EventHook['state'], string> = {
-  trusted: 'Approved', untrusted: t('Not approved'), changed: t('Changed since approval'), invalid: t('Cannot run')
+  trusted: t('Approved'), untrusted: t('Not approved'), changed: t('Changed since approval'), invalid: t('Cannot run')
 }
 const eventName = (kind: string): string => EVENTS[kind] ?? kind
 
@@ -47,7 +48,7 @@ function Notifications() {
       {state.error ? <ErrorNote retry={state.reload}>{state.error}</ErrorNote> : null}
       {state.data?.recent.map((event) => (
         <Row key={event.id} label={event.title} hint={[eventName(event.kind), event.bot, timeAgo(event.createdAt)].filter(Boolean).join(' · ')}>
-          <span className="text-2xs text-muted-foreground">{event.notice ? (NOTICES[event.notice] ?? event.notice) : 'waiting'}</span>
+          <span className="text-2xs text-muted-foreground">{event.notice ? (NOTICES[event.notice] ?? event.notice) : t('waiting')}</span>
         </Row>
       ))}
       {state.data?.recent.length === 0 ? <Row label={<span className="text-muted-foreground">{t('Nothing has happened yet.')}</span>} /> : null}

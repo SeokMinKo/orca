@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
   ArrowUp,
   ArrowUpRight,
@@ -20,7 +20,7 @@ import { Button } from '@/components/ui/button'
 import { LoadingSpinner } from '@/components/ui/LoadingSpinner'
 import { cn } from '@/lib/class-names'
 import { useOutline } from '@/lib/chat-outline'
-import { compact, dollars, duration } from '@/lib/format'
+import { compact, dollars } from '@/lib/format'
 import { errorText, log, report, type AccessMode, type Limit, type Thread, type ThreadKind, type Usage } from '@/lib/ipc'
 import { skillContext } from '@/lib/local'
 import { limitText } from '@/lib/reasons'
@@ -40,7 +40,8 @@ import { ImeTextarea } from '@/lib/text-input/ime/ime-text-field'
 import { goTo, insertIntoMainComposer, preferredAgent, useApp } from '@/store/app-store'
 import { t } from '@/lib/i18n'
 import { Empty, ErrorNote, IconButton } from '../shell/common'
-import { AgentPicker, asksItself, FullAccessBadge, ModePicker } from './AgentPicker'
+import { DaySeparator, ReplyTime, Time } from './MessageTime'
+import { AgentPicker, asksItself, ModePicker, PastAccess } from './AgentPicker'
 import { DeferredMarkdown as Markdown } from './DeferredMarkdown'
 import { checkModel, ModelPicker, useAgentSettings } from './ModelEffort'
 import { useSkills } from './SkillPicker'
@@ -139,6 +140,7 @@ function QuoteChips({
 function SideMessageItem({
   message,
   agentLabel,
+  mode,
   copied,
   promoting,
   onCopy,
@@ -147,6 +149,7 @@ function SideMessageItem({
 }: {
   message: SideChatMessage
   agentLabel: string
+  mode: AccessMode
   copied: boolean
   promoting: boolean
   onCopy: () => void
@@ -165,6 +168,7 @@ function SideMessageItem({
             {message.includeMainSnapshot && <span className="rounded bg-muted px-1.5 py-0.5">메인 맥락 포함</span>}
           </div>
         )}
+        <span className="text-2xs text-chat-foreground-faint"><Time at={message.createdAt} /></span>
       </div>
     )
   }
@@ -208,7 +212,8 @@ function SideMessageItem({
           <>
             <LoadingSpinner className="size-3" />
             <span className="truncate">{agentLabel} 답변 중…</span>
-            {message.permissionMode === 'full' ? <FullAccessBadge /> : null}
+            <ReplyTime at={message.createdAt} took={null} running />
+            <PastAccess then={message.permissionMode} now={mode} />
           </>
         ) : (
           <>
@@ -216,8 +221,8 @@ function SideMessageItem({
             {message.model ? <span className="truncate text-muted-foreground">· {message.model}</span> : null}
             {message.effort ? <span className="truncate text-muted-foreground">· {message.effort}</span> : null}
             {ENDED[message.status] ? <span className="text-chat-warning">{ENDED[message.status]}</span> : null}
-            {message.permissionMode === 'full' ? <FullAccessBadge /> : null}
-            {message.durationMs !== null ? <span className="tabular-nums">{duration(message.durationMs)}</span> : null}
+            <ReplyTime at={message.createdAt} took={message.durationMs} />
+            <PastAccess then={message.permissionMode} now={mode} />
             {message.usage ? <SideUsage usage={message.usage} /> : null}
           </>
         )}
@@ -692,17 +697,20 @@ function SideChatThread({
           </Empty>
         ) : (
           <div className="flex min-w-0 flex-col gap-3.5">
-            {messages.map((msg) => (
+            {messages.map((msg, index) => (
+              <Fragment key={msg.id}>
+              <DaySeparator at={msg.createdAt} before={messages[index - 1]?.createdAt} />
               <SideMessageItem
-                key={msg.id}
                 message={msg}
                 agentLabel={nameOf(msg.agentId ?? agentId)}
+                mode={mode}
                 copied={copiedId === msg.id}
                 promoting={promoting}
                 onCopy={() => copyMessage(msg)}
                 onSendToMain={() => sendToMain(msg)}
                 onPromote={() => void promote(msg.id)}
               />
+              </Fragment>
             ))}
           </div>
         )}

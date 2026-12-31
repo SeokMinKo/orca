@@ -218,6 +218,7 @@ pub fn handler() -> impl Fn(crate::ipc::Invoke) -> bool + Send + Sync + 'static 
         side_chat_decide,
         side_chat_reset,
         side_chat_promote,
+        group_chat,
         automation_show,
         automation_edit,
         automation_run,
@@ -2326,6 +2327,15 @@ fn side_chat_promote(app: Ctx<'_>, main_thread_id: i64, message_id: Option<i64>)
     app.db.side_chat_promote(main_thread_id, message_id)
 }
 
+/// The group chats of the bots; `cmd` and `input` are those of `GroupRunner::command`.
+#[tauri::command(root = "crate")]
+async fn group_chat(app: Ctx<'_>, cmd: String, input: Value) -> Res<Value> {
+    let host = orca_lite_core::group_chat::Host {
+        config: app.config.clone(), db: Arc::clone(&app.db), env: Arc::clone(&app.env), emit: Arc::clone(&app.emit),
+    };
+    app.groups.command(&host, &cmd, &input)
+}
+
 #[tauri::command(async, root = "crate")]
 fn automation_show(app: Ctx<'_>, id: i64) -> Res<Value> {
     let mut job = json!(app.db.automation(id)?);
@@ -2707,6 +2717,7 @@ mod tests {
             workspaces: Default::default(),
             agents,
             side_chats: Arc::default(),
+            groups: Arc::default(),
             watch: Default::default(),
             sidecar: Default::default(),
             sidecar_watch: Default::default(),

@@ -40,6 +40,7 @@ uses the network: it runs the user's own `gh` without a shell. When that fails, 
 | `automation.failed` | A scheduled run fails. |
 | `chat.done`, `chat.failed` | A reply ends in a chat that is not on screen. |
 | `chat.approval` | A plan in such a chat waits for approval. |
+| `group.done` | The bots of a group chat have written the conclusion of a discussion. |
 
 SQLite triggers write an event in the transaction of the change itself. Whoever marks it first handles it, so the app
 and the daemon together notify once and run each hook at most once. A crash in between means not at all. An event

@@ -19,8 +19,8 @@ use std::time::Duration;
 
 type Res<T> = Result<T, String>;
 
-pub const KINDS: [&str; 8] = [
-    "item.needs_you", "gate.created", "worker.done", "worker.failed", "automation.failed", "chat.done", "chat.failed", "chat.approval",
+pub const KINDS: [&str; 9] = [
+    "item.needs_you", "gate.created", "worker.done", "worker.failed", "automation.failed", "chat.done", "chat.failed", "chat.approval", "group.done",
 ];
 const SETTING: &str = "notifications";
 /// An event that nobody handled for this long is history.
@@ -67,6 +67,7 @@ fn text(kind: &str, title: &str, bot: Option<&str>) -> (String, String) {
         "chat.done" => "Reply finished",
         "chat.failed" => "Reply failed",
         "chat.approval" => "Plan waits for approval",
+        "group.done" => "Discussion finished",
         _ => "Automation failed",
     };
     let head = bot.map_or_else(|| head.to_string(), |bot| format!("{head} · {bot}"));

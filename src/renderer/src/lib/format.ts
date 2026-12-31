@@ -1,4 +1,4 @@
-import { t } from './i18n'
+import { locale, t } from './i18n'
 
 export const baseName = (path: string): string => path.split(/[\\/]/).filter(Boolean).pop() ?? path
 
@@ -75,4 +75,30 @@ export function shortTime(ms: number, now = Date.now()): string {
   const date = new Date(ms)
   const today = date.toDateString() === new Date(now).toDateString()
   return date.toLocaleString(undefined, { ...(!today && { month: 'numeric', day: 'numeric' }), hour: '2-digit', minute: '2-digit' })
+}
+
+/** The time of day a message came in: 오후 2:31. */
+export const clock = (ms: number): string => new Date(ms).toLocaleTimeString(locale(), { hour: 'numeric', minute: '2-digit' })
+
+export const fullTime = (ms: number): string => new Date(ms).toLocaleString(locale(), { dateStyle: 'full', timeStyle: 'medium' })
+
+/** 12월 31일; another year is named too. */
+export function dayLabel(ms: number, now = Date.now()): string {
+  const date = new Date(ms)
+  const sameYear = date.getFullYear() === new Date(now).getFullYear()
+  return date.toLocaleDateString(locale(), { ...(!sameYear && { year: 'numeric' }), month: 'long', day: 'numeric' })
+}
+
+/** 12/31 14:31 */
+export function startStamp(ms: number): string {
+  const date = new Date(ms)
+  const two = (n: number): string => String(n).padStart(2, '0')
+  return `${date.getMonth() + 1}/${date.getDate()} ${two(date.getHours())}:${two(date.getMinutes())}`
+}
+
+/** 12초, 1분 12초, 1시간 3분: how long a reply has taken so far or took. */
+export function spent(ms: number): string {
+  const seconds = Math.max(0, Math.round(ms / 1000))
+  if (seconds < 60) return t`${seconds} s`
+  return seconds < 3600 ? t`${Math.floor(seconds / 60)} min ${seconds % 60} s` : t`${Math.floor(seconds / 3600)} h ${Math.floor((seconds % 3600) / 60)} min`
 }

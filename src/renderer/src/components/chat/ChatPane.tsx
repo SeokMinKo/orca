@@ -24,7 +24,7 @@ import { markSeen } from '@/lib/chat-states'
 import { keptMap } from '@/lib/kept'
 import { FILE_MANAGERS, formatShortcut, isPrimaryMod, thisComputer } from '@/lib/keyboard/shortcut-platform'
 import { ImeTextarea } from '@/lib/text-input/ime/ime-text-field'
-import { compact, dollars, duration, timeAgo } from '@/lib/format'
+import { compact, dollars, fullTime, startStamp, timeAgo } from '@/lib/format'
 import {
   call,
   log,
@@ -55,7 +55,8 @@ import { ContentHeader, Empty, ErrorNote, Field, FormDialog, IconButton } from '
 import { InterruptedBar } from '../shell/Interrupted'
 import { ContextChip } from '../sidecar/ContextChip'
 import { ActionResults, useResults } from './ActionResults'
-import { AgentPicker, asksItself, FullAccessBadge, ModePicker } from './AgentPicker'
+import { DaySeparator, ReplyTime, Time } from './MessageTime'
+import { AgentPicker, asksItself, ModePicker, PastAccess } from './AgentPicker'
 import { ChatMenu, placeInside, type ChatMenuItem } from './ChatMenu'
 import { RailButtons } from './ChatRail'
 import { DeferredMarkdown as Markdown } from './DeferredMarkdown'
@@ -248,8 +249,8 @@ function toolFailure(output = ''): string {
   return t('Tool failed')
 }
 
-function MessageRow({ message, agent, root, actions, last, find }: {
-  message: Message; agent: string; root: string; actions: ToolActions & TextActions; last: boolean; find?: Highlight
+function MessageRow({ message, agent, mode, root, actions, last, find }: {
+  message: Message; agent: string; mode: AccessMode; root: string; actions: ToolActions & TextActions; last: boolean; find?: Highlight
 }) {
   if (message.role === 'user') {
     return (
@@ -257,17 +258,20 @@ function MessageRow({ message, agent, root, actions, last, find }: {
         <div className="max-w-[80%] min-w-0 rounded-xl border border-chat-user-border bg-chat-user-surface px-3 py-2 text-sm wrap-anywhere whitespace-pre-wrap text-chat-foreground-strong select-text">
           <Marked text={message.content} find={find} />
         </div>
-        {message.content ? (
-          <div className="flex items-center gap-1 opacity-0 transition-opacity group-focus-within/message:opacity-100 group-hover/message:opacity-100">
-            <IconButton
-              label="사이드 챗으로 물어보기"
-              onClick={() => askInSideChat(message.threadId, { messageId: message.id, role: 'user', text: message.content })}
-            >
-              <MessagesSquare />
-            </IconButton>
-            {actions.edit ? <IconButton label={t('Edit and send again')} onClick={() => actions.edit?.(message.content)}><Pencil /></IconButton> : null}
-          </div>
-        ) : null}
+        <div className="flex min-h-6 items-center gap-1 text-xs text-chat-foreground-faint">
+          {message.content ? (
+            <div className="flex items-center gap-1 opacity-0 transition-opacity group-focus-within/message:opacity-100 group-hover/message:opacity-100">
+              <IconButton
+                label="사이드 챗으로 물어보기"
+                onClick={() => askInSideChat(message.threadId, { messageId: message.id, role: 'user', text: message.content })}
+              >
+                <MessagesSquare />
+              </IconButton>
+              {actions.edit ? <IconButton label={t('Edit and send again')} onClick={() => actions.edit?.(message.content)}><Pencil /></IconButton> : null}
+            </div>
+          ) : null}
+          <Time at={message.createdAt} />
+        </div>
       </div>
     )
   }
@@ -310,7 +314,8 @@ function MessageRow({ message, agent, root, actions, last, find }: {
           <>
             <LoadingSpinner className="size-3.5" />
             {t`${agent} is working`}
-            {message.permissionMode === 'full' ? <FullAccessBadge /> : null}
+            <ReplyTime at={message.createdAt} took={null} running />
+            <PastAccess then={message.permissionMode} now={mode} />
             {message.content ? (
               <IconButton
                 label="사이드 챗으로 물어보기"
@@ -325,8 +330,8 @@ function MessageRow({ message, agent, root, actions, last, find }: {
           <>
             <span>{agent}</span>
             {ENDED[message.status] ? <span className="text-chat-warning">{ENDED[message.status]}</span> : null}
-            {message.permissionMode === 'full' ? <FullAccessBadge /> : null}
-            {message.durationMs !== null ? <span className="tabular-nums">{duration(message.durationMs)}</span> : null}
+            <ReplyTime at={message.createdAt} took={message.durationMs} />
+            <PastAccess then={message.permissionMode} now={mode} />
             {message.usage ? <UsageText usage={message.usage} /> : null}
             {last && ENDED[message.status] && actions.retry ? (
               <Button size="xs" variant="outline" onClick={actions.retry}><RotateCcw /> {t('Retry')}</Button>
@@ -356,10 +361,11 @@ function MessageRow({ message, agent, root, actions, last, find }: {
   )
 }
 
-function Transcript({ threadId, messages, agent, root, actions, marks }: {
+function Transcript({ threadId, messages, agent, mode, root, actions, marks }: {
   threadId: number
   messages: Message[]
   agent: (message: Message) => string
+  mode: AccessMode
   root: string
   actions: ToolActions & TextActions
   marks: (id: number) => Highlight | undefined
@@ -519,7 +525,8 @@ function Transcript({ threadId, messages, agent, root, actions, marks }: {
         <ActionResults threadId={threadId} messages={messages} index={-1} />
         {messages.map((message, index) => (
           <Fragment key={message.id}>
-            <MessageRow message={message} agent={agent(message)} root={root} actions={actions} last={index === messages.length - 1} find={marks(message.id)} />
+            <DaySeparator at={message.createdAt} before={messages[index - 1]?.createdAt} />
+            <MessageRow message={message} agent={agent(message)} mode={mode} root={root} actions={actions} last={index === messages.length - 1} find={marks(message.id)} />
             <ActionResults threadId={threadId} messages={messages} index={index} />
           </Fragment>
         ))}
@@ -984,7 +991,11 @@ export function ChatPane({
           <span className="px-2 text-xs text-muted-foreground">{t('New chat')}</span>
         )}
         <div className="flex-1" data-tauri-drag-region />
-        {mode === 'full' ? <FullAccessBadge /> : null}
+        {messages.data?.[0] ? (
+          <span className="shrink-0 px-1 text-2xs text-muted-foreground tabular-nums" title={fullTime(messages.data[0].createdAt)}>
+            {t`Started ${startStamp(messages.data[0].createdAt)}`}
+          </span>
+        ) : null}
         {thread && kind === 'worktree' && (
           <Button size="xs" variant="ghost" disabled={thread.fenced || running || !native || !thread.sessionRef}
             onClick={() => void openInTerminal(scope, agentId, thread)}>
@@ -1019,7 +1030,7 @@ export function ChatPane({
       <LimitNote limits={limits ?? []} className="px-5 py-1" />
       {messages.error ? <ErrorNote retry={messages.reload}>{messages.error}</ErrorNote> : null}
       {(messages.data && messages.data.length > 0) || (threadId != null && results.length > 0) ? (
-        <Transcript key={threadId} threadId={threadId!} marks={find.marks} messages={messages.data ?? []} agent={answering} root={scope} actions={{
+        <Transcript key={threadId} threadId={threadId!} marks={find.marks} messages={messages.data ?? []} agent={answering} mode={mode} root={scope} actions={{
           isMcp: (message, tool) => fromMcp(tool, answererOf(message), servers.data ?? []),
           manageMcp: () => {
             useApp.setState({ skillsSection: 'mcp' })

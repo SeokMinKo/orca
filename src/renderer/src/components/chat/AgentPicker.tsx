@@ -68,7 +68,22 @@ export function AgentPicker({
   )
 }
 
-/** Marks every place that shows a chat, a reply or a bot without limits. */
+/** How the picker below names each access. */
+export function modeLabel(mode: AccessMode): string {
+  return mode === 'full' ? t('Full access') : mode === 'edit' ? t('Workspace Edit') : mode === 'ask' ? t('Ask') : t('Read only')
+}
+
+/** Says what a reply was allowed to do when that differs from what the chat allows now. */
+export function PastAccess({ then, now }: { then?: AccessMode | null; now: AccessMode }) {
+  if (!then || then === now) return null
+  return (
+    <span className={then === 'full' ? 'text-destructive' : undefined} title={t('What this reply was allowed to do; the chat is set to something else now')}>
+      {modeLabel(then)}
+    </span>
+  )
+}
+
+/** Marks a form that is about to give something full access. */
 export function FullAccessBadge() {
   return (
     <span title={t('No sandbox and no questions: this agent can use every file and command your account can')}
@@ -133,7 +148,8 @@ export function ModePicker({
         }}
         disabled={disabled}
       >
-        <SelectTrigger size={size} aria-label={t('Access')}>
+        <SelectTrigger size={size} aria-label={t('Access')} title={value === 'full' ? t('No sandbox and no questions: this agent can use every file and command your account can') : undefined}
+          className={value === 'full' ? 'border-destructive/40 bg-destructive/10 font-medium text-destructive' : undefined}>
           <SelectValue />
         </SelectTrigger>
         <SelectContent>

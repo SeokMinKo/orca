@@ -57,7 +57,8 @@ pub fn delete_bot(config: &Config, db: &Db, slug: &str) -> Res<()> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
     let running = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM messages m JOIN threads t ON m.thread_id=t.id
-          WHERE t.kind='bot' AND t.scope=?1 AND m.status='running')",
+          WHERE t.kind='bot' AND t.scope=?1 AND m.status='running')
+          OR EXISTS(SELECT 1 FROM group_messages WHERE bot=?1 AND status='running')",
         [slug], |row| row.get::<_, bool>(0),
     ).map_err(|e| e.to_string())?;
     if running {

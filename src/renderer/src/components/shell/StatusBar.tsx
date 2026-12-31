@@ -7,7 +7,6 @@ import { activePlace, isUsable, usePerfMetrics } from '@/lib/status-line'
 import { reasonText } from '@/lib/reasons'
 import { goTo, preferredAgent, useApp } from '@/store/app-store'
 import { t } from '@/lib/i18n'
-import { FullAccessBadge } from '../chat/AgentPicker'
 
 /** Only numbers the CLI reported; what it left out is left out here too. */
 function Measured({ usage, current }: { usage: ThreadUsage; current: boolean }) {
@@ -87,18 +86,12 @@ export function StatusBar() {
   const line = useApp((state) => state.statusLine)
   const run = useApp((state) => state.statusLineRun)
   const fallback = useApp((state) => activePlace(state).chat?.fallback)
-  const full = useApp((state) => {
-    const { bot, chat } = activePlace(state)
-    return (chat?.mode ?? bot?.mode) === 'full'
-  })
   const trouble = !line?.config ? null : !line.approved ? t('Status line not approved') : run && !isUsable(run) ? t('Status line failed') : null
   const custom = line?.approved && isUsable(run)
   return (
     <footer aria-label={t('Status bar')}
       className="flex min-h-6 shrink-0 items-center gap-4 bg-shell-frame px-3 py-1 text-2xs leading-4 text-muted-foreground tabular-nums select-none">
       <div className="min-w-0 flex-1">{custom ? <AnsiText text={run.stdout} /> : <DefaultStatus />}</div>
-      {/* The user's own line cannot hide it. */}
-      {full ? <FullAccessBadge /> : null}
       {fallback ? (
         <span className="shrink-0 text-status-warning-text" title={t`${fallback.from} could not answer (${reasonText(fallback.category)})`}>
           {t`Fallback: ${fallback.from} → ${fallback.to.agentId}${fallback.to.model ? ` (${fallback.to.model})` : ''}`}

@@ -1,4 +1,5 @@
 import { act } from 'react'
+import { clock } from '@/lib/format'
 import { emit } from '@tauri-apps/api/event'
 import { expect, it } from 'vitest'
 import type { Limit } from '@/lib/ipc'
@@ -103,15 +104,15 @@ it('shows only the numbers a reply came with', async () => {
     ]
   })
   expect([...document.querySelectorAll('article footer')].map((node) => node.textContent)).toEqual([
-    'Claude Code1.2s12.3k in · 0 out · 900 cached · 25% context · <$0.01', 'Claude Code1.2s900 in', 'Claude Code1.2s', 'Claude Code1.2s'
-  ])
+    '12.3k in · 0 out · 900 cached · 25% context · <$0.01', '900 in', '', ''
+  ].map((usage) => `Claude Code${clock(0)}· 1 s${usage}`))
   expect(useApp.getState().usage[4]).toEqual(total)
 })
 
-const badges = (within: ParentNode = document): number =>
-  [...within.querySelectorAll('span')].filter((node) => node.textContent === 'Full access' && node.title).length
+/** The access picker beside the message box is the one place that marks full access. */
+const marked = (): boolean => document.querySelector('[aria-label="Access"]')!.className.includes('text-destructive')
 
-it('gives a chat full access only after a warning, marks it, and forgets it for the next chat', async () => {
+it('gives a chat full access only after a warning, marks the picker, and forgets it for the next chat', async () => {
   const calls: [string, unknown][] = []
   let threads: object[] = []
   await mount(<ChatPane kind="worktree" scope={workspace} placeholder="Ask" />, (command, args) => {
@@ -125,28 +126,30 @@ it('gives a chat full access only after a warning, marks it, and forgets it for 
     if (command === 'thread_messages') return threads.length === 0 ? [] : [{ ...row, id: 1, permissionMode: 'full' }, { ...row, id: 2, permissionMode: 'edit' }]
   })
   const created = () => calls.filter(([command]) => command === 'thread_create').map(([, args]) => (args as { mode: string }).mode)
-  expect(badges()).toBe(0)
+  expect(marked()).toBe(false)
 
   await pickOption('Access', 'Full access')
   const dialog = document.querySelector('[role=dialog]')!
   expect(dialog.textContent).toMatch(/without a sandbox and without asking.*any command.*every file/)
   await press('Cancel', dialog)
-  expect(badges()).toBe(0)
+  expect(marked()).toBe(false)
 
   await pickOption('Access', 'Full access')
   await press('Allow full access')
-  expect(badges()).toBe(1)
+  expect(marked()).toBe(true)
   expect(useApp.getState().chat?.mode).toBe('full')
   expect(useApp.getState().settings.mode).not.toBe('full')
   await act(async () => useApp.setState({ ask: { kind: 'worktree', scope: workspace, prompt: 'go' } }))
   expect(created()).toEqual(['full'])
-  // The reply says what it ran with, whatever the chat is set to now.
-  expect([...document.querySelectorAll('article footer')].map((node) => badges(node))).toEqual([1, 0])
+  // A reply says what it ran with only where that is not what the chat is set to now.
+  const ranWith = () => [...document.querySelectorAll('article footer')].map((node) => /Full access|Workspace Edit/.exec(node.textContent!)?.[0])
+  expect(ranWith()).toEqual([undefined, 'Workspace Edit'])
 
   await press('New chat')
-  expect(badges()).toBe(0)
+  expect(marked()).toBe(false)
   await act(async () => useApp.setState({ ask: { kind: 'worktree', scope: workspace, prompt: 'again' } }))
   expect(created()).toEqual(['full', DEFAULT_SETTINGS.mode])
+  expect(ranWith()).toEqual(['Full access', 'Workspace Edit'])
 })
 
 it('gives OpenCode the approval and the terminal of an agent with modes of its own', async () => {

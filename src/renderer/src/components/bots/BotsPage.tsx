@@ -2,7 +2,7 @@ import { BotHistory } from './BotHistory'
 import { Orchestration, ImportBot } from './Orchestration'
 import { Schedules } from './Schedules'
 import { useEffect, useState } from 'react'
-import { ArrowRight, ArrowRightLeft, Bot as BotIcon, Clock, Download, Network, Plus } from 'lucide-react'
+import { ArrowRight, ArrowRightLeft, Bot as BotIcon, Clock, Download, Network, Plus, SlidersHorizontal, Users } from 'lucide-react'
 import { toast } from 'sonner'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -19,15 +19,17 @@ import {
   type BotMeta,
   type Handoff
 } from '@/lib/ipc'
+import { groupChat } from '@/lib/group-chat'
 import { useLoad } from '@/lib/use-load'
 import { preferredAgent, useApp } from '@/store/app-store'
 import { t } from '@/lib/i18n'
-import { FullAccessBadge } from '../chat/AgentPicker'
 import { ChatPane } from '../chat/ChatPane'
 import { ContentHeader, Empty, ErrorNote, FormDialog, IconButton, PillTab, SideHeading, SideRow } from '../shell/common'
 import { Frame } from '../shell/Frame'
 import { SidecarToggle } from '../shell/SidecarToggle'
 import { BotAvatar } from './BotAvatar'
+import { GroupChat } from './GroupChat'
+import { GroupDefaultsDialog, GroupDialog } from './GroupDialogs'
 import { useBotForm } from './BotForm'
 import { BotTools, PolicyFields } from './BotTools'
 import { HandoffDialog, ItemBoard, STATUSES } from './ItemBoard'
@@ -43,6 +45,7 @@ const VIEWS: { view: View; label: string }[] = [
   { view: 'details', label: t('Details') }
 ]
 const HANDOFFS = ':handoffs'
+const GROUP = ':group:'
 // Outlives the page, so coming back opens the same bot.
 let lastOpen: { bot: string | null; view: View } = { bot: null, view: 'chat' }
 
@@ -308,7 +311,6 @@ function BotView({
           ))}
         </div>
         <div className="flex-1 self-stretch" data-tauri-drag-region />
-        {bot.mode === 'full' ? <FullAccessBadge /> : null}
         <div className="ml-auto flex max-w-full min-w-0 items-center">
           <span className="max-w-full min-w-0 truncate px-2 text-xs text-muted-foreground" title={bot.name}>{bot.name}</span>
           <SidecarToggle />
@@ -371,8 +373,16 @@ export function BotsPage() {
       useApp.setState({ showBot: null })
     }
   }, [wanted])
+  const groups = useLoad('groups', () => groupChat.list())
+  const { reload: reloadGroups } = groups
+  const [groupDialog, setGroupDialog] = useState<'new' | 'rules' | null>(null)
+  useEffect(() => groupChat.onChanged(() => void reloadGroups()), [reloadGroups])
+  const rooms = groups.data?.rooms ?? []
+  const group = selected?.startsWith(GROUP) ? rooms.find((room) => GROUP + room.id === selected) : undefined
+  // Deleted since it was last open: the first bot takes its place.
+  const missing = selected?.startsWith(GROUP) && groups.data && !group
   const list = bots.data ?? []
-  const bot = selected?.startsWith(':') ? undefined : (list.find((b) => b.slug === selected) ?? list[0])
+  const bot = selected?.startsWith(':') && !missing ? undefined : (list.find((b) => b.slug === selected) ?? list[0])
   const shown = bot?.slug ?? null
   useEffect(() => {
     useApp.setState({ activeBot: shown })
@@ -409,6 +419,30 @@ export function BotsPage() {
                 {b.name}
               </SideRow>
             ))}
+            {groups.data ? (
+              <>
+                <SideHeading actions={
+                  <>
+                    <IconButton label={t('Default rules of group chats')} onClick={() => setGroupDialog('rules')}><SlidersHorizontal /></IconButton>
+                    <IconButton label={t('New group chat')} disabled={list.length < 2} onClick={() => setGroupDialog('new')}><Plus /></IconButton>
+                  </>
+                }>
+                  {t('Group chats')}
+                </SideHeading>
+                {rooms.map((room) => (
+                  <SideRow key={room.id} active={room === group} icon={<Users className="size-3.5 text-muted-foreground" />}
+                    detail={room.running ? t('The bots are talking') : room.members.map((slug) => list.find((b) => b.slug === slug)?.name ?? slug).join(', ')}
+                    onClick={() => setSelected(GROUP + room.id)}>
+                    {room.title}
+                  </SideRow>
+                ))}
+                {rooms.length === 0 ? (
+                  <p className="px-3 py-1 text-xs text-muted-foreground">
+                    {list.length < 2 ? t('With two bots or more you can let them talk in one chat.') : t('Let several bots talk in one chat.')}
+                  </p>
+                ) : null}
+              </>
+            ) : null}
           </div>
           <div className="flex flex-col py-2">
             <SideRow active={false} icon={<Download className="size-3.5 text-muted-foreground" />} onClick={() => setImporting(true)}>{t('Import bot')}</SideRow>
@@ -432,7 +466,15 @@ export function BotsPage() {
         setView('chat')
         reloadBots()
       }} />}
-      {selected === ':runs' ? <Orchestration bots={list} /> :
+      {groups.data && groupDialog === 'rules' ? <GroupDefaultsDialog list={groups.data} onClose={() => setGroupDialog(null)} onSaved={() => void reloadGroups()} /> : null}
+      {groups.data && groupDialog === 'new' ? (
+        <GroupDialog bots={list} list={groups.data} onClose={() => setGroupDialog(null)}
+          onSaved={(room) => { setGroupDialog(null); void reloadGroups(); setSelected(GROUP + room.id) }} />
+      ) : null}
+      {group && groups.data ? (
+        <GroupChat key={group.id} id={group.id} bots={list} list={groups.data} reloadList={reloadGroups}
+          onDeleted={() => { setSelected(null); void reloadGroups() }} />
+      ) : selected === ':runs' ? <Orchestration bots={list} /> :
         selected === ':schedules' ? <Schedules bots={list} /> : selected === HANDOFFS ? (
         <HandoffLog bots={list} />
       ) : bot ? (

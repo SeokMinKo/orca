@@ -175,19 +175,6 @@ it('lets a slow command finish instead of starting it over at every tick', async
   expect(bar()).toBe('mine')
 })
 
-it('marks full access next to any status line, and only there', async () => {
-  line = approved
-  await show()
-  await pass(400)
-  await act(async () => useApp.setState({ chat: { ...chat, mode: 'full' } }))
-  await pass(400)
-  expect(bar()).toBe('mineFull access')
-  for (const mode of ['read', 'ask', 'edit'] as const) {
-    await act(async () => useApp.setState({ chat: { ...chat, mode } }))
-    expect(bar()).not.toContain('Full access')
-  }
-})
-
 const metrics = {
   inputTokens: 3117, outputTokens: 147, cacheReadTokens: 14_200, cacheCreationTokens: 0, totalPromptTokens: 17_317, cacheHitPct: 82, ttftMs: 692, prefillMs: null,
   prefillTps: 1800, prefillTpsSource: 'ttft_estimate' as const, decodeMs: 2150, decodeTps: 68.4, totalDurationMs: 2842, streaming: false

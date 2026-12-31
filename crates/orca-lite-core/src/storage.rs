@@ -8,7 +8,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
-const MIGRATIONS: [&str; 14] = ["
+const MIGRATIONS: [&str; 15] = ["
 CREATE TABLE repos (
   id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL, added_at INTEGER NOT NULL
 );
@@ -226,7 +226,7 @@ ALTER TABLE messages_v7 RENAME TO messages;
 CREATE INDEX messages_thread ON messages(thread_id, id);
 ", include_str!("phase7.sql"), include_str!("automation.sql"), include_str!("phase8.sql"), include_str!("phase8_events.sql"),
     "ALTER TABLE threads ADD COLUMN model TEXT; ALTER TABLE threads ADD COLUMN effort TEXT;",
-    include_str!("wave_b.sql"), include_str!("chat_events.sql")];
+    include_str!("wave_b.sql"), include_str!("chat_events.sql"), include_str!("group_chat.sql")];
 
 #[path = "automation.rs"]
 mod automation;
@@ -1077,6 +1077,7 @@ impl Db {
         tx.execute("DELETE FROM account_choices WHERE bot=?1 AND bot!=''", [slug]).map_err(db_err)?;
         tx.execute("DELETE FROM memory_docs WHERE bot=?1",[slug]).map_err(db_err)?;
         tx.execute("DELETE FROM bot_items WHERE bot = ?1", [slug]).map_err(db_err)?;
+        tx.execute("DELETE FROM group_members WHERE bot = ?1", [slug]).map_err(db_err)?;
         tx.execute("DELETE FROM threads WHERE kind = 'bot' AND scope = ?1", [slug]).map_err(db_err)?;
         tx.execute("DELETE FROM settings WHERE key IN ('botWorkspace:' || ?1, 'skills:bot:' || ?1)", [slug]).map_err(db_err)?;
         Ok(())
@@ -1481,7 +1482,7 @@ mod tests {
             for (table, rows) in PHASE_1_TABLES[..10].iter().zip(&before) {
                 assert_eq!(&read(&conn, table), rows, "{}", table.0);
             }
-            assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(14)"]);
+            assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(15)"]);
             assert_eq!(dump(&conn, "PRAGMA foreign_keys"), ["Integer(1)"]);
             assert!(dump(&conn, "PRAGMA foreign_key_check").is_empty());
             let names = read(&conn, &PHASE_1_TABLES[10]).join(" ");
@@ -1552,7 +1553,7 @@ mod tests {
             let conn = db.conn();
             assert_eq!(read(&conn), before);
             assert_eq!(columns(&conn), shape, "the same columns in the same order");
-            assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(14)"]);
+            assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(15)"]);
             assert!(dump(&conn, "PRAGMA foreign_key_check").is_empty());
             let names = dump(&conn, "SELECT name FROM sqlite_master").join(" ");
             for name in ["threads_scope", "messages_thread", "clear_message_owner", "interruptions_thread", "queued_turns_thread"] {

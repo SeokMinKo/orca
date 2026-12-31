@@ -11,7 +11,7 @@ Every chat, bot and worker runs in one of four modes. `AccessMode` in `crates/or
 
 ## Full access
 
-- The app asks before it turns this on, and a red "Full access" badge marks the chat, the bot, the status bar and each reply that ran with it. It is never saved as the mode of new chats.
+- The app asks before it turns this on, and the access picker beside the message box turns red while it is on. A reply names its access when that differs from what the chat allows now. It is never saved as the mode of new chats.
 - `orca-lite bot create|import|update --mode full` and `orchestration worker-start --mode full` work for you, not for an agent: with `ORCA_LITE_AGENT` or `ORCA_LITE_SENDER` set they are refused. This keeps agents from doing it by accident or on request of a page they read. It is no wall against an agent that already runs without limits.
 - A bot with full access also has it when a schedule or another bot starts it.
 - Approving a plan gives `edit` for one turn, never `full`.
