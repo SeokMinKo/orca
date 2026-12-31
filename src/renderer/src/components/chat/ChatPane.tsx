@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from 'react'
 import { createPortal } from 'react-dom'
 import {
-  TriangleAlert, ArrowUp, ChevronRight, Copy, CornerDownRight, FolderOpen, Globe, ImagePlus, Lightbulb, ListCollapse, ListPlus, Lock, MessageSquarePlus, MessagesSquare,
+  TriangleAlert, ArrowUp, ChevronRight, Copy, CornerDownRight, FolderOpen, Globe, ImagePlus, Lightbulb, ListCollapse, Lock, MessageSquarePlus, MessagesSquare,
   Pencil, RotateCcw, Search, Square, SquareTerminal, Terminal, TextQuote, Trash2, Wrench, X
 } from 'lucide-react'
 import { toast } from 'sonner'
@@ -18,25 +18,27 @@ import {
 import { browser } from '@/lib/browser'
 import { JUMP_EVENT, JUMP_MS } from '@/lib/chat-jump'
 import { useOutline } from '@/lib/chat-outline'
-import { enqueue, forgetQueue, steer, unqueue, useQueue, type Waiting } from '@/lib/chat-queue'
 import { EDITABLE, looksLikeCommand, quoted, readSelection, webAddress, type ChatSelection } from '@/lib/chat-selection'
 import { markSeen } from '@/lib/chat-states'
 import { keptMap } from '@/lib/kept'
-import { FILE_MANAGERS, formatShortcut, isPrimaryMod, thisComputer } from '@/lib/keyboard/shortcut-platform'
+import { FILE_MANAGERS, formatShortcut, thisComputer } from '@/lib/keyboard/shortcut-platform'
 import { ImeTextarea } from '@/lib/text-input/ime/ime-text-field'
 import { compact, dollars, fullTime, startStamp, timeAgo } from '@/lib/format'
 import {
   call,
+  errorText,
   log,
   on,
   report,
   type AccessMode,
+  type ChatQueue,
   type FallbackTrace,
   type Limit,
   type McpStatus,
   type Message,
   type ModelTarget,
   type SidecarViewContext,
+  type SteerTarget,
   type Thread,
   type ThreadKind,
   type TurnOptions,
@@ -70,13 +72,13 @@ import { useSkills } from './SkillPicker'
 const unsent = keptMap<string>('chat-drafts')
 // The chat last open in each place.
 const opened = keptMap<number | 'new'>('chat-open')
+const draftVersions = new Map<string, number>()
 // What the user saw while asking, for a question that waits as such a text.
 const views = new Map<string, SidecarViewContext>()
 const CHUNK_REFRESH_MS = 120
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024
 /** More calls than this fold into one line. */
 const LOOSE_CALLS = 3
-const NO_QUEUE: Waiting[] = []
 
 function Tools({ tools, find }: { tools: string[]; find?: Highlight }) {
   if (tools.length === 0) {
@@ -608,6 +610,64 @@ async function toCommandLine(text: string, folder: string): Promise<void> {
   }
 }
 
+function submit(threadId: number, requestId: string, message: string, options: TurnOptions | undefined,
+  steer: boolean, target?: SteerTarget | null, approved = false): Promise<void> {
+  return call('chat_submit', { threadId, input: { requestId, message, options, steer, target, approved } })
+}
+
+const waitingLabel = {
+  waiting: 'Waiting',
+  starting: 'Starting',
+  steering: 'Steering',
+  failed: 'Needs attention',
+  review: 'Check delivery'
+} as const
+
+function WaitingRequests({ threadId, queue }: { threadId: number; queue: ChatQueue }) {
+  if (queue.entries.length === 0) return null
+  const recover = (key: string, retry: boolean): void => {
+    void call('chat_queue_recover', { threadId, key, retry }).catch(failed)
+  }
+  const steer = (key: string): void => {
+    if (queue.target) void call('chat_steer_waiting', { threadId, key, target: queue.target }).catch(failed)
+  }
+  const failed = (error: unknown): void => {
+    log('warn', 'chat_queue_action_failed', { threadId })
+    toast.error(errorText(error))
+  }
+  return (
+    <ol aria-label="Waiting requests" className="scrollbar-sleek mx-6 mb-2 grid max-h-56 gap-1 overflow-auto @max-xs:mx-2">
+      {queue.entries.map((entry) => (
+        <li key={entry.key} className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md border border-border bg-card px-3 py-1.5">
+          <div className="min-w-28 flex-1">
+            <p className="line-clamp-2 whitespace-pre-wrap break-words text-xs">{entry.message}</p>
+            <p role="status" className="text-2xs text-muted-foreground">
+              {waitingLabel[entry.stage]}{entry.note && ` · ${entry.note}`}
+            </p>
+          </div>
+          {entry.stage === 'waiting' && (
+            <Button type="button" size="sm" variant="ghost"
+              title={!queue.target ? 'Needs an active Codex turn' : undefined}
+              disabled={!queue.target}
+              onClick={() => steer(entry.key)}>Steer</Button>
+          )}
+          {(entry.stage === 'failed' || entry.stage === 'review') && (
+            <>
+              <Button type="button" size="sm" variant="ghost" onClick={() => void copyText(entry.message)}>Copy</Button>
+              <Button type="button" size="sm" variant="outline"
+                onClick={() => recover(entry.key, true)}>
+                {entry.stage === 'review' ? 'Queue again' : 'Queue'}
+              </Button>
+              <Button type="button" size="sm" variant="ghost"
+                onClick={() => recover(entry.key, false)}>Remove</Button>
+            </>
+          )}
+        </li>
+      ))}
+    </ol>
+  )
+}
+
 export function ChatPane({
   kind,
   scope,
@@ -666,17 +726,25 @@ export function ChatPane({
   const asksServers = messages.data?.some((message) => answererOf(message) === 'opencode'
     && message.toolCalls?.some((tool) => tool.status === 'failed' && tool.name.includes('_'))) ?? false
   const servers = useLoad(`mcp-names:${kind}:${scope}:${asksServers}`, () => (asksServers ? serverNames(kind, scope) : Promise.resolve([])))
+  const threadId = thread?.id
   const keyOf = (id: number | undefined): string => `${place}:${id ?? 'new'}`
   const draftKey = keyOf(thread?.id)
-  const [, redraw] = useState(0)
+  const [, redrawDraft] = useState(0)
+  const activeDraft = useRef(draftKey)
+  activeDraft.current = draftKey
   const draft = unsent.get(draftKey) ?? ''
   const [sending, setSending] = useState(false)
+  const dispatching = useRef(false)
+  const lastRequest = useRef<{ draftKey: string; revision: number; steer: boolean; requestId: string } | null>(null)
   const [deleting, setDeleting] = useState<Thread | null>(null)
   const [renaming, setRenaming] = useState<{ thread: Thread; title: string } | null>(null)
-  const running = messages.data?.some((m) => m.status === 'running') ?? false
+  const queue = useLoad(`chat-queue:${threadId}`, () => threadId == null
+    ? Promise.resolve<ChatQueue>({ target: null, entries: [] })
+    : call<ChatQueue>('chat_queue_state', { threadId }))
+  const { reload: reloadQueue } = queue
+  const running = Boolean(queue.data?.target || messages.data?.some((m) => m.status === 'running'))
 
   const { reload: reloadMessages } = messages
-  const threadId = thread?.id
   const results = useResults(threadId)
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -703,6 +771,15 @@ export function ChatPane({
         onChanged?.()
       }
     })
+    const stopQueue = on('agent://queue', (event) => {
+      if (event.threadId !== threadId) return
+      if (event.steered) toast.success('Sent to the current reply')
+      void reloadQueue()
+      void reloadMessages()
+    })
+    const stopSteering = on('agent://steering', (event) => {
+      if (event.threadId === threadId) void reloadQueue()
+    })
     // A resumed turn starts without this page having sent anything.
     const stopResumed = on('interrupted://changed', () => {
       void reloadMessages()
@@ -714,8 +791,10 @@ export function ChatPane({
       stopChunks()
       stopFallback()
       stopDone()
+      stopQueue()
+      stopSteering()
     }
-  }, [threadId, reloadMessages, reloadThreads, onChanged])
+  }, [threadId, reloadMessages, reloadQueue, reloadThreads, onChanged])
 
   const revision = useApp((state) => state.chatRevision)
   useEffect(() => {
@@ -726,7 +805,8 @@ export function ChatPane({
 
   const type = (text: string, key = draftKey): void => {
     unsent.set(key, text || undefined)
-    redraw((n) => n + 1)
+    draftVersions.set(key, (draftVersions.get(key) ?? 0) + 1)
+    redrawDraft((revision) => revision + 1)
   }
 
   const configure = async (next: { agentId: string; mode: AccessMode }): Promise<void> => {
@@ -763,12 +843,13 @@ export function ChatPane({
   const typed = (key = draftKey): string => unsent.get(key) ?? ''
 
   const view = views.get(draftKey)
-  const [withView, setWithView] = useState(true)
-  const attach = (next: SidecarViewContext | undefined, key = draftKey): void => {
-    if (next) views.set(key, next)
-    else views.delete(key)
-    redraw((n) => n + 1)
-    setWithView(true)
+  const [excludedView, setExcludedView] = useState<string>()
+  const withView = excludedView !== draftKey
+  const attach = (next: SidecarViewContext | undefined): void => {
+    if (next) views.set(draftKey, next)
+    else views.delete(draftKey)
+    setExcludedView((previous) => previous === draftKey ? undefined : previous)
+    redrawDraft((revision) => revision + 1)
   }
   /** Everything picked for this message, or nothing when nothing was. */
   const optionsFor = (message: string, context?: SidecarViewContext): TurnOptions | undefined => {
@@ -781,71 +862,82 @@ export function ChatPane({
     return Object.keys(options).length > 0 ? options : undefined
   }
 
-  /** During a reply a message waits for its end, or with `now` ends it and takes its place. */
-  const send = async (text = draft, context: SidecarViewContext | null | undefined = withView ? view : null, now = false): Promise<void> => {
+  const send = async (text = draft, context: SidecarViewContext | null | undefined = withView ? view : null, steer = false): Promise<void> => {
     const message = text.trim()
-    if (thread?.fenced || !message || sending || !agentId) {
+    if (thread?.fenced || !message || sending || dispatching.current || !agentId) return
+    const targetTurn = steer ? queue.data?.target : undefined
+    if (steer && running && !targetTurn) {
+      toast.info('Steering is unavailable for this reply. Your message is still in the composer.')
       return
     }
     const own = text === draft
+    const revision = draftVersions.get(draftKey) ?? 0
+    const previous = lastRequest.current
+    const requestId = own && previous?.draftKey === draftKey && previous.revision === revision && previous.steer === steer
+      ? previous.requestId : crypto.randomUUID()
+    let submittedKey = draftKey
+    if (own) lastRequest.current = { draftKey, revision, steer, requestId }
     const options = optionsFor(message, context ?? undefined)
-    if (running && thread) {
-      enqueue(thread.id, { text: message, ...(options && { options }), ...(mode === 'ask' && !native ? { confirm: true } : now && { steer: true }) })
-      if (own) {
-        type('')
-        attach(undefined)
-      }
-      return
-    }
-    let key = draftKey
+    dispatching.current = true
     setSending(true)
     try {
       let target = thread
       if (!target) {
         target = await call<Thread>('thread_create', { kind, scope, agentId, mode, ...(chosenHere.model && { model: chosenHere.model }), ...(chosenHere.effort && { effort: chosenHere.effort }) })
         if (pick) keepPick(target.id, { agentId, mode })
+        if (activeDraft.current === draftKey) {
+          submittedKey = keyOf(target.id)
+          const unsentText = unsent.get(draftKey)
+          const attachedView = views.get(draftKey)
+          if (unsentText) unsent.set(submittedKey, unsentText)
+          if (attachedView) views.set(submittedKey, attachedView)
+          draftVersions.set(submittedKey, draftVersions.get(draftKey) ?? 0)
+          unsent.set(draftKey, undefined)
+          views.delete(draftKey)
+          if (own) lastRequest.current = { draftKey: submittedKey, revision, steer, requestId }
+          setChosen(target.id)
+          setFresh(null)
+        }
         await threads.reload()
-        // The text moves along into the chat it began.
-        key = keyOf(target.id)
-        type(typed(draftKey), key)
-        type('', draftKey)
-        attach(view, key)
-        attach(undefined, draftKey)
-        setChosen(target.id)
-        // What was chosen for this chat is not for the next one.
-        setFresh(null)
       }
       if (mode === 'ask' && !native) {
-        setConfirm({ message, options })
+        setConfirm({ threadId: target.id, message, options, requestId })
         return
       }
       forgetLimits(target.id)
-      await call('chat_send', { threadId: target.id, message, ...(options && { options }) })
-      // What was typed while it was sent stays.
-      if (own && typed(key) === draft) type('', key)
-      if (own) attach(undefined, key)
+      await submit(target.id, requestId, message, options, steer, targetTurn)
+      if (own && (draftVersions.get(submittedKey) ?? 0) === revision) {
+        unsent.set(submittedKey, undefined)
+        if (views.get(submittedKey) === view) views.delete(submittedKey)
+        redrawDraft((version) => version + 1)
+      }
+      lastRequest.current = null
       turnBegan()
-      await Promise.all([messages.reload(), threads.reload()])
+      await Promise.all([messages.reload(), threads.reload(), reloadQueue()])
     } catch (error) {
-      report(t('Could not send the message'), error)
+      log('warn', 'chat_submit_failed', { threadId: thread?.id })
+      toast.error(errorText(error))
       if (!own) {
-        type([typed(key), text].filter(Boolean).join('\n\n'), key)
-        if (context) attach(context, key)
+        unsent.set(submittedKey, [unsent.get(submittedKey), text].filter(Boolean).join('\n\n'))
+        if (context) views.set(submittedKey, context)
+        redrawDraft((version) => version + 1)
       }
       await messages.reload()
     } finally {
+      dispatching.current = false
       setSending(false)
     }
   }
 
-  const [confirm, setConfirm] = useState<{ message: string; options?: TurnOptions } | null>(null)
+  const [approval, setConfirm] = useState<{ threadId: number; message: string; options?: TurnOptions; requestId: string } | null>(null)
+  const confirm = approval?.threadId === threadId ? approval : null
   useEffect(() => {
     if (kind !== 'bot') return
     const timer = setInterval(() => { void reloadThreads(); void reloadMessages() }, 2200)
     return () => clearInterval(timer)
   }, [kind, reloadThreads, reloadMessages])
   const native = asksItself(agentId)
-  const last = messages.data?.at(-1)
+  const last = messages.data?.findLast((message) => message.role === 'assistant')
   const said = last?.fallback?.limits?.map((limit) => limit.message) ?? []
   const limits = useApp((state) => (threadId === undefined ? undefined : state.limits[threadId]))?.filter((limit) => !said.includes(limit.message))
   const pending = mode === 'ask' && last?.role === 'assistant' && last.status === 'done'
@@ -856,7 +948,11 @@ export function ChatPane({
     try {
       forgetLimits(thread.id)
       const asked = messages.data?.findLast((message) => message.role === 'user')?.content ?? ''
-      await local.approve(thread.id, confirm ? 0 : last!.id, accept, confirm?.message, accept ? confirm ? confirm.options : optionsFor(asked) : undefined)
+      if (confirm) {
+        if (accept) await submit(thread.id, confirm.requestId, confirm.message, confirm.options, false, undefined, true)
+      } else {
+        await local.approve(thread.id, last!.id, accept, undefined, accept ? optionsFor(asked) : undefined)
+      }
       if (accept && confirm && confirm.message === typed().trim()) {
         type('')
         attach(undefined)
@@ -889,8 +985,7 @@ export function ChatPane({
   const field = useRef<HTMLTextAreaElement>(null)
   const composerInsert = useApp((state) => state.mainComposerInsert)
   /** Adds this below what is typed already, and never sends it. */
-  const insert = (text: string, key = draftKey): void => {
-    const current = typed(key)
+  const insert = (text: string, key = draftKey, current = typed(key)): void => {
     const gap = /\n\n$/.test(current) ? '' : current.endsWith('\n') ? '\n' : '\n\n'
     const next = current.trim() ? `${current}${gap}${text}` : text
     type(next, key)
@@ -907,7 +1002,6 @@ export function ChatPane({
     insert(composerInsert.text)
   }, [composerInsert, threadId])
   const quote = (text: string, key = draftKey): void => insert(`${quoted(text)}\n\n`, key)
-  const waiting = useQueue((state) => (threadId === undefined ? undefined : state[threadId])) ?? NO_QUEUE
   const [uploading, setUploading] = useState(false)
   const picker = useRef<HTMLInputElement>(null)
   /** Saves images where the agent can read them and names them in the message. */
@@ -1054,8 +1148,10 @@ export function ChatPane({
           edit: thread?.fenced ? undefined : insert,
           find: find.search,
           startNew: (text) => {
+            const newDraft = keyOf(undefined)
+            const current = [unsent.get(newDraft), typed()].filter(Boolean).join('\n\n')
+            insert(`${quoted(text)}\n\n`, newDraft, current)
             startNew()
-            quote(text, keyOf(undefined))
           },
           openFolder: (text) => void openFolder(text, chatFolder(kind, scope)),
           toCommandLine: (text) => void toCommandLine(text, chatFolder(kind, scope))
@@ -1098,29 +1194,7 @@ export function ChatPane({
           void send()
         }}
       >
-        {waiting.length > 0 ? (
-          <ol aria-label={t('Waiting messages')} className="mx-6 mb-2 grid gap-1 rounded-xl border bg-card p-2 text-xs @max-xs:mx-2">
-            {waiting.map((one) => (
-              <li key={one.id} className="flex items-center gap-1">
-                <span className="mr-1 shrink-0 text-2xs text-muted-foreground">{one.steer ? t('Steering') : t('Waiting')}</span>
-                <span className="min-w-0 flex-1 truncate" title={one.text}>{one.text}</span>
-                <Button type="button" size="xs" variant="ghost" disabled={sending || one.steer && running || one.confirm && running} onClick={() => {
-                  if (one.confirm) {
-                    unqueue(threadId!, one.id)
-                    void send(one.text, null)
-                  } else steer(threadId!, one.id, running)
-                }}>
-                  <CornerDownRight /> {running ? t('Steer now') : t('Send now')}
-                </Button>
-                <IconButton label={t('Edit waiting message')} onClick={() => {
-                  unqueue(threadId!, one.id)
-                  insert(one.text)
-                }}><Pencil /></IconButton>
-                <IconButton label={t('Remove waiting message')} onClick={() => unqueue(threadId!, one.id)}><X /></IconButton>
-              </li>
-            ))}
-          </ol>
-        ) : null}
+        {thread && !thread.fenced && queue.data && <WaitingRequests threadId={thread.id} queue={queue.data} />}
         <div className="mx-6 rounded-xl border border-chat-composer-border bg-chat-composer-surface shadow-xs @max-xs:mx-2 focus-within:border-ring"
           onDragOver={(event) => { if (event.dataTransfer.types.includes('Files')) event.preventDefault() }}
           onDrop={(event) => {
@@ -1130,13 +1204,14 @@ export function ChatPane({
           }}>
           {view || skillPicker.chips ? (
             <div className="grid gap-1.5 px-3 pt-2.5">
-              {view && <ContextChip key={view.label ?? view.title ?? view.kind} view={{ label: view.label ?? view.title ?? view.kind, read: () => view }} included={withView} toggle={() => setWithView(!withView)} />}
+              {view && <ContextChip key={view.label ?? view.title ?? view.kind} view={{ label: view.label ?? view.title ?? view.kind, read: () => view }} included={withView} toggle={() => setExcludedView(withView ? draftKey : undefined)} />}
               {skillPicker.chips}
             </div>
           ) : null}
           <ImeTextarea
             ref={field}
             aria-label={t('Message')}
+            aria-keyshortcuts="Control+Enter"
             {...skillPicker.aria}
             value={draft}
             onChange={(event) => {
@@ -1145,10 +1220,11 @@ export function ChatPane({
             }}
             onSelect={(event) => skillPicker.look(event.currentTarget)}
             onKeyDown={(event) => {
-              if (skillPicker.onKeyDown(event)) return
-              if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+              const steer = event.key === 'Enter' && event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey
+              if (!steer && skillPicker.onKeyDown(event)) return
+              if (event.key === 'Enter' && !event.shiftKey && !event.metaKey && !event.altKey && !event.nativeEvent.isComposing) {
                 event.preventDefault()
-                void send(undefined, undefined, isPrimaryMod(event))
+                if (!event.repeat) void send(draft, withView ? view : undefined, steer)
               }
             }}
             onPaste={(event) => {
@@ -1182,17 +1258,16 @@ export function ChatPane({
             ) : null}
             {locked ? <span role="status" className="inline-flex items-center gap-1 text-2xs text-muted-foreground"><Lock className="size-3" aria-hidden="true" />{locked}</span> : null}
             <div className="flex-1" />
-            {running && draft.trim() && !thread?.fenced ? (
+            {running && draft.trim() && !thread?.fenced && !(mode === 'ask' && !native) ? (
               <>
-                <Button type="submit" size="sm" variant="composer-primary" title="Enter"><ListPlus /> {t('Queue')}</Button>
                 {mode === 'ask' && !native ? null : (
-                  <Button type="button" size="sm" variant="outline" title={formatShortcut('CmdOrCtrl+Enter')} onClick={() => void send(undefined, undefined, true)}>
+                  <Button type="button" size="sm" variant="outline" title="Ctrl+Enter" onClick={() => void send(undefined, undefined, true)}>
                     <CornerDownRight /> {t('Steer')}
                   </Button>
                 )}
               </>
             ) : null}
-            {running ? (
+            {running && (
               <Button
                 type="button"
                 size="icon-sm"
@@ -1204,17 +1279,16 @@ export function ChatPane({
               >
                 <Square className="size-3 fill-current" />
               </Button>
-            ) : (
-              <Button
-                type="submit"
-                size="icon-sm"
-                variant="composer-primary"
-                aria-label={t('Send')}
-                disabled={thread?.fenced || !draft.trim() || !agentId || sending}
-              >
-                <ArrowUp />
-              </Button>
             )}
+            <Button
+              type="submit"
+              size="icon-sm"
+              variant="composer-primary"
+              aria-label={running ? 'Add to waiting requests' : 'Send'}
+              disabled={thread?.fenced || !draft.trim() || !agentId || sending}
+            >
+              <ArrowUp />
+            </Button>
           </div>
         </div>
       </form>
@@ -1243,7 +1317,6 @@ export function ChatPane({
             call('thread_delete', { id: deleting.id })
               .then(() => {
                 clearSideChatDraft(deleting.id)
-                forgetQueue(deleting.id)
                 unsent.set(keyOf(deleting.id), undefined)
                 setChosen(null)
                 return threads.reload()

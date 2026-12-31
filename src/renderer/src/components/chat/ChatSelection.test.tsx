@@ -106,7 +106,7 @@ it.each(['worktree', 'bot'] as const)('quotes dragged text into the composer of 
   await until('the caret in the composer', () => document.activeElement === composer())
   expect(composer().selectionStart).toBe(composer().value.length)
   expect(bar()).toBeNull()
-  expect(of('chat_send')).toEqual([])
+  expect(of('chat_submit')).toEqual([])
 })
 
 it('copies from the bar and hands the text to the side chat', async () => {
@@ -285,7 +285,7 @@ it.each([['사이드 챗에 쉽게 설명 요청 (Explain)', '쉽게 설명'], [
   const sent = await until('the request', () => of('side_chat_send')[0])
   expect(sent.input).toMatchObject({ mainThreadId: 1, message: expect.stringContaining(words), mode: 'read', quotes: [{ messageId: 11, role: 'assistant', text: 'HMAC signatures' }] })
   expect(readSideChatDraft(1)).toMatchObject({ draft: 'half a question', quotes: [] })
-  expect(of('chat_send')).toEqual([])
+  expect(of('chat_submit')).toEqual([])
 })
 
 it('keeps a request as a draft while the side chat still answers', async () => {

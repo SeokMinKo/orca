@@ -81,7 +81,7 @@ const key = (node: Element, name: string) => act(async () => {
   node.dispatchEvent(new KeyboardEvent('keydown', { key: name, bubbles: true, cancelable: true }))
 })
 const send = (at: Case) => press(at.page ? 'Send question' : 'Send')
-const sentBy = (at: Case) => (at.page ? 'browser_chat_send' : 'chat_send')
+const sentBy = (at: Case) => (at.page ? 'browser_chat_send' : 'chat_submit')
 
 it.each(cases)('lets every choice be made in an idle $name and sends it with the next turn', async (at) => {
   const { of } = await open(at)
@@ -95,9 +95,11 @@ it.each(cases)('lets every choice be made in an idle $name and sends it with the
   await send(at)
   expect(of('thread_create')[0]).toMatchObject({ kind: at.bot ? 'bot' : 'worktree', scope: at.bot ? 'rev' : workspace, agentId: 'claude', mode: 'edit', model: 'sonnet', effort: 'low' })
   const [sent] = of(sentBy(at))
-  expect(sent).toMatchObject({ threadId: 4, message: 'Check @review this', options: { skills: ['md:review'] } })
+  expect(sent.threadId).toBe(4)
+  const input = (at.page ? sent : sent.input) as { options?: object }
+  expect(input).toMatchObject({ message: 'Check @review this', options: { skills: ['md:review'] } })
   // A bot would otherwise answer with its own agent and access.
-  if (at.bot || at.page) expect(sent.options).toMatchObject({ agentId: 'claude', mode: 'edit' })
+  if (at.bot || at.page) expect(input.options).toMatchObject({ agentId: 'claude', mode: 'edit' })
 })
 
 it.each(cases.filter(({ page }) => !page))('locks the choices of a running $name and says why', async (at) => {
@@ -148,7 +150,7 @@ it('changes agent, access and model of a chat that exists, and the core hears ea
   expect(of('thread_model_set').at(-1)).toEqual({ id: 4, model: 'sonnet', effort: null })
   await type(cases[1], 'Go')
   await send(cases[1])
-  expect(of('chat_send')[0]).toEqual({ threadId: 4, message: 'Go', options: { agentId: 'gemini', mode: 'read' } })
+  expect(of('chat_submit')[0]).toMatchObject({ threadId: 4, input: { message: 'Go', options: { agentId: 'gemini', mode: 'read' } } })
 })
 
 it('shows what a chat inherits and refuses a model name that would be a flag', async () => {
@@ -254,7 +256,8 @@ it.each(cases)('finds a skill after @ by keyboard in a $name', async (at) => {
   await press('Remove skill deploy')
   expect(box(at).value).toBe('please @login-flow and ')
   await send(at)
-  expect(of(sentBy(at))[0]).toMatchObject({ message: 'please @login-flow and', options: { skills: ['user:login'] } })
+  const [sent] = of(sentBy(at))
+  expect(at.page ? sent : sent.input).toMatchObject({ message: 'please @login-flow and', options: { skills: ['user:login'] } })
 })
 
 it('picks several skills with the mouse and renames a recorded one without losing it', async () => {
@@ -278,5 +281,5 @@ it('picks several skills with the mouse and renames a recorded one without losin
   expect(box(at).value).not.toContain('@triage')
   await key(control('Search skills'), 'Escape')
   await send(at)
-  expect((of('chat_send')[0].options as { skills: string[] }).skills).toEqual(['user:login'])
+  expect((of('chat_submit')[0].input as { options: { skills: string[] } }).options.skills).toEqual(['user:login'])
 })

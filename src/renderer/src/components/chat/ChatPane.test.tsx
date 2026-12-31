@@ -232,7 +232,7 @@ it('keeps what is typed while a message is being sent', async () => {
   await mount(<ChatPane kind="worktree" scope="/w/typing" placeholder="Ask" />, (command) => {
     if (command === 'threads_list') return [{ ...thread, kind: 'worktree', scope: '/w/typing' }]
     if (command === 'thread_messages') return []
-    if (command === 'chat_send') return new Promise<void>((resolve) => { sent = resolve })
+    if (command === 'chat_submit') return new Promise<void>((resolve) => { sent = resolve })
   })
   await fill('Message', 'first')
   await press('Send')

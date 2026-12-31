@@ -1037,7 +1037,11 @@ impl Partial {
     }
 }
 
+pub use crate::codex_steer::SteerResult;
+use crate::codex_steer::{Start as CodexStart, Steering};
+
 struct Running {
+    steering: Option<Arc<Steering>>,
     db: Arc<Db>,
     message_id: i64,
     access: AccessMode,
@@ -1087,6 +1091,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Everything one turn needs while it moves from one agent to the next.
 struct Job {
+    steering: Option<Arc<Steering>>,
     db: Arc<Db>,
     env: Arc<ChildEnv>,
     emit: Emit,
@@ -1161,8 +1166,13 @@ impl Attempt {
 }
 
 impl Job {
-    /// Runs one agent to its end. `backup` says that another one could still take over.
-    async fn attempt(&self, target: &ModelTarget, index: usize, backup: bool) -> Attempt {
+    async fn attempt(
+        &self,
+        target: &ModelTarget,
+        index: usize,
+        backup: bool,
+        steering: Option<&Steering>,
+    ) -> Attempt {
         let first = index == 0;
         let profile = &self.profiles[index];
         let (kind, program, base) = match agent_program(&self.db, &self.env, &target.agent_id) {
@@ -1247,9 +1257,20 @@ impl Job {
                 () = self.cancel.notified() => return Attempt { status: "cancelled", error: None, ..Attempt::unavailable(String::new()) },
             }
         }
+        let server_args;
+        let args = if steering.is_some() {
+            server_args = std::iter::once("app-server").chain(
+                call.args.windows(2).filter(|pair| pair[0] == "-c" && pair[1].starts_with("mcp_servers."))
+                    .flat_map(|pair| pair.iter().map(String::as_str))
+            ).collect::<Vec<_>>();
+            &server_args[..]
+        } else {
+            server_args = call.args.iter().map(String::as_str).collect();
+            &server_args
+        };
         let mut command = Command::new(&program);
         command
-            .args(&call.args)
+            .args(args)
             .current_dir(&self.cwd)
             .env_clear()
             .envs(vars)
@@ -1271,10 +1292,13 @@ impl Job {
 
         let mut stdin = child.stdin.take();
         let prompt = call.stdin;
-        let feed = tokio::spawn(async move {
-            if let Some(pipe) = stdin.as_mut() {
-                let _ = pipe.write_all(prompt.as_bytes()).await;
-            }
+        let feed = steering.is_none().then(|| {
+            let mut pipe = stdin.take();
+            tokio::spawn(async move {
+                if let Some(pipe) = pipe.as_mut() {
+                    let _ = pipe.write_all(prompt.as_bytes()).await;
+                }
+            })
         });
         let stderr = child.stderr.take();
         let mut errors = tokio::spawn(async move { read_tail(stderr).await });
@@ -1316,10 +1340,14 @@ impl Job {
         let mut incomplete = false;
         let mut cancelled = false;
         let mut silent = false;
+        let mut codex_completed = false;
         let heard = AtomicBool::new(false);
         if let Some(stdout) = child.stdout.take() {
-            let parser = Parser::new(kind);
+            let mut parser = Parser::new(kind);
             let mut on_line = |value: &Value| {
+                if steering.is_some() && value["type"] == "turn.completed" {
+                    codex_completed = true;
+                }
                 match value["type"].as_str().filter(|_| kind == Kind::OpenCode) {
                     Some("step_start") => midway = true,
                     Some("step_finish") => midway = false,
@@ -1414,7 +1442,46 @@ impl Job {
                 Event::Failed(reason) => failure = Some(reason),
             };
             let events = live.as_mut().and_then(|live| live.events.take());
-            let reply = read_reply(stdout, events, parser, &mut on_line, &mut on_event);
+            let reply = async {
+                if let Some(steering) = steering {
+                    let Some(stdin) = stdin else {
+                        on_event(Event::Failed("Codex has no input stream".into()));
+                        return;
+                    };
+                    let start = CodexStart {
+                        cwd: &self.cwd,
+                        access: self.access,
+                        session,
+                        model: target.model.as_deref(),
+                        effort: target.effort.as_deref().filter(|effort| efforts(kind).contains(effort)),
+                        prompt: &context,
+                    };
+                    let ready = |ready| {
+                        if ready {
+                            let turn = steering.target().filter(|id| loggable_turn_id(id));
+                            diagnostics::log("info", "codex_turn_steerable", json!({
+                                "thread":self.thread_id, "message":self.message_id, "codexTurnId":turn
+                            }));
+                        }
+                        (self.emit)("agent://steering", json!({
+                            "threadId":self.thread_id, "messageId":self.message_id, "ready":ready
+                        }));
+                    };
+                    let event = |value| {
+                        on_event(Event::Started);
+                        on_line(&value);
+                        parser.codex(&value).into_iter().for_each(&mut on_event);
+                    };
+                    if let Err(error) = steering.run((stdout, stdin), start, event, ready).await {
+                        diagnostics::log("warn", "codex_app_server_failed", json!({
+                            "thread": self.thread_id, "message": self.message_id, "reason": error
+                        }));
+                        on_event(Event::Failed(error.into()));
+                    }
+                } else {
+                    read_reply(stdout, events, parser, &mut on_line, &mut on_event).await;
+                }
+            };
             tokio::pin!(reply);
             tokio::select! {
                 () = &mut reply => {}
@@ -1456,8 +1523,15 @@ impl Job {
             status = child.wait() => status,
             () = async {
                 if !cancelled && !silent {
-                    self.cancel.notified().await;
-                    cancelled = true;
+                    if steering.is_some() {
+                        tokio::select! {
+                            () = self.cancel.notified() => cancelled = true,
+                            () = tokio::time::sleep(KILL_GRACE) => {},
+                        }
+                    } else {
+                        self.cancel.notified().await;
+                        cancelled = true;
+                    }
                     tree.terminate();
                 }
                 tokio::time::sleep(KILL_GRACE).await;
@@ -1470,7 +1544,7 @@ impl Job {
         if let Some(tree) = lock(&self.tree).take() {
             tree.kill();
         }
-        feed.abort();
+        if let Some(feed) = feed { feed.abort(); }
         if let Some(live) = live {
             live.stop().await;
         }
@@ -1490,7 +1564,7 @@ impl Job {
                 usage.accept(&target.agent_id, &value);
             }
         }
-        let ok = status.as_ref().is_ok_and(|s| s.success());
+        let ok = codex_completed || status.as_ref().is_ok_and(|s| s.success());
         let exit = status.as_ref().ok().and_then(|s| s.code());
         for line in stderr.lines() {
             if let Ok(v) = serde_json::from_str::<Value>(line) {
@@ -1506,7 +1580,7 @@ impl Job {
         if let Some(text) = &failure {
             signals.note(text, diagnostics::now_ms());
         }
-        let (status, error) = if cancelled {
+        let (status, error) = if cancelled && !codex_completed {
             ("cancelled", None)
         } else if silent {
             ("failed", Some(format!("{} did not answer within {} s", target.agent_id, STARTUP_TIMEOUT.as_secs())))
@@ -1583,6 +1657,7 @@ impl Job {
             let next = (index + 1..targets.len()).find(|&i| {
                 !(approval_needed && matches!(kind_of(&targets[i].agent_id), Kind::Custom | Kind::Gemini))
             });
+            let steering = self.steering.as_deref().filter(|_| index == 0 && target.agent_id == "codex");
             let account = &self.profiles[index].name;
             let cooling = if targets.len() > 1 {
                 match crate::cooldown::active(&self.db, target, account) {
@@ -1601,8 +1676,19 @@ impl Job {
                 record["reason"] = json!(why);
                 (Attempt::unavailable(format!("{why}, retry in {} s", (ms + 999) / 1000)), Some(Reason::Cooldown))
             } else {
-                let attempt = self.attempt(target, index, next.is_some()).await;
-                let reason = attempt.reason(kind, self.access.can_edit());
+                let attempt = self.attempt(target, index, next.is_some(), steering).await;
+                let attempt = if attempt.status == "failed" && steering.is_some_and(|sender| !sender.sent_start()) {
+                    diagnostics::log("warn", "codex_app_server_unavailable", json!({"thread":self.thread_id,"message":self.message_id}));
+                    self.attempt(target, index, next.is_some(), None).await
+                } else {
+                    attempt
+                };
+                // A follow-up may already have reached Codex even if its acknowledgement was lost.
+                let reason = if self.steering.as_ref().is_some_and(|sender| sender.sent_steer()) {
+                    None
+                } else {
+                    attempt.reason(kind, self.access.can_edit())
+                };
                 if attempt.ran && attempt.status != "cancelled" {
                     if let Err(error) = crate::cooldown::record(&self.db, target, account, reason, attempt.signals.delay) {
                         diagnostics::log("error", "cooldown_write_failed", json!({"thread":self.thread_id,"error":error}));
@@ -1660,9 +1746,37 @@ impl Job {
     }
 }
 
+fn loggable_turn_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 impl AgentRunner {
     pub fn is_running(&self, thread_id: i64) -> bool {
         lock(&self.running).contains_key(&thread_id)
+    }
+
+    pub fn steer_target(&self, thread_id: i64) -> Option<(i64, String)> {
+        let running = lock(&self.running);
+        let run = running.get(&thread_id)?;
+        Some((run.message_id, run.steering.as_ref()?.target()?))
+    }
+
+    pub async fn steer(&self, thread_id: i64, message_id: i64, target: &str, prompt: &str) -> SteerResult {
+        let (reply_exists, steering) = {
+            let running = lock(&self.running);
+            let current = running.get(&thread_id).filter(|run| run.message_id == message_id);
+            (current.is_some(), current.and_then(|run| run.steering.clone()))
+        };
+        let outcome = match steering {
+            Some(steering) => steering.send(target, prompt).await,
+            None if reply_exists => SteerResult::Unavailable,
+            None => SteerResult::Stale,
+        };
+        let turn = (outcome == SteerResult::Accepted && loggable_turn_id(target)).then_some(target);
+        diagnostics::log("info", "chat_steer_result", json!({
+            "thread":thread_id, "message":message_id, "codexTurnId":turn, "outcome":outcome
+        }));
+        outcome
     }
 
     /// Authoritative `AccessMode` of a currently running turn for this thread, if any.
@@ -1794,6 +1908,7 @@ impl AgentRunner {
         }
         let started = Instant::now();
         let job = Job {
+            steering: (matches!(turn.origin, Origin::ChatQueued(_)) && first.agent_id == "codex").then(Arc::default),
             db: Arc::clone(db),
             env: Arc::clone(env),
             emit: Arc::clone(emit),
@@ -1823,6 +1938,7 @@ impl AgentRunner {
         running.insert(
             turn.thread_id,
             Running {
+                steering: job.steering.clone(),
                 db: Arc::clone(db),
                 message_id,
                 access,
@@ -3106,6 +3222,102 @@ echo '{{\"type\":\"result\",\"is_error\":true,\"session_id\":\"s1\",\"result\":\
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("the helper process survived");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn desktop_runner_steers_the_same_codex_process_and_persists_its_reply() {
+        let fake = r#"test "$1" = app-server || exit 70
+IFS= read -r line || exit 71
+case "$line" in *'"method":"initialize"'*) ;; *) exit 72 ;; esac
+printf '%s\n' '{"id":1,"result":{}}'
+IFS= read -r line || exit 73
+IFS= read -r line || exit 74
+case "$line" in *'"method":"thread/start"'*) ;; *) exit 75 ;; esac
+printf '%s\n' '{"id":2,"result":{"thread":{"id":"synth-thread"}}}'
+IFS= read -r line || exit 76
+case "$line" in *'"method":"turn/start"'*'"text":"original"'*) ;; *) exit 77 ;; esac
+printf '%s\n' '{"id":3,"result":{"turn":{"id":"synth-turn","status":"inProgress"}}}'
+IFS= read -r line || exit 78
+case "$line" in *'"method":"turn/steer"'*'"expectedTurnId":"synth-turn"'*'"text":"follow-up"'*'"threadId":"synth-thread"'*) ;; *) exit 79 ;; esac
+printf '%s\n' '{"id":4,"result":{"turnId":"synth-turn"}}' \
+    '{"method":"item/completed","params":{"threadId":"synth-thread","turnId":"synth-turn","item":{"type":"agentMessage","text":"follow-up used"}}}' \
+    '{"method":"turn/completed","params":{"threadId":"synth-thread","turn":{"id":"synth-turn","status":"completed"}}}'
+exit 17
+"#;
+        let fixture = fixture("codex", fake);
+        let thread = fixture.thread("codex");
+        let other = fixture.thread("codex");
+        let (finished, outcome) = tokio::sync::oneshot::channel();
+        let turn = Turn {
+            thread_id: thread,
+            message: "original",
+            prompt: "original",
+            resumed: None,
+            bot: None,
+            skills_hash: None,
+            skills_prompt: "",
+            cwd: fixture.tmp.path(),
+            approved: false,
+            origin: Origin::ChatQueued(fixture.db.enqueue_turn(thread, "original").unwrap()),
+            extra_env: vec![],
+            mcp: (&[], Path::new("/unused")),
+        };
+        let reply = fixture.runner.start_chain(
+            &fixture.db, &fixture.env, &fixture.emit, &turn, (&[], None, &[]), |result| {
+                let _ = finished.send(result.clone());
+            },
+        ).unwrap();
+        let target = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(target) = fixture.runner.steer_target(thread) {
+                    break target;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("the fake Codex turned steerable");
+        assert_eq!(target, (reply, "synth-turn".to_owned()));
+        assert_eq!(fixture.runner.steer(other, reply, &target.1, "misrouted").await, SteerResult::Stale);
+        assert_eq!(fixture.runner.steer(thread, reply, &target.1, "follow-up").await, SteerResult::Accepted);
+        let outcome = tokio::time::timeout(Duration::from_secs(5), outcome).await.unwrap().unwrap();
+        assert_eq!(outcome.status, "done");
+        assert_eq!(fixture.db.messages(thread).unwrap().last().unwrap().content, "follow-up used");
+        assert!(fixture.db.messages(other).unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_codex_without_app_server_still_answers_a_waiting_request() {
+        let fixture = fixture("codex", &format!(r#"if [ "$1" = app-server ]; then exit 64; fi
+{CODEX}"#));
+        let thread = fixture.thread("codex");
+        let (finished, outcome) = tokio::sync::oneshot::channel();
+        let turn = Turn {
+            thread_id: thread,
+            message: "ordinary request",
+            prompt: "ordinary request",
+            resumed: None,
+            bot: None,
+            skills_hash: None,
+            skills_prompt: "",
+            cwd: fixture.tmp.path(),
+            approved: false,
+            origin: Origin::ChatQueued(fixture.db.enqueue_turn(thread, "ordinary request").unwrap()),
+            extra_env: vec![],
+            mcp: (&[], Path::new("/unused")),
+        };
+        fixture.runner.start_chain(
+            &fixture.db, &fixture.env, &fixture.emit, &turn, (&[], None, &[]), |result| {
+                let _ = finished.send(result.clone());
+            },
+        ).unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), outcome).await.unwrap().unwrap();
+        assert_eq!(outcome.content, "from codex");
+        assert_eq!(outcome.status, "done");
+        assert!(fixture.runner.steer_target(thread).is_none());
+        let calls = fs::read_to_string(fixture.tmp.path().join("calls")).unwrap();
+        assert_eq!(calls.lines().count(), 1);
+        assert!(calls.starts_with("exec "));
     }
 
     #[cfg(unix)]

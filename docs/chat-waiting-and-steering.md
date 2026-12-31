@@ -1,0 +1,34 @@
+# FIFO waiting and Codex steering
+
+Approved under Item 577, orcalite-steer-577-v1.
+
+- A normal chat submission joins the end of that chat's queue when a turn is active or another request is waiting. Requests start one at a time, in submission order. A completion in one chat cannot drain another chat's queue.
+- A steering action targets the active reply observed by the composer, plus the chosen queue entry when applicable. Only a live Codex app-server turn can accept it. The request uses the Codex thread ID and expected turn ID. A new turn never inherits a request aimed at the previous one.
+- A definite rejection leaves the input recoverable in its prior position. If delivery might have happened, hold the entry for user review instead of automatically replaying it. Remove a queued entry only when a new reply starts atomically with that removal or when Codex acknowledges delivery and the app records it. Preserve the text when startup fails.
+- The composer keeps its ordinary Enter and Shift+Enter behavior. Ctrl+Enter steers an active turn and sends normally when idle. An IME-owned event never submits. Waiting, sending, rejected, and uncertain states must reflect the backend.
+- Chat or reply IDs and outcome categories can appear in diagnostic logs. Request text, attached context, provider reply text, and raw errors from steering must not appear in those logs.
+
+## Acceptance cases
+
+1. Start A in chat one. Submit B and C normally while A runs. Start D in chat two. Observe B then C as independent replies after A. D's completion does not change that order.
+2. With B and C waiting behind A, select Steer for C. A's Codex turn receives C and acknowledges the same turn ID. B starts next as an independent reply. Ctrl+Enter follows the same route for a new input.
+3. Repeat a click, change chats while a request is in flight, end A before delivery, reject a steering request, and drop its response. Observe at most one delivery, preserve the relevant input on failure, and require a manual decision for ambiguous delivery.
+4. Run ordinary Enter, Shift+Enter, Ctrl+Enter and Korean IME composition during both idle and active states. Check the applied backend intent and preserved draft text.
+
+## Verification
+
+Use a synthetic stdio peer to exercise request correlation and completion races, and isolated database tests to exercise durable FIFO transitions. Render the hidden app with synthetic chats to check the composer. Live verification requires a separately approved execution profile with a dedicated Codex account, workspace and data directory. With a long-running synthetic turn A, record the Codex thread and turn IDs, steer C while A is active, and compare the receipt to A before confirming B starts as a fresh turn. Collect IDs, states and order only.
+
+## Design references
+
+The Orchestrator queried `designbookmark_motion` in the AI and Buttons categories. Both calls returned `execution_failed`. The Orchestrator then verified these cards in the official gallery.
+
+- Keep Enter and Shift+Enter separate, using the existing composer. DesignBookmark Motion, AI gallery, **Prompt box**.
+- Separate pending from accepted. Display acceptance after the backend acknowledges the action. Use the existing visual language and respect reduced motion. DesignBookmark Motion, Buttons gallery, **Loading to success**.
+
+## Isolated and live checks
+
+- The desktop composer in worktree and bot chats uses the FIFO. A Codex version without a working App Server may use the same CLI's ordinary transport if no turn start was sent. Its active reply has no steering target.
+- Steering uses the request and its captured context with the active reply's agent and access. Browser actions that run before a new turn execute through the ordinary queue. After an app interruption, the existing recovery panel keeps waiting text for a user decision.
+- Synthetic renderer probe for the separate QA environment. Build the same candidate with the app and CLI next to each other, then run `python3 -B scripts/qa-chat-steer.py --bundle-bin <bundle>/Contents/MacOS`. Scene 30 runs the hidden WebKit window at its default viewport. It needs write access to its new, direct `/private/tmp/orca-lite-qa-*` profile. The probe installs a fake Codex in that profile and validates the native snapshot, visible queue order, input events and the peer's exact start and steer order. Its PNG, IDs and synthetic database stay in that profile.
+- Live Codex verification requires an independently authorized application execution with a fresh profile, a dedicated Codex login, and provider network permission. Start a controlled long turn A and queue B, C and D during it. Steer C from the queue and E with Ctrl+Enter. Match the original local reply ID and `codexTurnId` in `codex_turn_steerable` and both accepted `chat_steer_result` events. Check A's reply for both synthetic markers. After A finishes, verify distinct Codex turn IDs for B and D in that order and an empty waiting list. Repeat with another chat open and with a Korean IME candidate confirmation.

@@ -328,6 +328,15 @@ export type SidecarViewContext = {
 export type SidecarContextPreview = {
   kind: SidecarViewContext['kind']; label: string; text: string; chars: number; truncated: boolean; redacted: boolean
 }
+export type SteerTarget = { replyId: number; turn: string }
+export type WaitingRequest = {
+  key: string
+  message: string
+  stage: 'waiting' | 'starting' | 'steering' | 'failed' | 'review'
+  note: string | null
+}
+export type ChatQueue = { target: SteerTarget | null; entries: WaitingRequest[] }
+
 /** What the composer adds to one message. `agentId` and `mode` are for a bot's chat, for this message only. */
 export type TurnOptions = {
   agentId?: string
@@ -499,6 +508,8 @@ type Events = {
   'pty://exit': { id: number; exit: Exit }
   'fs://changed': { root: string; paths: string[]; git: boolean; overflow: boolean }
   'agent://chunk': { threadId: number; messageId: number; text?: string; tool?: string; step?: true }
+  'agent://queue': { threadId: number; steered: boolean }
+  'agent://steering': { threadId: number; messageId: number; ready: boolean }
   'agent://done': { threadId: number; messageId: number; status: string; error: string | null }
   'agent://fallback': { threadId: number; messageId: number; from: ModelTarget; to: ModelTarget; category: string }
   'group:changed': { roomId: number }

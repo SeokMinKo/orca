@@ -59,7 +59,10 @@ const before = { ...ANSWERS, repo_hooks: null, diff_comments: null, worktree_rem
 let root: Root
 let calls: [string, unknown][]
 const element = (selector: string) => until(selector, () => document.querySelector<HTMLElement>(selector))
-const sent = () => calls.filter(([name]) => name === 'chat_send').map(([, args]) => args)
+const sent = () => calls.filter(([name]) => name === 'chat_submit').map(([, args]) => {
+  const { threadId, input: { message, options } } = args as { threadId: number; input: { message: string; options?: object } }
+  return { threadId, message, ...(options && { options }) }
+})
 
 async function reopenChat() {
   await act(async () => updateSettings({ page: 'settings' }))
@@ -303,7 +306,7 @@ it('passes the reviewed message id only on explicit interactive approval', async
   expect(calls.some(([name]) => name === 'chat_to_terminal')).toBe(false)
   await press('Open Interactive PTY')
   expect(calls).toContainEqual(['chat_to_terminal', { threadId: 7, cols: 100, rows: 30, decisionId: 33 }])
-  expect(calls.some(([name]) => name === 'chat_send')).toBe(false)
+  expect(calls.some(([name]) => name === 'chat_submit')).toBe(false)
 })
 
 it('binds hook approval to the previewed hash before creating a worktree', async () => {
@@ -486,10 +489,8 @@ it('lets a question wait while the chat is busy', async () => {
   ANSWERS.thread_messages = [{ ...message, role: 'assistant', status: 'running' }]
   await reopenChat()
   await act(() => emit('sidecar://ask-bot', { bot: null, prompt: 'Later' }))
-  await until('the waiting question', () => document.querySelector('[aria-label="Waiting messages"]')?.textContent?.includes('Later'))
+  await until('the waiting question is submitted', () => calls.some(([name, args]) => name === 'chat_submit' && (args?.input as { message?: string } | undefined)?.message === 'Later'))
   expect(calls.some(([name]) => name === 'chat_send')).toBe(false)
-  await press('Remove waiting message')
-  expect(document.querySelector('[aria-label="Waiting messages"]')).toBeNull()
 })
 
 it('gives the sidecar window its own controls and never saves settings from it', async () => {

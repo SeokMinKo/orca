@@ -51,6 +51,50 @@ async (scene) => {
     return
   }
   try {
+    if (scene === 30) {
+      const button = (label, within = document) => [...within.querySelectorAll('button')]
+        .find(el => (el.getAttribute('aria-label') || el.textContent).trim() === label && !el.disabled)
+      const form = () => document.querySelector('textarea[aria-label="Message"]')
+      const rows = () => [...document.querySelectorAll('ol[aria-label="Waiting requests"] > li')]
+      const row = text => rows().find(el => el.textContent.includes(text))
+      const fill = async text => {
+        const node = await wait('chat composer', form)
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(node, text)
+        node.dispatchEvent(new Event('input', { bubbles: true }))
+        return node
+      }
+      const enter = (node, mods = {}) => node.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'Enter', bubbles: true, cancelable: true, ...mods
+      }))
+      enter(await fill('Item577-A'), { ctrlKey: true })
+      await wait('first reply active', () => document.body.innerText.includes('Item577 fixture active'))
+      const composing = await fill('Item577-B 한글')
+      if (!enter(composing, { shiftKey: true })) throw Error('Shift+Enter was captured')
+      composing.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: '한' }))
+      if (!enter(composing, { ctrlKey: true, isComposing: true })) throw Error('IME Enter was captured')
+      composing.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '한글' }))
+      const waiting = await wait('queue button after IME', () => button('Add to waiting requests'))
+      waiting.click()
+      await wait('first waiting input', () => row('Item577-B 한글'))
+      enter(await fill('Item577-C'))
+      await wait('second waiting input', () => row('Item577-C'))
+      enter(await fill('Item577-D'))
+      await wait('third waiting input', () => row('Item577-D'))
+      if (rows().map(el => el.querySelector('p').textContent).join('|') !== 'Item577-B 한글|Item577-C|Item577-D') {
+        throw Error('The visible queue is out of order')
+      }
+      const steer = await wait('waiting steer action', () => row('Item577-C') && button('Steer', row('Item577-C')))
+      steer.click()
+      steer.click()
+      await wait('selected request acknowledged', () => !row('Item577-C') && row('Item577-B') && row('Item577-D'))
+      enter(await fill('Item577-E'), { ctrlKey: true })
+      await wait('FIFO complete', () => document.body.innerText.includes('Item577 fixture answer D') && rows().length === 0)
+      await invoke('log_event', { level: 'info', event: 'qa_chat_steer_done', data: {
+        viewport: [innerWidth, innerHeight], shiftEnterReleased: true, compositionEnterReleased: true, fifoDrained: true
+      } })
+      await invoke('ui_ready', { painted: true })
+      return
+    }
     if (scene === 29) {
       // scripts/qa-phase12-e2e.py coordinates Phase 12 live E2E across all 5 features in the real signed app.
       const record = (event, data) => invoke('log_event', { level: 'info', event, data })

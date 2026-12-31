@@ -86,7 +86,7 @@ const BANNED_CODE = [
   [/^crates\/orca-lite-core\/src\/chat_search\.rs$/, /\bRegex(?:Builder)?::new\s*\(/, 'Wave B chat search uses literal matching only, never regex (ReDoS guard)'],
   [/^crates\/orca-lite-core\/src\/chat_search\.rs$/, /format!\s*\(\s*"[^"]*\b(?:SELECT|FROM|WHERE|MATCH|LIKE)\b/i, 'Wave B SQLite chat search must bind parameters, never interpolate SQL'],
   [/^src\/renderer\/src\/(?!lib\/sidecar-cmd\.ts$|components\/sidecar\/SidecarCmdPane\.tsx$|.*\.test\.tsx?$)/, /sidecar_cmd_(?:approve|exec|close)\b|\bsidecarCmd\.(?:approve|exec|close)\b/, 'only a button of the CMD tab approves a command or ends its session'],
-  [/^src\/renderer\/src\/components\/chat\/SideChatPanel\.tsx$/, /['"](?:chat_send|thread_update|thread_model_set)['"]/, 'Wave B side chat never mutates main chat messages or thread settings'],
+  [/^src\/renderer\/src\/components\/chat\/SideChatPanel\.tsx$/, /['"](?:chat_send|chat_submit|chat_steer_waiting|chat_queue_recover|thread_update|thread_model_set)['"]/, 'Wave B side chat never mutates main chat messages or thread settings'],
   [/^src\/renderer\//, /dangerouslySetInnerHTML|\b(?:inner|outer)HTML\b|\binsertAdjacentHTML\b/, 'text from a command, an agent or a file is never markup; render elements'],
   [/^(?!crates\/orca-lite-(?:daemon|cli)\/|crates\/orca-lite-core\/(?:src\/(?:lib|statusline)|tests\/stale_dirs)\.rs$|src-tauri\/src\/(?:lib|commands)\.rs$)(?:crates|src-tauri|native)\/.*\.rs$/, /status_?line/i, 'a repository must not bring a status line command; it comes only from the settings of the app'],
   [/^src\/renderer\//, /\bMap\.groupBy|Object\.groupBy/, 'missing before Safari 17.4; macOS 13 has 16'],
@@ -362,7 +362,9 @@ const REQUIRED_CODE = [
   ['src/renderer/src/lib/skill-mention.ts', null, /function wordsOf\b[\s\S]*?\(at === 0 \|\| \/\\s\/\.test\(text\[at - 1\]\)\) && !\/\^\(\?:/, MENTION],
   [REGISTRY, 'mentions', /next_back\(\)\.is_none_or\(char::is_whitespace\)/, MENTION],
   [PICKER, null, /insertMention\(text, skill\.name, word\.start,[\s\S]*idsIn: \(message\) => skillsIn\(message, all, chosen\)\.map\(\(skill\) => skill\.id\)/, MENTION],
-  [COMPONENTS + 'chat/ChatPane.tsx', null, /const skills = skillPicker\.idsIn\(message\)\n[\s\S]*\.\.\.\(skills\.length > 0 && \{ skills \}\)[\s\S]*call\('chat_send', \{ threadId: target\.id, message, \.\.\.\(options && \{ options \}\) \}\)/, MENTION],
+  [COMPONENTS + 'chat/ChatPane.tsx', null, /const skills = skillPicker\.idsIn\(message\)\n[\s\S]*\.\.\.\(skills\.length > 0 && \{ skills \}\)[\s\S]*submit\(target\.id, requestId, message, options, steer, targetTurn\)/, MENTION],
+  [COMPONENTS + 'chat/ChatPane.tsx', null, /call\('chat_submit', \{ threadId, input: \{ requestId, message, options, steer, target, approved \} \}\)/, MENTION],
+  [CORE + 'codex_steer.rs', null, /"method":"turn\/steer","params":\{\s*"threadId":thread,"expectedTurnId":turn/, 'every steer names the active Codex thread and turn'],
   [PAGE_CHAT, null, /const ids = skills\.idsIn\(question\)\n[^\n]*\{ agentId, mode, \.\.\.\(ids\.length > 0 && \{ skills: ids \}\) \}/, MENTION],
   ['src/renderer/src/lib/skill-mention.ts', null, /export function skillsIn\b[\s\S]*?text\.split\('"untrusted_web_content"'\)[\s\S]*mentions\(own, skill\.name\)/, OWN_WORDS],
   [REGISTRY, 'bind', /message\.split\("\\"untrusted_web_content\\""\)\.next\(\)[^\n]*\n\s*let words = mentions\(own\);/, OWN_WORDS],
@@ -1354,7 +1356,11 @@ export function check(files) {
     const code = path === 'native/orca-sidecar/src/filter.rs'
       ? text.replace(/RegexBuilder::new\(pattern\)\s*\.case_insensitive\(case_insensitive\)\s*\.build\(\)/, '')
       : text
-    const limited = path === `${CORE}agents.rs` ? shipped(code).replace(rustFn(code, 'full_access'), '') : code
+    let limited = path === `${CORE}agents.rs` ? shipped(code).replace(rustFn(code, 'full_access'), '') : code
+    if (path === `${CORE}codex_steer.rs`) {
+      const sandbox = rustFn(code, 'sandbox')
+      limited = code.replace(sandbox, sandbox.replace(/^\s*AccessMode::Full => "danger-full-access",\s*$/m, ''))
+    }
     for (const [where, pattern, why] of BANNED_CODE) {
       if (where.test(path) && pattern.test(pattern === UNLIMITED ? limited : code)) fail(path, why)
     }

@@ -7,6 +7,7 @@ pub mod cooldown;
 pub mod models;
 pub mod autostart;
 pub mod agents;
+mod codex_steer;
 pub mod bots;
 pub mod browser_actions;
 pub mod browser_policy;

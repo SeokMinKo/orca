@@ -454,7 +454,7 @@ it('supports Copy, Send to Main (non-destructive), Promote to new thread, and Re
   await until('main composer populated', () => mainTextarea().value.includes('Use constant-time compare for tokens.'))
   expect(mainTextarea().value).toContain('Existing draft')
   expect(mainTextarea().value).toContain('> Use constant-time compare for tokens.')
-  expect(of('chat_send')).toEqual([])
+  expect(of('chat_submit')).toEqual([])
 
   // 3. Reset clears side chat without touching main chat
   await press('사이드 챗 초기화', sidePanel()!)

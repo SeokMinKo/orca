@@ -7,7 +7,6 @@ import { FormDialog } from './components/shell/common'
 import { Button } from './components/ui/button'
 import { call, on, report, type TerminalInfo } from '@/lib/ipc'
 import { useActionResults } from '@/lib/action-results'
-import { useChatQueue } from '@/lib/chat-queue'
 import { loadChatStates, useChatStateEvents, useChatStates } from '@/lib/chat-states'
 import { useInterrupted } from '@/lib/interrupted'
 import { formatShortcut, isMac } from '@/lib/keyboard/shortcut-platform'
@@ -124,7 +123,6 @@ export function App({ onReady }: { onReady?: () => void }) {
   useAgentReports()
   useStatusLine()
   useInterrupted()
-  useChatQueue()
   useChatStateEvents()
   useActionResults()
   useSidecarCmdEvents()

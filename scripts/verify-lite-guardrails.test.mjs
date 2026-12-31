@@ -92,6 +92,12 @@ it('matches whole words only', () => {
   expect(['electronics', 'linear-gradients'.replace('linear-', 'bilinear'), 'sshd'].map(forbiddenModule)).toEqual([undefined, undefined, undefined])
 })
 
+it('keeps Codex steering on the exact turn and preserves restricted access modes', () => {
+  const path = 'crates/orca-lite-core/src/codex_steer.rs'
+  expect(edited(path, '"expectedTurnId":turn', '"expectedTurnId":"latest"')).toContain('every steer names the active Codex thread and turn')
+  expect(edited(path, 'AccessMode::Edit => "workspace-write",', 'AccessMode::Edit => "danger-full-access",')).toContain("never switch off an agent's own permission checks")
+})
+
 describe('private data', () => {
   it.each([
     ['private key', '-----BEGIN OPENSSH PRIVATE KEY-----'],
@@ -1157,7 +1163,7 @@ describe('Item 525 composer, skills and context', () => {
     [skills, 'insertMention(text, skill.name, word.start,', 'insertMention(text, skill.displayName, word.start,'],
     [skills, 'skillsIn(message, all, chosen).map((skill) => skill.id)', '[]'],
     [pane, '...(skills.length > 0 && { skills }),', ''],
-    [pane, "call('chat_send', { threadId: target.id, message, ...(options && { options }) })", "call('chat_send', { threadId: target.id, message })"],
+    [pane, 'submit(target.id, requestId, message, options, steer, targetTurn)', 'submit(target.id, requestId, message, undefined, steer, targetTurn)'],
     [page, '...(ids.length > 0 && { skills: ids })', '']
   ])('rejects an @ that opens inside a word or a pick that gets lost', (path, from, to) => {
     expect(edited(path, from, to)).toContain('Item 525 @ opens the skill list')

@@ -44,6 +44,8 @@ pub enum Origin {
     New,
     /// It waited in `queued_turns` under this ID.
     Queued(i64),
+    /// A request from the desktop composer.
+    ChatQueued(i64),
     /// The user resumed the reply with this ID.
     Resume(i64),
 }
@@ -155,7 +157,14 @@ fn mark(tx: &Transaction<'_>, id: i64, reason: Reason) -> rusqlite::Result<bool>
 pub(crate) fn take_origin(tx: &Transaction<'_>, thread: i64, origin: Origin) -> Res<()> {
     match origin {
         Origin::New => Ok(()),
-        Origin::Queued(id) => tx.execute("DELETE FROM queued_turns WHERE id=?1", [id]).map(drop).map_err(db_err),
+        Origin::Queued(id) | Origin::ChatQueued(id) => {
+            let taken = tx.execute("DELETE FROM queued_turns WHERE id=?1 AND thread_id=?2", params![id, thread])
+                .map_err(db_err)?;
+            if taken != 1 {
+                return Err("This waiting request was already handled or belongs to another chat".into());
+            }
+            Ok(())
+        }
         Origin::Resume(id) => {
             let taken = tx
                 .execute(
@@ -313,6 +322,24 @@ impl Db {
         )
         .map_err(db_err)?;
         Ok(conn.last_insert_rowid())
+    }
+
+    /// Records Codex's acknowledgement and consumes the waiting input in the same transaction.
+    pub fn record_steered(&self, thread: i64, reply: i64, queued: i64) -> Res<()> {
+        self.immediate(|tx| {
+            let instance = self.instance_id().ok_or("No active app instance")?;
+            let changed = tx.execute(
+                "INSERT INTO messages(thread_id,role,content,status,created_at)
+                 SELECT q.thread_id,'user',q.request,'done',?5 FROM queued_turns q
+                 JOIN messages m ON m.id=?2 AND m.thread_id=q.thread_id AND m.role='assistant' AND m.instance=q.instance
+                 WHERE q.thread_id=?1 AND q.id=?3 AND q.instance=?4",
+                params![thread, reply, queued, instance, now_ms()],
+            ).map_err(db_err)?;
+            if changed != 1 {
+                return Err("The waiting request or its reply is no longer available".into());
+            }
+            take_origin(tx, thread, Origin::Queued(queued))
+        })
     }
 
     pub fn forget_queued(&self, id: i64) -> Res<()> {
@@ -510,6 +537,39 @@ mod tests {
         assert_eq!(ids, [id]);
         assert!(app.is_replying(live).unwrap());
         assert_eq!(app.rows("SELECT id FROM process_instances", []).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_waiting_request_can_only_start_once_in_its_own_chat() {
+        let (_tmp, db) = open();
+        db.claim_instance("app").unwrap();
+        let chat = db.create_thread("worktree", "/synthetic/a", "codex", "read").unwrap().id;
+        let other = db.create_thread("worktree", "/synthetic/b", "codex", "read").unwrap().id;
+        let queued = db.enqueue_turn(chat, "second request").unwrap();
+        let start = |thread| db.begin_owned_turn(thread, "second request", None, Origin::Queued(queued));
+
+        assert!(start(other).is_err(), "a queue entry belongs to its chat");
+        assert!(db.messages(other).unwrap().is_empty());
+        assert!(start(chat).is_ok());
+        assert!(start(other).is_err(), "a consumed entry cannot start another reply");
+        assert_eq!(db.messages(chat).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_steered_request_is_recorded_once_even_after_its_reply_finishes() {
+        let (_tmp, db) = open();
+        db.claim_instance("app").unwrap();
+        let chat = db.create_thread("worktree", "/synthetic/a", "codex", "read").unwrap().id;
+        let other = db.create_thread("worktree", "/synthetic/b", "codex", "read").unwrap().id;
+        let reply = db.begin_owned_turn(chat, "first", Some(std::process::id()), Origin::New).unwrap();
+        let queued = db.enqueue_turn(chat, "second").unwrap();
+        assert!(db.record_steered(other, reply, queued).is_err());
+        assert!(db.record_steered(chat, reply + 1, queued).is_err());
+        db.conn().execute("UPDATE messages SET status='done' WHERE id=?1", [reply]).unwrap();
+        db.record_steered(chat, reply, queued).unwrap();
+        assert!(db.record_steered(chat, reply, queued).is_err());
+        assert_eq!(db.messages(chat).unwrap().iter().map(|m| m.content.as_str()).collect::<Vec<_>>(),
+            ["first", "", "second"]);
     }
 
     #[test]

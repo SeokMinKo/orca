@@ -1,5 +1,7 @@
 //! Everything the page can ask for. Paths and ids are checked here or in the module that owns them.
 
+pub(crate) mod chat_queue;
+
 use crate::sidecar_browser::*;
 use crate::storage::{BotItem, Draft, Handoff, Message, Thread};
 use crate::{agents, bots, child_env, diagnostics, fs_watch, git, sidecar_watch, sidecar_window, skills_mcp, App};
@@ -180,6 +182,10 @@ pub fn handler() -> impl Fn(crate::ipc::Invoke) -> bool + Send + Sync + 'static 
         chat_attach,
         thread_messages,
         chat_send,
+        chat_submit,
+        chat_queue_state,
+        chat_steer_waiting,
+        chat_queue_recover,
         chat_cancel,
         interrupted_list,
         interrupted_resume,
@@ -999,7 +1005,7 @@ fn custom_agent_delete(app: Ctx<'_>, id: &str) -> Res<()> {
 }
 
 /// What the composer adds to one message. Everything is optional, so an older page keeps working.
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 struct TurnOptions {
     /// Picked in this chat. Only a bot needs them here: any other chat keeps what `thread_update` was given.
@@ -1013,6 +1019,10 @@ struct TurnOptions {
     page: Option<String>,
     #[serde(skip)]
     action_results: Vec<String>,
+    #[serde(skip)]
+    waiting_id: Option<i64>,
+    #[serde(skip)]
+    skills_prepared: bool,
 }
 
 impl TurnOptions {
@@ -1139,6 +1149,7 @@ impl App {
             None => Vec::new(),
         };
         let slug = bot.as_ref().map(|b| b.slug.as_str());
+        let waiting = options.waiting_id;
         let asked = options.ask(self, &Place { root: Some(&cwd), bot: slug, shared: None }, message)?;
         let skills = skills_mcp::discover(&self.config, &self.db, Some(&cwd), slug, None)?;
         let mut skills = skills_mcp::skills_prompt(&skills);
@@ -1180,7 +1191,7 @@ impl App {
             cwd: &cwd,
             mcp: (&session.servers, &session.path),
             approved,
-            origin: resume.map_or(Origin::New, |(id, _)| Origin::Resume(id)),
+            origin: waiting.map_or_else(|| resume.map_or(Origin::New, |(id, _)| Origin::Resume(id)), Origin::ChatQueued),
             extra_env,
         };
         self.agents.start_chain(&self.db, &self.env, &self.emit, &turn, (&chain, Some(&self.config), &session.limits), move |v| {
@@ -1333,12 +1344,14 @@ fn delete_thread_checked(app: &App, id: i64) -> Res<()> {
     if app.side_chats.is_running(id) {
         return Err("Stop the side chat reply first".into());
     }
-    app.side_chats.guard_idle(id, || app.db.delete_thread(id))?;
-    (app.emit)(
-        "side-chat:state",
-        json!({ "mainThreadId": id, "state": "idle" }),
-    );
-    Ok(())
+    app.chat_queues.guard_empty(id, || {
+        app.side_chats.guard_idle(id, || app.db.delete_thread(id))?;
+        (app.emit)(
+            "side-chat:state",
+            json!({ "mainThreadId": id, "state": "idle" }),
+        );
+        Ok(())
+    })
 }
 
 #[tauri::command(async, root = "crate")]
@@ -1383,6 +1396,26 @@ async fn chat_send(app: Ctx<'_>, handle: tauri::AppHandle, thread_id: i64, messa
     options.run_skills(&app, &handle, &thread, &message).await?;
     options.look(handle).await?;
     app.send(&thread, &message, false, None, options, |_| {}).await
+}
+
+#[tauri::command(root = "crate")]
+async fn chat_submit(app: Ctx<'_>, handle: tauri::AppHandle, thread_id: i64, input: chat_queue::Input) -> Res<()> {
+    chat_queue::submit(&app, handle, thread_id, input).await
+}
+
+#[tauri::command(async, root = "crate")]
+fn chat_queue_state(app: Ctx<'_>, thread_id: i64) -> chat_queue::Snapshot {
+    chat_queue::snapshot(&app, thread_id)
+}
+
+#[tauri::command(async, root = "crate")]
+fn chat_steer_waiting(app: Ctx<'_>, handle: tauri::AppHandle, thread_id: i64, key: String, target: chat_queue::Target) -> Res<()> {
+    chat_queue::steer_waiting(&app, handle, thread_id, &key, target)
+}
+
+#[tauri::command(async, root = "crate")]
+fn chat_queue_recover(app: Ctx<'_>, handle: tauri::AppHandle, thread_id: i64, key: String, retry: bool) -> Res<()> {
+    chat_queue::recover(&app, handle, thread_id, &key, retry)
 }
 
 #[tauri::command(root = "crate")]
@@ -2717,6 +2750,7 @@ mod tests {
             env,
             workspaces: Default::default(),
             agents,
+            chat_queues: Default::default(),
             side_chats: Arc::default(),
             groups: Arc::default(),
             watch: Default::default(),

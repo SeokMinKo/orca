@@ -59,7 +59,7 @@ it('shows the result in a chat whose first message never went out', async () => 
   expect(cards()).toHaveLength(1)
 })
 
-it('shows the result after creating a brand-new thread whose chat_send stops on takeover', async () => {
+it('shows the result after creating a brand-new thread whose submission stops on takeover', async () => {
   let created = false
   const fresh = { id: 1, kind: 'worktree', scope: workspace, title: 'Chat', agentId: 'claude', mode: 'read', sessionRef: null, updatedAt: 0 }
   await mount(<Chat />, chatOf([], (command) => {
@@ -68,7 +68,7 @@ it('shows the result after creating a brand-new thread whose chat_send stops on 
       created = true
       return fresh
     }
-    if (command === 'chat_send') return Promise.reject(new Error('Browser action stopped (takeover_required)'))
+    if (command === 'chat_submit') return Promise.reject(new Error('Browser action stopped (takeover_required)'))
     return undefined
   }))
   await fill('Message', 'Run takeover')

@@ -35,6 +35,7 @@ pub(crate) struct App {
     pub ptys: pty::PtyManager,
     pub sidecar_cmd: Arc<sidecar_cmd::SidecarCmdManager>,
     pub agents: Arc<agents::AgentRunner>,
+    pub chat_queues: commands::chat_queue::Queues,
     pub side_chats: Arc<orca_lite_core::side_chat::SideChatRunner>,
     pub groups: Arc<orca_lite_core::group_chat::GroupRunner>,
     pub watch: fs_watch::WatchManager,
@@ -212,6 +213,7 @@ pub fn run() {
                 env,
                 workspaces: git::Workspaces::default(),
                 agents,
+                chat_queues: Default::default(),
                 side_chats: Arc::default(),
                 groups: Arc::default(),
                 watch: fs_watch::WatchManager::default(),
@@ -346,7 +348,9 @@ mod isolated_qa {
         assert_eq!(scene(true, path, "27"), Some(27));
         assert_eq!(scene(true, path, "28"), Some(28));
         assert_eq!(scene(true, path, "29"), Some(29));
-        assert_eq!(scene(true, path, "30"), None);
+        assert_eq!(scene(true, path, "30"), Some(30));
+        assert_eq!(scene(false, path, "30"), None);
+        assert_eq!(scene(true, path, "31"), None);
         assert_eq!(scene(false, path, "7"), None);
         assert_eq!(scene(true, Path::new("/private/tmp/data"), "7"), None);
         assert_eq!(scene(true, path, "999"), None);

@@ -22,6 +22,8 @@ pub const PHASE11A: u8 = 27;
 pub const PHASE11B: u8 = 28;
 /// Phase 12 live E2E: drag quote bar, smart right-click menu, status bar Prefill/Decode TPS & Cache Hit, Sidecar `:cmd` PTY & AI bridge, and header Sidecar toggle.
 pub const PHASE12: u8 = 29;
+/// Hidden synthetic probe for FIFO waiting and Codex steering.
+pub const CHAT_STEER: u8 = 30;
 
 pub fn scene(hidden: bool, data: &Path, value: &str) -> Option<u8> {
     let folder = data.parent()?;
@@ -31,7 +33,7 @@ pub fn scene(hidden: bool, data: &Path, value: &str) -> Option<u8> {
     {
         return None;
     }
-    value.parse().ok().filter(|n| *n <= PHASE12)
+    value.parse().ok().filter(|n| *n <= CHAT_STEER)
 }
 
 #[cfg(target_os = "macos")]
