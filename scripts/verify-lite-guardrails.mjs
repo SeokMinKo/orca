@@ -354,6 +354,8 @@ const REQUIRED_CODE = [
   [COMPONENTS + 'skills/SkillsPage.tsx', null, /useEffect\(\(\) => browser\.onActionsChanged\(\(\) => \{ void picked\.reload\(\) \}\), \[picked\.reload\]\)/, WAVE_A_HYGIENE],
   [COMPONENTS + 'settings/SettingsPage.tsx', null, /await refreshAgents\(\)\s*await onSaved\(\)[\s\S]*void refreshAgents\(\)\s*void defaults\.reload\(\)/, WAVE_A_HYGIENE],
   [COMPONENTS + 'chat/ChatPane.tsx', null, /^(?![\s\S]*<(?:Agent|Mode|Model)Picker [^\n]*(?:disabled|locked)=\{[^}\n]*\bkind\b)[\s\S]*const locked = thread\?\.fenced \? '[^'\n]+' : running \? '[^'\n]+' : undefined\n[\s\S]*<AgentPicker value=\{agentId\} disabled=\{!!locked\}[^\n]*\n\s*<ModePicker value=\{mode\} disabled=\{!!locked\}[\s\S]*<ModelPicker [^\n]*locked=\{locked\} save=\{setModel\} \/>\n\s*\{skillPicker\.button\}/, CHOICES],
+  ['src/renderer/src/App.tsx', null, /^(?![\s\S]*\b(?:useChatQueue|flushChatQueue)\b)/, 'waiting requests have a single backend dispatcher'],
+  [COMPONENTS + 'chat/ChatPane.tsx', null, /^(?![\s\S]*\b(?:enqueue|flush|useQueue)\b)[\s\S]*call\('chat_submit'/, 'chat submissions use the backend queue'],
   [PAGE_CHAT, null, /const locked = running \? '[^'\n]+' : undefined\n[\s\S]*<ModePicker value=\{mode\} disabled=\{!selected \|\| !!locked\}[\s\S]*<ModelPicker [^\n]*locked=\{locked\}[\s\S]*\{skills\.button\}/, CHOICES],
   [COMPONENTS + 'shell/Floating.tsx', null, /createPortal\([\s\S]*role="dialog"[\s\S]*className="fixed z-\[60\] [^"]*"[\s\S]*document\.body\)/, CHOICES],
   [PICKER, null, /^(?![\s\S]*(?:className="[^"]*\babsolute\b|pointer-events-none))[\s\S]*<Floating anchor=\{mode === 'word' \? field : trigger\} label="Skills"[\s\S]*aria-label="Skills"[^>]*\n\s*disabled=\{!!locked\}/, CHOICES],

@@ -5,9 +5,7 @@ import { expect, it } from 'vitest'
 import type { Limit } from '@/lib/ipc'
 import { useAgentReports } from '@/lib/status-line'
 import { DEFAULT_SETTINGS, useApp } from '@/store/app-store'
-import { useChatQueue } from '@/lib/chat-queue'
-import { button, fill, mount, pickOption, press, type as pressKey, workspace } from '@/test-fixture'
-import { until } from '@/test-setup'
+import { button, fill, mount, pickOption, press, workspace } from '@/test-fixture'
 import { ChatPane } from './ChatPane'
 
 it('shows tool failures and actions, then opens and approves a linked Ask chat', async () => {
@@ -253,77 +251,4 @@ it('keeps what is typed while a decision is on its way', async () => {
   await fill('Message', 'and then')
   await act(async () => decided!())
   expect(document.querySelector<HTMLTextAreaElement>('[aria-label="Message"]')!.value).toBe('and then')
-})
-
-function Queueing() {
-  useChatQueue()
-  return <ChatPane kind="worktree" scope="/w/queue" placeholder="Ask" />
-}
-
-/** A chat whose reply runs until it is stopped or `end` is called. */
-async function busy(mode = 'edit') {
-  const calls: [string, unknown][] = []
-  let last = { ...row, status: 'running', permissionMode: mode, sessionId: 's' }
-  const end = (status: string) => act(async () => {
-    last = { ...last, status }
-    await emit('agent://done', { threadId: 4, messageId: 9, status, error: null })
-  })
-  await mount(<Queueing />, (command, args) => {
-    calls.push([command, args])
-    if (command === 'threads_list') return [{ ...thread, kind: 'worktree', scope: '/w/queue', mode }]
-    if (command === 'thread_messages') return [last]
-    if (command === 'chat_send') last = { ...last, id: last.id + 2, status: 'running' }
-  })
-  const box = document.querySelector('[aria-label="Message"]')!
-  const say = async (text: string, init: KeyboardEventInit = {}) => {
-    await fill('Message', text)
-    await pressKey('Enter', init, box)
-  }
-  return { end, say, sent: () => calls.filter(([name]) => name === 'chat_send').map(([, args]) => (args as { message: string }).message),
-    stopped: () => calls.some(([name]) => name === 'chat_cancel') }
-}
-const waitingTexts = () => [...document.querySelectorAll('[aria-label="Waiting messages"] li')].map((node) => node.textContent)
-
-it('lets messages wait for the reply and sends them one by one', async () => {
-  const { end, say, sent, stopped } = await busy()
-  await say('first')
-  await say('second')
-  expect(waitingTexts()).toHaveLength(2)
-  expect([sent(), stopped()]).toEqual([[], false])
-  await end('done')
-  await until('the first', () => sent().length === 1)
-  await end('done')
-  await until('the second', () => sent().length === 2)
-  expect(sent()).toEqual(['first', 'second'])
-  expect(waitingTexts()).toEqual([])
-})
-
-it('steers with Ctrl+Enter: stops the reply and sends ahead of what waits', async () => {
-  const { end, say, sent, stopped } = await busy()
-  await say('later')
-  await say('turn left', { ctrlKey: true })
-  await until('the stop', stopped)
-  expect(sent()).toEqual([])
-  await end('cancelled')
-  await until('the steering message', () => sent().length > 0)
-  expect([stopped(), sent()]).toEqual([true, ['turn left']])
-  expect(waitingTexts()).toHaveLength(1)
-})
-
-it('holds what waits after the user stopped the reply', async () => {
-  const stoppedChat = await busy()
-  await stoppedChat.say('later')
-  await stoppedChat.end('cancelled')
-  expect(stoppedChat.sent()).toEqual([])
-  expect(waitingTexts()).toHaveLength(1)
-  await press('Send now')
-  await until('the message', () => stoppedChat.sent().length === 1)
-})
-
-it('does not pass over a plan that waits for approval', async () => {
-  const { say, end, sent } = await busy('ask')
-  await say('later')
-  await end('done')
-  expect(sent()).toEqual([])
-  expect(button('Approve & Apply').disabled).toBe(false)
 })

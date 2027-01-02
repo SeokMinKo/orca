@@ -52,7 +52,8 @@ const refresh = (id: number) => act(() => emit('agent://done', {
   threadId: id, messageId: id + 100, status: 'done', error: null
 }))
 const composer = (name: string) => [...document.querySelectorAll('textarea')]
-  .find((node) => node.getAttribute('aria-label') === `Message ${name}` || node.placeholder === `Message ${name}`)
+  .find((node) => node.getAttribute('aria-label') === `Message ${name}` || node.placeholder === `Message ${name}`
+    || (node.getAttribute('aria-label') === 'Message' && node.placeholder.startsWith('Enter waits')))
 
 it('opens scoped chat rows directly, with independent disclosures and a blank entry point', async () => {
   await mount(<BotsPage />, fixture().answer)

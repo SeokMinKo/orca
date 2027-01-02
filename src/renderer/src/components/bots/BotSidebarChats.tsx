@@ -3,6 +3,7 @@ import { ChevronDown, ChevronRight, MessageSquare, Plus } from 'lucide-react'
 import { call, log, type Bot, type BotSidebarThread } from '@/lib/ipc'
 import { useLoad } from '@/lib/use-load'
 import { LoadingSpinner } from '@/components/ui/LoadingSpinner'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { ErrorNote, IconButton, SideRow } from '../shell/common'
 import { BotAvatar } from './BotAvatar'
 
@@ -195,27 +196,35 @@ export function BotSidebarChats({
                 const label = duplicate ? `${name} (chat ${id})` : name
                 return (
                   <li key={id} className="flex min-w-0 items-center">
-                    <SideRow
-                      active={currentId === id}
-                      data-bot-chat-id={id}
-                      aria-label={running ? `${label} · Replying` : label}
-                      title={duplicate ? label : title}
-                      detail={duplicate ? (
-                        <span aria-hidden="true" className="block wrap-anywhere whitespace-normal tabular-nums">#{id}</span>
-                      ) : undefined}
-                      className="min-w-0 flex-1 py-1"
-                      icon={running ? <LoadingSpinner className="size-3 shrink-0" />
-                        : <MessageSquare aria-hidden className="size-3 shrink-0 text-muted-foreground" />}
-                      onClick={() => onOpenChat(id)}
-                    >
-                      {name}
-                    </SideRow>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <SideRow
+                          active={currentId === id}
+                          data-bot-chat-id={id}
+                          aria-label={running ? `${label} · Replying` : label}
+                          title={duplicate ? label : title}
+                          detail={duplicate ? (
+                            <span aria-hidden="true" className="block wrap-anywhere whitespace-normal tabular-nums">#{id}</span>
+                          ) : undefined}
+                          className="min-w-0 flex-1 py-1"
+                          icon={running ? <LoadingSpinner className="size-3 shrink-0" />
+                            : <MessageSquare aria-hidden className="size-3 shrink-0 text-muted-foreground" />}
+                          onClick={() => onOpenChat(id)}
+                        >
+                          {name}
+                        </SideRow>
+                      </TooltipTrigger>
+                      <TooltipContent side="right" collisionPadding={8} wrap="normal"
+                        className="max-w-[min(24rem,calc(100vw-2rem))] wrap-anywhere motion-reduce:animate-none">
+                        {duplicate ? label : name}
+                      </TooltipContent>
+                    </Tooltip>
                     {sort === 'fixed' && (
                       <>
-                        <IconButton label={`Move ${label} up`} disabled={index === 0} onClick={() => move(index, -1)}>
+                        <IconButton label="Move chat up" aria-label={`Move ${label} up`} disabled={index === 0} onClick={() => move(index, -1)}>
                           <ChevronDown className="rotate-180" />
                         </IconButton>
-                        <IconButton label={`Move ${label} down`} disabled={index === ordered.length - 1} onClick={() => move(index, 1)}>
+                        <IconButton label="Move chat down" aria-label={`Move ${label} down`} disabled={index === ordered.length - 1} onClick={() => move(index, 1)}>
                           <ChevronDown />
                         </IconButton>
                       </>

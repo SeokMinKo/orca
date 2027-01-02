@@ -39,6 +39,18 @@ const MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
 const STDERR_TAIL: usize = 4 * 1024;
 
+const REPLY_LIMIT_ERROR: &str = "The reply exceeds the storage limit. Only the beginning was saved.";
+
+fn append_reply(content: &mut String, text: &str, overflow: &mut bool) -> bool {
+    // Two maximum-size items can be separated by the parser's blank line.
+    *overflow |= content.len() + text.len() > MAX_REPLY_BYTES + "\n\n".len();
+    if *overflow {
+        return false;
+    }
+    content.push_str(text);
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Kind {
     Claude,
@@ -1338,6 +1350,7 @@ impl Job {
         let mut signals = fallback::Signals::default();
         let mut midway = false;
         let mut incomplete = false;
+        let mut reply_overflow = false;
         let mut cancelled = false;
         let mut silent = false;
         let mut codex_completed = false;
@@ -1412,8 +1425,7 @@ impl Job {
                     let mut partial = lock(&self.partial);
                     // What is stored has no blank start, and the steps count from there.
                     let text = if partial.content.is_empty() { text.trim_start().to_owned() } else { text };
-                    if partial.content.len() + text.len() <= MAX_REPLY_BYTES {
-                        partial.content.push_str(&text);
+                    if append_reply(&mut partial.content, &text, &mut reply_overflow) {
                         partial.progress.text(&text);
                         partial.unsaved = true;
                         self.chunk(json!({ "text": text }));
@@ -1579,6 +1591,10 @@ impl Job {
         signals.note(&stderr, diagnostics::now_ms());
         if let Some(text) = &failure {
             signals.note(text, diagnostics::now_ms());
+        }
+        if reply_overflow {
+            diagnostics::log("warn", "agent_reply_limit_exceeded", json!({"thread":self.thread_id,"message":self.message_id}));
+            failure = Some(REPLY_LIMIT_ERROR.into());
         }
         let (status, error) = if cancelled && !codex_completed {
             ("cancelled", None)
@@ -2237,6 +2253,7 @@ pub(crate) async fn run_isolated(
     };
     let mut failure: Option<String> = None;
     let mut cancelled = false;
+    let mut reply_overflow = false;
 
     if let Some(stdout) = child.stdout.take() {
         let parser = Parser::new(kind);
@@ -2248,8 +2265,7 @@ pub(crate) async fn run_isolated(
             Event::Started => {}
             Event::Text(text) => {
                 let mut state = lock(&buf);
-                if state.content.len() + text.len() <= MAX_REPLY_BYTES {
-                    state.content.push_str(&text);
+                if append_reply(&mut state.content, &text, &mut reply_overflow) {
                     state.unsaved = true;
                     drop(state);
                     on_text(&text);
@@ -2344,6 +2360,10 @@ pub(crate) async fn run_isolated(
         }
     }
     let ok = status.as_ref().is_ok_and(|s| s.success());
+    if reply_overflow {
+        diagnostics::log("warn", "isolated_reply_limit_exceeded", json!({"agent":exec.target.agent_id}));
+        failure = Some(REPLY_LIMIT_ERROR.into());
+    }
     let (status, error) = if cancelled {
         ("cancelled", None)
     } else if let Some(reason) = failure {
@@ -2447,8 +2467,9 @@ async fn ask_once_inner(
     diagnostics::log("info", "agent_asked_once", json!({"agent":target.agent_id,"model":target.model,"effort":target.effort,"pid":child.id()}));
     let (mut stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take().ok_or("The agent has no output")?, child.stderr.take());
     let (mut answer, mut failure) = (String::new(), None);
+    let mut reply_overflow = false;
     let mut on_event = |event| match event {
-        Event::Text(text) if answer.len() + text.len() <= MAX_REPLY_BYTES => answer.push_str(&text),
+        Event::Text(text) => { append_reply(&mut answer, &text, &mut reply_overflow); },
         Event::Failed(reason) => failure = Some(reason),
         _ => {}
     };
@@ -2466,6 +2487,10 @@ async fn ask_once_inner(
         .await
         .map_err(|_| format!("{} did not answer within {} s", target.agent_id, limit.as_secs()))?;
     let ok = status.as_ref().is_ok_and(|s| s.success());
+    if reply_overflow {
+        diagnostics::log("warn", "one_shot_reply_limit_exceeded", json!({"agent":target.agent_id}));
+        return Err(REPLY_LIMIT_ERROR.into());
+    }
     match failure {
         None if ok && !answer.trim().is_empty() => Ok(answer),
         Some(reason) => Err(reason),
@@ -3328,6 +3353,30 @@ exit 17
         let calls = fs::read_to_string(fixture.tmp.path().join("calls")).unwrap();
         assert_eq!(calls.lines().count(), 1);
         assert!(calls.starts_with("exec "));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reply_limit_preserves_two_full_items_and_fails_on_missing_output() {
+        let left = "é".repeat(1024 * 1024);
+        let right = "界".repeat(699_050) + "é";
+        assert_eq!((left.len(), right.len()), (2_097_152, 2_097_152));
+        let expected = format!("{left}\n\n{right}");
+        let f = fixture("codex", r#"cat >/dev/null; cat "$PWD/reply.jsonl""#);
+        for overflow in [false, true] {
+            let thread = f.thread("codex");
+            let mut reply = Vec::new();
+            for text in [&left, &right].into_iter().chain(overflow.then_some(&"é".to_owned())) {
+                reply.push(json!({"type":"item.completed","item":{"type":"agent_message","text":text}}).to_string());
+            }
+            fs::write(f.tmp.path().join("reply.jsonl"), reply.join("\n") + "\n").unwrap();
+            let (started, done) = f.start(thread, "question");
+            started.unwrap();
+            let outcome = tokio::time::timeout(Duration::from_secs(10), done).await.unwrap().unwrap();
+            assert_eq!(outcome.status, if overflow { "failed" } else { "done" });
+            assert_eq!(outcome.content.len(), 4_194_306);
+            assert!(outcome.content == expected, "the saved reply differs from the two full items");
+        }
     }
 
     #[cfg(unix)]

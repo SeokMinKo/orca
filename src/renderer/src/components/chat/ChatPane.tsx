@@ -2,7 +2,7 @@ import { Fragment, useEffect, useLayoutEffect, useRef, useState, type MouseEvent
 import { createPortal } from 'react-dom'
 import {
   TriangleAlert, ArrowUp, ChevronRight, Copy, CornerDownRight, FolderOpen, Globe, ImagePlus, Lightbulb, ListCollapse, Lock, MessageSquarePlus, MessagesSquare,
-  Pencil, RotateCcw, Search, Square, SquareTerminal, Terminal, TextQuote, Trash2, Wrench, X
+  Pencil, RotateCcw, Search, Square, SquareTerminal, Terminal, TextQuote, Trash2, Wrench
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
@@ -17,12 +17,13 @@ import {
 } from '@/components/ui/select'
 import { browser } from '@/lib/browser'
 import { assignChatDraft, chatDraftKey, clearChatDraft, editChatDraft, readChatDraft, updateChatDraft, useChatDraft } from '@/lib/chat-drafts'
+import { clearPreviousWaiting, dismissPreviousWaiting, usePreviousWaiting } from '@/lib/chat-queue'
 import { JUMP_EVENT, JUMP_MS } from '@/lib/chat-jump'
 import { useOutline } from '@/lib/chat-outline'
 import { EDITABLE, looksLikeCommand, quoted, readSelection, webAddress, type ChatSelection } from '@/lib/chat-selection'
 import { markSeen } from '@/lib/chat-states'
 import { keptMap } from '@/lib/kept'
-import { FILE_MANAGERS, formatShortcut, thisComputer } from '@/lib/keyboard/shortcut-platform'
+import { chatEnter, FILE_MANAGERS, formatShortcut, thisComputer } from '@/lib/keyboard/shortcut-platform'
 import { ImeTextarea } from '@/lib/text-input/ime/ime-text-field'
 import { compact, dollars, fullTime, startStamp, timeAgo } from '@/lib/format'
 import {
@@ -744,6 +745,7 @@ function ChatPaneContent({ kind, scope, defaults, placeholder, onChanged, botCha
     && message.toolCalls?.some((tool) => tool.status === 'failed' && tool.name.includes('_'))) ?? false
   const servers = useLoad(`mcp-names:${kind}:${scope}:${asksServers}`, () => (asksServers ? serverNames(kind, scope) : Promise.resolve([])))
   const threadId = thread?.id
+  const previousWaiting = usePreviousWaiting(threadId)
   const draftKey = chatDraftKey(kind, scope, typeof selection === 'number' ? selection : threadId)
   const { text: draft, view, withView, sending, confirm } = useChatDraft(draftKey)
   const activeDraft = useRef(draftKey)
@@ -963,7 +965,7 @@ function ChatPaneContent({ kind, scope, defaults, placeholder, onChanged, botCha
   useEffect(() => {
     if (asked === null || !ready) return
     useApp.setState({ ask: null })
-    if (thread?.fenced || sending || confirm || !agentId) {
+    if (thread?.fenced || sending || confirm || (asked.context && !asked.approvedContext) || !agentId) {
       type(draft ? `${draft}\n\n${asked.prompt}` : asked.prompt)
       if (asked.context) attach(asked.context)
       toast.info(t('Added to your message'), { description: agentId ? t('Send it when this reply is done.') : t('Choose an agent first.') })
@@ -971,7 +973,7 @@ function ChatPaneContent({ kind, scope, defaults, placeholder, onChanged, botCha
       void send(asked.prompt, asked.context ?? null)
     }
   })
-  const locked = thread?.fenced ? t("Worker fenced: this chat is read-only") : running ? t("Agent, access, and model settings are locked during this reply") : undefined
+  const locked = thread?.fenced ? t('Worker fenced: this chat is read-only') : running ? t('Agent, access, and model settings are locked during this reply') : undefined
   const field = useRef<HTMLTextAreaElement>(null)
   const composerInsert = useApp((state) => state.mainComposerInsert)
   /** Adds this below what is typed already, and never sends it. */
@@ -1189,6 +1191,26 @@ function ChatPaneContent({ kind, scope, defaults, placeholder, onChanged, botCha
           void send()
         }}
       >
+        {thread && !thread.fenced && previousWaiting.length > 0 && (
+          <section aria-label="Review previous waiting messages" className="scrollbar-sleek mx-6 mb-2 grid max-h-56 gap-1 overflow-auto @max-xs:mx-2">
+            <p className="text-2xs text-muted-foreground">Check whether these messages were sent before adding them again.</p>
+            {previousWaiting.map((entry) => (
+              <div key={entry.id} className="flex items-center gap-2 rounded-md border border-border bg-card px-3 py-1.5">
+                <p className="min-w-0 flex-1 truncate text-xs" title={entry.text}>{entry.text}</p>
+                <Button type="button" size="sm" variant="ghost" disabled={Boolean(draft.trim())}
+                  onClick={() => {
+                    editChatDraft(draftKey, {
+                      text: entry.text,
+                      view: entry.options?.context,
+                      withView: entry.options?.includeContext !== false
+                    })
+                    field.current?.focus()
+                  }}>Review in composer</Button>
+                <Button type="button" size="sm" variant="ghost" onClick={() => dismissPreviousWaiting(thread.id, entry.id)}>Dismiss</Button>
+              </div>
+            ))}
+          </section>
+        )}
         {thread && !thread.fenced && queue.data && <WaitingRequests threadId={thread.id} queue={queue.data} />}
         <div className="mx-6 rounded-xl border border-chat-composer-border bg-chat-composer-surface shadow-xs @max-xs:mx-2 focus-within:border-ring"
           onDragOver={(event) => { if (event.dataTransfer.types.includes('Files')) event.preventDefault() }}
@@ -1215,12 +1237,11 @@ function ChatPaneContent({ kind, scope, defaults, placeholder, onChanged, botCha
             }}
             onSelect={(event) => skillPicker.look(event.currentTarget)}
             onKeyDown={(event) => {
-              const steer = event.key === 'Enter' && event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey
-              if (!steer && skillPicker.onKeyDown(event)) return
-              if (event.key === 'Enter' && !event.shiftKey && !event.metaKey && !event.altKey && !event.nativeEvent.isComposing) {
-                event.preventDefault()
-                if (!event.repeat) void send(draft, undefined, steer)
-              }
+              const action = chatEnter(event.nativeEvent)
+              if (action !== 'steer' && skillPicker.onKeyDown(event)) return
+              if (!action) return
+              event.preventDefault()
+              if (!event.repeat) void send(draft, undefined, action === 'steer')
             }}
             onPaste={(event) => {
               const files = [...event.clipboardData.files]
@@ -1259,14 +1280,10 @@ function ChatPaneContent({ kind, scope, defaults, placeholder, onChanged, botCha
               </span>
             )}
             <div className="flex-1" />
-            {running && draft.trim() && !thread?.fenced && !(mode === 'ask' && !native) ? (
-              <>
-                {mode === 'ask' && !native ? null : (
-                  <Button type="button" size="sm" variant="outline" title="Ctrl+Enter" onClick={() => void send(undefined, undefined, true)}>
-                    <CornerDownRight /> {t('Steer')}
-                  </Button>
-                )}
-              </>
+            {queue.data?.target && draft.trim() && !thread?.fenced && !(mode === 'ask' && !native) ? (
+              <Button type="button" size="sm" variant="outline" title={formatShortcut('Ctrl+Enter')} onClick={() => void send(undefined, undefined, true)}>
+                <CornerDownRight /> {t('Steer')}
+              </Button>
             ) : null}
             {running && (
               <Button
@@ -1318,6 +1335,7 @@ function ChatPaneContent({ kind, scope, defaults, placeholder, onChanged, botCha
             call('thread_delete', { id: deleting.id })
               .then(() => {
                 clearSideChatDraft(deleting.id)
+                clearPreviousWaiting(deleting.id)
                 clearChatDraft(chatDraftKey(kind, scope, deleting.id))
                 if (!botChats && latestSelection.current === selection) setChosen(null)
                 return reloadThreads()

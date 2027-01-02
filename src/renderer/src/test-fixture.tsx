@@ -4,7 +4,7 @@ import { createRoot } from 'react-dom/client'
 import { toast } from 'sonner'
 import { afterEach } from 'vitest'
 import { TooltipProvider } from './components/ui/tooltip'
-import { useQueue } from './lib/chat-queue'
+import { useDrafts } from './lib/chat-drafts'
 import { useChatStates } from './lib/chat-states'
 import type { Message } from './lib/ipc'
 import { rereadKept } from './lib/kept'
@@ -37,7 +37,7 @@ afterEach(() => {
   toast.dismiss()
   localStorage.clear()
   rereadKept()
-  useQueue.setState({}, true)
+  useDrafts.setState(new Map(), true)
   useChatStates.setState({ chats: [] })
 })
 

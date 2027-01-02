@@ -22,15 +22,14 @@ import {
   type Handoff
 } from '@/lib/ipc'
 import { groupChat } from '@/lib/group-chat'
+import { keptMap } from '@/lib/kept'
 import { useLoad } from '@/lib/use-load'
 import { preferredAgent, useApp } from '@/store/app-store'
 import { t } from '@/lib/i18n'
-import { FullAccessBadge } from '../chat/AgentPicker'
 import { ChatPane, type BotChatNavigation } from '../chat/ChatPane'
 import { ContentHeader, Empty, ErrorNote, FormDialog, IconButton, PillTab, SideHeading, SideRow } from '../shell/common'
 import { Frame } from '../shell/Frame'
 import { SidecarToggle } from '../shell/SidecarToggle'
-import { BotAvatar } from './BotAvatar'
 import { GroupChat } from './GroupChat'
 import { GroupDefaultsDialog, GroupDialog } from './GroupDialogs'
 import { BotSidebarChats } from './BotSidebarChats'
@@ -50,6 +49,7 @@ const VIEWS: { view: View; label: string }[] = [
 ]
 const HANDOFFS = ':handoffs'
 const GROUP = ':group:'
+const opened = keptMap<number | 'new'>('chat-open')
 // Outlives the page, so coming back opens the same bot.
 let lastOpen: { bot: string | null; view: View } = { bot: null, view: 'chat' }
 
@@ -379,7 +379,12 @@ export function BotsPage() {
   const sidebarChats = useLoad('bot-sidebar-chats', loadBotChats)
   const { data: chatSnapshot, reload: reloadChats } = sidebarChats
   const [expandedBots, setExpandedBots] = useState(() => new Map<string, boolean>())
-  const [chatChoices, setChatChoices] = useState(() => new Map<string, ChatChoice>())
+  const [chatChoices, setChatChoices] = useState(() => new Map<string, ChatChoice>(
+    opened.all().filter(([key]) => key.startsWith('bot:')).map(([key, id]) => [key.slice(4), { id }])
+  ))
+  useEffect(() => {
+    for (const [slug, choice] of chatChoices) opened.set(`bot:${slug}`, choice.id)
+  }, [chatChoices])
   const [importing, setImporting] = useState(false)
   const [selected, setSelected] = useState(lastOpen.bot)
   const [view, setView] = useState<View>(lastOpen.view)
@@ -439,7 +444,7 @@ export function BotsPage() {
       if (!found) return
       next = { id: currentChoice.id }
     } else {
-      if (currentChoice?.id === 'new' || found) return
+      if (currentChoice?.id === 'new' || found || (!currentChoice && currentChats.length === 0)) return
       next = { id: currentChats[0]?.id ?? 'new' }
     }
     setChatChoices((previous) => previous.get(shown) === currentChoice ? new Map(previous).set(shown, next) : previous)

@@ -16,6 +16,11 @@ export const isPrimaryMod = (event: { metaKey: boolean; ctrlKey: boolean }): boo
 export const isShortcutKey = (event: { key: string; code: string }, letter: string): boolean =>
   event.key.toLowerCase() === letter || !/^[\x20-\x7e]$/.test(event.key) && event.code === `Key${letter.toUpperCase()}`
 
+export function chatEnter(event: Pick<KeyboardEvent, 'key' | 'ctrlKey' | 'metaKey' | 'altKey' | 'shiftKey' | 'isComposing'>): 'send' | 'steer' | undefined {
+  if (event.key !== 'Enter' || event.shiftKey || event.metaKey || event.altKey || event.isComposing) return undefined
+  return event.ctrlKey ? 'steer' : 'send'
+}
+
 export const thisComputer = (): string => (isMac() ? t('this Mac') : t('this computer'))
 /** For a menu that says the same on every system. */
 export const FILE_MANAGERS = 'Finder / 탐색기'

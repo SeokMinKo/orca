@@ -1689,6 +1689,48 @@ mod tests {
     }
 
     #[test]
+    fn upgrading_chat_storage_preserves_remote_data_and_legacy_sidebar_sequence() {
+        for (version, candidate) in [(14, false), (15, false), (16, false), (15, true)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("chat.db");
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&MIGRATIONS[..if candidate { 13 } else { version }].concat()).unwrap();
+            if candidate {
+                conn.execute_batch(MIGRATIONS[16]).unwrap();
+                conn.execute_batch(MIGRATIONS[17]).unwrap();
+                conn.execute_batch("UPDATE thread_id_sequence SET last_id=120").unwrap();
+            }
+            if !candidate && version >= 15 {
+                conn.execute_batch("INSERT INTO group_rooms(id,title,created_at,updated_at) VALUES(1,'Room',1,1);
+                    INSERT INTO group_messages(room_id,kind,content,status,created_at) VALUES(1,'message','history','done',1)").unwrap();
+            }
+            conn.execute_batch("INSERT INTO threads(id,kind,scope,title,agent_id,mode,created_at,updated_at)
+                    VALUES (5,'bot','a','Existing','codex','read',10,30);
+                INSERT INTO messages(id,thread_id,role,content,status,created_at) VALUES(10,5,'assistant','running','running',30)").unwrap();
+            if !candidate && version == 16 {
+                conn.execute_batch("UPDATE messages SET progress_json='[{}]' WHERE id=10").unwrap();
+            }
+            conn.pragma_update(None, "user_version", version).unwrap();
+            drop(conn);
+            let db = Db::open(&path).unwrap();
+            {
+                let conn = db.conn();
+                assert_eq!(dump(&conn, "PRAGMA user_version"), ["Integer(18)"]);
+                assert!(dump(&conn, "PRAGMA foreign_key_check").is_empty());
+                assert_eq!(dump(&conn, "SELECT progress_json FROM messages WHERE id=10"),
+                    if version == 16 { ["Text(\"[{}]\")"] } else { ["Text(\"[]\")"] });
+                if !candidate && version >= 15 {
+                    assert_eq!(dump(&conn, "SELECT content FROM group_messages"), ["Text(\"history\")"]);
+                }
+                conn.execute_batch("UPDATE messages SET status='done' WHERE id=10").unwrap();
+                assert_eq!(dump(&conn, "SELECT kind FROM events WHERE subject=5"), ["Text(\"chat.done\")"]);
+            }
+            let chat = db.create_thread("bot", "a", "codex", "read").unwrap();
+            assert_eq!(chat.id, if candidate { 121 } else { 6 });
+        }
+    }
+
+    #[test]
     fn an_unknown_partial_v14_chat_layout_is_left_intact() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("partial-v14.db");

@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { useApp } from '@/store/app-store'
+import { chatEnter } from './keyboard/shortcut-platform'
 import { onShortcut } from './shortcuts'
 
 afterEach(() => {
@@ -25,4 +26,17 @@ it('leaves the keys of a shell to a terminal on Windows', () => {
   expect(useApp.getState().paletteOpen).toBe(true)
   press('q', false)
   expect(useApp.getState().quitting).toBe(true)
+})
+
+it.each<{ input: KeyboardEventInit; action?: 'send' | 'steer' }>([
+  { input: {}, action: 'send' },
+  { input: { ctrlKey: true }, action: 'steer' },
+  { input: { metaKey: true } },
+  { input: { ctrlKey: true, metaKey: true } },
+  { input: { shiftKey: true } },
+  { input: { ctrlKey: true, shiftKey: true } },
+  { input: { isComposing: true } },
+  { input: { ctrlKey: true, isComposing: true } }
+])('resolves composer Enter according to its modifiers and IME state ($input)', ({ input, action }) => {
+  expect(chatEnter(new KeyboardEvent('keydown', { key: 'Enter', ...input }))).toBe(action)
 })

@@ -51,6 +51,15 @@ it('passes on this repository', () => {
   expect(repo.size).toBeGreaterThan(100)
 })
 
+it('rejects a second waiting dispatcher or a direct composer send', () => {
+  const app = 'src/renderer/src/App.tsx'
+  const pane = 'src/renderer/src/components/chat/ChatPane.tsx'
+  expect(edited(app, 'export function App(', 'const useChatQueue = true\nexport function App('))
+    .toContain('waiting requests have a single backend dispatcher')
+  expect(edited(pane, "call('chat_submit'", "call('chat_send'"))
+    .toContain('chat submissions use the backend queue')
+})
+
 it.each([
   ['components/shell/View.test.tsx', 'await settle(20)'],
   ['Page.test.ts', 'await new Promise(r => setTimeout(r, 20))'],

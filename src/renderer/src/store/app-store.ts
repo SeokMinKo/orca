@@ -164,7 +164,7 @@ type State = {
   statusLineRun: StatusLineRun | null
   settingsSection: SettingsSection
   /** A question from a sidecar with what the user saw there, until the chat it is for sends it. */
-  ask: { kind: ThreadKind; scope: string; prompt: string; context?: SidecarViewContext } | null
+  ask: { kind: ThreadKind; scope: string; prompt: string; context?: SidecarViewContext; approvedContext?: true } | null
   /** By chat of a bot: the agent and access picked there instead of the bot's own, until the app closes. */
   picks: Record<number, { agentId: string; mode: AccessMode }>
   /** Goes up with every turn begun here, for lists that show who is working. */
@@ -397,7 +397,7 @@ export function askInChat(wanted: string | null, prompt: string, view: Pick<Turn
     report(t('Could not send this to a chat'), t('What you saw in the sidecar did not come with the question'))
     return
   }
-  useApp.setState({ ask: { kind: bot ? 'bot' : 'worktree', scope, prompt, context } })
+  useApp.setState({ ask: { kind: bot ? 'bot' : 'worktree', approvedContext: true, scope, prompt, context } })
   if (bot) {
     openBot(bot, 'chat')
   } else {

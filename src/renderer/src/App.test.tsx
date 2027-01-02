@@ -492,7 +492,7 @@ it('lets a question wait while the chat is busy', async () => {
   ANSWERS.thread_messages = [{ ...message, role: 'assistant', status: 'running' }]
   await reopenChat()
   await act(() => emit('sidecar://ask-bot', { bot: null, prompt: 'Later' }))
-  await until('the waiting question is submitted', () => calls.some(([name, args]) => name === 'chat_submit' && (args?.input as { message?: string } | undefined)?.message === 'Later'))
+  await until('the waiting question is submitted', () => sent().some(({ message }) => message === 'Later'))
   expect(calls.some(([name]) => name === 'chat_send')).toBe(false)
 })
 
@@ -731,16 +731,12 @@ it('sends nothing when what shows cannot be read, or when a question lost it on 
   expect(sent()).toEqual([])
 })
 
-it('keeps the context with a question that waits', async () => {
+it('preserves the approved context when submitting a question that waits', async () => {
   ANSWERS.thread_messages = [{ ...message, id: 2, role: 'assistant', status: 'running' }]
   await reopenChat()
   const context = { kind: 'file', path: 'a.ts', label: 'a.ts', content: 'x' } as const
   await act(() => emit('sidecar://ask-bot', { bot: null, prompt: 'Later', context, includeContext: true }))
-  expect(sent()).toEqual([])
-  await shows('Later')
-  ANSWERS.thread_messages = [message]
-  await act(() => emit('agent://done', { threadId: 7, messageId: 2, status: 'done', error: null }))
-  await until('the question to be sent', () => sent().length > 0)
+  await until('the question to enter the backend queue', () => sent().length === 1)
   expect(sent()).toEqual([{ threadId: 7, message: 'Later', options: { context, includeContext: true } }])
 })
 
