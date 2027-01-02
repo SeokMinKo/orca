@@ -2,7 +2,7 @@ import { act } from 'react'
 import { clock } from '@/lib/format'
 import { emit } from '@tauri-apps/api/event'
 import { expect, it } from 'vitest'
-import type { Limit } from '@/lib/ipc'
+import type { Limit, Thread } from '@/lib/ipc'
 import { useAgentReports } from '@/lib/status-line'
 import { DEFAULT_SETTINGS, useApp } from '@/store/app-store'
 import { button, fill, mount, pickOption, press, workspace } from '@/test-fixture'
@@ -251,4 +251,50 @@ it('keeps what is typed while a decision is on its way', async () => {
   await fill('Message', 'and then')
   await act(async () => decided!())
   expect(document.querySelector<HTMLTextAreaElement>('[aria-label="Message"]')!.value).toBe('and then')
+})
+
+it('does not reload thread_messages or threads_list twice when submitting a message', async () => {
+  const scope = '/w/single-reload'
+  const calls: string[] = []
+  await mount(<ChatPane kind="worktree" scope={scope} placeholder="Ask" />, (command) => {
+    calls.push(command)
+    if (command === 'threads_list') return [{ ...thread, kind: 'worktree', scope }]
+    if (command === 'thread_messages') return []
+    if (command === 'chat_queue_state') return { target: null, entries: [] }
+    if (command === 'chat_submit') return
+  })
+  const beforeRevision = useApp.getState().chatRevision
+  calls.length = 0
+  await fill('Message', 'once')
+  await press('Send')
+  expect(useApp.getState().chatRevision).toBe(beforeRevision + 1)
+  expect(calls.filter((name) => name === 'chat_submit')).toHaveLength(1)
+  expect(calls.filter((name) => name === 'thread_messages')).toHaveLength(1)
+  expect(calls.filter((name) => name === 'threads_list')).toHaveLength(1)
+})
+
+it('ignores openedChats local state when botChats navigation controls selection', async () => {
+  localStorage.setItem('orca-lite:chat-open', JSON.stringify([['worktree:/w/shop', 101], ['bot:rev', 999]]))
+  const botThread: Thread = { ...thread, id: 4, kind: 'bot', mode: 'read', title: 'Controlled chat' }
+  await mount(
+    <ChatPane
+      kind="bot"
+      scope="rev"
+      placeholder="Ask bot"
+      botChats={{
+        threads: { data: [botThread], error: null, reload: async () => undefined },
+        selection: 4,
+        select: () => undefined
+      }}
+    />,
+    (command) => {
+      if (command === 'thread_messages') return [{ ...row, id: 1, content: 'Controlled body' }]
+      if (command === 'chat_queue_state') return { target: null, entries: [] }
+    }
+  )
+  expect(document.body.textContent).toContain('Controlled body')
+  expect(JSON.parse(localStorage.getItem('orca-lite:chat-open') ?? '[]')).toEqual([
+    ['worktree:/w/shop', 101],
+    ['bot:rev', 999]
+  ])
 })

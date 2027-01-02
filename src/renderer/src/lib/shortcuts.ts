@@ -67,7 +67,7 @@ export const SHORTCUTS: Shortcut[] = [
 /** Keys that belong to one part of the window, only for the list. */
 export const LOCAL_KEYS: { keys: string; label: string }[] = [
   { keys: 'Enter', label: t('Send, or wait for the running reply') },
-  { keys: 'CmdOrCtrl+Enter', label: t('Steer the running reply now') },
+  { keys: 'Ctrl+Enter', label: t('Steer the running reply now') },
   { keys: 'Shift+Enter', label: t('New line') },
   { keys: 'CmdOrCtrl+KeyF', label: t('Find in this chat or file') },
   { keys: 'CmdOrCtrl+KeyS', label: t('Save the open file') },

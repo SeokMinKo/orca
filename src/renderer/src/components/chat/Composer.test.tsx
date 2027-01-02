@@ -401,6 +401,8 @@ it('keeps a draft and its waiting row when a running reply has no Steer target',
   })
   await act(async () => useApp.setState({ agents }))
   await fill('Message', 'draft to retain')
+  expect(box(cases[0]).placeholder).toBe('Enter waits for this reply')
+  expect(box(cases[0]).placeholder).not.toContain('Ctrl+Enter')
   await act(async () => {
     box(cases[0]).dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true }))
   })
@@ -411,6 +413,24 @@ it('keeps a draft and its waiting row when a running reply has no Steer target',
   expect(document.body.textContent).toContain('Steer is unavailable during plan execution and resumed replies.')
   await key(box(cases[0]), 'Enter')
   expect(calls.filter(call => call === 'chat_submit')).toHaveLength(1)
+})
+
+it('shows the Ctrl+Enter steer hint in the placeholder only when a live Steer target exists', async () => {
+  const scope = '/synthetic/steer-placeholder'
+  let steerable = true
+  await mount(<ChatPane kind="worktree" scope={scope} placeholder="Ask" />, (command) => {
+    if (command === 'threads_list') return [{ id: 76, kind: 'worktree', scope, title: 'Steer', agentId: 'codex', mode: 'read' }]
+    if (command === 'thread_messages') return [{ id: 77, role: 'assistant', status: 'running', content: '', tools: [] }]
+    if (command === 'chat_queue_state') return { target: steerable ? { replyId: 77, turn: 'turn-live' } : null, entries: [] }
+  })
+  await act(async () => useApp.setState({ agents }))
+  expect(box(cases[0]).placeholder).toBe('Enter waits for this reply · Ctrl+Enter steers it now')
+  expect(document.body.textContent).not.toContain('Steer needs a live Codex chat turn')
+
+  steerable = false
+  await act(() => emit('agent://steering', { threadId: 76, messageId: 77, ready: false }))
+  await until('placeholder without steer hint', () => box(cases[0]).placeholder === 'Enter waits for this reply')
+  expect(document.body.textContent).toContain('Steer needs a live Codex chat turn')
 })
 
 it('keeps a failed waiting submission and its retry ID in the original chat while another chat steers', async () => {

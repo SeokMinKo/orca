@@ -445,3 +445,16 @@ it('routes Waiting, Steer and Ctrl+Enter to the selected chat while duplicate ti
   expect(document.querySelector('[data-waiting-request="waiting-11"]')).toBeNull()
   expect(composer('Sidebar A')?.value).toBe('Draft after Steer')
 })
+
+it('preserves existing worktree chat-open selections when switching bot chats', async () => {
+  localStorage.setItem('orca-lite:chat-open', JSON.stringify([['worktree:/w/shop', 77]]))
+  await mount(<BotsPage />, fixture().answer)
+  if (!group('Sidebar A')) await toggle('Sidebar A')
+  await select(12)
+  expect(JSON.parse(localStorage.getItem('orca-lite:chat-open') ?? '[]')).toEqual(
+    expect.arrayContaining([
+      ['worktree:/w/shop', 77],
+      ['bot:sidebar-a', 12]
+    ])
+  )
+})

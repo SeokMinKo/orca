@@ -1,7 +1,6 @@
 import '@/assets/markdown-preview.css'
 import '@/assets/chat-find.css'
 import { Children, isValidElement, memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Check, Copy } from 'lucide-react'
 import ReactMarkdown, { defaultUrlTransform } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import type { Token } from '@/lib/code-language'
@@ -45,23 +44,6 @@ function BlockCode({ language, children }: { language: string; children?: ReactN
   )
 }
 
-function CodeBlock({ children }: { children?: ReactNode }) {
-  const pre = useRef<HTMLPreElement>(null)
-  const [copied, setCopied] = useState(false)
-  const copy = (): void => {
-    navigator.clipboard.writeText((pre.current?.textContent ?? '').replace(/\n$/, '')).then(() => {
-      setCopied(true)
-      setTimeout(() => setCopied(false), 1500)
-    }, (e) => report(t('Could not copy'), e))
-  }
-  return (
-    <div className="code-block">
-      <pre ref={pre}>{children}</pre>
-      <button type="button" aria-label={t('Copy code')} title={t('Copy code')} onClick={copy}>{copied ? <Check /> : <Copy />}</button>
-    </div>
-  )
-}
-
 type Node = { type: string; value?: string; url?: string; children?: Node[] }
 /** File names in the text become links of their own, but not inside links and code. */
 const fileNames = () => (tree: Node): void => {
@@ -90,14 +72,12 @@ const linkedFile = (href: string | undefined): FileLink | null => {
 }
 
 /** Called and not mounted, so a search marks the finished tree and nothing is parsed again. */
-const parse = (text: string, blocks: CodeSources, copyCodeBlocks: boolean) => ReactMarkdown({
-  remarkPlugins: copyCodeBlocks
-    ? [remarkGfm, () => (tree) => {
-        // Micromark drops one leading BOM before assigning offsets.
-        const source = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text
-        collectCodeSources(tree, source, blocks)
-      }, fileNames]
-    : [remarkGfm, fileNames],
+const parse = (text: string, blocks: CodeSources) => ReactMarkdown({
+  remarkPlugins: [remarkGfm, () => (tree) => {
+    // Micromark drops one leading BOM before assigning offsets.
+    const source = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text
+    collectCodeSources(tree, source, blocks)
+  }, fileNames],
   urlTransform: (url) => (linkedFile(url) ? url : defaultUrlTransform(url)),
   components: {
     a: ({ href, children }) =>
@@ -121,9 +101,7 @@ const parse = (text: string, blocks: CodeSources, copyCodeBlocks: boolean) => Re
       const code = Children.toArray(children)[0]
       const props = isValidElement<{ className?: string; children?: ReactNode }>(code) ? code.props : null
       const block = <BlockCode language={/language-(\S+)/.exec(props?.className ?? '')?.[1] ?? ''}>{props?.children}</BlockCode>
-      return copyCodeBlocks
-        ? <ChatCodeBlock node={node} {...rest}>{block}</ChatCodeBlock>
-        : <CodeBlock>{block}</CodeBlock>
+      return <ChatCodeBlock node={node} {...rest}>{block}</ChatCodeBlock>
     },
     code: ({ children }) => {
       const link = typeof children === 'string' ? fileLink(children) : null
@@ -137,13 +115,13 @@ const parse = (text: string, blocks: CodeSources, copyCodeBlocks: boolean) => Re
 })
 
 /** Raw HTML stays text, links open in the user's browser, and images are never fetched. */
-export type MarkdownProps = { text: string; find?: Highlight; copyCodeBlocks?: boolean }
+export type MarkdownProps = { text: string; find?: Highlight }
 
-export const Markdown = memo(function Markdown({ text, find, copyCodeBlocks = false }: MarkdownProps) {
+export const Markdown = memo(function Markdown({ text, find }: MarkdownProps) {
   const { tree, blocks } = useMemo(() => {
     const blocks: CodeSources = new Map()
-    return { tree: parse(text, blocks, copyCodeBlocks), blocks }
-  }, [text, copyCodeBlocks])
+    return { tree: parse(text, blocks), blocks }
+  }, [text])
   const shown = useMemo(() => highlight(tree, find), [tree, find])
   const rootRef = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {

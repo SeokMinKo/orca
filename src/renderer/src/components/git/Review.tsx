@@ -67,7 +67,12 @@ export function useReview(workspace: string) {
         kind: 'worktree', scope: workspace, agentId: agent.id, mode
       })
       const needsConfirmation = mode === 'ask' && (agent.custom || agent.id === 'gemini')
-      if (!needsConfirmation) await call('chat_send', { threadId: thread.id, message })
+      if (!needsConfirmation) {
+        await call('chat_submit', {
+          threadId: thread.id,
+          input: { requestId: crypto.randomUUID(), message: String(message), steer: false }
+        })
+      }
       useApp.setState({
         openChat: { workspace, id: thread.id },
         ...(needsConfirmation ? { ask: { kind: 'worktree', scope: workspace, prompt: String(message) } } : {})

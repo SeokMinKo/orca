@@ -65,15 +65,23 @@ it('preserves per-block chat code copy across Progress, side/group chats, BOM of
   const side = 'src/renderer/src/components/chat/SideChatPanel.tsx'
   const group = 'src/renderer/src/components/bots/GroupChat.tsx'
   const md = 'src/renderer/src/components/chat/Markdown.tsx'
+  const css = 'src/renderer/src/assets/markdown-preview.css'
+  const sidecarCss = 'src/renderer/src/assets/sidecar.css'
   const agents = 'crates/orca-lite-core/src/agents.rs'
-  expect(edited(pane, 'text={(text, key) => <Markdown key={key} text={text} find={find} copyCodeBlocks />}', 'text={(text, key) => <Markdown key={key} text={text} find={find} />}'))
-    .toContain('chat Progress and fallback Markdown both enable per-block code copy')
-  expect(edited(side, '<Markdown text={message.content} copyCodeBlocks />', '<Markdown text={message.content} />'))
-    .toContain('side chat Markdown enables per-block code copy')
-  expect(edited(group, '<DeferredMarkdown text={message.content} copyCodeBlocks />', '<DeferredMarkdown text={message.content} />'))
-    .toContain('group chat Markdown enables per-block code copy')
+  expect(edited(pane, 'text={(text, key) => <Markdown key={key} text={text} find={find} />}', 'text={(text, key) => <span key={key}>{text}</span>}'))
+    .toContain('chat Progress and fallback Markdown render through the unified Markdown code copy path')
+  expect(edited(side, '<Markdown text={message.content} />', '<p>{message.content}</p>'))
+    .toContain('side chat Markdown renders through the unified Markdown code copy path')
+  expect(edited(group, '<DeferredMarkdown text={message.content} />', '<p>{message.content}</p>'))
+    .toContain('group chat Markdown renders through the unified Markdown code copy path')
   expect(edited(md, 'const source = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text', 'const source = text'))
-    .toContain('chat Markdown keeps BOM offsets, exact code sources, and syntax highlighting together')
+    .toContain('Markdown uses ChatCodeBlock unconditionally with BOM offsets, exact code sources, and syntax highlighting')
+  expect(edited(md, 'return <ChatCodeBlock node={node} {...rest}>{block}</ChatCodeBlock>', 'return <CodeBlock>{block}</CodeBlock>'))
+    .toContain('no duplicate CodeBlock')
+  expect(after(css, repo.get(css) + '\n.markdown-body .code-block { position: relative; }\n'))
+    .toContain('forbids duplicate .code-block styles')
+  expect(edited(sidecarCss, "@source '../components/chat/{Markdown,DeferredMarkdown,ChatCodeBlock}.tsx';", "@source '../components/chat/{Markdown,DeferredMarkdown}.tsx';"))
+    .toContain('sidecar.css @source includes ChatCodeBlock.tsx')
   expect(edited(agents, 'let mut partial = lock(&self.partial);', 'let mut partial = lock(&self.partial);\nlet text = if partial.content.is_empty() { text.trim_start().to_owned() } else { text };'))
     .toContain('completed agent replies preserve leading Markdown indentation and plain-text LF rules')
   const tauriLib = 'src-tauri/src/lib.rs'
@@ -81,6 +89,21 @@ it('preserves per-block chat code copy across Progress, side/group chats, BOM of
     .toContain('QA scenes and custom ORCA_LITE_DATA_DIR isolate WebKit data stores from the host default store')
   expect(edited(tauriLib, 'window = window.profile_identifier(id);', 'let _ = id;'))
     .toContain('QA scenes and custom ORCA_LITE_DATA_DIR isolate WebKit data stores from the host default store')
+})
+
+it('enforces single keptMap instances per key, Ctrl+Enter Steer shortcut, and conditional Steer placeholder', () => {
+  const kept = 'src/renderer/src/lib/kept.ts'
+  const bots = 'src/renderer/src/components/bots/BotsPage.tsx'
+  const shortcuts = 'src/renderer/src/lib/shortcuts.ts'
+  const pane = 'src/renderer/src/components/chat/ChatPane.tsx'
+  expect(after(bots, repo.get(bots) + "\nconst dup = keptMap<number>('chat-open')\n"))
+    .toContain('duplicate keptMap("chat-open") definitions overwrite localStorage')
+  expect(edited(kept, 'const existing = registry.get(name)', 'const existing = undefined'))
+    .toContain('keptMap shares one module-scope cache per name')
+  expect(edited(shortcuts, "{ keys: 'Ctrl+Enter', label: 'Steer the running reply now' }", "{ keys: 'CmdOrCtrl+Enter', label: 'Steer the running reply now' }"))
+    .toContain('Steer shortcut in shortcuts.ts stays Ctrl+Enter to match chatEnter')
+  expect(edited(pane, "placeholder={running ? (queue.data?.target ? 'Enter waits for this reply · Ctrl+Enter steers it now' : 'Enter waits for this reply') : placeholder}", "placeholder={running ? 'Enter waits for this reply · Ctrl+Enter steers it now' : placeholder}"))
+    .toContain('ChatPane composer placeholder advertises Ctrl+Enter steer only when a live Steer target exists')
 })
 
 it.each([
@@ -1431,7 +1454,7 @@ describe('Wave B search, overflow, and isolated side chat guardrails', () => {
   it('keeps SideChatPanel and ChatNavigator out of the lightweight sidecar window bundle and CSS', () => {
     expect(after(sidecar + 'SidecarWindowApp.tsx', "import SideChatPanel from '../chat/SideChatPanel'\n" + repo.get(sidecar + 'SidecarWindowApp.tsx'))).toContain('sidecar window eagerly loads')
     expect(after(sidecar + 'SidecarWindowApp.tsx', "import ChatNavigator from '../chat/ChatNavigator'\n" + repo.get(sidecar + 'SidecarWindowApp.tsx'))).toContain('sidecar window eagerly loads')
-    expect(edited('src/renderer/src/assets/sidecar.css', "@source '../components/chat/{Markdown,DeferredMarkdown}.tsx';", "@source '../components/chat';")).toContain('lazy browser styles')
+    expect(edited('src/renderer/src/assets/sidecar.css', "@source '../components/chat/{Markdown,DeferredMarkdown,ChatCodeBlock}.tsx';", "@source '../components/chat';")).toContain('lazy browser styles')
   })
 })
 

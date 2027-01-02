@@ -17,12 +17,11 @@ import {
 } from '@/components/ui/select'
 import { browser } from '@/lib/browser'
 import { assignChatDraft, chatDraftKey, clearChatDraft, editChatDraft, readChatDraft, updateChatDraft, useChatDraft } from '@/lib/chat-drafts'
-import { clearPreviousWaiting, dismissPreviousWaiting, usePreviousWaiting } from '@/lib/chat-queue'
 import { JUMP_EVENT, JUMP_MS } from '@/lib/chat-jump'
+import { openedChats } from '@/lib/chat-open'
 import { useOutline } from '@/lib/chat-outline'
 import { EDITABLE, looksLikeCommand, quoted, readSelection, webAddress, type ChatSelection } from '@/lib/chat-selection'
 import { markSeen } from '@/lib/chat-states'
-import { keptMap } from '@/lib/kept'
 import { chatEnter, FILE_MANAGERS, formatShortcut, thisComputer } from '@/lib/keyboard/shortcut-platform'
 import { ImeTextarea } from '@/lib/text-input/ime/ime-text-field'
 import { compact, dollars, fullTime, startStamp, timeAgo } from '@/lib/format'
@@ -70,8 +69,6 @@ import { Marked } from './Marked'
 import { checkModel, ModelPicker, useAgentSettings, type Choice } from './ModelEffort'
 import { useSkills } from './SkillPicker'
 
-// The chat last open in each place.
-const opened = keptMap<number | 'new'>('chat-open')
 const CHUNK_REFRESH_MS = 120
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024
 /** More calls than this fold into one line. */
@@ -304,12 +301,12 @@ function MessageRow({ message, agent, mode, root, actions, last, find }: {
         <Progress
           message={message}
           short={(text) => text.replaceAll(`${root}/`, '').replaceAll(`${root}\\`, '')}
-          text={(text, key) => <Markdown key={key} text={text} find={find} copyCodeBlocks />}
+          text={(text, key) => <Markdown key={key} text={text} find={find} />}
           mark={(text) => <Marked text={text} find={find} />}
         />
       ) : message.toolCalls?.length ? <ToolCalls calls={message.toolCalls} running={running} find={find} />
         : <Tools find={find} tools={message.tools.map((tool) => tool.replaceAll(`${root}/`, '').replaceAll(`${root}\\`, ''))} />}
-      {message.content && !message.progress?.length ? <Markdown text={message.content} find={find} copyCodeBlocks /> : null}
+      {message.content && !message.progress?.length ? <Markdown text={message.content} find={find} /> : null}
       {message.error ? <ErrorNote><Marked text={message.error} find={find} /></ErrorNote> : null}
       {message.fallback?.fellBack && message.fallback.actual ? (
         <FallbackBadge trace={message.fallback} actual={message.fallback.actual} answered={message.status === 'done'} />
@@ -613,12 +610,12 @@ function submit(threadId: number, requestId: string, message: string, options: T
 }
 
 const waitingLabel = {
-  waiting: 'Waiting',
-  starting: 'Starting',
-  steering: 'Steering',
-  failed: 'Needs attention',
-  review: 'Check delivery',
-  settingsChanged: 'Settings changed'
+  waiting: t('Waiting'),
+  starting: t('Starting'),
+  steering: t('Steering'),
+  failed: t('Needs attention'),
+  review: t('Check delivery'),
+  settingsChanged: t('Settings changed')
 } as const
 
 function WaitingRequests({ threadId, queue }: { threadId: number; queue: ChatQueue }) {
@@ -634,7 +631,7 @@ function WaitingRequests({ threadId, queue }: { threadId: number; queue: ChatQue
     toast.error(errorText(error))
   }
   return (
-    <ol aria-label="Waiting requests" className="scrollbar-sleek mx-6 mb-2 grid max-h-56 gap-1 overflow-auto @max-xs:mx-2">
+    <ol aria-label={t('Waiting requests')} className="scrollbar-sleek mx-6 mb-2 grid max-h-56 gap-1 overflow-auto @max-xs:mx-2">
       {queue.entries.map((entry) => (
         <li key={entry.key} data-waiting-request={entry.key} className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md border border-border bg-card px-3 py-1.5">
           <div className="min-w-28 flex-1">
@@ -645,19 +642,19 @@ function WaitingRequests({ threadId, queue }: { threadId: number; queue: ChatQue
           </div>
           {entry.stage === 'waiting' && (
             <Button type="button" size="sm" variant="ghost"
-              title={!queue.target ? 'Needs an active Codex chat turn with Steer support' : undefined}
+              title={!queue.target ? t('Needs an active Codex chat turn with Steer support') : undefined}
               disabled={!queue.target}
-              onClick={() => steer(entry.key)}>Steer</Button>
+              onClick={() => steer(entry.key)}>{t('Steer')}</Button>
           )}
           {(entry.stage === 'failed' || entry.stage === 'review' || entry.stage === 'settingsChanged') && (
             <>
-              <Button type="button" size="sm" variant="ghost" onClick={() => void copyText(entry.message)}>Copy</Button>
+              <Button type="button" size="sm" variant="ghost" onClick={() => void copyText(entry.message)}>{t('Copy')}</Button>
               {entry.stage !== 'settingsChanged' && <Button type="button" size="sm" variant="outline"
                 onClick={() => recover(entry.key, true)}>
-                {entry.stage === 'review' ? 'Queue again' : 'Queue'}
+                {entry.stage === 'review' ? t('Queue again') : t('Queue')}
               </Button>}
               <Button type="button" size="sm" variant="ghost"
-                onClick={() => recover(entry.key, false)}>Remove</Button>
+                onClick={() => recover(entry.key, false)}>{t('Remove')}</Button>
             </>
           )}
         </li>
@@ -685,25 +682,19 @@ type ChatPaneProps = {
 }
 
 export function ChatPane(props: ChatPaneProps) {
-  if (props.botChats) return <ChatPaneContent {...props} threads={props.botChats.threads} />
+  if (props.botChats) return <ChatPaneContent {...props} threads={props.botChats.threads} selection={props.botChats.selection} />
   return <StandaloneChatPane {...props} />
 }
 
 function StandaloneChatPane(props: ChatPaneProps) {
   const { kind, scope } = props
   const threads = useLoad(`threads:${kind}:${scope}`, () => call<Thread[]>('threads_list', { kind, scope }))
-  return <ChatPaneContent {...props} threads={threads} />
-}
-
-function ChatPaneContent({ kind, scope, defaults, placeholder, onChanged, botChats, threads }: ChatPaneProps & { threads: ChatThreads }) {
-  const agents = useApp((state) => state.agents)
-  const settings = useApp((state) => state.settings)
   const requested = useApp((s) => s.openChat)
-  const resume = !botChats && requested?.workspace === scope ? requested.id : null
+  const resume = requested?.workspace === scope ? requested.id : null
   const place = `${kind}:${scope}`
-  const [chosen, choose] = useState<number | 'new' | null>(resume ?? opened.get(place) ?? null)
+  const [chosen, choose] = useState<number | 'new' | null>(() => resume ?? openedChats.get(place) ?? null)
   const setChosen = (next: number | 'new' | null): void => {
-    opened.set(place, next ?? undefined)
+    openedChats.set(place, next ?? undefined)
     choose(next)
   }
   const { reload: reloadThreads } = threads
@@ -715,8 +706,19 @@ function ChatPaneContent({ kind, scope, defaults, placeholder, onChanged, botCha
   }, [resume, reloadThreads])
   // The chat that was open here may be gone since.
   const gone = threads.data !== null && resume === null && typeof chosen === 'number'
-    && opened.get(place) === chosen && !threads.data.some((t) => t.id === chosen)
-  const selection = botChats ? botChats.selection : resume ?? (gone ? null : chosen)
+    && openedChats.get(place) === chosen && !threads.data.some((t) => t.id === chosen)
+  const selection = resume ?? (gone ? null : chosen)
+  return <ChatPaneContent {...props} threads={threads} selection={selection} setChosen={setChosen} />
+}
+
+function ChatPaneContent({ kind, scope, defaults, placeholder, onChanged, botChats, threads, selection, setChosen }: ChatPaneProps & {
+  threads: ChatThreads
+  selection: ChatSelectionId
+  setChosen?: (next: number | 'new' | null) => void
+}) {
+  const agents = useApp((state) => state.agents)
+  const settings = useApp((state) => state.settings)
+  const { reload: reloadThreads } = threads
   const latestSelection = useRef(selection)
   latestSelection.current = selection
   const thread = selection === 'new' ? undefined
@@ -731,8 +733,8 @@ function ChatPaneContent({ kind, scope, defaults, placeholder, onChanged, botCha
   const agentId = pick?.agentId ?? defaults?.agentId ?? thread?.agentId ?? preferredAgent(agents, fresh?.agentId ?? settings.agentId)?.id ?? ''
   const ready = agents !== null && threads.data !== null && messages.data !== null
     && (typeof selection !== 'number' || !!thread)
-  const preparing = agents === null ? 'Checking installed agents…'
-    : !ready && !threads.error && !messages.error ? 'Loading chat…' : undefined
+  const preparing = agents === null ? t('Checking installed agents…')
+    : !ready && !threads.error && !messages.error ? t('Loading chat…') : undefined
   const mode = pick?.mode ?? defaults?.mode ?? thread?.mode ?? fresh?.mode ?? settings.mode
   const nameOf = (id: string): string => agents?.find((a) => a.id === id)?.name ?? id
   const agentName = nameOf(agentId)
@@ -745,7 +747,6 @@ function ChatPaneContent({ kind, scope, defaults, placeholder, onChanged, botCha
     && message.toolCalls?.some((tool) => tool.status === 'failed' && tool.name.includes('_'))) ?? false
   const servers = useLoad(`mcp-names:${kind}:${scope}:${asksServers}`, () => (asksServers ? serverNames(kind, scope) : Promise.resolve([])))
   const threadId = thread?.id
-  const previousWaiting = usePreviousWaiting(threadId)
   const draftKey = chatDraftKey(kind, scope, typeof selection === 'number' ? selection : threadId)
   const { text: draft, view, withView, sending, confirm } = useChatDraft(draftKey)
   const activeDraft = useRef(draftKey)
@@ -787,7 +788,7 @@ function ChatPaneContent({ kind, scope, defaults, placeholder, onChanged, botCha
     })
     const stopQueue = on('agent://queue', (event) => {
       if (event.threadId !== threadId) return
-      if (event.steered) toast.success('Sent to the current reply')
+      if (event.steered) toast.success(t('Sent to the current reply'))
       void reloadQueue()
       void reloadMessages()
     })
@@ -809,13 +810,6 @@ function ChatPaneContent({ kind, scope, defaults, placeholder, onChanged, botCha
       stopSteering()
     }
   }, [threadId, reloadMessages, reloadQueue, reloadThreads, onChanged])
-
-  const revision = useApp((state) => state.chatRevision)
-  useEffect(() => {
-    if (revision === 0) return
-    void reloadMessages()
-    void reloadThreads()
-  }, [revision, reloadMessages, reloadThreads])
 
   const type = (text: string): void => editChatDraft(draftKey, { text })
 
@@ -870,7 +864,7 @@ function ChatPaneContent({ kind, scope, defaults, placeholder, onChanged, botCha
     if (!ready || thread?.fenced || !message || state.sending || state.confirm || !agentId) return
     const targetTurn = steer ? queue.data?.target : undefined
     if (steer && running && !targetTurn) {
-      toast.info('Steering is unavailable for this reply. Your message is still in the composer.')
+      toast.info(t('Steering is unavailable for this reply. Your message is still in the composer.'))
       return
     }
     const own = text === draft && context === draftContext
@@ -887,7 +881,7 @@ function ChatPaneContent({ kind, scope, defaults, placeholder, onChanged, botCha
         targetKey = chatDraftKey(kind, scope, target.id)
         if (targetKey !== draftKey) assignChatDraft(draftKey, targetKey)
         if (botChats) botChats.select(target.id, true)
-        else if (latestSelection.current === selection) setChosen(target.id)
+        else if (latestSelection.current === selection) setChosen?.(target.id)
         if (latestSelection.current === selection) setFresh(null)
         await reloadThreads()
       }
@@ -1022,7 +1016,7 @@ function ChatPaneContent({ kind, scope, defaults, placeholder, onChanged, botCha
   const startNew = (): void => {
     setFresh(null)
     if (botChats) botChats.select('new')
-    else setChosen('new')
+    else setChosen?.('new')
   }
   const wanted = useApp((state) => state.wantChat === scope)
   useEffect(() => {
@@ -1067,10 +1061,10 @@ function ChatPaneContent({ kind, scope, defaults, placeholder, onChanged, botCha
       <ContentHeader className="px-3">
         {botChats ? (
           <span className="min-w-0 max-w-80 truncate px-2 text-xs text-muted-foreground" title={thread?.title}>
-            {thread?.title || (threadPending ? 'Loading chat…' : 'New chat')}
+            {thread?.title || (threadPending ? t('Loading chat…') : t('New chat'))}
           </span>
         ) : threads.data && threads.data.length > 0 ? (
-          <Select value={thread ? String(thread.id) : 'new'} onValueChange={(id) => setChosen(id === 'new' ? 'new' : Number(id))}>
+          <Select value={thread ? String(thread.id) : 'new'} onValueChange={(id) => setChosen?.(id === 'new' ? 'new' : Number(id))}>
             <SelectTrigger size="xs" aria-label={t('Chat')} className="max-w-80 min-w-0 flex-[0_1_auto] border-transparent shadow-none">
               <SelectValue />
             </SelectTrigger>
@@ -1187,26 +1181,6 @@ function ChatPaneContent({ kind, scope, defaults, placeholder, onChanged, botCha
           void send()
         }}
       >
-        {thread && !thread.fenced && previousWaiting.length > 0 && (
-          <section aria-label="Review previous waiting messages" className="scrollbar-sleek mx-6 mb-2 grid max-h-56 gap-1 overflow-auto @max-xs:mx-2">
-            <p className="text-2xs text-muted-foreground">Check whether these messages were sent before adding them again.</p>
-            {previousWaiting.map((entry) => (
-              <div key={entry.id} className="flex items-center gap-2 rounded-md border border-border bg-card px-3 py-1.5">
-                <p className="min-w-0 flex-1 truncate text-xs" title={entry.text}>{entry.text}</p>
-                <Button type="button" size="sm" variant="ghost" disabled={Boolean(draft.trim())}
-                  onClick={() => {
-                    editChatDraft(draftKey, {
-                      text: entry.text,
-                      view: entry.options?.context,
-                      withView: entry.options?.includeContext !== false
-                    })
-                    field.current?.focus()
-                  }}>Review in composer</Button>
-                <Button type="button" size="sm" variant="ghost" onClick={() => dismissPreviousWaiting(thread.id, entry.id)}>Dismiss</Button>
-              </div>
-            ))}
-          </section>
-        )}
         {thread && !thread.fenced && queue.data && <WaitingRequests threadId={thread.id} queue={queue.data} />}
         <div className="mx-6 rounded-xl border border-chat-composer-border bg-chat-composer-surface shadow-xs @max-xs:mx-2 focus-within:border-ring"
           onDragOver={(event) => { if (event.dataTransfer.types.includes('Files')) event.preventDefault() }}
@@ -1245,7 +1219,7 @@ function ChatPaneContent({ kind, scope, defaults, placeholder, onChanged, botCha
               event.preventDefault()
               void addImages(files)
             }}
-            placeholder={running ? t('Enter waits for this reply · Ctrl+Enter steers it now') : placeholder}
+            placeholder={running ? (queue.data?.target ? t('Enter waits for this reply · Ctrl+Enter steers it now') : t('Enter waits for this reply')) : placeholder}
             rows={2}
             className="scrollbar-sleek field-sizing-content block max-h-60 min-h-16 w-full resize-none bg-transparent px-3.5 pt-3 text-sm outline-none placeholder:text-chat-hint"
           />
@@ -1272,7 +1246,7 @@ function ChatPaneContent({ kind, scope, defaults, placeholder, onChanged, botCha
               : locked ? <span role="status" className="inline-flex items-center gap-1 text-2xs text-muted-foreground"><Lock className="size-3" aria-hidden="true" />{locked}</span> : null}
             {running && queue.data && !queue.data.target && !thread?.fenced && (
               <span className="text-2xs text-muted-foreground">
-                Steer needs a live Codex chat turn. Steer is unavailable during plan execution and resumed replies.
+                {t('Steer needs a live Codex chat turn. Steer is unavailable during plan execution and resumed replies.')}
               </span>
             )}
             <div className="flex-1" />
@@ -1298,7 +1272,7 @@ function ChatPaneContent({ kind, scope, defaults, placeholder, onChanged, botCha
               type="submit"
               size="icon-sm"
               variant="composer-primary"
-              aria-label={running ? 'Add to waiting requests' : 'Send'}
+              aria-label={running ? t('Add to waiting requests') : t('Send')}
               disabled={!ready || thread?.fenced || !draft.trim() || !agentId || sending}
             >
               <ArrowUp />
@@ -1331,9 +1305,8 @@ function ChatPaneContent({ kind, scope, defaults, placeholder, onChanged, botCha
             call('thread_delete', { id: deleting.id })
               .then(() => {
                 clearSideChatDraft(deleting.id)
-                clearPreviousWaiting(deleting.id)
                 clearChatDraft(chatDraftKey(kind, scope, deleting.id))
-                if (!botChats && latestSelection.current === selection) setChosen(null)
+                if (!botChats && latestSelection.current === selection) setChosen?.(null)
                 return reloadThreads()
               })
               .catch((e) => report(t('Could not delete the chat'), e))

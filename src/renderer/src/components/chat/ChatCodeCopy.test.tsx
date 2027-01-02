@@ -5,8 +5,10 @@ import { log } from '@/lib/ipc'
 import { useApp } from '@/store/app-store'
 import { chatOf, fill, message, mount, press, workspace } from '@/test-fixture'
 import { until } from '@/test-setup'
+import { ChatCodeBlock } from './ChatCodeBlock'
 import { ChatPane } from './ChatPane'
 import { DeferredMarkdown } from './DeferredMarkdown'
+import { Markdown } from './Markdown'
 import SideChatPanel from './SideChatPanel'
 
 const delimiter = String.fromCharCode(96).repeat(4)
@@ -67,6 +69,8 @@ it.each(['worktree', 'bot'] as const)('copies exact block content and keeps sele
     transcript().dispatchEvent(new MouseEvent('mouseup', { bubbles: true }))
   })
   const selected = selection.toString().trim()
+  expect(selected.includes('Copy')).toBe(false)
+  expect(selected.includes('Retry')).toBe(false)
   expect(selected.includes('복사')).toBe(false)
   expect(selected.includes('다시 시도')).toBe(false)
   const menu = document.querySelector('[aria-label="선택 텍스트 인용"]')!
@@ -261,7 +265,7 @@ it('keeps raw errors private and lets the failed block retry', async () => {
   const control = copyButtons()[0]
   await click(control)
   expect(states()).toEqual(['failed'])
-  expect(control.getAttribute('aria-label')).toBe('코드 복사 다시 시도')
+  expect(control.getAttribute('aria-label')).toBe('Retry copying code')
   setClipboard(() => { throw new Error(body) })
   await click(control)
   expect(states()).toEqual(['failed'])
@@ -289,7 +293,7 @@ it('ignores superseded writes and old source versions when they settle late', as
   function Fixture() {
     const [text, render] = useState(fence(body) + '\n\n' + fence(body))
     useImperativeHandle(change, () => ({ render }), [])
-    return <DeferredMarkdown text={text} copyCodeBlocks />
+    return <DeferredMarkdown text={text} />
   }
   await mount(<Fixture />, () => undefined)
   await until('formatted block', () => document.querySelector('pre'))
@@ -310,6 +314,22 @@ it('ignores superseded writes and old source versions when they settle late', as
   await act(async () => change.current!.render(unicode))
   await act(async () => writes[3].resolve())
   expect(states()).toEqual([])
+})
+
+it('uses the single ChatCodeBlock copy path for default non-chat Markdown and safely falls back when source is missing', async () => {
+  const writes: string[] = []
+  setClipboard(async (text) => { writes.push(text) })
+  await mount(<Markdown text={fence(body, 'ts')} />, () => undefined)
+  await until('unified markdown code block', () => document.querySelector('section.chat-code-block pre'))
+  expect(document.querySelectorAll('.code-block')).toHaveLength(0)
+  expect(copyButtons()).toHaveLength(1)
+  expect(copyButtons()[0].getAttribute('aria-label')).toBe('Copy code')
+  await click(copyButtons()[0])
+  compare(writes[0], body)
+
+  await mount(<ChatCodeBlock><code>plain fallback</code></ChatCodeBlock>, () => undefined)
+  expect(document.body.textContent).toContain('plain fallback')
+  expect(copyButtons()).toHaveLength(1)
 })
 
 vi.mock('@/lib/ipc', async (importOriginal) => ({

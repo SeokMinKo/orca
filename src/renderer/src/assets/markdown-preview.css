@@ -314,37 +314,6 @@
   text-decoration: underline;
 }
 
-.markdown-body .code-block {
-  position: relative;
-  margin: 1em 0;
-}
-
-.markdown-body .code-block pre {
-  margin: 0;
-}
-
-.markdown-body .code-block > button {
-  position: absolute;
-  top: 6px;
-  right: 6px;
-  padding: 5px;
-  border-radius: 6px;
-  color: var(--muted-foreground);
-  background: var(--card);
-  border: 1px solid var(--border);
-  opacity: 0;
-}
-
-.markdown-body .code-block > button svg {
-  width: 13px;
-  height: 13px;
-}
-
-.markdown-body .code-block:hover > button,
-.markdown-body .code-block > button:focus-visible {
-  opacity: 1;
-}
-
 /* The colours of the editor. */
 .markdown-body {
   --code-keyword: #af00db;

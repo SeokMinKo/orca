@@ -26,7 +26,11 @@ it.each([undefined, 'edit', 'read'] as const)('sends unresolved comments with th
   }
   await press('Send open comments to Agent Chat')
   expect(calls).toContainEqual(['thread_create', { kind: 'worktree', scope: workspace, agentId: 'claude', mode: mode ?? 'ask' }])
-  expect(calls).toContainEqual(['chat_send', { threadId: 7, message: 'Review the purchase' }])
+  expect(calls).toContainEqual(['chat_submit', {
+    threadId: 7,
+    input: { requestId: expect.any(String), message: 'Review the purchase', steer: false }
+  }])
+  expect(calls.some(([name]) => name === 'chat_send')).toBe(false)
 })
 
 it('opens the confirmation flow for Ask with a CLI that has no native planning mode', async () => {
@@ -40,6 +44,7 @@ it('opens the confirmation flow for Ask with a CLI that has no native planning m
   const agent = useApp.getState().agents![0]
   await act(async () => useApp.setState({ agents: [{ ...agent, id: 'custom-1', custom: true }] }))
   await press('Send open comments to Agent Chat')
+  expect(calls).not.toContain('chat_submit')
   expect(calls).not.toContain('chat_send')
   expect(useApp.getState()).toMatchObject({
     openChat: { workspace, id: 9 }, ask: { kind: 'worktree', scope: workspace, prompt: 'Review this change' }

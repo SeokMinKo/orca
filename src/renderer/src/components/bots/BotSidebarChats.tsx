@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { ChevronDown, ChevronRight, MessageSquare, Plus } from 'lucide-react'
+import { t } from '@/lib/i18n'
 import { call, log, type Bot, type BotSidebarThread } from '@/lib/ipc'
 import { useLoad } from '@/lib/use-load'
 import { LoadingSpinner } from '@/components/ui/LoadingSpinner'
@@ -19,7 +20,7 @@ async function loadOrder(slug: string): Promise<Preference> {
   try {
     raw = await call<Partial<Preference> | null>('bot_sidebar_order_get', { slug })
   } catch {
-    throw new Error('Could not load chat order')
+    throw new Error(t('Could not load chat order'))
   }
   if (!raw) return defaultOrder
   const { sort, fixedOrder } = raw
@@ -32,7 +33,7 @@ async function loadOrder(slug: string): Promise<Preference> {
   return defaultOrder
 }
 
-const chatName = (title: string): string => title || 'Untitled chat'
+const chatName = (title: string): string => title || t('Untitled chat')
 const byCreation = (a: BotSidebarThread, b: BotSidebarThread) => a.createdAt - b.createdAt || a.id - b.id
 
 function byReply(a: BotSidebarThread, b: BotSidebarThread): number {
@@ -158,7 +159,7 @@ export function BotSidebarChats({
           {bot.name}
         </SideRow>
         <IconButton
-          label={`${expanded ? 'Hide' : 'Show'} ${bot.name} chats`}
+          label={expanded ? t`Hide ${bot.name} chats` : t`Show ${bot.name} chats`}
           aria-expanded={expanded}
           aria-controls={listId}
           onClick={onToggle}
@@ -168,32 +169,32 @@ export function BotSidebarChats({
       </div>
       <div id={listId} hidden={!expanded} ref={list}>
         {expanded && (
-          <div role="group" aria-label={`${bot.name} chats`}
+          <div role="group" aria-label={t`${bot.name} chats`}
             className="mr-1 mb-1.5 ml-4 min-w-0 border-l border-sidebar-border pl-1">
             <div className="flex min-w-0 items-center gap-1 pr-1 pl-2">
               <select
-                aria-label={`Chat order for ${bot.name}`}
+                aria-label={t`Chat order for ${bot.name}`}
                 value={sort}
                 disabled={!chats || !loaded.data}
                 onChange={(event) => changeSort(event.currentTarget.value as Sort)}
                 className="h-6 min-w-0 flex-1 truncate rounded-md border border-input bg-background px-1.5 text-2xs outline-none focus-visible:ring-1 focus-visible:ring-ring"
               >
-                <option value="latest">Latest reply</option>
-                <option value="fixed">Fixed</option>
-                <option value="created">Created</option>
+                <option value="latest">{t('Latest reply')}</option>
+                <option value="fixed">{t('Fixed')}</option>
+                <option value="created">{t('Created')}</option>
               </select>
-              <IconButton label={`New chat for ${bot.name}`} onClick={() => onOpenChat('new')}>
+              <IconButton label={t`New chat for ${bot.name}`} onClick={() => onOpenChat('new')}>
                 <Plus />
               </IconButton>
             </div>
             {loaded.error && <ErrorNote retry={loaded.reload}>{loaded.error}</ErrorNote>}
-            {saveFailed && <ErrorNote retry={() => save(preference)}>Chat order could not be saved.</ErrorNote>}
-            {chats?.length === 0 && <p className="px-3 py-1 text-2xs text-muted-foreground">No chats yet</p>}
+            {saveFailed && <ErrorNote retry={() => save(preference)}>{t('Chat order could not be saved.')}</ErrorNote>}
+            {chats?.length === 0 && <p className="px-3 py-1 text-2xs text-muted-foreground">{t('No chats yet')}</p>}
             <ul className="min-w-0">
               {ordered.map(({ id, title, running }, index) => {
                 const name = chatName(title)
                 const duplicate = (nameCounts.get(name) ?? 0) > 1
-                const label = duplicate ? `${name} (chat ${id})` : name
+                const label = duplicate ? t`${name} (chat ${id})` : name
                 return (
                   <li key={id} className="flex min-w-0 items-center">
                     <Tooltip>
@@ -201,7 +202,7 @@ export function BotSidebarChats({
                         <SideRow
                           active={currentId === id}
                           data-bot-chat-id={id}
-                          aria-label={running ? `${label} · Replying` : label}
+                          aria-label={running ? t`${label} · Replying` : label}
                           title={duplicate ? label : title}
                           detail={duplicate ? (
                             <span aria-hidden="true" className="block wrap-anywhere whitespace-normal tabular-nums">#{id}</span>
@@ -221,10 +222,10 @@ export function BotSidebarChats({
                     </Tooltip>
                     {sort === 'fixed' && (
                       <>
-                        <IconButton label="Move chat up" aria-label={`Move ${label} up`} disabled={index === 0} onClick={() => move(index, -1)}>
+                        <IconButton label={t('Move chat up')} aria-label={t`Move ${label} up`} disabled={index === 0} onClick={() => move(index, -1)}>
                           <ChevronDown className="rotate-180" />
                         </IconButton>
-                        <IconButton label="Move chat down" aria-label={`Move ${label} down`} disabled={index === ordered.length - 1} onClick={() => move(index, 1)}>
+                        <IconButton label={t('Move chat down')} aria-label={t`Move ${label} down`} disabled={index === ordered.length - 1} onClick={() => move(index, 1)}>
                           <ChevronDown />
                         </IconButton>
                       </>

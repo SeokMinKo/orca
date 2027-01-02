@@ -21,8 +21,8 @@ import {
   type BotSidebarThread,
   type Handoff
 } from '@/lib/ipc'
+import { openedChats } from '@/lib/chat-open'
 import { groupChat } from '@/lib/group-chat'
-import { keptMap } from '@/lib/kept'
 import { useLoad } from '@/lib/use-load'
 import { preferredAgent, useApp } from '@/store/app-store'
 import { t } from '@/lib/i18n'
@@ -49,7 +49,6 @@ const VIEWS: { view: View; label: string }[] = [
 ]
 const HANDOFFS = ':handoffs'
 const GROUP = ':group:'
-const opened = keptMap<number | 'new'>('chat-open')
 // Outlives the page, so coming back opens the same bot.
 let lastOpen: { bot: string | null; view: View } = { bot: null, view: 'chat' }
 
@@ -280,7 +279,7 @@ async function loadBotChats(): Promise<BotSidebarThread[]> {
   try {
     return await call<BotSidebarThread[]>('bot_sidebar_threads')
   } catch {
-    throw new Error('Could not load bot chats')
+    throw new Error(t('Could not load bot chats'))
   }
 }
 
@@ -380,10 +379,10 @@ export function BotsPage() {
   const { data: chatSnapshot, reload: reloadChats } = sidebarChats
   const [expandedBots, setExpandedBots] = useState(() => new Map<string, boolean>())
   const [chatChoices, setChatChoices] = useState(() => new Map<string, ChatChoice>(
-    opened.all().filter(([key]) => key.startsWith('bot:')).map(([key, id]) => [key.slice(4), { id }])
+    openedChats.all().filter(([key]) => key.startsWith('bot:')).map(([key, id]) => [key.slice(4), { id }])
   ))
   useEffect(() => {
-    for (const [slug, choice] of chatChoices) opened.set(`bot:${slug}`, choice.id)
+    for (const [slug, choice] of chatChoices) openedChats.set(`bot:${slug}`, choice.id)
   }, [chatChoices])
   const [importing, setImporting] = useState(false)
   const [selected, setSelected] = useState(lastOpen.bot)

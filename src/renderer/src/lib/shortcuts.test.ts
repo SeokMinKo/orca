@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { useApp } from '@/store/app-store'
-import { chatEnter } from './keyboard/shortcut-platform'
-import { onShortcut } from './shortcuts'
+import { chatEnter, formatShortcut } from './keyboard/shortcut-platform'
+import { LOCAL_KEYS, onShortcut } from './shortcuts'
 
 afterEach(() => {
   vi.restoreAllMocks()
@@ -39,4 +39,15 @@ it.each<{ input: KeyboardEventInit; action?: 'send' | 'steer' }>([
   { input: { ctrlKey: true, isComposing: true } }
 ])('resolves composer Enter according to its modifiers and IME state ($input)', ({ input, action }) => {
   expect(chatEnter(new KeyboardEvent('keydown', { key: 'Enter', ...input }))).toBe(action)
+})
+
+it('advertises Ctrl+Enter for Steer in LOCAL_KEYS matching formatShortcut and chatEnter', () => {
+  const steer = LOCAL_KEYS.find((item) => item.label === 'Steer the running reply now')
+  expect(steer?.keys).toBe('Ctrl+Enter')
+  vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Macintosh; Intel Mac OS X 10_15_7')
+  expect(formatShortcut(steer!.keys)).toBe('⌃Enter')
+  expect(chatEnter(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true }))).toBe('steer')
+  expect(chatEnter(new KeyboardEvent('keydown', { key: 'Enter', metaKey: true }))).toBeUndefined()
+  vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Windows NT 10.0')
+  expect(formatShortcut(steer!.keys)).toBe('Ctrl+Enter')
 })

@@ -2,6 +2,7 @@ import { Check, Copy } from 'lucide-react'
 import { createContext, useContext, useLayoutEffect, useRef, useState, type ComponentPropsWithoutRef } from 'react'
 import { createPortal } from 'react-dom'
 import type { ExtraProps } from 'react-markdown'
+import { t } from '@/lib/i18n'
 import { log } from '@/lib/ipc'
 import { Button } from '../ui/button'
 import type { CodeSource, CodeSources } from './markdownCodeSource'
@@ -12,10 +13,10 @@ type CopyOutcome = 'copied' | 'unavailable' | 'denied' | 'failed'
 type CopyPhase = 'idle' | 'pending' | 'copied' | 'failed'
 
 const label: Record<CopyPhase, string> = {
-  idle: '복사',
-  pending: '복사 중',
-  copied: '복사됨',
-  failed: '실패 · 다시 시도'
+  idle: t('Copy'),
+  pending: t('Copying'),
+  copied: t('Copied'),
+  failed: t('Failed · Retry')
 }
 
 async function writeCode(text: string): Promise<CopyOutcome> {
@@ -61,13 +62,13 @@ function CopyCodeButton({ source }: { source: CodeSource }) {
     }
   }
 
-  const notice = phase === 'copied' ? '코드를 복사했습니다.'
-    : phase === 'failed' ? '코드를 복사하지 못했습니다. 다시 시도할 수 있습니다.' : ''
+  const notice = phase === 'copied' ? t('Code copied.')
+    : phase === 'failed' ? t('Could not copy code. You can try again.') : ''
 
   return <>
     <Button type="button" variant="ghost-muted" size="sm"
       className="select-none motion-reduce:transition-none after:content-[attr(data-copy-label)]"
-      aria-label={phase === 'failed' ? '코드 복사 다시 시도' : '코드 복사'}
+      aria-label={phase === 'failed' ? t('Retry copying code') : t('Copy code')}
       aria-busy={phase === 'pending'}
       data-copy-code={phase} data-copy-label={label[phase]} onClick={copy}>
       {phase === 'copied' ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}

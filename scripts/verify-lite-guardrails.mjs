@@ -354,12 +354,17 @@ const REQUIRED_CODE = [
   [COMPONENTS + 'skills/SkillsPage.tsx', null, /useEffect\(\(\) => browser\.onActionsChanged\(\(\) => \{ void picked\.reload\(\) \}\), \[picked\.reload\]\)/, WAVE_A_HYGIENE],
   [COMPONENTS + 'settings/SettingsPage.tsx', null, /await refreshAgents\(\)\s*await onSaved\(\)[\s\S]*void refreshAgents\(\)\s*void defaults\.reload\(\)/, WAVE_A_HYGIENE],
   [COMPONENTS + 'chat/ChatPane.tsx', null, /^(?![\s\S]*<(?:Agent|Mode|Model)Picker [^\n]*(?:disabled|locked)=\{[^}\n]*\bkind\b)[\s\S]*const locked = thread\?\.fenced \? '[^'\n]+' : running \? '[^'\n]+' : undefined\n[\s\S]*<AgentPicker value=\{agentId\} disabled=\{!!locked\}[^\n]*\n\s*<ModePicker value=\{mode\} disabled=\{!!locked\}[\s\S]*<ModelPicker [^\n]*locked=\{locked\} save=\{setModel\} \/>\n\s*\{skillPicker\.button\}/, CHOICES],
+  ['src/renderer/src/lib/kept.ts', null, /const registry = new Map<string, KeptMap<unknown>>\(\)[\s\S]*export const rereadKept = \(\): void => \{[\s\S]*for \(const slot of slots\.values\(\)\) slot\.entries = undefined[\s\S]*const existing = registry\.get\(name\)[\s\S]*if \(existing\) \{/, 'keptMap shares one module-scope cache per name and rereadKept resets all slots'],
+  ['src/renderer/src/lib/shortcuts.ts', null, /^(?![\s\S]*'CmdOrCtrl\+Enter')[\s\S]*\{ keys: 'Ctrl\+Enter', label: 'Steer the running reply now' \}/, 'Steer shortcut in shortcuts.ts stays Ctrl+Enter to match chatEnter'],
+  [COMPONENTS + 'chat/ChatPane.tsx', null, /placeholder=\{running \? \(queue\.data\?\.target \? 'Enter waits for this reply · Ctrl\+Enter steers it now' : 'Enter waits for this reply'\) : placeholder\}/, 'ChatPane composer placeholder advertises Ctrl+Enter steer only when a live Steer target exists'],
   ['src/renderer/src/App.tsx', null, /^(?![\s\S]*\b(?:useChatQueue|flushChatQueue)\b)/, 'waiting requests have a single backend dispatcher'],
   [COMPONENTS + 'chat/ChatPane.tsx', null, /^(?![\s\S]*\b(?:enqueue|flush|useQueue)\b)[\s\S]*call\('chat_submit'/, 'chat submissions use the backend queue'],
-  [COMPONENTS + 'chat/ChatPane.tsx', null, /text=\{\(text, key\) => <Markdown key=\{key\} text=\{text\} find=\{find\} copyCodeBlocks \/>\}[\s\S]*<Markdown text=\{message\.content\} find=\{find\} copyCodeBlocks \/>/, 'chat Progress and fallback Markdown both enable per-block code copy'],
-  [COMPONENTS + 'chat/SideChatPanel.tsx', null, /<Markdown text=\{message\.content\} copyCodeBlocks \/>/, 'side chat Markdown enables per-block code copy'],
-  [COMPONENTS + 'bots/GroupChat.tsx', null, /<DeferredMarkdown text=\{message\.content\} copyCodeBlocks \/>/, 'group chat Markdown enables per-block code copy'],
-  [COMPONENTS + 'chat/Markdown.tsx', null, /0xfeff[\s\S]*collectCodeSources[\s\S]*<BlockCode[\s\S]*<ChatCodeBlock/, 'chat Markdown keeps BOM offsets, exact code sources, and syntax highlighting together'],
+  [COMPONENTS + 'chat/ChatPane.tsx', null, /text=\{\(text, key\) => <Markdown key=\{key\} text=\{text\} find=\{find\} \/>\}[\s\S]*<Markdown text=\{message\.content\} find=\{find\} \/>/, 'chat Progress and fallback Markdown render through the unified Markdown code copy path'],
+  [COMPONENTS + 'chat/SideChatPanel.tsx', null, /<Markdown text=\{message\.content\} \/>/, 'side chat Markdown renders through the unified Markdown code copy path'],
+  [COMPONENTS + 'bots/GroupChat.tsx', null, /<DeferredMarkdown text=\{message\.content\} \/>/, 'group chat Markdown renders through the unified Markdown code copy path'],
+  [COMPONENTS + 'chat/Markdown.tsx', null, /^(?![\s\S]*(?:function CodeBlock\b|<CodeBlock\b))[\s\S]*0xfeff[\s\S]*collectCodeSources[\s\S]*<BlockCode[\s\S]*<ChatCodeBlock/, 'Markdown uses ChatCodeBlock unconditionally with BOM offsets, exact code sources, and syntax highlighting (no duplicate CodeBlock)'],
+  ['src/renderer/src/assets/markdown-preview.css', null, /^(?![\s\S]*\.code-block\b)[\s\S]*\.markdown-body \.chat-code-block/, 'markdown-preview.css keeps only .chat-code-block and forbids duplicate .code-block styles'],
+  ['src/renderer/src/assets/sidecar.css', null, /@source '\.\.\/components\/chat\/\{Markdown,DeferredMarkdown,ChatCodeBlock\}\.tsx';/, 'sidecar.css @source includes ChatCodeBlock.tsx for unified Markdown code blocks'],
   [CORE + 'agents.rs', null, /^(?![\s\S]*if partial\.content\.is_empty\(\) \{ text\.trim_start\(\))[\s\S]*fn stored_reply/, 'completed agent replies preserve leading Markdown indentation and plain-text LF rules'],
   ['src-tauri/src/lib.rs', null, /fn webview_store_for[\s\S]*if qa_scene\.is_some\(\) \{\s*return WebviewStore::Incognito;[\s\S]*WebviewStore::Incognito => window\.incognito\(true\)[\s\S]*window = window\.profile_identifier\(id\)[\s\S]*fn open_window[\s\S]*window = apply_webview_store\(window,/, 'QA scenes and custom ORCA_LITE_DATA_DIR isolate WebKit data stores from the host default store'],
   [PAGE_CHAT, null, /const locked = running \? '[^'\n]+' : undefined\n[\s\S]*<ModePicker value=\{mode\} disabled=\{!selected \|\| !!locked\}[\s\S]*<ModelPicker [^\n]*locked=\{locked\}[\s\S]*\{skills\.button\}/, CHOICES],
@@ -1561,6 +1566,22 @@ export function check(files) {
     const secret = /\b(?:env|headers?|authorization|password|\w*(?:tokens?|secrets?|api_?keys?))\b/i.exec(fields)?.[0]
     if (secret) fail(bots, `${name} would keep "${secret}" as plain text in bot.json; name the server and leave its secrets in the registry`)
     if (name !== 'BotMeta' && !attributes.includes('deny_unknown_fields')) fail(bots, `${name} must refuse unknown fields, or a secret in bot.json goes unnoticed`)
+  }
+
+  // Each keptMap storage key must have a single shared definition to prevent stale cache overwrites.
+  const keptOwners = new Map()
+  for (const [path, source] of files) {
+    if (typeof source !== 'string' || !/^src\/renderer\/src\/.*\.tsx?$/.test(path) || /\.test\.tsx?$/.test(path)) continue
+    for (const [, name] of source.matchAll(/\bkeptMap(?:<[^()\n]*>)?\(\s*'([^']+)'/g)) {
+      const owners = keptOwners.get(name) ?? []
+      owners.push(path)
+      keptOwners.set(name, owners)
+    }
+  }
+  for (const [name, owners] of keptOwners) {
+    if (owners.length > 1) {
+      fail(owners.join(', '), `duplicate keptMap("${name}") definitions overwrite localStorage; share one helper`)
+    }
   }
 
   // A button that calls a missing command is dead, and a command nobody calls is leftover.

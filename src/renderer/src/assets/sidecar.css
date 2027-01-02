@@ -5,5 +5,5 @@
 @source '../components/shell/{simple-controls,common,primitives,IconButton}.tsx';
 @source '../components/ui/{button-variants,input-base}.ts';
 @source '../components/ui/{button,native-button,dialog,tooltip}.tsx';
-@source '../components/chat/{Markdown,DeferredMarkdown}.tsx';
+@source '../components/chat/{Markdown,DeferredMarkdown,ChatCodeBlock}.tsx';
 @source '../main.tsx';

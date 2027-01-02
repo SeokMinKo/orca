@@ -184,7 +184,6 @@ pub fn handler() -> impl Fn(crate::ipc::Invoke) -> bool + Send + Sync + 'static 
         chat_watch,
         chat_attach,
         thread_messages,
-        chat_send,
         chat_submit,
         chat_queue_state,
         chat_steer_waiting,
@@ -1443,15 +1442,6 @@ fn thread_messages(app: Ctx<'_>, id: i64) -> Res<Vec<Message>> {
 }
 
 #[tauri::command(root = "crate")]
-async fn chat_send(app: Ctx<'_>, handle: tauri::AppHandle, thread_id: i64, message: String, options: Option<TurnOptions>) -> Res<i64> {
-    let thread = app.db.thread(thread_id)?;
-    let mut options = options.unwrap_or_default();
-    options.run_skills(&app, &handle, &thread, &message).await?;
-    options.look(handle).await?;
-    app.send(&thread, &message, false, None, options, |_| {}).await
-}
-
-#[tauri::command(root = "crate")]
 async fn chat_submit(app: Ctx<'_>, handle: tauri::AppHandle, thread_id: i64, input: chat_queue::Input) -> Res<()> {
     chat_queue::submit(&app, handle, thread_id, input).await
 }
@@ -2694,7 +2684,7 @@ fn sidecar_shortcut_set(handle: tauri::AppHandle, shortcut: &str) -> Res<Value> 
 }
 
 /// What the chat gets: the question, and the view it is about unless the user left that out. The main window
-/// gives `context` and `includeContext` on to `chat_send` as they are.
+/// gives `context` and `includeContext` on to `chat_submit` as they are.
 fn ask_handoff(
     config: &crate::config::Config, bot: Option<String>, prompt: &str, context: Option<SidecarViewContext>, include: Option<bool>,
 ) -> Res<Value> {
