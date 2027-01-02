@@ -1,10 +1,13 @@
+import { emit } from '@tauri-apps/api/event'
 import { act, createRef, useImperativeHandle, useState } from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { log } from '@/lib/ipc'
+import { useApp } from '@/store/app-store'
 import { chatOf, fill, message, mount, press, workspace } from '@/test-fixture'
 import { until } from '@/test-setup'
 import { ChatPane } from './ChatPane'
 import { DeferredMarkdown } from './DeferredMarkdown'
+import SideChatPanel from './SideChatPanel'
 
 const delimiter = String.fromCharCode(96).repeat(4)
 const unicode = String.fromCodePoint(0xd55c, 0x1f984)
@@ -125,18 +128,27 @@ it.each([
 })
 
 if (process.env.ORCA_LITE_COPY_QA_DB) {
-  it.each(['worktree', 'bot'] as const)('copies code from the reopened product database for %s', async (kind) => {
+  it.each(['worktree', 'bot', 'side'] as const)('copies code from the reopened product database for %s', async (kind) => {
     const sqlite = process.getBuiltinModule('node:sqlite') as typeof import('node:sqlite') | undefined
     if (!sqlite) throw new Error('The fixture requires Node SQLite')
     const { DatabaseSync } = sqlite
     const db = new DatabaseSync(process.env.ORCA_LITE_COPY_QA_DB!, { readOnly: true })
     let stored: unknown
     try {
-      const scope = kind === 'bot' ? 'copy-fixture' : '/worktree-copy-fixture'
-      stored = db.prepare(`
-        SELECT messages.content FROM messages JOIN threads ON threads.id = messages.thread_id
-        WHERE threads.kind = ? AND threads.scope = ? AND messages.role = 'assistant' AND messages.status = 'done'
-      `).get(kind, scope)?.content
+      if (kind === 'side') {
+        stored = db.prepare(`
+          SELECT side_chat_messages.content FROM side_chat_messages
+          JOIN threads ON threads.id = side_chat_messages.main_thread_id
+          WHERE threads.kind = 'worktree' AND threads.scope = '/worktree-copy-fixture'
+            AND side_chat_messages.role = 'assistant' AND side_chat_messages.status = 'done'
+        `).get()?.content
+      } else {
+        const scope = kind === 'bot' ? 'copy-fixture' : '/worktree-copy-fixture'
+        stored = db.prepare(`
+          SELECT messages.content FROM messages JOIN threads ON threads.id = messages.thread_id
+          WHERE threads.kind = ? AND threads.scope = ? AND messages.role = 'assistant' AND messages.status = 'done'
+        `).get(kind, scope)?.content
+      }
     } finally {
       db.close()
     }
@@ -145,13 +157,100 @@ if (process.env.ORCA_LITE_COPY_QA_DB) {
     const special = String.fromCharCode(38, 60, 62, 92)
     const writes: string[] = []
     setClipboard(async (text) => { writes.push(text) })
-    await open(kind, stored)
+    if (kind === 'side') {
+      await mount(<SideChatPanel />, (command) => {
+        if (command === 'side_chat_get') {
+          return {
+            mainThreadId: 1, exists: true, agentId: 'codex', mode: 'read', model: null, effort: null,
+            sessionRef: null, running: false, runningMessageId: null, pendingApprovalMessageId: null, updatedAt: 0,
+            messages: [{
+              id: 2, mainThreadId: 1, role: 'assistant', content: stored, quotes: [], includeMainSnapshot: false,
+              agentId: 'codex', model: null, effort: null, tools: [], toolCalls: [], sessionId: null,
+              permissionMode: 'read', decided: false, status: 'done', error: null, durationMs: 10, usage: null, createdAt: 0
+            }]
+          }
+        }
+        if (command === 'agent_settings_list' || command === 'skill_registry_list') return []
+      })
+      await act(async () => {
+        useApp.setState({ chat: { threadId: 1, kind: 'worktree', scope: workspace, agentId: 'codex', mode: 'read', fallback: null } })
+      })
+      await until('formatted side block', () => document.querySelector('pre'))
+    } else {
+      await open(kind, stored)
+    }
     for (const control of copyButtons()) await click(control)
     const hasIndent = writes.length === 2 && writes[0] === glyph + special + '\n'
     const hasTail = writes.at(-1) === '\t' + glyph + '  \n\n  \t'
     expect([hasIndent, hasTail]).toEqual([true, true])
   })
 }
+
+it('copies exact code across Progress segments, syntax highlighting, and live streaming updates', async () => {
+  const writes: { value: string; resolve: () => void }[] = []
+  setClipboard((value) => new Promise<void>((resolve) => { writes.push({ value, resolve }) }))
+  const firstCode = 'const count = 1\r\n'
+  const partOne = fence(firstCode, 'ts')
+  const partTwo = '\n\n' + fence(body, 'sh')
+  const extra = '\n\nextra'
+  let streamingMsg = {
+    ...message(2, 'assistant', partOne + partTwo, { status: 'running' }),
+    toolCalls: [{ id: 'c1', name: 'Read', target: 'a.ts', status: 'done' as const }],
+    progress: [{ text: partOne.length }, { tool: 'c1' }, { text: partTwo.length }]
+  }
+  await mount(<ChatPane kind="worktree" scope={workspace} placeholder="Ask" />, (command, args) =>
+    command === 'threads_list'
+      ? [{ id: 1, kind: 'worktree', scope: workspace, title: 'Chat', agentId: 'claude', mode: 'read', updatedAt: 0 }]
+      : chatOf([streamingMsg])(command, args))
+  await until('syntax highlighted code block', () => transcript().querySelector('.tok-keyword'))
+  expect(copyButtons().length).toBe(2)
+  await click(copyButtons()[1])
+  expect(states()).toEqual(['idle', 'pending'])
+  streamingMsg = {
+    ...streamingMsg,
+    content: partOne + partTwo + extra,
+    progress: [{ text: partOne.length }, { tool: 'c1' }, { text: partTwo.length + extra.length }]
+  }
+  await act(async () => {
+    emit('agent://chunk', { threadId: 1, messageId: 2, text: extra })
+  })
+  await until('streaming chunk invalidates pending copy', () => states()[1] === 'idle')
+  await act(async () => writes[0].resolve())
+  expect(states()).toEqual(['idle', 'idle'])
+  await click(copyButtons()[0])
+  await act(async () => writes[1].resolve())
+  await click(copyButtons()[1])
+  await act(async () => writes[2].resolve())
+  compare(writes[1].value, firstCode)
+  compare(writes[2].value, body)
+})
+
+it('copies exact raw code in SideChatPanel without touching real clipboard', async () => {
+  const writes: string[] = []
+  setClipboard(async (text) => { writes.push(text) })
+  await mount(<SideChatPanel />, (command) => {
+    if (command === 'side_chat_get') {
+      return {
+        mainThreadId: 1, exists: true, agentId: 'codex', mode: 'read', model: null, effort: null,
+        sessionRef: null, running: false, runningMessageId: null, pendingApprovalMessageId: null, updatedAt: 0,
+        messages: [{
+          id: 9, mainThreadId: 1, role: 'assistant', content: fence(body, 'sh') + '\n\n' + fence(payload), quotes: [], includeMainSnapshot: false,
+          agentId: 'codex', model: null, effort: null, tools: [], toolCalls: [], sessionId: null,
+          permissionMode: 'read', decided: false, status: 'done', error: null, durationMs: 10, usage: null, createdAt: 0
+        }]
+      }
+    }
+    if (command === 'agent_settings_list' || command === 'skill_registry_list') return []
+  })
+  await act(async () => {
+    useApp.setState({ chat: { threadId: 1, kind: 'worktree', scope: workspace, agentId: 'codex', mode: 'read', fallback: null } })
+  })
+  await until('side chat code block', () => document.querySelector('pre'))
+  expect(copyButtons().length).toBe(2)
+  for (const control of copyButtons()) await click(control)
+  compare(writes[0], body)
+  compare(writes[1], payload)
+})
 
 it('keeps raw errors private and lets the failed block retry', async () => {
   const records: unknown[] = []

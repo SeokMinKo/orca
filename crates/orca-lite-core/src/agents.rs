@@ -1423,8 +1423,6 @@ impl Job {
                         emit_live_perf(now, is_first);
                     }
                     let mut partial = lock(&self.partial);
-                    // What is stored has no blank start, and the steps count from there.
-                    let text = if partial.content.is_empty() { text.trim_start().to_owned() } else { text };
                     if append_reply(&mut partial.content, &text, &mut reply_overflow) {
                         partial.progress.text(&text);
                         partial.unsaved = true;
@@ -1981,9 +1979,10 @@ impl AgentRunner {
                 });
             let outcome = {
                 let partial = lock(&job.partial);
+                let winner_kind = kind_of(winner.as_ref().map_or(thread.agent_id.as_str(), |w| w.agent_id.as_str()));
                 let normalized = partial.content.trim();
                 let done = FinishedMessage {
-                    content: if attempt.status == "done" { partial.content.as_str() } else { normalized },
+                    content: stored_reply(winner_kind, attempt.status, &partial.content),
                     tools: &partial.tools,
                     status: attempt.status,
                     error: attempt.error.as_deref(),
@@ -2111,11 +2110,23 @@ pub(crate) struct IsolatedExec<'a> {
 pub(crate) struct IsolatedOutcome {
     pub status: &'static str,
     pub content: String,
+    pub stored_content: String,
     pub tools: Vec<String>,
     pub calls: Vec<Value>,
     pub session: Option<String>,
     pub usage: Usage,
     pub error: Option<String>,
+}
+
+/// Completed JSON streams keep exact Markdown; plain stdout drops at most one trailing line ending.
+fn stored_reply<'a>(kind: Kind, status: &str, raw: &'a str) -> &'a str {
+    if status != "done" {
+        return raw.trim();
+    }
+    match kind {
+        Kind::Claude | Kind::Codex | Kind::Antigravity | Kind::OpenCode => raw,
+        Kind::Gemini | Kind::Custom => raw.strip_suffix("\r\n").or_else(|| raw.strip_suffix('\n')).unwrap_or(raw),
+    }
 }
 
 /// Runs one isolated CLI turn with the exact same permission, MCP, profile, streaming, and process-tree
@@ -2129,6 +2140,7 @@ pub(crate) async fn run_isolated(
     let fail = |error: String| IsolatedOutcome {
         status: "failed",
         content: String::new(),
+        stored_content: String::new(),
         tools: Vec::new(),
         calls: Vec::new(),
         session: None,
@@ -2377,9 +2389,11 @@ pub(crate) async fn run_isolated(
         let code = status.map_or_else(|e| e.to_string(), |s| s.to_string());
         ("failed", Some(if stderr.is_empty() { format!("The agent stopped: {code}") } else { stderr }))
     };
+    let stored_content = stored_reply(kind, status, &content).to_owned();
     IsolatedOutcome {
         status,
         content: content.trim().to_owned(),
+        stored_content,
         tools,
         calls: calls.rows,
         session: session_seen,

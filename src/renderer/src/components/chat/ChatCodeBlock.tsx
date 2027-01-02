@@ -1,7 +1,7 @@
 import { Check, Copy } from 'lucide-react'
-import { createContext, useContext, useLayoutEffect, useRef, useState } from 'react'
+import { createContext, useContext, useLayoutEffect, useRef, useState, type ComponentPropsWithoutRef } from 'react'
 import { createPortal } from 'react-dom'
-import type { Components } from 'react-markdown'
+import type { ExtraProps } from 'react-markdown'
 import { log } from '@/lib/ipc'
 import { Button } from '../ui/button'
 import type { CodeSource, CodeSources } from './markdownCodeSource'
@@ -76,7 +76,7 @@ function CopyCodeButton({ source }: { source: CodeSource }) {
   </>
 }
 
-export const ChatCodeBlock: NonNullable<Components['pre']> = ({ node, children, ...props }) => {
+export function ChatCodeBlock({ node, children, ...props }: ComponentPropsWithoutRef<'pre'> & ExtraProps) {
   const blocks = useContext(ChatCodeSources)
   const start = node?.position?.start.offset
   const source = start === undefined ? undefined : blocks?.get(start)

@@ -60,6 +60,24 @@ it('rejects a second waiting dispatcher or a direct composer send', () => {
     .toContain('chat submissions use the backend queue')
 })
 
+it('preserves per-block chat code copy across Progress, side/group chats, BOM offsets, and agent storage', () => {
+  const pane = 'src/renderer/src/components/chat/ChatPane.tsx'
+  const side = 'src/renderer/src/components/chat/SideChatPanel.tsx'
+  const group = 'src/renderer/src/components/bots/GroupChat.tsx'
+  const md = 'src/renderer/src/components/chat/Markdown.tsx'
+  const agents = 'crates/orca-lite-core/src/agents.rs'
+  expect(edited(pane, 'text={(text, key) => <Markdown key={key} text={text} find={find} copyCodeBlocks />}', 'text={(text, key) => <Markdown key={key} text={text} find={find} />}'))
+    .toContain('chat Progress and fallback Markdown both enable per-block code copy')
+  expect(edited(side, '<Markdown text={message.content} copyCodeBlocks />', '<Markdown text={message.content} />'))
+    .toContain('side chat Markdown enables per-block code copy')
+  expect(edited(group, '<DeferredMarkdown text={message.content} copyCodeBlocks />', '<DeferredMarkdown text={message.content} />'))
+    .toContain('group chat Markdown enables per-block code copy')
+  expect(edited(md, 'const source = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text', 'const source = text'))
+    .toContain('chat Markdown keeps BOM offsets, exact code sources, and syntax highlighting together')
+  expect(edited(agents, 'let mut partial = lock(&self.partial);', 'let mut partial = lock(&self.partial);\nlet text = if partial.content.is_empty() { text.trim_start().to_owned() } else { text };'))
+    .toContain('completed agent replies preserve leading Markdown indentation and plain-text LF rules')
+})
+
 it.each([
   ['components/shell/View.test.tsx', 'await settle(20)'],
   ['Page.test.ts', 'await new Promise(r => setTimeout(r, 20))'],

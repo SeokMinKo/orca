@@ -103,7 +103,7 @@ function Row({ message, bots, own }: { message: GroupMessage; bots: Bot[]; own: 
             </ol>
           </details>
         ) : null}
-        {message.content ? <DeferredMarkdown text={message.content} /> : null}
+        {message.content ? <DeferredMarkdown text={message.content} copyCodeBlocks /> : null}
         {message.error ? <ErrorNote>{message.error}</ErrorNote> : null}
         <footer className="mt-1.5 flex min-h-6 flex-wrap items-center gap-x-2 text-xs text-chat-foreground-faint">
           {running ? <LoadingSpinner className="size-3.5" /> : null}

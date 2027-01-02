@@ -1112,7 +1112,7 @@ impl SideChatRunner {
             let effective_session = result.session.as_deref().or(session.as_deref().filter(|_| result.status == "done"));
             let saved = db.finish_side_message(
                 message_id,
-                &result.content,
+                &result.stored_content,
                 &result.tools,
                 &result.calls,
                 effective_session,

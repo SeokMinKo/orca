@@ -342,7 +342,7 @@ impl Db {
     fn finish_group_reply(&self, id: i64, room: i64, result: &IsolatedOutcome, ms: i64) -> Res<()> {
         self.conn().execute(
             "UPDATE group_messages SET content=?2,tools=?3,status=?4,error=?5,duration_ms=?6,usage_json=?7 WHERE id=?1 AND status='running'",
-            params![id, result.content, json!(result.tools).to_string(), result.status, result.error, ms, json!(result.usage).to_string()],
+            params![id, result.stored_content, json!(result.tools).to_string(), result.status, result.error, ms, json!(result.usage).to_string()],
         ).map_err(db_err)?;
         self.conn().execute("UPDATE group_rooms SET updated_at=?2 WHERE id=?1", params![room, now_ms()]).map_err(db_err)?;
         Ok(())
@@ -751,7 +751,7 @@ async fn take_turn(host: &Host, run: &Arc<Run>, room_id: i64, step: &Step) -> Re
     let result = match speak(host, run, &room, &bot, step, message, rules).await {
         Ok(result) => result,
         Err(error) => IsolatedOutcome {
-            status: "failed", content: String::new(), tools: Vec::new(), calls: Vec::new(), session: None,
+            status: "failed", content: String::new(), stored_content: String::new(), tools: Vec::new(), calls: Vec::new(), session: None,
             usage: crate::usage::Usage::default(), error: Some(error),
         },
     };
