@@ -849,8 +849,6 @@ function ChatPaneContent({ kind, scope, defaults, placeholder, onChanged, botCha
     await threads.reload()
   }
 
-  /** The text as it is now; `draft` is the one of the last render, which is old after a wait. */
-  const typed = (): string => readChatDraft(draftKey).text
   const attach = (next: SidecarViewContext | undefined): void => editChatDraft(draftKey, { view: next, withView: true })
   const toggleAttachment = (): void => editChatDraft(draftKey, { withView: !withView })
   /** Everything picked for this message, or nothing when nothing was. */
@@ -1145,10 +1143,8 @@ function ChatPaneContent({ kind, scope, defaults, placeholder, onChanged, botCha
           edit: thread?.fenced ? undefined : insert,
           find: find.search,
           startNew: (text) => {
-            const newKey = chatDraftKey(kind, scope)
-            const current = [readChatDraft(newKey).text, typed()].filter(Boolean).join('\n\n')
             startNew()
-            insert(quoted(text) + '\n\n', newKey, current)
+            quote(text, chatDraftKey(kind, scope))
           },
           openFolder: (text) => void openFolder(text, chatFolder(kind, scope)),
           toCommandLine: (text) => void toCommandLine(text, chatFolder(kind, scope))
