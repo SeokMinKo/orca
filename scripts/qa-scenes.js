@@ -111,6 +111,10 @@ async (scene) => {
         for (const type of watched) document.removeEventListener(type, observe, true)
         if (ownUuid) Object.defineProperty(crypto, 'randomUUID', ownUuid)
         else delete crypto.randomUUID
+        try {
+          localStorage.removeItem('orca-lite:chat-drafts')
+          localStorage.removeItem('orca-lite:chat-open')
+        } catch {}
       }
       const fill = async text => {
         const node = await wait('chat composer', form)

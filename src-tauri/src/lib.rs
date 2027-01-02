@@ -90,6 +90,58 @@ fn allow_local_navigation(url: &tauri::Url) -> bool {
         || (cfg!(debug_assertions) && web && url.host_str() == Some("localhost"))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WebviewStore {
+    Default,
+    Incognito,
+    Isolated([u8; 16]),
+}
+
+fn webview_store_for(qa_scene: Option<u8>, custom_data_dir: Option<&std::path::Path>) -> WebviewStore {
+    if qa_scene.is_some() {
+        return WebviewStore::Incognito;
+    }
+    let Some(dir) = custom_data_dir else {
+        return WebviewStore::Default;
+    };
+    let digest = orca_lite_core::orca_yaml::digest(dir.as_os_str().as_encoded_bytes());
+    let mut id = [0u8; 16];
+    for (i, byte) in id.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&digest[2 * i..2 * i + 2], 16).expect("hex digest");
+    }
+    WebviewStore::Isolated(id)
+}
+
+pub(crate) fn apply_webview_store<'a, R: tauri::Runtime, M: Manager<R>>(
+    mut window: WebviewWindowBuilder<'a, R, M>,
+    state: &App,
+) -> WebviewWindowBuilder<'a, R, M> {
+    let custom_dir = std::env::var_os(config::DATA_DIR_ENV)
+        .filter(|v| !v.is_empty())
+        .map(|_| state.config.data_dir.as_path());
+    match webview_store_for(state.qa_scene, custom_dir) {
+        WebviewStore::Default => window,
+        WebviewStore::Incognito => window.incognito(true),
+        WebviewStore::Isolated(id) => {
+            #[cfg(target_os = "macos")]
+            {
+                if objc2::available!(macos = 14.0) {
+                    window = window.profile_identifier(id);
+                } else {
+                    window = window.incognito(true);
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                window = window
+                    .profile_identifier(id)
+                    .data_directory(state.config.data_dir.join("webview"));
+            }
+            window
+        }
+    }
+}
+
 fn open_window(app: &tauri::App, dark: Option<bool>, background: bool) -> tauri::Result<()> {
     use tauri::window::Color;
     let mut window = WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
@@ -101,6 +153,7 @@ fn open_window(app: &tauri::App, dark: Option<bool>, background: bool) -> tauri:
         // On Windows it would keep dropped images from the page.
         .disable_drag_drop_handler()
         .on_navigation(allow_local_navigation);
+    window = apply_webview_store(window, &app.state::<App>());
     #[cfg(target_os = "macos")]
     {
         window = window
@@ -418,6 +471,28 @@ mod tests {
             "file:///etc/hosts", "data:text/html,x", "javascript:alert(1)", "http://127.0.0.1/",
         ] {
             assert!(!allowed(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn webview_store_isolates_qa_scenes_and_custom_data_dirs() {
+        use std::path::Path;
+        assert_eq!(super::webview_store_for(Some(30), None), super::WebviewStore::Incognito);
+        assert_eq!(
+            super::webview_store_for(Some(30), Some(Path::new("/private/tmp/orca-lite-qa-a/data"))),
+            super::WebviewStore::Incognito
+        );
+        assert_eq!(super::webview_store_for(None, None), super::WebviewStore::Default);
+        let dir_a = Path::new("/private/tmp/orca-lite-profile-a");
+        let dir_b = Path::new("/private/tmp/orca-lite-profile-b");
+        let store_a = super::webview_store_for(None, Some(dir_a));
+        let store_a_again = super::webview_store_for(None, Some(dir_a));
+        let store_b = super::webview_store_for(None, Some(dir_b));
+        assert_eq!(store_a, store_a_again);
+        assert_ne!(store_a, store_b);
+        match store_a {
+            super::WebviewStore::Isolated(id) => assert_ne!(id, [0u8; 16]),
+            other => panic!("expected Isolated store, got {other:?}"),
         }
     }
 }

@@ -76,6 +76,11 @@ it('preserves per-block chat code copy across Progress, side/group chats, BOM of
     .toContain('chat Markdown keeps BOM offsets, exact code sources, and syntax highlighting together')
   expect(edited(agents, 'let mut partial = lock(&self.partial);', 'let mut partial = lock(&self.partial);\nlet text = if partial.content.is_empty() { text.trim_start().to_owned() } else { text };'))
     .toContain('completed agent replies preserve leading Markdown indentation and plain-text LF rules')
+  const tauriLib = 'src-tauri/src/lib.rs'
+  expect(edited(tauriLib, 'WebviewStore::Incognito => window.incognito(true),', 'WebviewStore::Incognito => window,'))
+    .toContain('QA scenes and custom ORCA_LITE_DATA_DIR isolate WebKit data stores from the host default store')
+  expect(edited(tauriLib, 'window = window.profile_identifier(id);', 'let _ = id;'))
+    .toContain('QA scenes and custom ORCA_LITE_DATA_DIR isolate WebKit data stores from the host default store')
 })
 
 it.each([

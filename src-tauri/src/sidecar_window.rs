@@ -185,6 +185,7 @@ fn build(handle: &AppHandle, prefs: &Prefs) -> Res<()> {
         .visible(false)
         .focused(false)
         .on_navigation(crate::allow_local_navigation);
+    window = crate::apply_webview_store(window, &handle.state::<App>());
     if is_background() {
         window = window
             .initialization_script("window.__ORCA_LITE_HIDDEN = true")
